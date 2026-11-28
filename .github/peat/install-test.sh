@@ -748,7 +748,10 @@ done
 old_ctl=$(ready_pod peat app=peat-control)
 k -n peat delete pod "$old_ctl" --grace-period=0 --force --wait=false >/dev/null 2>&1
 t1=$(date +%s); until new_ctl=$(ready_pod peat app=peat-control) && [ -n "$new_ctl" ] && [ "$new_ctl" != "$old_ctl" ] && ! k -n peat get pod "$old_ctl" >/dev/null 2>&1; do [ "$(since "$t1")" -lt 180 ] || fail 'no new control layer pod after the kill'; sleep 1; done
-echo "  the way back held at its step (going-back), its control layer pod killed, a new one up"
+# the hold is lifted only once the new pod acts: a killed pod's container can outlive its object by a moment, and with the hold gone it would
+# finish the way back itself, leaving the new pod nothing to go on from
+t1=$(date +%s); until k -n peat logs "pod/$new_ctl" --tail=-1 2>/dev/null | grep -q 'is now the acting control layer'; do [ "$(since "$t1")" -lt 120 ] || fail "the new control layer pod did not take the lead: $(k -n peat logs "pod/$new_ctl" --tail=20 2>&1)"; sleep 1; done
+echo "  the way back held at its step (going-back), its control layer pod killed, a new one up and acting"
 k delete validatingadmissionpolicybinding test-hold-the-way-back >/dev/null
 k delete validatingadmissionpolicy test-hold-the-way-back >/dev/null
 t1=$(date +%s); until [ "$(k -n shop get database mv18 -o jsonpath='{.status.move.state}')" = back ]; do

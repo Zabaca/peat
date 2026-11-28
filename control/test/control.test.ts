@@ -246,7 +246,13 @@ describe('a stop through a door: no connection is handed to a compute that is en
     expect(behind.indexOf('await stopCompute(name, false, false)')).toBeLessThan(behind.indexOf('{ stopping: null, stoppingBy: null }'))
     expect(behind.indexOf('{ stopping: null, stoppingBy: null }')).toBeLessThan(behind.indexOf('await computeGone(name)'))
     expect(behind.indexOf('await computeGone(name)')).toBeLessThan(behind.indexOf('markAwake(d, false)'))
-    expect(control).toContain("await patchDbStatus(d.namespace, name, { stopping: new Date().toISOString(), stoppingBy: token })")
+    // the mark is set on the object as read (a resourceVersion precondition), and stamped again just before the stop
+    expect(control).toContain("{ metadata: { resourceVersion: fresh.json.metadata.resourceVersion }, status: { stopping: new Date().toISOString(), stoppingBy: token } }")
+    expect(control).toContain('if (marked.status === 409) continue')
+    expect(behind.indexOf('setTimeout(res, STOP_SETTLE_MS)')).toBeLessThan(behind.indexOf('await patchDbStatus(d.namespace, name, { stopping: new Date().toISOString() })'))
+    expect(behind.indexOf('await patchDbStatus(d.namespace, name, { stopping: new Date().toISOString() })')).toBeLessThan(behind.indexOf('await stopCompute(name, false, false)'))
+    // a gateway's stop that meets another's door answers at once
+    expect(control).toContain('await shutTheDoor(name, { waitIfJoined: false })')
   })
   test('while marked: no address, the row asleep, and a start waits for the stop to end', () => {
     expect(control).toContain('!stopping.has(p.metadata.labels.compute)) out[p.metadata.labels.compute] = p.status.podIP')
