@@ -183,8 +183,10 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         const request = new Date((deps.now ?? Date.now)()).toISOString()
         await patch(o, { spec: { requests: { stop: request } } })
         // answered and asleep: a status written again from the record marks the requests it finds answered, whatever the compute is doing
-        if (wait) await waitFor(k, o.metadata.namespace, o.metadata.name, (x) => x.status?.answered?.stop === request && x.status?.awake === false, { ...w, what: 'asleep' })
-        out.line(`${o.metadata.namespace}/${o.metadata.name}: asleep; the next connection wakes it`)
+        // (or answered with a fresh compute a connection woke once the stop had ended: the stop's own word for it)
+        const woke = (x: any) => x.status?.message === 'stopped, then woken again by a connection'
+        const x = wait ? await waitFor(k, o.metadata.namespace, o.metadata.name, (y) => y.status?.answered?.stop === request && (y.status?.awake === false || woke(y)), { ...w, what: 'asleep' }) : null
+        out.line(`${o.metadata.namespace}/${o.metadata.name}: ${x && woke(x) ? 'stopped, then woken again by a connection' : 'asleep; the next connection wakes it'}`)
         return 0
       }
       case 'close': case 'open': {

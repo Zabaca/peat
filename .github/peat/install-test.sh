@@ -604,6 +604,17 @@ for round in 1 2 3 4 5 6 7 8 9 10; do
   prev=$start; waked="$waked $(since "$t0")"
 done
 echo "  ten rounds of peat stop, then a query at once: each a fresh Postgres, none cut; woken in (s):$waked"
+# two stops at once (a gateway's sleep and a person's peat stop) with a query between: the second joins the first and stops nothing, so the fresh
+# compute the query woke once the first ended is not stopped under it (a query of 8 s, longer than a door, runs to its end)
+curl -fsS -X POST localhost:18080/db/cli-made/stop >/dev/null || fail 'the first of two stops was refused'
+peatc stop cli-made -n shop --no-wait >/dev/null || fail 'the second of two stops was refused'
+sleep 1
+got=$(cli 'select pg_postmaster_start_time(), pg_sleep(8), count(*) from n' cli-made.peat-db.svc 2>&1) || fail "a query between two stops at once was cut: $got"
+[ "${got%%|*}" != "$prev" ] || fail 'the query between two stops reached the compute that was stopped'
+[ "${got##*|}" = 30 ] || fail "the query between two stops read ${got##*|} rows, not 30"
+t0=$(date +%s); until [ -n "$(k -n shop get database cli-made -o jsonpath='{.status.answered.stop}')" ] && [ "$(k -n shop get database cli-made -o jsonpath='{.status.answered.stop}')" = "$(k -n shop get database cli-made -o jsonpath='{.spec.requests.stop}')" ]; do [ "$(since "$t0")" -lt 60 ] || fail 'the person'\''s stop that met the gateway'\''s was not answered'; sleep 1; done
+prev=${got%%|*}
+echo "  two stops at once with a query between: the query met a fresh Postgres and ran its 8 s to the end; both stops answered"
 peatc stop cli-made -n shop || fail 'peat stop failed'
 peatc close cli-made -n shop || fail 'peat close failed'
 peatc open cli-made -n shop || fail 'peat open failed'

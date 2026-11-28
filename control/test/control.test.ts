@@ -243,10 +243,10 @@ describe('a stop through a door: no connection is handed to a compute that is en
   test('marked stopping first, then the settle, then the stop; the mark goes once the pod is on its way out, asleep once it is gone', () => {
     const behind = control.slice(control.indexOf('async function stopBehindTheDoor'), control.indexOf('// ---- the reconciler'))
     expect(behind.indexOf('setTimeout(res, STOP_SETTLE_MS)')).toBeLessThan(behind.indexOf('await stopCompute(name, false, false)'))
-    expect(behind.indexOf('await stopCompute(name, false, false)')).toBeLessThan(behind.indexOf('{ stopping: null }'))
-    expect(behind.indexOf('{ stopping: null }')).toBeLessThan(behind.indexOf('await computeGone(name)'))
+    expect(behind.indexOf('await stopCompute(name, false, false)')).toBeLessThan(behind.indexOf('{ stopping: null, stoppingBy: null }'))
+    expect(behind.indexOf('{ stopping: null, stoppingBy: null }')).toBeLessThan(behind.indexOf('await computeGone(name)'))
     expect(behind.indexOf('await computeGone(name)')).toBeLessThan(behind.indexOf('markAwake(d, false)'))
-    expect(control).toContain("await patchDbStatus(d.namespace, name, { stopping: new Date().toISOString() })")
+    expect(control).toContain("await patchDbStatus(d.namespace, name, { stopping: new Date().toISOString(), stoppingBy: token })")
   })
   test('while marked: no address, the row asleep, and a start waits for the stop to end', () => {
     expect(control).toContain('!stopping.has(p.metadata.labels.compute)) out[p.metadata.labels.compute] = p.status.podIP')
@@ -254,9 +254,22 @@ describe('a stop through a door: no connection is handed to a compute that is en
     const start = control.slice(control.indexOf('async function startCompute'), control.indexOf('const existing = await livePod(d.name)'))
     expect(start).toContain('if (!isStopping(o)) break')
   })
-  test('a person\'s stop is answered once the compute has ended; the gateway\'s sleep and a restart go through the door too', () => {
-    expect(control).toContain("await stopThroughDoor(name)\n        await patchDbStatus(ns, name, { answered: { ...(o.status?.answered ?? {}), stop: act.request }, awake: false,")
-    expect(control).toContain('const shut = await shutTheDoor(name)')
+  test('two stops at once: the second joins the first and stops nothing; only the stop that marked takes the mark back; a mark its stopper left is gone in 15 s', () => {
+    const shut = control.slice(control.indexOf('async function shutTheDoor'), control.indexOf('async function stopBehindTheDoor'))
+    expect(shut.indexOf('if (isStopping(fresh.json)) {')).toBeLessThan(shut.indexOf("return 'joined'"))
+    expect(shut.indexOf("return 'joined'")).toBeLessThan(shut.indexOf('stoppingBy: token'))
+    expect(control).toContain("if (shut === 'joined') return")
+    const behind = control.slice(control.indexOf('async function stopBehindTheDoor'), control.indexOf('// ---- the reconciler'))
+    expect(behind).toContain('if (o?.status === 200 && o.json.status?.stoppingBy === token) await patchDbStatus(d.namespace, name, { stopping: null, stoppingBy: null })')
+    // asleep only when no fresh compute was started meanwhile
+    expect(behind).toContain('if (dep?.status === 200 && dep.json.spec?.replicas === 1) return')
+    expect(control).toContain('const STOPPING_STALE_MS = 15_000')
+  })
+  test('a person\'s stop runs in the background of the database loop, answered once the compute has ended; the gateway\'s sleep and a restart go through the door too', () => {
+    expect(control).toContain('stopsRunning.set(key, run)')
+    expect(control).toContain('if (working.has(key) || movesRunning.has(key) || stopsRunning.has(key)) continue')
+    expect(control).toContain("...(woken ? { message: WOKEN_AFTER_STOP } : { awake: false, message: 'asleep: the next connection wakes it' }) })")
+    expect(control).toContain("if (shut && shut !== 'joined') void stopBehindTheDoor(shut)")
     expect(control).toContain('await stopThroughDoor(d.name)\n    await startCompute(d)')
   })
 })

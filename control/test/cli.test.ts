@@ -143,6 +143,13 @@ describe('keeping them', () => {
     expect(await peat('move', 'orders', '--back', '--no-wait')).toBe(0)
     expect(lines[0]).toBe('shop/orders: a move to Postgres 19 is under way (copying): the way back is taken up when it ends')
   })
+  test('peat stop: asleep once answered with the compute ended; answered with a fresh compute a connection woke, it says so', async () => {
+    made('orders', 'shop', { pgVersion: 19 })
+    k.get(DB, 'databases', 'shop', 'orders').status.awake = true
+    setTimeout(() => { const x = k.get(DB, 'databases', 'shop', 'orders'); x.status.answered = { stop: x.spec.requests.stop }; x.status.message = 'stopped, then woken again by a connection' }, 20)
+    expect(await peat('stop', 'orders')).toBe(0)
+    expect(lines.at(-1)).toBe('shop/orders: stopped, then woken again by a connection')
+  })
   test('a move to a version not above the one it runs is refused before anything is asked', async () => {
     made('orders', 'shop', { pgVersion: 19 })
     expect(await peat('move', 'orders', '--pg', '19')).toBe(1)

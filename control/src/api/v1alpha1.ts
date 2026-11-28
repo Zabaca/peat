@@ -252,6 +252,7 @@ export const databaseStatus: Schema = obj('The database as it is.', {
   pgVersion: int('The Postgres version it runs.'),
   awake: bool('Whether a compute runs now: false once a stopped compute has ended.'),
   stopping: str('While a stop is under way: when it began (no gateway is handed its compute meanwhile; a connection wakes a fresh one once it has ended).', { format: 'date-time' }),
+  stoppingBy: str('The stop that marked it: only that stop takes the mark back (another that meets the mark joins it).'),
   tenant: str("The storage's tenant id."),
   timeline: str("The storage's timeline id."),
   createdAt: str('When it was made.', { format: 'date-time' }),
