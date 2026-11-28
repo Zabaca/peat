@@ -17,7 +17,7 @@
 #   CLUSTER     the kind cluster's name (default peat-try)
 set -euo pipefail
 
-RELEASE=${RELEASE:-release-2026-11-28}
+RELEASE=${RELEASE:-release-2026-11-28.1}
 CLUSTER=${CLUSTER:-peat-try}
 # a kubeconfig of its own: kind writes its context there
 export KUBECONFIG=${PEAT_TRY_KUBECONFIG:-${TMPDIR:-/tmp}/peat-try.kubeconfig}
@@ -54,7 +54,7 @@ k -n peat-system rollout status deployment/peat-operator --timeout=300s
 
 say "the platform: the store's key (in the namespace the install file made), then one Platform object"
 k -n peat create secret generic peat-store --from-literal=AWS_ACCESS_KEY_ID=peat-try --from-literal=AWS_SECRET_ACCESS_KEY=peat-try-secret
-sed "s/release-2026-11-28/$RELEASE/" "$here/trial.yaml" | k apply -f -
+sed "s/release-2026-11-28.1/$RELEASE/" "$here/trial.yaml" | k apply -f -
 phase=
 for _ in $(seq 1 120); do
   phase=$(k get platform peat -o jsonpath='{.status.phase}' 2>/dev/null || true)
