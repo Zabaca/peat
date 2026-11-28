@@ -496,6 +496,12 @@ class ClosedDb extends Error {}
  * one-off start (`evenClosed`: a safekeeper replacement's first start of a timeline never written, which no client reaches).
  */
 async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarget?: boolean } = {}): Promise<string> {
+  // a stop under way (its door, stopThroughDoor) runs to its end first, so the start makes a fresh compute, never takes the one that is ending
+  for (let i = 0; i < 120; i++) {
+    const o = ok(await kube('GET', dbObjectPath(d.namespace, d.name)), `read ${d.name}`, [404]).json
+    if (!isStopping(o)) break
+    await new Promise((res) => setTimeout(res, 250))
+  }
   const existing = await livePod(d.name)
   const dep = await kube('GET', depPath(d.name))
   if (existing && dep.status === 200 && dep.json.spec.replicas === 1) return existing.metadata.name
@@ -580,23 +586,96 @@ async function look(d: Db, name: string, requestAt: number): Promise<{ pod: stri
 }
 const rootOf = (d: Db): string => d.parent.split('/')[0] === '' ? d.name : d.parent // a branch's login is its root's; parent holds the root's name for a branch of a branch too (see makeBranch)
 
-async function stopCompute(name: string, waitGone = false): Promise<void> {
+async function stopCompute(name: string, waitGone = false, markAsleep = true): Promise<void> {
   // scale to zero first (so nothing makes the pod again), then delete what is left (a pod on a machine that is gone would otherwise sit `Terminating` for as long as the machine is off)
   const sc = await kube('PATCH', depPath(name), { spec: { replicas: 0 } }, 'application/merge-patch+json')
   if (sc.status >= 300 && sc.status !== 404) ok(sc, `scale compute-${name} down`)
   const r = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods')
   for (const p of r.json.items as any[]) await kube('DELETE', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 5 })
-  void getDb(name).then((d) => { if (d) markAwake(d, false) }, () => {})
+  // asleep once the compute has ended: when the caller waits for its pod to go, then; else now (the caller says when, markAsleep false)
+  const asleep = () => void getDb(name).then((d) => { if (d) markAwake(d, false) }, () => {})
+  if (markAsleep && !waitGone) asleep()
   // a sleeping database has no compute Service: every Service is a rule on every machine's kube-proxy, and 2,000 of them (a route and a compute Service for each of 1,001 databases) made a Service's endpoint change
   // take 45 to 60 s to reach a client (seen 2026-11-19, the compute-worker cut: the pod and the gateway's own address answered at +13 to +27 s, the Service at +44 to +62 s). It is made again by the next start.
   // waitGone: the caller is about to delete the compute's timeline. A compute that is still shutting down keeps its walproposer reconnecting to the safekeepers, which answer "timeline not found" (3 ERROR lines on the
   // safekeepers per deleted compute, found 2026-11-18: an earlier version deleted the timeline right after asking the pod to go). So wait until the pod is gone (at most 20 s) before the timeline is deleted.
   if (!waitGone) return
+  await computeGone(name)
+  if (markAsleep) asleep()
+}
+/** Waits until the database's compute pods are gone (at most 20 s). */
+async function computeGone(name: string): Promise<void> {
   for (let i = 0; i < 40; i++) {
     const left = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods').json.items as any[]
     if (left.length === 0) return
     await new Promise((res) => setTimeout(res, 500))
   }
+}
+
+/**
+ * A stop of a database a client may connect to (a person's stop, a gateway's sleep, a restart onto a new image), through a door, as a move's and a
+ * close's: first the database is marked stopping (status.stopping), which takes its compute out of the addresses the gateways dial and shows it asleep in
+ * the rows they read; then STOP_SETTLE_MS, longer than the gateways' and this layer's caches of the addresses (1 s each, and the records' 1 s), so no
+ * gateway still holds the address of a compute about to end; only then is it stopped. A connection meanwhile is never handed to it: its gateway finds no
+ * address, reads the database asleep, and wakes it, and the start waits for the door to close (startCompute), so it meets a fresh compute. The mark goes
+ * once the pod is on its way out (no address lists a pod that is); status.awake turns false once the pod is gone.
+ */
+const STOP_SETTLE_MS = Number(process.env['STOP_SETTLE_MS'] ?? '4000')
+/**
+ * A stopping mark older than this is a door its stopper left open (the control layer pod running the stop died): no longer read as one, so its
+ * compute is back in the addresses within this. A door's own mark lives about STOP_SETTLE_MS and the stop's few calls.
+ */
+const STOPPING_STALE_MS = 15_000
+const isStopping = (o: any) => { const at = Date.parse(String(o?.status?.stopping ?? '')); return Number.isFinite(at) && Date.now() - at < STOPPING_STALE_MS }
+async function stopThroughDoor(name: string): Promise<void> {
+  const shut = await shutTheDoor(name)
+  if (shut === 'joined') return
+  if (shut) await stopBehindTheDoor(shut)
+  else await stopCompute(name)
+}
+/**
+ * The door shut: the database marked stopping, with a token of this stop's own (status.stoppingBy), so that only this stop takes the mark back. A
+ * door already shut by another stop (a person's and a gateway's at once, or another pod's) is joined: this one waits for that stop to end and
+ * stops nothing itself, so no second stop ends a compute a caller woke after the first. Null when there is no such database.
+ */
+async function shutTheDoor(name: string): Promise<{ d: Db; token: string } | 'joined' | null> {
+  const d = await getDb(name)
+  if (!d) return null
+  const fresh = ok(await kube('GET', dbObjectPath(d.namespace, name)), `read ${name}`, [404])
+  if (fresh.status === 404) return null
+  if (isStopping(fresh.json)) {
+    console.log(`stop ${name}: a stop is under way: joined`)
+    for (let i = 0; i < 4 * (STOPPING_STALE_MS / 1000); i++) {
+      const o = ok(await kube('GET', dbObjectPath(d.namespace, name)), `read ${name}`, [404])
+      if (o.status === 404 || !isStopping(o.json)) break
+      await new Promise((res) => setTimeout(res, 250))
+    }
+    await computeGone(name)
+    return 'joined'
+  }
+  const token = `${ME}/${randomBytes(4).toString('hex')}`
+  await patchDbStatus(d.namespace, name, { stopping: new Date().toISOString(), stoppingBy: token })
+  addrsCache = undefined; clustersCache = undefined
+  return { d, token }
+}
+/**
+ * Behind a shut door: the settle, the stop, the mark taken back (only this stop's own) once the pod is on its way out, and asleep once it is gone,
+ * unless a fresh compute was started meanwhile (its Deployment is back at one).
+ */
+async function stopBehindTheDoor({ d, token }: { d: Db; token: string }): Promise<void> {
+  const name = d.name
+  try {
+    await new Promise((res) => setTimeout(res, STOP_SETTLE_MS))
+    await stopCompute(name, false, false)
+  } finally {
+    const o = await kube('GET', dbObjectPath(d.namespace, name)).catch(() => null)
+    if (o?.status === 200 && o.json.status?.stoppingBy === token) await patchDbStatus(d.namespace, name, { stopping: null, stoppingBy: null }).catch((e) => console.log(`stop ${name}: clear the stopping mark: ${e}`))
+    addrsCache = undefined; clustersCache = undefined
+  }
+  await computeGone(name)
+  const dep = await kube('GET', depPath(name)).catch(() => null)
+  if (dep?.status === 200 && dep.json.spec?.replicas === 1) return
+  markAwake(d, false)
 }
 
 // ---- the reconciler: a compute that is unknown, stuck or on a dead machine is gone, and is replaced
@@ -1511,7 +1590,7 @@ async function restartStaleComputes() {
     if (dep.spec.template.spec.containers[0].image === computeImageFor(d.pg, COMPUTE_IMAGES)) continue
     console.log(`restart hours: ${d.name} restarted onto the current compute image`)
     bump('compute_image_restarts_total')
-    await stopCompute(d.name, true)
+    await stopThroughDoor(d.name)
     await startCompute(d)
     return // one a minute
   }
@@ -1524,6 +1603,10 @@ async function restartStaleComputes() {
 // switched to, the exec it asked for (status.move.pods).
 const MOVE_STATES_DONE = ['done', 'failed', 'back', 'refused']
 const movesRunning = new Map<string, Promise<void>>()
+/** What a stop's status says when a connection woke a fresh compute once the stop had ended (what `peat stop` reads as done, awake). */
+const WOKEN_AFTER_STOP = 'stopped, then woken again by a connection'
+/** A person's stops under way, one at a time for a database, in the background of the database loop. */
+const stopsRunning = new Map<string, Promise<void>>()
 const execDeps = (): ExecDeps => ({ server: API, token: () => readFileSync(`${SA}/token`, 'utf8').trim(), ca: readFileSync(`${SA}/ca.crt`, 'utf8') })
 const lines = (s: string) => s.split('\n').map((l) => l.trim()).filter(Boolean)
 /** An exec in a move's compute; a failure is said with its stderr (the move never passes a secret in a command or prints its stdin). */
@@ -1892,7 +1975,7 @@ async function reconcileDatabases() {
   await deleteOldCopies(all).catch((e) => console.log(`move: delete old copies: ${e}`))
   for (const o of all) {
     const key = `${o.metadata.namespace}/${o.metadata.name}`
-    if (working.has(key) || movesRunning.has(key)) continue
+    if (working.has(key) || movesRunning.has(key) || stopsRunning.has(key)) continue
     const ns = o.metadata.namespace, name = o.metadata.name
     // a record the status holds and the platform's ConfigMaps lost is written again from the status
     const s = recordOf(o)
@@ -1912,6 +1995,19 @@ async function reconcileDatabases() {
     if (act.do === 'move' || act.do === 'moveBack') {
       const run = (act.do === 'move' ? runMove(ns, name) : runMoveBack(ns, name, act.request)).catch((e) => console.log(`move ${key}: ${e}`)).finally(() => movesRunning.delete(key))
       movesRunning.set(key, run)
+      continue
+    }
+    // a person's stop runs in the background, as a move does (its door's settle and the pod's going take seconds the loop does not wait for);
+    // answered once the compute has ended: `peat stop` returns to a database that is asleep, and a connection then wakes a fresh one
+    if (act.do === 'stop') {
+      const run = (async () => {
+        await stopThroughDoor(name)
+        // a caller that woke a fresh compute once the door opened keeps it: answered, and asleep only when no compute was started meanwhile
+        const dep = await kube('GET', depPath(name)).catch(() => null)
+        const woken = dep?.status === 200 && dep.json.spec?.replicas === 1
+        await patchDbStatus(ns, name, { answered: { ...(o.status?.answered ?? {}), stop: act.request }, ...(woken ? { message: WOKEN_AFTER_STOP } : { awake: false, message: 'asleep: the next connection wakes it' }) })
+      })().catch((e) => console.log(`database ${key}: stop: ${e}`)).finally(() => stopsRunning.delete(key))
+      stopsRunning.set(key, run)
       continue
     }
     working.add(key)
@@ -1955,9 +2051,6 @@ async function reconcileDatabases() {
         await patchDbStatus(ns, name, { awake: false })
       } else if (act.do === 'open') {
         await patchDbStatus(ns, name, { phase: 'Ready', message: 'ready: it sleeps until a client connects' })
-      } else if (act.do === 'stop') {
-        await stopCompute(name)
-        await patchDbStatus(ns, name, { answered: { ...(o.status?.answered ?? {}), stop: act.request }, awake: false, message: 'asleep: the next connection wakes it' })
       }
     } catch (e) {
       console.log(`database ${key}: ${act.do}: ${e}`)
@@ -2068,13 +2161,14 @@ const idleMinutesFor = (o: any): string => {
   try { return String(Math.max(1, Math.round(durationMs(own) / 60_000))) } catch { return IDLE_MINUTES }
 }
 
-function clusterRow(d: Db, pods: any[], replicas: number | undefined, idleMinutes: string = IDLE_MINUTES) {
+function clusterRow(d: Db, pods: any[], replicas: number | undefined, idleMinutes: string = IDLE_MINUTES, stopping = false) {
   const mine = pods.filter((p) => p.metadata.labels?.compute === d.name && !p.metadata.deletionTimestamp).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
   // a pod on a machine that stopped answering still reads Ready until Kubernetes notices (about 50 s): a machine this layer has declared dead does not count
   const pod = mine.find((p) => !nodeStates.get(p.spec?.nodeName)?.dead) ?? mine[0]
   const ready = podReady(pod) && !nodeStates.get(pod?.spec?.nodeName)?.dead ? 1 : 0
   // asleep means the Deployment is at zero (a compute being replaced is awake and not ready: the gateway holds its callers, as it holds them for a database that is starting)
-  const awake = (replicas ?? 0) > 0
+  // a database being stopped reads asleep: a gateway that finds no address for it wakes it (the start waits for the stop), never holds a caller for it as awake
+  const awake = (replicas ?? 0) > 0 && !stopping
   return {
     metadata: {
       name: d.name,
@@ -2095,7 +2189,7 @@ async function clusters(): Promise<any[]> {
     const pods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
     const deps = new Map((ok(await kube('GET', `/apis/apps/v1/namespaces/${CNS}/deployments?labelSelector=peat-compute-deploy`), 'list deployments').json.items as any[]).map((x) => [x.metadata.labels.compute as string, x.spec.replicas as number]))
     const objects = new Map((await dbObjects()).map((o) => [String(o.metadata.name), o]))
-    return dbs.map((d) => clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name))))
+    return dbs.map((d) => clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name))))
   })()
   clustersCache = { at: Date.now(), rows }
   rows.catch(() => { if (clustersCache?.rows === rows) clustersCache = undefined })
@@ -2110,7 +2204,8 @@ async function clusterOne(name: string): Promise<any | null> {
     kube('GET', depPath(name)),
   ])
   ok(pods, 'list pods')
-  return clusterRow(d, pods.json.items as any[], dep.status === 200 ? dep.json.spec.replicas : 0, idleMinutesFor((await dbObjects()).find((o) => o.metadata.name === name)))
+  const o = (await dbObjects()).find((x) => x.metadata.name === name)
+  return clusterRow(d, pods.json.items as any[], dep.status === 200 ? dep.json.spec.replicas : 0, idleMinutesFor(o), isStopping(o))
 }
 
 // The routes the gateways listen on, as the Service rows the gateway program reads (it reads Services; here they are built from the database records, so no Service exists per database).
@@ -2129,8 +2224,10 @@ async function computeAddrs(): Promise<Record<string, string>> {
   if (addrsCache && Date.now() - addrsCache.at < 1000) return addrsCache.rows
   const rows = (async () => {
     const pods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
+    // a database being stopped (its door, stopThroughDoor) has no address: a caller is not handed a compute about to end
+    const stopping = new Set((await dbObjects()).filter(isStopping).map((o) => String(o.metadata.name)))
     const out: Record<string, string> = {}
-    for (const p of pods) if (!p.metadata.deletionTimestamp && p.status?.podIP && podReady(p) && !nodeStates.get(p.spec?.nodeName)?.dead && p.metadata.labels?.compute) out[p.metadata.labels.compute] = p.status.podIP
+    for (const p of pods) if (!p.metadata.deletionTimestamp && p.status?.podIP && podReady(p) && !nodeStates.get(p.spec?.nodeName)?.dead && p.metadata.labels?.compute && !stopping.has(p.metadata.labels.compute)) out[p.metadata.labels.compute] = p.status.podIP
     return out
   })()
   addrsCache = { at: Date.now(), rows }
@@ -2551,7 +2648,10 @@ Bun.serve({
           forgetDbs()
           const mvState = (await dbObjects()).find((x) => x.metadata.name === name)?.status?.move?.state
           if (mvState && !MOVE_STATES_DONE.includes(mvState)) return json({ error: `${name} is being moved: it is stopped when the move ends` }, 409)
-          await stopCompute(name); return json({ stopped: name })
+          // the gateway's sleep: the door is shut before the answer (no address, the row asleep); the stop goes on after it, within the gateway's 10 s limit or not
+          const shut = await shutTheDoor(name)
+          if (shut && shut !== 'joined') void stopBehindTheDoor(shut).catch((e) => console.log(`stop ${name}: ${e}`)); else if (!shut) await stopCompute(name)
+          return json({ stopped: name })
         }
         if (req.method === 'GET') return json({ ...d, pod: (await livePod(name))?.metadata?.name ?? null })
       }
