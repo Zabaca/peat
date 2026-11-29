@@ -1138,7 +1138,10 @@ async fn a_restore_raises_every_generation_and_refuses_what_it_must() {
         "{:?}",
         report.left_out
     );
-    let after = c.p.read_all_records().await.unwrap();
+    // Read by a controller started on what the restore made (the one above saw the tenant
+    // before the restore removed it, and would call its absence records gone back)
+    let fresh = c.again(KubernetesRecords::default()).await.unwrap();
+    let after = fresh.read_all_records().await.unwrap();
     assert!(after.tenants.contains_key(TENANT));
     assert!(
         !after.tenants.contains_key(TENANT_B),
@@ -1148,12 +1151,7 @@ async fn a_restore_raises_every_generation_and_refuses_what_it_must() {
         !after.timelines.values().any(|t| t.tenant_id == TENANT_B),
         "nor its timelines"
     );
-
-    // The controller starts on what the restore made
-    c.again(KubernetesRecords::default())
-        .await
-        .unwrap()
-        .stop_copy();
+    fresh.stop_copy();
 }
 
 /// A copy with --replace refuses, in both directions, to empty the destination from a source
