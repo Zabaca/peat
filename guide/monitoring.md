@@ -62,16 +62,33 @@ The dashboard and the alerts expect each piece's `job` label to be its pod label
 ## 3. The dashboard
 
 Import [`dashboard.json`](../control/examples/monitoring/dashboard.json) into Grafana (Dashboards, New, Import) and pick your
-Prometheus as its data source. It has four parts:
+Prometheus as its data source. It has five parts:
 
 - **Is it healthy:** the platform's state, pieces down, safekeepers, pageservers and gateways up, machines counted dead, and whether
   an upgrade is halted.
 - **Databases:** open sessions and new connections by database, wakes and sleeps, how long a wake takes, and each database's size.
+- **Compute used:** how many compute units are awake, the unit-hours used over the time range and by database, and what a
+  unit-hour cost you. See below.
 - **Storage:** data in the bucket and on the machines, write-ahead log not yet uploaded, requests to the bucket and their errors, how
   fast pages are read, and where databases are served.
 - **The pieces themselves:** memory and CPU of each pod.
 
 Every panel has a note (the small "i") saying what it shows and what is normal.
+
+## What your compute costs
+
+A usage-priced service bills compute by the unit-hour: one unit, 1 vCPU and 4 GB of memory, awake for an hour. On your own machines
+you pay for the machines whether databases are awake or not, so your cost for a unit-hour depends on how much of them you use.
+
+The control layer reports each awake database and the memory its compute may use
+(`peat_database_awake`, `peat_database_compute_memory_bytes`; a sleeping database reports nothing). The dashboard adds them up, counting
+4 GB as one unit:
+
+- **Unit-hours** over the time range you pick, in total and by database. Set the range to 30 days for a month's use.
+- **Your cost per unit-hour:** type what your machines cost a month into the box at the top of the dashboard. The panel divides that,
+  for the time shown, by the unit-hours used.
+
+The same numbers are what you would bill your own users by.
 
 ## 4. The alerts
 
@@ -109,4 +126,5 @@ Where they are sent (a pager, chat, email) is your Alertmanager's own setting.
   pointed at the database.
 - **A database's name in the storage panels.** The storage knows a database by its tenant id. `kubectl get database <name> -o yaml`
   shows it.
-- **The platform's state** (the first panel and two alerts) needs an operator newer than `release-2026-11-29`.
+- **The platform's state** (the first panel and two alerts) and the **compute used** panels need a release newer than
+  `release-2026-11-29`.

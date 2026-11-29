@@ -7,6 +7,7 @@ import { dbObjects, getDb, listDbs } from './db-records'
 import { computeSelector, depPath, podReady } from './compute'
 import { isStopping } from './database'
 import { nodeStates } from './watch'
+import { usageLines } from '../usage'
 
 // ---- what the gateway copy reads: a database as a CloudNativePG "Cluster" (annotations and status), so that the gateway program runs on it as it is
 // A database as a CloudNativePG "Cluster" (annotations and status), built from its record, its Deployment's replicas and its compute pods.
@@ -54,6 +55,15 @@ export async function clusters(): Promise<any[]> {
   clustersCache = { at: Date.now(), rows }
   rows.catch(() => { if (clustersCache?.rows === rows) clustersCache = undefined })
   return rows
+}
+// What the computes hold, for /metrics: one list of the compute pods, kept for 10 s (a monitor reads every 15 to 30 s).
+let usageCache: { at: number; lines: Promise<string[]> } | undefined
+export async function computeUsage(): Promise<string[]> {
+  if (usageCache && Date.now() - usageCache.at < 10_000) return usageCache.lines
+  const lines = (async () => usageLines(ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]))()
+  usageCache = { at: Date.now(), lines }
+  lines.catch(() => { if (usageCache?.lines === lines) usageCache = undefined })
+  return lines
 }
 /** One database's row, without reading the others: what a gateway asks for each time a caller needs a wake or a look (with 1,001 databases the list took long enough under load that a replaced compute's callers waited 50 s). */
 export async function clusterOne(name: string): Promise<any | null> {

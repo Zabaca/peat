@@ -25,6 +25,24 @@
     "query": "prometheus",
     "current": {},
     "hide": 0
+   },
+   {
+    "name": "hardware_month",
+    "label": "Machines, cost a month",
+    "type": "textbox",
+    "query": "210",
+    "current": {
+     "text": "210",
+     "value": "210"
+    },
+    "options": [
+     {
+      "selected": true,
+      "text": "210",
+      "value": "210"
+     }
+    ],
+    "hide": 0
    }
   ]
  },
@@ -836,13 +854,373 @@
   {
    "id": 16,
    "type": "row",
-   "title": "Storage",
+   "title": "Compute used (needs a control layer newer than release-2026-11-29)",
    "collapsed": false,
    "gridPos": {
     "h": 1,
     "w": 24,
     "x": 0,
     "y": 22
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Units awake now",
+   "description": "Compute held by databases that are awake, in units of 4 GB of memory (the size Neon calls one compute unit). A sleeping database holds none.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "(sum(peat_database_compute_memory_bytes) or vector(0)) / 4294967296",
+     "legendFormat": "",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "decimals": 2,
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "colorMode": "background",
+    "graphMode": "none",
+    "textMode": "value",
+    "justifyMode": "center"
+   },
+   "id": 17,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 5,
+    "w": 4,
+    "x": 0,
+    "y": 23
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Databases awake",
+   "description": "How many databases have a compute running.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum(peat_database_awake) or vector(0)",
+     "legendFormat": "",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "colorMode": "background",
+    "graphMode": "none",
+    "textMode": "value",
+    "justifyMode": "center"
+   },
+   "id": 18,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 5,
+    "w": 4,
+    "x": 4,
+    "y": 23
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Unit-hours in this time range",
+   "description": "Units awake, added up over the dashboard's time range: what a usage-priced service would bill as compute.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum_over_time((sum(peat_database_compute_memory_bytes) or vector(0))[$__range:1m]) * (1 / 60) / 4294967296",
+     "legendFormat": "",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "decimals": 2,
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "colorMode": "background",
+    "graphMode": "none",
+    "textMode": "value",
+    "justifyMode": "center"
+   },
+   "id": 19,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 5,
+    "w": 5,
+    "x": 8,
+    "y": 23
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Your cost per unit-hour",
+   "description": "What a unit-hour cost you over this time range: the monthly cost of your machines (the box at the top), for the share of a month shown, divided by the unit-hours used. It falls as the machines are used more. Neon's Launch plan charges 0.106.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "$hardware_month * ($__range_s / 2592000) / (sum_over_time((sum(peat_database_compute_memory_bytes) or vector(0))[$__range:1m]) * (1 / 60) / 4294967296)",
+     "legendFormat": "",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "currencyUSD",
+     "decimals": 2,
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "colorMode": "background",
+    "graphMode": "none",
+    "textMode": "value",
+    "justifyMode": "center"
+   },
+   "id": 20,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 5,
+    "w": 5,
+    "x": 13,
+    "y": 23
+   }
+  },
+  {
+   "type": "bargauge",
+   "title": "Unit-hours by database",
+   "description": "Each database's share of the compute used in this time range.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sort_desc(sum by (database) (sum_over_time(peat_database_compute_memory_bytes[$__range:1m])) * (1 / 60) / 4294967296)",
+     "legendFormat": "{{database}}",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "min": 0,
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "orientation": "horizontal",
+    "displayMode": "basic",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 21,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 5,
+    "w": 6,
+    "x": 18,
+    "y": 23
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Units awake, by database",
+   "description": "Which databases hold compute, and when. Each band is one database while it is awake.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum by (database) (peat_database_compute_memory_bytes) / 4294967296",
+     "legendFormat": "{{database}}",
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 15,
+      "showPoints": "never",
+      "stacking": {
+       "mode": "normal"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 22,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 24,
+    "x": 0,
+    "y": 28
+   }
+  },
+  {
+   "id": 23,
+   "type": "row",
+   "title": "Storage",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 35
    }
   },
   {
@@ -895,7 +1273,7 @@
      "sort": "desc"
     }
    },
-   "id": 17,
+   "id": 24,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -904,7 +1282,7 @@
     "h": 8,
     "w": 8,
     "x": 0,
-    "y": 23
+    "y": 36
    }
   },
   {
@@ -948,7 +1326,7 @@
      "sort": "desc"
     }
    },
-   "id": 18,
+   "id": 25,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -957,7 +1335,7 @@
     "h": 8,
     "w": 8,
     "x": 8,
-    "y": 23
+    "y": 36
    }
   },
   {
@@ -1001,7 +1379,7 @@
      "sort": "desc"
     }
    },
-   "id": 19,
+   "id": 26,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -1010,7 +1388,7 @@
     "h": 8,
     "w": 8,
     "x": 16,
-    "y": 23
+    "y": 36
    }
   },
   {
@@ -1063,7 +1441,7 @@
      "sort": "desc"
     }
    },
-   "id": 20,
+   "id": 27,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -1072,7 +1450,7 @@
     "h": 8,
     "w": 8,
     "x": 0,
-    "y": 31
+    "y": 44
    }
   },
   {
@@ -1116,7 +1494,7 @@
      "sort": "desc"
     }
    },
-   "id": 21,
+   "id": 28,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -1125,7 +1503,7 @@
     "h": 8,
     "w": 8,
     "x": 8,
-    "y": 31
+    "y": 44
    }
   },
   {
@@ -1178,7 +1556,7 @@
      "sort": "desc"
     }
    },
-   "id": 22,
+   "id": 29,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -1187,11 +1565,11 @@
     "h": 8,
     "w": 8,
     "x": 16,
-    "y": 31
+    "y": 44
    }
   },
   {
-   "id": 23,
+   "id": 30,
    "type": "row",
    "title": "The pieces themselves",
    "collapsed": false,
@@ -1199,7 +1577,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 39
+    "y": 52
    }
   },
   {
@@ -1252,7 +1630,7 @@
      "sort": "desc"
     }
    },
-   "id": 24,
+   "id": 31,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -1261,7 +1639,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 40
+    "y": 53
    }
   },
   {
@@ -1305,7 +1683,7 @@
      "sort": "desc"
     }
    },
-   "id": 25,
+   "id": 32,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -1314,7 +1692,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 40
+    "y": 53
    }
   }
  ]
