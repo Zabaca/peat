@@ -60,6 +60,14 @@ echo "== a throwaway cluster"
 # images already in the local Docker (a CI run's own), loaded rather than pulled
 for image in ${LOAD_IMAGES:-}; do "$kind" load docker-image "$image" --name "$cluster"; done
 node="$cluster-control-plane"
+# The store's image comes from Docker Hub, the one image here no run of ours built. Its pull by
+# the kubelet stalled a release's run once, so it is pulled into the node first, each try cut
+# off at two minutes and tried five times; the pod then finds it by its digest.
+for try in 1 2 3 4 5; do
+  timeout 120 docker exec "$node" ctr --namespace k8s.io images pull "$minio_image" >/dev/null && break
+  [ "$try" = 5 ] && fail "the store's image could not be pulled in five tries"
+  echo "pull of the store's image failed or stalled (try $try); again"; sleep 5
+done
 k label node "$node" peat.zabaca.com/machine=true --overwrite
 
 echo "== the store (and, with RECORDS=postgres, the records' database), throwaways of their own"
