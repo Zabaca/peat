@@ -6,6 +6,11 @@
 // the new image, filled again and its copies warm; each safekeeper, restarted in place (a write still needs two of three); the gateways, one
 // pod at a time; the control layer. The computes take the new image at their next start, or in the declared restart hours.
 //
+// A change of settings: a piece's pod template changed with the release kept (its memory, a newer operator's rendering) goes the same way,
+// through the steps of the pieces it changes only, in the same order with the same checks and quiet hours. Its state has one release at
+// both ends (settingsOf). It has no way back of its own: the pieces still to change are read again at every step boundary, so settings set
+// back end it there, and a release changed meanwhile ends it at the next boundary and starts the upgrade, which carries the settings too.
+//
 // Going back: setting the release the upgrade started from moves back only what had moved (the step under way included, once anything of
 // it was applied), in the reverse order, with the same checks. A third release set while one is under way halts it.
 import type { Window } from '../quiet-hours'
@@ -73,6 +78,10 @@ export const identicalImages = (a: Images, b: Images) => a.storage === b.storage
 
 /** Whether the current step's own images have been applied (so it renders at its target). */
 const applied = (p: Phase | undefined) => p !== undefined && p !== 'precheck' && p !== 'draining'
+/** Whether a piece's changed pod template may be applied now: only in its own step, once the step is past its check (and its drain). */
+export const stepApplies = (u: UpgradeState | undefined, step: string) => Boolean(u && !u.complete && u.step === step && applied(u.phase))
+/** A change of settings, not of release: one release and the very same images at both ends. */
+export const settingsOf = (u: Pick<UpgradeState, 'from' | 'to' | 'fromImages' | 'toImages'>) => u.from === u.to && identicalImages(u.fromImages, u.toImages)
 
 /** The images a piece is rendered at, given the upgrade under way (or none). */
 export function imagesFor(u: UpgradeState | undefined, current: Images): (piece: string) => Images {
@@ -101,16 +110,42 @@ export function decide(o: {
   running?: { release: string; images: Images }
   state?: UpgradeState
   steps: string[]
+  /** The steps whose pieces' pod templates differ from what the operator would apply, the release aside. */
+  changed?: string[]
   retry?: string
   quietHours: Window[]
   now: Date
 }): Decision {
   const now = o.now.toISOString()
   let u = o.state && !o.state.complete ? { ...o.state } : undefined
+  const changed = o.steps.filter((s) => o.changed?.includes(s))
   if (!u) {
+    if (!o.running || o.running.release === UNRECORDED) return { kind: 'none' }
+    if (o.running.release === o.release && sameImages(o.running.images, o.images)) {
+      // the release kept and a piece's settings changed: those pieces only, in order
+      if (!changed.length) return { kind: 'none' }
+      u = { from: o.running.release, to: o.running.release, fromImages: o.running.images, toImages: o.running.images, direction: 'forward', steps: changed, moved: [], startedAt: now }
+    }
     // a changed release, or the same release name with other images (an install that pins them); never from a release no record names
-    if (!o.running || (o.running.release === o.release && sameImages(o.running.images, o.images)) || o.running.release === UNRECORDED) return { kind: 'none' }
-    u = { from: o.running.release, to: o.release, fromImages: o.running.images, toImages: o.images, direction: 'forward', steps: o.steps, moved: [], startedAt: now }
+    else u = { from: o.running.release, to: o.release, fromImages: o.running.images, toImages: o.images, direction: 'forward', steps: o.steps, moved: [], startedAt: now }
+  }
+  const settings = settingsOf(u)
+  if (settings) {
+    if (u.halted) {
+      if (o.retry && o.retry !== u.retried) u = { ...u, halted: undefined, retried: o.retry, since: now }
+      else return { kind: 'halt', state: u }
+    }
+    if (!u.step) {
+      // between steps: a release changed meanwhile ends it here (the upgrade starts from the release recorded, next pass); otherwise the
+      // pieces still to change are read again, so settings set back, or changed again, are followed
+      const releaseChanged = o.release !== u.to || !sameImages(o.images, u.toImages)
+      if (releaseChanged || changed.length === 0) return { kind: 'finish', release: u.to, images: u.toImages, state: { ...u, complete: true } }
+      const w = windowAt(o.quietHours, o.now)
+      u = { ...u, steps: [...u.moved, ...changed.filter((s) => !u!.moved.includes(s))] }
+      if (w) return { kind: 'pause', state: u, window: describeWindow(w) }
+      u = { ...u, step: changed[0], phase: 'precheck', since: now }
+    }
+    return { kind: 'continue', state: u }
   }
   if (o.release !== u.to && o.release !== u.from) {
     const reason = `the release ${o.release} was set while the upgrade from ${u.from} to ${u.to} is under way: set ${u.to} again and run peat retry to go on, or set ${u.from} to go back`

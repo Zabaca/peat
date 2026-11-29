@@ -37,6 +37,17 @@ restarts one a person cancelled, until `upgrades.checkTimeout` halts it.
 No step starts inside `upgrades.quietHours`: an upgrade under way waits at the next step boundary. A compute takes the new image at its
 next start, or, awake, inside `upgrades.restartHours`, one at a time. The state is in `status.upgrade`, so a restarted operator goes on.
 
+**A change of settings goes the same way.** A piece's pod is only ever changed in that piece's own step. Once the platform has been Ready,
+a change that would restart a piece with the release kept (its memory, where it may run, what a newer operator renders for it) is not
+applied at once: the pieces it changes take it one at a time, in the order above, each checked before and after, a pageserver drained
+first and its pod made again, and no step starts inside `upgrades.quietHours`. The status reads `Upgrading` with "a change of settings",
+and `status.upgrade` has the one release at both ends. An upgrade carries such a change too: each piece takes its new image and its new
+settings together, in its step. There is no way back of its own: the pieces still to change are read again between steps, so settings
+set back end it there (a piece already changed goes back in a step of its own), and a release set meanwhile ends it at the next step
+boundary and starts the upgrade, which carries what is left. A halt waits for `peat retry`. What does not restart a piece (a count of
+gateways, a Service, a network rule, a ConfigMap) is applied at once, as before; so is everything on a platform that has never been Ready.
+A safekeeper's own settings are the control layer's to apply, not part of this.
+
 ## Deleting a Platform
 
 Deleting the Platform object stops the operator acting; it does not take the platform apart. Everything it made stays as it is and keeps

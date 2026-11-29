@@ -64,6 +64,7 @@ export class FakeKube implements Kube {
     if (once) { this.forcedOnce.delete(`${method} ${path.split('?')[0]}`); return clone(once) }
     const [bare, query] = path.split('?') as [string, string | undefined]
     const q = new URLSearchParams(query ?? '')
+    const dryRun = q.get('dryRun') === 'All'
     const { group, ns, plural, name, sub } = parse(bare)
     const k = name ? this.keyOf(group, ns, plural, name) : ''
     // a body as the API server receives it: JSON (a field set to undefined is not sent at all)
@@ -109,6 +110,8 @@ export class FakeKube implements Kube {
       const data = o.stringData ? { data: Object.fromEntries(Object.entries(o.stringData).map(([a, v]) => [a, Buffer.from(String(v)).toString('base64')])) } : {}
       const next = { ...o, ...data, stringData: undefined, metadata: { ...(live?.metadata ?? {}), ...o.metadata }, ...(live?.status ? { status: live.status } : {}) }
       if (live) next.metadata.generation = (live.metadata.generation ?? 1) + (JSON.stringify(live.spec) === JSON.stringify(o.spec) ? 0 : 1)
+      // a dry run stores nothing
+      if (dryRun) return { status: live ? 200 : 201, json: clone(dropEmptyLists(next)) }
       return { status: live ? 200 : 201, json: clone(this.put(next)) }
     }
     if (method === 'PATCH' && contentType === 'application/json-patch+json') {
