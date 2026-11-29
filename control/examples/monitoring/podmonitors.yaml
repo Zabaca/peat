@@ -1,0 +1,60 @@
+# Peat's pieces, for a Prometheus run by the Prometheus Operator (kube-prometheus-stack and the like; version 0.75 or newer, for
+# `portNumber`). Apply as it is for a platform in the default namespaces.
+#
+# Two things of your own cluster to set:
+#   1. Peat's network rules let a monitor in only from a namespace that carries this label:
+#        kubectl label namespace <your monitoring namespace> peat.zabaca.com/scrape=true
+#   2. Your Prometheus picks monitors by label. kube-prometheus-stack looks for `release: <the Helm release's name>`: change the
+#      `release` label below to yours (kubectl get prometheus -A -o jsonpath='{.items[*].spec.podMonitorSelector}').
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: peat-storage
+  namespace: peat
+  labels: { release: kube-prometheus-stack }
+spec:
+  jobLabel: app
+  selector:
+    matchExpressions:
+      - { key: app, operator: In, values: [pageserver, safekeeper, storage-controller] }
+  podMetricsEndpoints:
+    # each piece answers on its own port; a pod only has one of them, so the other two are dropped
+    - portNumber: 9898
+      relabelings: [{ sourceLabels: [__meta_kubernetes_pod_label_app], regex: pageserver, action: keep }]
+    - portNumber: 7676
+      relabelings: [{ sourceLabels: [__meta_kubernetes_pod_label_app], regex: safekeeper, action: keep }]
+    - portNumber: 1234
+      relabelings: [{ sourceLabels: [__meta_kubernetes_pod_label_app], regex: storage-controller, action: keep }]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: peat-control
+  namespace: peat
+  labels: { release: kube-prometheus-stack }
+spec:
+  jobLabel: app
+  selector: { matchLabels: { app: peat-control } }
+  podMetricsEndpoints: [{ portNumber: 8080 }]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: peat-gateway
+  namespace: peat-gateway
+  labels: { release: kube-prometheus-stack }
+spec:
+  jobLabel: app
+  selector: { matchLabels: { app: peat-gateway } }
+  podMetricsEndpoints: [{ port: metrics }]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: peat-operator
+  namespace: peat-system
+  labels: { release: kube-prometheus-stack }
+spec:
+  jobLabel: app
+  selector: { matchLabels: { app: peat-operator } }
+  podMetricsEndpoints: [{ port: metrics }]

@@ -62,6 +62,10 @@ spec:
 With three machines the platform keeps working through the loss of one. The control layer replaces a lost safekeeper by itself, and
 the storage controller moves the lost pageserver's databases to the other. `peat status` says what is missing while a machine is gone.
 
+## Watching it over time
+
+A dashboard and alerts are in [Monitoring](monitoring.md).
+
 ## Asking for help
 
 Open an issue at [github.com/Zabaca/peat/issues](https://github.com/Zabaca/peat/issues) with the output of `peat status`, the release,

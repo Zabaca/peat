@@ -38,6 +38,7 @@ export const THIRD_PARTY_DOMAINS: Record<string, string> = {
   'kubernetes.io': 'Kubernetes: its well-known labels and taints (kubernetes.io/hostname, node.kubernetes.io/unreachable) and documentation',
   'k8s.io': 'Kubernetes: API groups (rbac.authorization.k8s.io, admissionregistration.k8s.io, coordination.k8s.io, networking.k8s.io)',
   'x-k8s.io': 'Kubernetes SIG projects: kind and its node image',
+  'coreos.com': "The Prometheus Operator's API group (monitoring.coreos.com), which the monitoring examples' PodMonitors and rules are of",
   'cert-manager.io': 'cert-manager: its API group, which the platform uses for database certificates',
   'cnpg.io': 'CloudNativePG: the annotation the gateway program reads (its rows are written as CloudNativePG Clusters)',
   'cloudnative-pg.io': 'CloudNativePG: the barman-cloud plugin, which the restore drill of a controller database in Postgres uses',
