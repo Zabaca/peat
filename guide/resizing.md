@@ -102,4 +102,4 @@ use (`work_mem`).
 A database given a least and a most while it is running takes the watcher at its next start; until then its size is still adjusted,
 from a reading that is some seconds old.
 
-It needs Kubernetes 1.33 or newer. On an older cluster the database runs at its least.
+It needs Kubernetes 1.33 or newer. On an older cluster the database runs at its least. A size that follows use is in `release-2026-11-29.2` and later.
