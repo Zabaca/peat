@@ -341,6 +341,7 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'COMPUTE_MEMORY_REQUEST', value: s.computes.memory.request },
     { name: 'COMPUTE_MEMORY_LIMIT', value: s.computes.memory.limit },
     { name: 'PGDATA_LIMIT', value: s.computes.scratch },
+    { name: 'COMPUTE_CACHE', value: s.computes.cache },
     // a compute waits 10 s, not Neon's 150 s, on a pageserver that stopped answering, and a dial to a machine that lost power gives up after 5 s
     { name: 'PS_RESPONSE_DISCONNECT_MS', value: '10000' },
     { name: 'PS_CONN_OPTS', value: '?tcp_user_timeout=5000' },

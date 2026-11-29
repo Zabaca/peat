@@ -151,7 +151,8 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
     defaultPgVersion: int('The Postgres version of a database that names none.', { enum: [...PG_VERSIONS], default: 19 }),
     idleAfter: duration('A database with no session for this long is put to sleep (its compute removed); the next connection wakes it. A duration (30m).', { default: '30m' }),
     memory: memory('a compute', '512Mi', '1Gi'),
-    scratch: str('The size of a compute\'s scratch directory (temporary files, sorts).', { default: '2Gi' }),
+    scratch: str('The size of a compute\'s scratch directory on its machine\'s disk: temporary files, sorts, and the local cache (cache). A compute that fills it is evicted.', { default: '3Gi' }),
+    cache: str('The size of a compute\'s local cache: pages it has read from storage, kept in a file of its scratch directory so that reading them again does not go back to a pageserver (the machine\'s memory holds as much of the file as the compute\'s memory limit leaves room for). A Kubernetes quantity, smaller than scratch; 0 turns it off. A change reaches a database at its next start.', { default: '1Gi' }),
   }, { default: {} }),
   databases: obj('How databases are kept.', {
     deleteHold: str("How long a deleted database's data stays in the store before it is removed: a duration (7d, 36h), or never.", { pattern: '^(never|[0-9]+(s|m|h|d))$', default: '7d' }),
@@ -300,7 +301,7 @@ export interface PlatformSpec {
   gateways: { count: number; domain?: string; service: { type: 'ClusterIP' | 'LoadBalancer' | 'NodePort'; annotations?: Record<string, string> }; memory: Memory; allowFrom: string[] }
   network: { apiServer?: { addresses: string[]; ports: number[] } }
   certificates: { issuer?: { name: string; kind: 'Issuer' | 'ClusterIssuer' } }
-  computes: { defaultPgVersion: PgVersion; idleAfter: string; memory: Memory; scratch: string }
+  computes: { defaultPgVersion: PgVersion; idleAfter: string; memory: Memory; scratch: string; cache: string }
   databases: { deleteHold: string }
   upgrades: { quietHours: Window[]; restartHours: Window[]; checkTimeout: string }
   keys: { authSecret?: string; caSecret?: string }

@@ -47,7 +47,7 @@ describe('Platform', () => {
     expect(p.safekeepers).toMatchObject({ count: 3, zoneLabel: 'kubernetes.io/hostname', memory: { request: '128Mi', limit: '512Mi' } })
     expect(p.controller).toMatchObject({ records: 'kubernetes', memory: { request: '64Mi', limit: '256Mi' } })
     expect(p.gateways).toMatchObject({ count: 2, service: { type: 'ClusterIP' } })
-    expect(p.computes).toMatchObject({ defaultPgVersion: 19, idleAfter: '30m', scratch: '2Gi', memory: { request: '512Mi', limit: '1Gi' } })
+    expect(p.computes).toMatchObject({ defaultPgVersion: 19, idleAfter: '30m', scratch: '3Gi', cache: '1Gi', memory: { request: '512Mi', limit: '1Gi' } })
     expect(p.databases.deleteHold).toBe('7d')
     expect(p.upgrades).toMatchObject({ quietHours: [], restartHours: [], checkTimeout: '10m' })
     expect(p.control).toMatchObject({ replicas: 2 })

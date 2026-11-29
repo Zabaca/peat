@@ -3,7 +3,7 @@ import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sy
 import { type Db } from '../records'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
 import { computeImageFor } from '../storage-spec'
-import { CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S } from './config'
+import { CNS, COMPUTE_CACHE_MB, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S } from './config'
 import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
@@ -37,6 +37,8 @@ export const psConnstr = (host: string) => `postgresql://no_user@${host}:6400${P
 
 function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any) {
   const conf = [...BASE_CONF]
+  // the local cache: its largest size is fixed at the compute's start; its size in use can be changed by a reload, up to that
+  if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${COMPUTE_CACHE_MB}MB`)
   if (PS_RESPONSE_DISCONNECT_MS) conf.push(`neon.pageserver_response_disconnect_timeout=${PS_RESPONSE_DISCONNECT_MS}`)
   if (d.mode === 'primary') conf.push(...PRIMARY_CONF)
   else {

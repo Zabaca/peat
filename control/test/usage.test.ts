@@ -35,3 +35,11 @@ test('a compute being replaced counts once, and one without a limit counts its r
   expect(usageLines([pod('orders', '1Gi'), pod('orders', '2Gi')])).toEqual(['peat_database_awake{database="orders"} 1', `peat_database_compute_memory_bytes{database="orders"} ${2 * 2 ** 30}`])
   expect(usageLines([pod('orders', undefined)])[1]).toBe(`peat_database_compute_memory_bytes{database="orders"} ${256 * 2 ** 20}`)
 })
+
+test('a compute is started with the local cache at the size the control layer was given, and without it at 0', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const src = (f: string) => readFileSync(join(import.meta.dir, '../src/control', f), 'utf8')
+  expect(src('compute.ts')).toContain('if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${COMPUTE_CACHE_MB}MB`)')
+  expect(src('config.ts')).toContain("quantityBytes(process.env['COMPUTE_CACHE'] || '0')")
+})
