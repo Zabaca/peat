@@ -281,6 +281,20 @@ pub async fn copy(
             ));
         }
         if stores.records_copy_storage.is_some() {
+            // Records a controller found gone back are not carried into Postgres as they are:
+            // what they lost would be lost there too.
+            if let Some(w) = stores
+                .bucket()
+                .await?
+                .read_went_back()
+                .await?
+                .filter(|_| !no_bucket_check)
+            {
+                return Ok(Outcome::Refused(format!(
+                    "a controller found the records went back at {} ({}): restore them from the                      copy (restore --to postgres), not copy them as they are; give                      --no-bucket-check to go without",
+                    w.at, w.what
+                )));
+            }
             if let Some(old) = stores.bucket().await?.read().await? {
                 let stale = below_highest(&records, &old, accept_remade);
                 if !stale.is_empty() {
@@ -601,6 +615,9 @@ pub struct Restored {
     pub timelines_read_from_safekeepers: usize,
     pub timelines_kept_silent: Vec<String>,
     pub left_out: Vec<String>,
+    /// What a controller recorded when it found its records went back (when, and what it had
+    /// seen), if one did: the copy restored is from before that.
+    pub went_back: Option<String>,
 }
 
 /// How far above the highest generation seen a restore sets each shard's.
@@ -645,6 +662,13 @@ pub async fn restore(
         .context("the bucket holds no copy of the records")?;
     let marks = bucket.read_marks().await?;
     report.copy_written_at = Some(doc.written_at);
+    // A controller that found its records went back said so before it exited: the restore goes
+    // on (it is the way on from there) and says what was found, so the copy's age is judged
+    // against it by whoever restores.
+    report.went_back = bucket
+        .read_went_back()
+        .await?
+        .map(|w| format!("at {}: {}", w.at, w.what));
     let mut records = doc.records.clone();
     if let Some(reason) = something_may_run(&records, running, true).await {
         return Ok((Outcome::Refused(reason), report));
@@ -748,6 +772,19 @@ pub async fn restore(
             )),
             report,
         ));
+    }
+    // A tenant left out because the store holds it split further is not written at all: the
+    // copy's record of it is from before the split, and attached it would serve what the split
+    // left behind.
+    for key in &lacking {
+        let Some((bare, _)) = key.split_once(" (split") else {
+            continue;
+        };
+        if let Some(tenant) = bare.strip_prefix(&format!("{}/", TenantSpec::KIND)) {
+            records.tenants.remove(tenant);
+            records.metadata_health.retain(|_, h| h.tenant_id != tenant);
+            records.timelines.retain(|_, t| t.tenant_id != tenant);
+        }
     }
     report.left_out = lacking;
 

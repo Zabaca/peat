@@ -295,6 +295,11 @@ async fn run(stores: &Stores, command: Command) -> anyhow::Result<Outcome> {
             if let Some(t) = report.copy_written_at {
                 println!("the copy was written at {t}");
             }
+            if let Some(w) = &report.went_back {
+                println!(
+                    "a controller found the records went back {w}; the copy restored is from before that"
+                );
+            }
             println!(
                 "{} shards' generations raised; {} timelines' membership read from every member",
                 report.shards_raised, report.timelines_read_from_safekeepers

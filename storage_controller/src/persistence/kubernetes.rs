@@ -882,6 +882,24 @@ impl KubernetesStore {
                         match later.read_and_judge(&store_copy).await {
                             Ok(()) => {
                                 tracing::info!("the copy is read; its checks passed");
+                                // What this read found to do (a delete decided and not done,
+                                // a name accepted as deleted) is the leader's to do, and the
+                                // take-over that would have done it ran before the copy could
+                                // be read: once this controller leads, it is done here, so no
+                                // object stays at its mark and holds the copy's writer.
+                                while !later
+                                    .copy_state
+                                    .led
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                }
+                                if let Err(e) = later.do_pending(&store_copy).await {
+                                    tracing::error!(
+                                        "what the late read of the copy found to do was not \
+                                         done (the next start does it): {e}"
+                                    );
+                                }
                                 return;
                             }
                             Err(Unread(e)) => tracing::warn!("the copy cannot be read yet: {e:#}"),
@@ -1023,38 +1041,11 @@ impl KubernetesStore {
                     Err(Refused(e)) => return Err(e),
                 }
             }
-            let pending = std::mem::take(&mut *self.pending.lock().unwrap());
-            for key in &pending.unfinished {
-                self.finish_delete(key).await?;
-            }
-            for key in &pending.accepted {
-                let revision = self
-                    .copy_state
-                    .last
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(|d| d.revisions.get(key).copied())
-                    .unwrap_or(0);
-                let mark = copy::Mark {
-                    revision,
-                    accepted: true,
-                };
-                bucket
-                    .write_mark(key, mark)
-                    .await
-                    .map_err(|e| DatabaseError::Logical(format!("writing a mark: {e:#}")))?;
-                self.copy_state
-                    .marks
-                    .lock()
-                    .unwrap()
-                    .insert(key.clone(), mark);
-                if let Some((kind, name)) = split_key(key) {
-                    self.guard.saw_kind(kind, name, revision, Noted::Deleted);
-                }
-                tracing::info!("{key} accepted as deleted (--records-accept-deleted)");
-            }
+            self.do_pending(&bucket).await?;
         }
+        self.copy_state
+            .led
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.sweep_orphaned_health().await?;
         tracing::info!(
             "Records are kept in Kubernetes objects in namespace {}",
@@ -1074,6 +1065,43 @@ impl KubernetesStore {
             );
             *self.writer.lock().unwrap() = Some(handle);
             tracing::info!("Records are copied to the bucket within a second of each change");
+        }
+        Ok(())
+    }
+
+    /// Do what the checks found to do, as the leader: finish each delete decided and not done,
+    /// and mark what `--records-accept-deleted` named. Each is safe to do again.
+    async fn do_pending(&self, bucket: &copy::BucketCopy) -> DatabaseResult<()> {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        for key in &pending.unfinished {
+            self.finish_delete(key).await?;
+        }
+        for key in &pending.accepted {
+            let revision = self
+                .copy_state
+                .last
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|d| d.revisions.get(key).copied())
+                .unwrap_or(0);
+            let mark = copy::Mark {
+                revision,
+                accepted: true,
+            };
+            bucket
+                .write_mark(key, mark)
+                .await
+                .map_err(|e| DatabaseError::Logical(format!("writing a mark: {e:#}")))?;
+            self.copy_state
+                .marks
+                .lock()
+                .unwrap()
+                .insert(key.clone(), mark);
+            if let Some((kind, name)) = split_key(key) {
+                self.guard.saw_kind(kind, name, revision, Noted::Deleted);
+            }
+            tracing::info!("{key} accepted as deleted (--records-accept-deleted)");
         }
         Ok(())
     }
