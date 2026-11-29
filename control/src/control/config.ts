@@ -1,0 +1,74 @@
+// Part of the control layer's program (src/control.ts says what the program is): its settings: the install's names and what the pod's environment says.
+import { controlUrl, fromEnv, frontDoor, GROUP, parseLabel, placement } from '../names'
+import { SAFEKEEPER_RESOURCES } from '../storage-spec'
+import { parseWindows } from '../quiet-hours'
+
+export const NAMES = fromEnv()
+export const NS = NAMES.namespace // the control layer, the storage, the records, the leases
+export const CNS = NAMES.computeNamespace // the computes, their specs and certificates
+export const GW_NS = NAMES.gatewayNamespace
+export const DB_NS = NAMES.dbNamespace // each database's name: an ExternalName Service leading to the gateways' front door
+export const FRONT_DOOR = process.env['FRONT_DOOR'] ?? frontDoor(NAMES)
+export const STORCON = `http://storage-controller.${NS}.svc:1234`
+export const CONTROL_URL = controlUrl(NAMES)
+export const SK_MAX_ID = Number(process.env['SK_MAX_ID'] ?? '30')
+export const PS_SUFFIX = `.pageserver.${NS}.svc.cluster.local`
+export const SK_SUFFIX = `.safekeeper.${NS}.svc.cluster.local`
+// the platform's machines, which every pod it makes selects and tolerates, and the label that names them
+export const PEAT_LABEL = NAMES.machineLabel.key
+export const PEAT_LABEL_VALUE = NAMES.machineLabel.value
+export const PLACEMENT = placement(NAMES)
+// A keeper machine: a machine outside the platform's that may hold one safekeeper, so that a timeline's set does not live on the platform's
+// machines alone (when those share one host, a member elsewhere survives that host). It is chosen by a label of its own (KEEPER_LABEL,
+// `key=value`) and its pod tolerates what that machine carries (KEEPER_TOLERATIONS, a JSON list). KEEPER_MACHINES names the machines.
+export const KEEPER = parseLabel(process.env['KEEPER_LABEL'] || `${GROUP}/keeper=true`)
+export const KEEPER_LABEL = KEEPER.key
+export const KEEPER_PLACEMENT = { nodeSelector: { [KEEPER.key]: KEEPER.value }, tolerations: JSON.parse(process.env['KEEPER_TOLERATIONS'] || '[]') as Record<string, unknown>[] }
+export const KEEPER_MACHINES = (process.env['KEEPER_MACHINES'] ?? '').split(',').filter(Boolean)
+// The Secrets the safekeepers read: the store's key, Neon's public key and the safekeepers' own token
+export const SK_SECRETS = { store: process.env['SAFEKEEPER_STORE_SECRET'] || 'peat-store-safekeeper', auth: process.env['AUTH_PUBLIC_SECRET'] || 'peat-auth-public', tokens: process.env['SAFEKEEPER_TOKENS_SECRET'] || 'peat-safekeeper-tokens' }
+// The directory on each machine that holds its safekeepers' data (one subdirectory per member), and whether it must exist already
+// (`Directory`: a volume that did not provision fails the pod instead of filling the system disk) or is made (`DirectoryOrCreate`)
+export const SK_VOLUME = process.env['SAFEKEEPER_VOLUME'] || '/var/lib/peat/safekeeper'
+export const SK_VOLUME_CREATE = process.env['SAFEKEEPER_VOLUME_TYPE'] === 'DirectoryOrCreate'
+// one StatefulSet of one pod per machine, node id = the machine's number: pageserver-w<id>-0, safekeeper-w<id>-0
+const COMPUTE_IMAGE = process.env['COMPUTE_IMAGE'] ?? ''
+if (!COMPUTE_IMAGE) throw new Error('COMPUTE_IMAGE is not set')
+// A database is of one Postgres version, 19 unless its creation asked for 18 (`pg_version` of `POST /db`; its record's `pg`, and a record
+// without one is 18); its timeline is made as that version and its compute pod runs that version's image. COMPUTE_IMAGE serves 18 and
+// COMPUTE_IMAGE_PG19 serves 19; with no image for 19, a request that names no version (a request for 19) is refused, and a database already
+// made is served by its own version's image as before.
+export const COMPUTE_IMAGES: Record<number, string | undefined> = { 18: COMPUTE_IMAGE, 19: process.env['COMPUTE_IMAGE_PG19'] || undefined }
+export const ROUTE_ANNOTATION = process.env['ROUTE_ANNOTATION'] || `${GROUP}/route`
+export const SLEEP_ENABLED = 'xata.io/scale-to-zero-enabled'
+export const SLEEP_IDLE_MINUTES = 'xata.io/scale-to-zero-inactivity-minutes'
+export const HIBERNATION = 'cnpg.io/hibernation'
+export const IDLE_MINUTES = process.env['IDLE_MINUTES'] ?? '30' // the full-sleep time: a database with no session for this long has its compute removed
+export const PORT_BASE = 15010
+export const COMPUTE_MEMORY_REQUEST = process.env['COMPUTE_MEMORY_REQUEST'] ?? '512Mi'
+export const COMPUTE_MEMORY_LIMIT = process.env['COMPUTE_MEMORY_LIMIT'] ?? '1Gi'
+export const PGDATA_LIMIT = process.env['PGDATA_LIMIT'] ?? '2Gi'
+// A woken replica is Ready once it has replayed its primary's write-ahead log up to the safekeepers' commit position at the wake (so its first
+// read sees every write acknowledged before it), or, if it cannot within this many seconds of Postgres starting, anyway, said in its status
+export const REPLICA_CATCHUP_S = Number(process.env['REPLICA_CATCHUP_S'] ?? '20')
+export const DEFAULT_PG = Number(process.env['DEFAULT_PG_VERSION'] || '19')
+// How many warm copies of a new database's pages the controller keeps on other pageservers: one (a pageserver's loss fails over in
+// seconds), or none when the platform has one pageserver (the controller cannot place a copy, and refuses the tenant)
+export const SECONDARIES = Number(process.env['PAGESERVER_SECONDARIES'] ?? '1')
+// SPREAD `none` is a one-machine trial: every safekeeper is a zone of its own (the controller picks a timeline's members from distinct zones)
+// and a replacement may go to a machine that holds another member. `machines` (the default) keeps a machine's loss from taking two members.
+export const SPREAD = process.env['SPREAD'] === 'none' ? 'none' : 'machines'
+// The node label whose value is a safekeeper's zone: its machine's name by default
+export const SK_ZONE_LABEL = process.env['SAFEKEEPER_ZONE_LABEL'] || 'kubernetes.io/hostname'
+export const SK_RESOURCES = { requests: { cpu: '100m', memory: process.env['SAFEKEEPER_MEMORY_REQUEST'] || SAFEKEEPER_RESOURCES.requests.memory }, limits: { memory: process.env['SAFEKEEPER_MEMORY_LIMIT'] || SAFEKEEPER_RESOURCES.limits.memory } }
+// The folder of the store's bucket the safekeepers write under (and the WAL trim lists)
+export const S3_PREFIX = (process.env['S3_PREFIX'] || 'safekeeper').replace(/\/+$/, '')
+// A database's certificate: a cert-manager issuer (`Issuer/<name>` or `ClusterIssuer/<name>`) signs it, or, with none, this layer signs it
+// with the platform's own authority (its certificate and key mounted at CA_DIR). DB_DOMAIN, when set, is the domain a client outside the
+// cluster reaches the databases under: `<db>.<DB_DOMAIN>` is in each certificate too.
+export const CERT_ISSUER = process.env['CERT_ISSUER'] ?? ''
+export const CA_DIR = process.env['CA_DIR'] ?? '/ca'
+export const DB_DOMAIN = process.env['DB_DOMAIN'] ?? ''
+// The windows in which an awake database whose compute runs an image the platform no longer names is restarted onto the current one (the
+// Platform's upgrades.restartHours, as JSON): one at a time, a minute apart. Outside them it takes the new image at its next sleep and wake.
+export const RESTART_HOURS = parseWindows(process.env['RESTART_HOURS'])

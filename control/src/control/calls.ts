@@ -1,0 +1,129 @@
+// Part of the control layer's program (src/control.ts says what the program is): the calls that make, branch and remove a database, and the restart of a compute on an older image.
+import { beginMaking, claimPort, type Db, ensureLogin, hold, orphanedTenant, purgeHeld, readRecords } from '../records'
+import { DB_NAME, deleteAfter } from '../databases'
+import { ancestorFor, computeImageFor, olderTimelineFor, requestedPgVersion } from '../storage-spec'
+import { randomBytes } from 'node:crypto'
+import { windowAt } from '../quiet-hours'
+import { CNS, COMPUTE_IMAGES, DB_NS, DEFAULT_PG, PORT_BASE, RESTART_HOURS, SECONDARIES } from './config'
+import { apply, attachedNode, del, hex32, kube, ok, pageserverHost, scoped, storcon } from './cluster'
+import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './db-records'
+import { depPath } from './compute'
+import { nameService, startCompute, stopCompute, stopThroughDoor, tlsSecret } from './database'
+import { bump } from './watch'
+import { isLeader } from './leader'
+import { recoveryMarks } from './databases-run'
+
+// ---- calls
+// A make claims its name and its ids first (`making-<name>`, records.ts), so a pass that dies half way is finished by the next with the
+// same tenant and timeline, not begun again beside them; each step accepts what an earlier pass already made. The record (its ConfigMap,
+// then the status) is written last, by the loop, once everything it names exists.
+export async function createDb(name: string, asked: unknown, namespace: string): Promise<Db> {
+  if (!DB_NAME.test(name)) throw new Error(`bad name ${name}`)
+  const pg = requestedPgVersion(asked, DEFAULT_PG)
+  computeImageFor(pg, COMPUTE_IMAGES) // refused before anything is made when no compute could serve this version
+  const ids = await beginMaking(RECORDS, name, namespace, { tenant: hex32(), timeline: hex32() }, { root: true, mode: 'primary', parent: '', from: '' })
+  if ('taken' in ids) throw new Error(`the name ${name} is being made in ${ids.taken}`)
+  const { tenant, timeline } = ids
+  const earlier = await orphanedTenant(RECORDS, name, tenant)
+  if (earlier) throw new Refused(`an earlier database named ${name} lost its record and its data is still in the store (tenant ${earlier}): its login db-${name}-login names it. Write its record again (a copy of db-${name}) and run /records/copy, or delete that login to make a new, empty database under the name`)
+  ok(await storcon('POST', '/v1/tenant', { new_tenant_id: tenant, placement_policy: { Attached: SECONDARIES } }), 'create tenant', [409])
+  ok(await storcon('POST', `/v1/tenant/${tenant}/timeline`, { new_timeline_id: timeline, pg_version: pg }), 'create timeline', [409])
+  await ensureLogin(RECORDS, name, tenant, () => randomBytes(12).toString('hex'))
+  const port = await claimPort(RECORDS, name, timeline, PORT_BASE, await usedPorts())
+  await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
+  return { name, namespace, tenant, timeline, parent: '', from: '', root: true, mode: 'primary', port, created: new Date().toISOString(), pg, closed: false }
+}
+/** A make that cannot go on until a person acts: the loop writes it as Failed, not tried again in silence. */
+export class Refused extends Error {}
+/** The ports the records and the statuses hold (a claim is the other half: claimPort). */
+export const usedPorts = async () => new Set([...(await readRecords(RECORDS)).values()].map((r) => r.db.port).concat((await listDbs()).map((d) => d.port)))
+
+export async function attachedPageserverApi(tenant: string): Promise<string> {
+  return `http://${pageserverHost(await attachedNode(tenant))}:9898`
+}
+
+export async function makeBranch(from: string, name: string, at: string | undefined, namespace: string): Promise<{ db: Db; lsn: string | null; kind?: string }> {
+  const parent = await getDb(from)
+  if (!parent) throw new Error(`no database ${from}`)
+  const root = parent.root ? parent.name : parent.parent
+  const ids = await beginMaking(RECORDS, name, namespace, { tenant: parent.tenant, timeline: hex32() }, { root: false, mode: 'primary', parent: root, from })
+  if ('taken' in ids) throw new Error(`the name ${name} is being made in ${ids.taken}`)
+  let lsn: string | null = null
+  let kind: string | undefined
+  // a database recovered under its own name (recoverDatabase) starts its timeline at the recovery point: a moment before it is on the old timeline the recovery kept (the pageserver refuses a branch below a timeline's branch point)
+  let ancestor = parent.timeline
+  const recoveries = at ? await recoveryMarks(parent.tenant) : []
+  if (at) {
+    if (/^[0-9A-F]+\/[0-9A-F]+$/i.test(at)) { lsn = at; ancestor = ancestorFor(recoveries, parent.timeline, at) }
+    else {
+      // Neon's own answer to "what was the log position at this moment": the pageserver's get_lsn_by_timestamp
+      for (;;) {
+        const r = await fetch(`${await attachedPageserverApi(parent.tenant)}/v1/tenant/${parent.tenant}/timeline/${ancestor}/get_lsn_by_timestamp?timestamp=${encodeURIComponent(at)}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(30_000) })
+        if (!r.ok) throw new Error(`get_lsn_by_timestamp: ${r.status} ${await r.text()}`)
+        const j = (await r.json()) as any
+        kind = j.kind
+        const older = olderTimelineFor(recoveries, ancestor, j.kind)
+        if (older) { ancestor = older; continue }
+        if (j.kind !== 'present') throw new Error(`no commit at ${at}: ${JSON.stringify(j)}`)
+        lsn = j.lsn
+        break
+      }
+    }
+  }
+  const timeline = ids.timeline
+  ok(await storcon('POST', `/v1/tenant/${parent.tenant}/timeline`, { new_timeline_id: timeline, ancestor_timeline_id: ancestor, ...(lsn ? { ancestor_start_lsn: lsn } : {}), pg_version: parent.pg }), 'create branch timeline', [409])
+  const port = await claimPort(RECORDS, name, timeline, PORT_BASE, await usedPorts())
+  await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
+  return { db: { name, namespace, tenant: parent.tenant, timeline, parent: root, from, root: false, mode: 'primary', port, created: new Date().toISOString(), pg: parent.pg, closed: false }, lsn, kind }
+}
+
+export async function makeReplica(from: string, name: string, namespace: string): Promise<Db> {
+  const parent = await getDb(from)
+  if (!parent) throw new Error(`no database ${from}`)
+  const root = parent.root ? parent.name : parent.parent
+  const ids = await beginMaking(RECORDS, name, namespace, { tenant: parent.tenant, timeline: parent.timeline }, { root: false, mode: 'replica', parent: root, from })
+  if ('taken' in ids) throw new Error(`the name ${name} is being made in ${ids.taken}`)
+  // a replica is a second compute on the parent's own timeline: same tenant and timeline, read only; reached like any database, through the
+  // front door by its own name (its own route port and name Service), and woken and put to sleep by the gateways as a primary is
+  const port = await claimPort(RECORDS, name, parent.timeline, PORT_BASE, await usedPorts())
+  await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
+  return { name, namespace, tenant: parent.tenant, timeline: parent.timeline, parent: root, from, root: false, mode: 'replica', port, created: new Date().toISOString(), pg: parent.pg, closed: false }
+}
+
+// A deleted database's compute and names go at once; its data in the store stays for the Platform's hold (DELETE_HOLD: `7d` by default,
+// `never` keeps it), recorded in a ConfigMap `held-<name>-<timeline>` in the platform namespace, and is removed by purgeHeld (records.ts)
+// when the hold is over. A drill's database is removed at once, once its record is gone. The port claim and the login go with the data.
+const DELETE_HOLD = process.env['DELETE_HOLD'] || '7d'
+export async function deleteDb(d: Db, holdData: boolean): Promise<void> {
+  const name = d.name
+  await stopCompute(name, true)
+  await del(depPath(name))
+  await del(`/api/v1/namespaces/${DB_NS}/services/${name}`)
+  await del(`/apis/cert-manager.io/v1/namespaces/${CNS}/certificates/${tlsSecret(name)}`)
+  await del(`/api/v1/namespaces/${CNS}/secrets/${tlsSecret(name)}`)
+  await del(`/api/v1/namespaces/${CNS}/secrets/compute-${name}`)
+  const after = holdData ? deleteAfter(DELETE_HOLD) : new Date(0)
+  await hold(RECORDS, d, after)
+  forgetDbs()
+  console.log(`delete: ${name} (${d.namespace}): compute removed; its data ${after === null ? 'is kept (the hold is never)' : after.getTime() === 0 ? 'goes now (a drill\'s)' : `is kept until ${after.toISOString()}`}`)
+  if (!holdData) await purgeHeld(RECORDS, await notDeleting())
+}
+/** Every database whose object is not being deleted: what the purge must never take data from. */
+export const notDeleting = async (): Promise<Db[]> => (await dbObjects()).filter((o) => !o.metadata.deletionTimestamp).map(recordOf).filter((d): d is Db => d !== null)
+
+// ---- an awake compute on an image the platform no longer names, restarted onto the current one inside the restart hours
+export async function restartStaleComputes() {
+  if (!isLeader || !windowAt(RESTART_HOURS, new Date())) return
+  const deps = ok(await kube('GET', `/apis/apps/v1/namespaces/${CNS}/deployments?labelSelector=peat-compute-deploy`), 'list computes').json.items as any[]
+  for (const dep of deps) {
+    if ((dep.spec?.replicas ?? 0) < 1) continue
+    const d = await getDb(String(dep.metadata.labels?.compute ?? ''))
+    if (!d || d.closed) continue
+    if (dep.spec.template.spec.containers[0].image === computeImageFor(d.pg, COMPUTE_IMAGES)) continue
+    console.log(`restart hours: ${d.name} restarted onto the current compute image`)
+    bump('compute_image_restarts_total')
+    await stopThroughDoor(d.name)
+    await startCompute(d)
+    return // one a minute
+  }
+}

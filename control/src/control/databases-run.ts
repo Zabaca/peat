@@ -1,0 +1,206 @@
+// Part of the control layer's program (src/control.ts says what the program is): the Database objects acted on, and a database recovered under its own name.
+import { claimPort, dbObjectPath, endMaking, hold, purgeHeld, readRecords, unfinishedMake, writeRecord } from '../records'
+import { COPYING, databaseAction, FINALIZER } from '../databases'
+import { type MoveStatus } from '../move'
+import { type MemberProbe, ownMemberProbe, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
+import { CNS, DB_NS, NS, PORT_BASE } from './config'
+import { apply, hex32, kube, ok, scoped, storcon } from './cluster'
+import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
+import { depPath, livePod, podReady } from './compute'
+import { nameService, startCompute, stopCompute, stopThroughDoor } from './database'
+import { bump } from './watch'
+import { replacementOpen } from './safekeepers'
+import { isLeader } from './leader'
+import { attachedPageserverApi, createDb, deleteDb, makeBranch, makeReplica, notDeleting, Refused, usedPorts } from './calls'
+import { cleanupMove, deleteOldCopies, MOVE_STATES_DONE, movesRunning, runMove, runMoveBack, stopsRunning, WOKEN_AFTER_STOP } from './move-run'
+
+// ---- the Database objects: made, closed, opened, stopped and deleted as they ask (databaseAction, databases.ts, decides)
+const finalize = (o: any) => kube('PATCH', dbObjectPath(o.metadata.namespace, o.metadata.name), { metadata: { finalizers: [...(o.metadata.finalizers ?? []), FINALIZER] } }, 'application/merge-patch+json')
+const unfinalize = (o: any) => kube('PATCH', dbObjectPath(o.metadata.namespace, o.metadata.name), { metadata: { finalizers: (o.metadata.finalizers ?? []).filter((f: string) => f !== FINALIZER) } }, 'application/merge-patch+json')
+const working = new Set<string>()
+/** How long a close waits between refusing new starts and stopping the compute: longer than any control layer pod's cache of the records. */
+const CLOSE_SETTLE_MS = 1500
+/** How long a move's door waits before the source is stopped and started for the copy: longer than two of a gateway's reads of the routes (every 5 s), so every gateway whose reads go right has dropped the route. */
+export const MOVE_SETTLE_MS = 12_000
+export async function reconcileDatabases() {
+  if (!isLeader) return
+  forgetDbs()
+  const all = await dbObjects()
+  const recs = await readRecords(RECORDS)
+  const records = new Map([...recs].map(([n, r]) => [n, { namespace: r.db.namespace }]))
+  const busy = await replacementOpen()
+  await deleteOldCopies(all).catch((e) => console.log(`move: delete old copies: ${e}`))
+  for (const o of all) {
+    const key = `${o.metadata.namespace}/${o.metadata.name}`
+    if (working.has(key) || movesRunning.has(key) || stopsRunning.has(key)) continue
+    const ns = o.metadata.namespace, name = o.metadata.name
+    // a record the status holds and the platform's ConfigMaps lost is written again from the status
+    const s = recordOf(o)
+    if (s && !o.metadata.deletionTimestamp && !o.metadata.annotations?.[COPYING] && !recs.has(name)) await writeRecord(RECORDS, s).then(() => console.log(`database: ${key}: its record written again from its status`), (e) => console.log(`database ${key}: write its record: ${e}`))
+    // a replica made before replicas had routes: its port and name Service now, so the front door reaches it by its name
+    if (s && s.mode === 'replica' && !s.port && !o.metadata.deletionTimestamp && recs.has(name)) {
+      await (async () => {
+        const port = await claimPort(RECORDS, name, s.timeline, PORT_BASE, await usedPorts())
+        await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
+        await saveDb({ ...s, port })
+        console.log(`database: ${key}: a replica given its route (port ${port})`)
+      })().catch((e) => console.log(`database ${key}: give the replica its route: ${e}`))
+    }
+    const act = databaseAction(o, all, { replacementOpen: busy, records })
+    if (act.do === 'none') continue
+    // a move and its way back run in the background (a copy may take long), one at a time for a database
+    if (act.do === 'move' || act.do === 'moveBack') {
+      const run = (act.do === 'move' ? runMove(ns, name) : runMoveBack(ns, name, act.request)).catch((e) => console.log(`move ${key}: ${e}`)).finally(() => movesRunning.delete(key))
+      movesRunning.set(key, run)
+      continue
+    }
+    // a person's stop runs in the background, as a move does (its door's settle and the pod's going take seconds the loop does not wait for);
+    // answered once the compute has ended: `peat stop` returns to a database that is asleep, and a connection then wakes a fresh one
+    if (act.do === 'stop') {
+      const run = (async () => {
+        await stopThroughDoor(name)
+        // a caller that woke a fresh compute once the door opened keeps it: answered, and asleep only when no compute was started meanwhile
+        const dep = await kube('GET', depPath(name)).catch(() => null)
+        const woken = dep?.status === 200 && dep.json.spec?.replicas === 1
+        await patchDbStatus(ns, name, { answered: { ...(o.status?.answered ?? {}), stop: act.request }, ...(woken ? { message: WOKEN_AFTER_STOP } : { awake: false, message: 'asleep: the next connection wakes it' }) })
+      })().catch((e) => console.log(`database ${key}: stop: ${e}`)).finally(() => stopsRunning.delete(key))
+      stopsRunning.set(key, run)
+      continue
+    }
+    working.add(key)
+    try {
+      if (act.do === 'finalize') ok(await finalize(o), `finalize ${key}`)
+      else if (act.do === 'refuse') { if (o.status?.message !== act.why) await patchDbStatus(ns, name, s ? { message: act.why } : { phase: 'Failed', message: act.why }) }
+      else if (act.do === 'wait') { if (o.status?.message !== act.why) await patchDbStatus(ns, name, { ...(s ? {} : { phase: 'Creating' }), message: act.why }) }
+      else if (act.do === 'rebuild') {
+        // the requests its spec holds now count as answered: the status that said so is gone, and a stop answered before the wipe is not
+        // run again on a database a client may be using (a request not yet answered when the status went is dropped: ask again)
+        const answered = Object.fromEntries(Object.entries(o.spec?.requests ?? {}).filter(([, v]) => typeof v === 'string' && v))
+        await saveDb(recs.get(name)!.db, { ...(o.spec?.closed ? { phase: 'Closed', message: "closed: its status was written again from the platform's record of it" } : { phase: 'Ready', message: "ready: its status was written again from the platform's record of it" }), ...(Object.keys(answered).length ? { answered } : {}) })
+        await endMaking(RECORDS, name).catch((e) => console.log(`database ${key}: release its claim: ${e}`))
+        console.log(`database: ${key}: its status written again from its record`)
+      } else if (act.do === 'make') {
+        if (o.status?.phase !== 'Failed') await patchDbStatus(ns, name, { phase: 'Creating', message: `making a ${act.kind === 'root' ? 'new database' : act.kind === 'branch' ? (act.at ? `restore of ${act.from} at ${act.at}` : `branch of ${act.from}`) : `replica of ${act.from}`}` })
+        const d = act.kind === 'root' ? await createDb(name, act.pg, ns) : act.kind === 'branch' ? (await makeBranch(act.from!, name, act.at, ns)).db : await makeReplica(act.from!, name, ns)
+        await saveDb(d, { phase: 'Ready', message: 'ready: it sleeps until a client connects', awake: false })
+        await endMaking(RECORDS, name).catch((e) => console.log(`database ${key}: release its claim: ${e}`)) // the database works: a claim left behind goes with its delete
+        console.log(`database: ${key} made (${act.kind}${act.from ? ` of ${act.from}` : ''})`)
+      } else if (act.do === 'delete') {
+        // a move under way is taken back first: its target compute, its timeline, its role
+        const mv: MoveStatus | undefined = o.status?.move
+        if (mv?.state && !MOVE_STATES_DONE.includes(mv.state) && mv.state !== 'going-back') await cleanupMove(ns, name, mv, `${ns}.${name}`).catch((e) => console.log(`database ${key}: clean up its move: ${e}`))
+        const rec = recs.get(name)?.db
+        const d = s ?? (rec && rec.namespace === ns ? rec : null)
+        await patchDbStatus(ns, name, { phase: 'Deleting', message: 'deleting' }).catch(() => {})
+        if (d) await deleteDb(d, act.holdData)
+        else {
+          // a make that never finished: what it made of the storage goes at once (no client had it)
+          const u = await unfinishedMake(RECORDS, name, ns)
+          if (u) { await hold(RECORDS, u, new Date(0)); await purgeHeld(RECORDS, await notDeleting()) }
+        }
+        ok(await unfinalize(o), `let ${key} go`, [404])
+      } else if (act.do === 'close') {
+        // closed first, so that a start from here on refuses it (a start reads the object past every cache), then the compute stops: a
+        // pooled client that reconnects the moment its session ends finds the database closed, not woken
+        await patchDbStatus(ns, name, { phase: 'Closed', message: 'closed: every connection is refused until it is opened' })
+        await new Promise((res) => setTimeout(res, CLOSE_SETTLE_MS))
+        await stopCompute(name)
+        await patchDbStatus(ns, name, { awake: false })
+      } else if (act.do === 'open') {
+        await patchDbStatus(ns, name, { phase: 'Ready', message: 'ready: it sleeps until a client connects' })
+      }
+    } catch (e) {
+      console.log(`database ${key}: ${act.do}: ${e}`)
+      if (act.do === 'make' && e instanceof Refused) { if (o.status?.message !== e.message) await patchDbStatus(ns, name, { phase: 'Failed', message: e.message }).catch(() => {}) }
+      else if (act.do === 'make') await patchDbStatus(ns, name, { phase: 'Creating', message: `making it failed, tried again: ${String(e).slice(0, 300)}` }).catch(() => {})
+    } finally { working.delete(key) }
+  }
+}
+
+// ---- a database whose safekeepers no longer know its timeline, recovered under its own name (`POST /db/<name>/recover`, operator only: no caller class lists it, so only the pod's own loopback reaches it)
+// After a total loss of the safekeepers the pageserver's copy is intact and no safekeeper holds the timeline. The database's record is repointed at a NEW timeline that is a branch of the old one at the pageserver's last uploaded
+// record: its name, route, port, certificate and login are the same, so a client sees an outage and reconnects. The old timeline stays as the new one's ancestor and nothing in the object store is deleted (not by this code:
+// the branch is made by the storage controller's ordinary create, and the old timeline is never deleted). Decisions: `recoverDecision`, `recoveryPoint`, `recoveryScope`, `recoverStep` (storage-spec.ts).
+const recovering = new Set<string>()
+/** The recoveries' marks of one tenant (`recovered-<old timeline>`, label `peat-recovered`): what a restore from before a recovery and a recovery left half way read. */
+export async function recoveryMarks(tenant: string): Promise<RecoveryMark[]> {
+  const r = ok(await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-recovered`), 'list recoveries')
+  return (r.json.items as any[]).filter((i) => i.data?.tenant === tenant).map((i) => ({ name: i.metadata.name as string, tenant: i.data.tenant, from: i.data.from, to: i.data.to, lsn: i.data.lsn, state: i.data.state ?? '' }))
+}
+export async function recoverDatabase(name: string, dry: boolean): Promise<{ status: number; body: any }> {
+  const refuse = (status: number, error: string, more: object = {}) => ({ status, body: { error, ...more } })
+  const d = await getDb(name)
+  if (!d) return refuse(404, `no database ${name}`)
+  if (recovering.has(name)) return refuse(409, `a recovery of ${name} is already running on this pod`)
+  recovering.add(name)
+  try {
+    // a call that stopped half way through the records (the primary is repointed first) is finished before anything is decided: its new timeline is known to the safekeepers, so the decision below would refuse it
+    const half = unfinishedRepoint(await recoveryMarks(d.tenant), (await listDbs()).map((r) => ({ name: r.name, tenant: r.tenant, timeline: r.timeline, mode: r.mode })), { name: d.name, tenant: d.tenant, timeline: d.timeline, mode: d.mode })
+    if (half) {
+      if (dry) return { status: 200, body: { dry: true, finishing: half.mark.name, to: half.mark.to, repoint: half.names } }
+      const all = await listDbs()
+      for (const n of half.names) { await stopCompute(n, true); const r = all.find((x) => x.name === n); if (r) await saveDb({ ...r, timeline: half.mark.to }) }
+      await kube('PATCH', `/api/v1/namespaces/${NS}/configmaps/${half.mark.name}`, { data: { state: 'done' } }, 'application/merge-patch+json')
+      console.log(`recover: finished ${half.mark.name} for ${d.name}: ${half.names.join(', ')} repointed to ${half.mark.to}`)
+      return { status: 200, body: { finished: half.mark.name, to: half.mark.to, repointed: half.names, compute: 'left asleep: the first client wakes it' } }
+    }
+    const list = await storcon('GET', '/control/v1/safekeeper')
+    if (list.status !== 200 || !Array.isArray(list.json)) return refuse(503, 'the storage controller did not answer')
+    const members = (list.json as any[]).filter((x) => !/^decom/i.test(String(x.scheduling_policy)))
+    const probes: MemberProbe[] = await Promise.all(members.map(async (x) => {
+      const r = await fetch(`http://${x.host}:${x.http_port}/v1/tenant/${d.tenant}/timeline/${d.timeline}`, { headers: scoped('safekeeperdata'), signal: AbortSignal.timeout(3000) }).catch(() => null)
+      return { id: x.id as number, active: x.scheduling_policy === 'Active', probe: r?.ok ? 'knows' as const : r?.status === 404 ? 'unknown' as const : 'silent' as const }
+    }))
+    // the timeline's own members too (the hosts its compute spec names), whatever their policy: one retired while it still held the timeline is asked if it can be (a pod that is gone cannot be)
+    const spec = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`)
+    const named: string[] = spec.status === 200 ? (JSON.parse(Buffer.from(spec.json.data['config.json'], 'base64').toString()).spec?.safekeeper_connstrings ?? []) : []
+    for (const m of timelineOwnMembers(named, members.map((x) => String(x.host)))) {
+      const r = await fetch(`http://${m.host}:7676/v1/tenant/${d.tenant}/timeline/${d.timeline}`, { headers: scoped('safekeeperdata'), signal: AbortSignal.timeout(3000) }).catch(() => null)
+      const podExists = r ? true : (await kube('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${m.id}-0`)).status === 200
+      probes.push({ id: m.id, active: false, probe: ownMemberProbe({ status: r ? r.status : null, podExists }) })
+    }
+    const verdict = recoverDecision({ mode: d.mode, probes, replacementOpen: await replacementOpen() })
+    if (!verdict.allow) return refuse(409, `${name} is not recovered: ${verdict.why}`, { probes })
+    const scope = recoveryScope((await listDbs()).map((r) => ({ name: r.name, tenant: r.tenant, timeline: r.timeline, mode: r.mode })), { name: d.name, tenant: d.tenant, timeline: d.timeline, mode: d.mode })
+    // an earlier call that stopped half way recorded the new timeline and the point it branches at: both are reused (the new timeline already holds that point)
+    const markName = `recovered-${d.timeline}`
+    const mark = await kube('GET', `/api/v1/namespaces/${NS}/configmaps/${markName}`)
+    const api = await attachedPageserverApi(d.tenant)
+    const psGet = (tl: string) => fetch(`${api}/v1/tenant/${d.tenant}/timeline/${tl}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(10_000) })
+    const oldInfo = await psGet(d.timeline)
+    if (!oldInfo.ok) return refuse(502, `the attached pageserver does not give the timeline: ${oldInfo.status} ${(await oldInfo.text()).slice(0, 200)}`)
+    const info = (await oldInfo.json()) as any
+    const point = recoveryPoint(info)
+    if (!point.ok) return refuse(409, `${name} is not recovered: ${point.why}`)
+    let lsn = mark.status === 200 ? String(mark.json.data.lsn) : point.lsn
+    let newTimeline = mark.status === 200 ? String(mark.json.data.to) : hex32()
+    const preview = { database: name, from: d.timeline, to: newTimeline, lsn, unuploadedBytes: point.unuploadedBytes, repoint: scope.repoint, othersOfTheTenant: scope.others, resumed: mark.status === 200 }
+    if (dry) return { status: 200, body: { dry: true, ...preview, note: 'unuploadedBytes is what the pageserver holds past the uploaded record: it is lost unless the pageserver uploads it first (its own flush, within the checkpoint timeout) and this is asked again' } }
+    const dep = await kube('GET', depPath(name))
+    const awake = dep.status === 200 && dep.json.spec.replicas === 1
+    for (const n of scope.repoint) await stopCompute(n, true) // a compute on the old timeline cannot be used again, and its spec must be written afresh
+    if (mark.status !== 200) {
+      const made = await kube('POST', `/api/v1/namespaces/${NS}/configmaps`, { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: markName, namespace: NS, labels: { 'peat-recovered': 'true' } }, data: { database: name, tenant: d.tenant, from: d.timeline, to: newTimeline, lsn, at: new Date().toISOString(), state: 'started' } })
+      // a mark already there is another call's (a second pod's, a rerun's): its timeline and position decide, so that no two timelines are made for one recovery
+      if (made.status === 409) { const other = ok(await kube('GET', `/api/v1/namespaces/${NS}/configmaps/${markName}`), 'read the recovery mark').json.data; newTimeline = String(other.to); lsn = String(other.lsn) } else ok(made, 'mark the recovery')
+    }
+    const there = await psGet(newTimeline)
+    const state: 'absent' | 'ours' | 'foreign' = there.status === 404 ? 'absent' : there.ok && ((await there.json()) as any).ancestor_timeline_id === d.timeline ? 'ours' : 'foreign'
+    if (there.status !== 404 && !there.ok) return refuse(502, `the attached pageserver does not give the new timeline: ${there.status}`)
+    const step = recoverStep(state)
+    if (step.do === 'refuse') return refuse(409, `${name} is not recovered: ${step.why}`)
+    if (step.do === 'create') ok(await storcon('POST', `/v1/tenant/${d.tenant}/timeline`, { new_timeline_id: newTimeline, ancestor_timeline_id: d.timeline, ancestor_start_lsn: lsn, pg_version: d.pg }), 'create the recovered timeline')
+    // the records move only now that the new timeline exists: until then a failure leaves the name as it was
+    const all = await listDbs()
+    for (const n of scope.repoint) { const r = all.find((x) => x.name === n); if (r) await saveDb({ ...r, timeline: newTimeline }) }
+    await kube('PATCH', `/api/v1/namespaces/${NS}/configmaps/${markName}`, { data: { state: 'done' } }, 'application/merge-patch+json')
+    bump('db_recoveries_total')
+    console.log(`recover: ${name} (tenant ${d.tenant}) timeline ${d.timeline} -> ${newTimeline} at ${lsn} (${point.unuploadedBytes} bytes past it were not uploaded); ${scope.repoint.join(', ')} repointed`)
+    let ready = false
+    if (awake) {
+      await startCompute({ ...d, timeline: newTimeline })
+      for (let i = 0; i < 60 && !ready; i++) { ready = podReady(await livePod(name)); if (!ready) await new Promise((res) => setTimeout(res, 1000)) }
+    }
+    return { status: 200, body: { ...preview, resumed: mark.status === 200, compute: awake ? (ready ? 'started and Ready' : 'started, not Ready after 60 s') : 'left asleep: the first client wakes it' } }
+  } finally { recovering.delete(name) }
+}

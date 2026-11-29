@@ -1,0 +1,225 @@
+// Part of the control layer's program (src/control.ts says what the program is): a compute: its spec, the key compute_ctl trusts, and the Deployment of one pod it is.
+import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as edSign } from 'node:crypto'
+import { type Db } from '../records'
+import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
+import { computeImageFor } from '../storage-spec'
+import { CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S } from './config'
+import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
+import { dbObjects, patchDbStatus } from './db-records'
+import { rootOf, tlsSecret } from './database'
+
+// The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
+
+// ---- the compute's spec, as neon_local writes one for an endpoint (control_plane/src/endpoint.rs), reduced to what a pod needs
+export function scram(password: string, iterations = 4096): string {
+  const salt = randomBytes(16)
+  const salted = pbkdf2Sync(password, salt, iterations, 32, 'sha256')
+  const clientKey = createHmac('sha256', salted).update('Client Key').digest()
+  const storedKey = createHash('sha256').update(clientKey).digest()
+  const serverKey = createHmac('sha256', salted).update('Server Key').digest()
+  return `SCRAM-SHA-256$${iterations}:${salt.toString('base64')}$${storedKey.toString('base64')}:${serverKey.toString('base64')}`
+}
+// TLS for logins: the certificate and key are the database's own, from the Secret `tls-<db>` that cert-manager makes for its Certificate (the platform's CA signs it) and the pod mounts at /tls; hba_file is the
+// platform's ConfigMap `peat-pg-hba`, mounted at /hba (a remote login must be TLS and scram-sha-256)
+const TLS_CONF = ["ssl=on", "ssl_cert_file='/tls/tls.crt'", "ssl_key_file='/tls/tls.key'", "ssl_min_protocol_version='TLSv1.2'", "hba_file='/hba/pg_hba.conf'"]
+const BASE_CONF = [...TLS_CONF, 'shared_buffers=128MB', 'effective_io_concurrency=2', 'fsync=off', 'max_connections=100', 'wal_level=logical', 'wal_sender_timeout=5s', 'wal_keep_size=0', 'restart_after_crash=off', "shared_preload_libraries='neon'", "listen_addresses='0.0.0.0'"]
+const PRIMARY_CONF = ['max_replication_write_lag=15MB', 'max_replication_flush_lag=10GB', "synchronous_standby_names='walproposer'"]
+
+// The compute's wait on a pageserver that has stopped answering: a backend with a request in flight on a connection that the pageserver's death did not close waits for the whole of
+// `neon.pageserver_response_disconnect_timeout` (150 s by default, read from a running compute) before it drops the connection and reconnects to the pageserver the hook's /configure has since written.
+// The stalls work (2026-11-19) found that this is what stalls reads for 135 to 153 s after a pageserver's loss, repoint or no repoint. PS_RESPONSE_DISCONNECT_MS (unset: Neon's default) sets it in the spec.
+const PS_RESPONSE_DISCONNECT_MS = process.env['PS_RESPONSE_DISCONNECT_MS']
+// A backend that reconnects after that wait dials the address the spec held when it started; to a power-cut host a connect() hangs for the kernel's SYN retries (about 127 s) and no connect timeout applies
+// (libpagestore uses PQconnectStartParams and its own wait loop). libpq's `tcp_user_timeout` (ms) is a socket option set before connect(), so it bounds that dial. PS_CONN_OPTS (unset: none) is appended
+// to the pageserver connection string, e.g. "?tcp_user_timeout=5000".
+const PS_CONN_OPTS = process.env['PS_CONN_OPTS'] ?? ''
+export const psConnstr = (host: string) => `postgresql://no_user@${host}:6400${PS_CONN_OPTS}`
+
+function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any) {
+  const conf = [...BASE_CONF]
+  if (PS_RESPONSE_DISCONNECT_MS) conf.push(`neon.pageserver_response_disconnect_timeout=${PS_RESPONSE_DISCONNECT_MS}`)
+  if (d.mode === 'primary') conf.push(...PRIMARY_CONF)
+  else {
+    // a replica streams from the safekeepers (neon_local's Replica configuration)
+    const hosts = sk.members.map((m) => m.split(':')[0]).join(',')
+    const ports = sk.members.map((m) => m.split(':')[1]).join(',')
+    conf.push(`primary_conninfo='host=${hosts} port=${ports} options=''-c timeline_id=${d.timeline} tenant_id=${d.tenant}'' application_name=replica replication=true'`, `primary_slot_name='repl_${d.timeline}_'`, 'hot_standby=on', 'recovery_prefetch=off')
+  }
+  return {
+    spec: {
+      format_version: 1.0, suspend_timeout_seconds: -1, skip_pg_catalog_updates: false,
+      cluster: { roles: [{ name: 'app', encrypted_password: scram(password), options: null }], databases: [{ name: 'app', owner: 'app', options: null, restrict_conn: false, invalid: false }], settings: null, postgresql_conf: conf.join('\n') + '\n' },
+      tenant_id: d.tenant, timeline_id: d.timeline, endpoint_id: `peat-${d.name}`.slice(0, 40),
+      mode: d.mode === 'primary' ? 'Primary' : 'Replica',
+      pageserver_connstring: psConnstr(pageserver),
+      safekeeper_connstrings: d.mode === 'primary' ? sk.members : [],
+      safekeepers_generation: d.mode === 'primary' ? sk.generation : null,
+      storage_auth_token: tenantToken(d.tenant), shard_stripe_size: 2048,
+    },
+    compute_ctl_config: { jwks: { keys: [jwk] } },
+  }
+}
+
+// ---- the key compute_ctl trusts for its /configure (an Ed25519 JWK in the spec's compute_ctl_config; a token with scope compute_ctl:admin and audience compute). One key per platform, kept in a Secret.
+let jwtKey: { jwk: any; privatePem: string } | undefined
+async function jwtKeyPair() {
+  if (jwtKey) return jwtKey
+  const got = await kube('GET', `/api/v1/namespaces/${NS}/secrets/peat-compute-jwt`)
+  if (got.status === 200) {
+    jwtKey = { jwk: JSON.parse(Buffer.from(got.json.data.jwk, 'base64').toString()), privatePem: Buffer.from(got.json.data.private, 'base64').toString() }
+    return jwtKey
+  }
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const jwk = { ...(publicKey.export({ format: 'jwk' }) as any), kid: 'peat', use: 'sig', alg: 'EdDSA' }
+  const privatePem = privateKey.export({ format: 'pem', type: 'pkcs8' }) as string
+  const made = await kube('POST', `/api/v1/namespaces/${NS}/secrets`, { apiVersion: 'v1', kind: 'Secret', metadata: { name: 'peat-compute-jwt', namespace: NS }, stringData: { jwk: JSON.stringify(jwk), private: privatePem } })
+  if (made.status === 409) return jwtKeyPair() // another call made it first
+  ok(made, 'make jwt key')
+  jwtKey = { jwk, privatePem }
+  return jwtKey
+}
+const b64u = (b: Buffer | string) => Buffer.from(b).toString('base64url')
+export async function adminToken(): Promise<string> {
+  const k = await jwtKeyPair()
+  const head = b64u(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'peat' }))
+  const body = b64u(JSON.stringify({ scope: 'compute_ctl:admin', aud: ['compute'], exp: Math.floor(Date.now() / 1000) + 300 }))
+  const sig = edSign(null, Buffer.from(`${head}.${body}`), createPrivateKey(k.privatePem))
+  return `${head}.${body}.${b64u(sig)}`
+}
+
+// ---- a compute is a Deployment of one pod
+// A bare pod is not enough: when its machine was power cut the pod stayed `Unknown` and nothing replaced it (13 to 27 minutes in the first drills, until a hand repair). So the owner is a Deployment
+// `compute-<name>` (replicas 1 awake, 0 asleep), so Kubernetes makes the pod again, and the reconciler below treats a compute that is unknown, stuck or on a dead machine as gone and replaces it faster than
+// Kubernetes does. The spec each pod reads is the Secret `compute-<name>`, kept current by `refreshSpec` before every replacement, so a pod made after a pageserver moved reads the new address.
+export const computeSelector = (name: string) => `app=peat-compute,compute=${name}`
+export const depPath = (name: string) => `/apis/apps/v1/namespaces/${CNS}/deployments/compute-${name}`
+export const STUCK_S = Number(process.env['STUCK_S'] ?? '120') // a compute pod not Ready this long after it was created is stuck
+export const START_GRACE_S = Number(process.env['START_GRACE_S'] ?? '20') // a young pod is not probed
+export const PROBE_EVERY_MS = Number(process.env['PROBE_EVERY_MS'] ?? '2000')
+export const DEAD_AFTER = Number(process.env['DEAD_AFTER'] ?? '3') // consecutive failed probes before a machine or a pod counts as down
+export const LIVE_NODE_UNREACHABLE_AFTER = Number(process.env['LIVE_NODE_UNREACHABLE_AFTER'] ?? '8') // a pod that answers no probe on a machine that does answer: replaced after this many probes
+export const DEAD_TAINT = NAMES.deadTaint.key
+/** The newest compute pod of a database that is not on its way out, or null. */
+export async function livePod(name: string): Promise<any | null> {
+  const r = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods')
+  const pods = (r.json.items as any[]).filter((p) => !p.metadata.deletionTimestamp).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
+  return pods[0] ?? null
+}
+export const podReady = (p: any): boolean => !!p?.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')
+
+/** The compute's spec as it should be now, written into its Secret (create or replace). */
+export async function writeSpec(d: Db): Promise<void> {
+  const pw = Buffer.from(ok(await kube('GET', `/api/v1/namespaces/${NS}/secrets/db-${d.root ? d.name : rootOf(d)}-login`), 'read login').json.data.password, 'base64').toString()
+  const node = await attachedNode(d.tenant)
+  const sk = await safekeepersOf(d.tenant, d.timeline)
+  const cfg = computeSpec(d, pw, pageserverHost(node), sk, (await jwtKeyPair()).jwk)
+  await apply(`/api/v1/namespaces/${CNS}/secrets`, `compute-${d.name}`, { apiVersion: 'v1', kind: 'Secret', metadata: { name: `compute-${d.name}`, namespace: CNS, labels: { 'peat-compute-spec': 'true' } }, stringData: { 'config.json': JSON.stringify(cfg) } })
+}
+/** Keep the stored spec's pageserver and safekeepers current without touching its login hash: for a compute about to be made again, or one that is not running while the storage moved. */
+export async function refreshSpec(d: Db): Promise<void> {
+  const got = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`)
+  if (got.status !== 200) return writeSpec(d)
+  const cfg = JSON.parse(Buffer.from(got.json.data['config.json'], 'base64').toString())
+  cfg.spec.pageserver_connstring = psConnstr(pageserverHost(await attachedNode(d.tenant)))
+  cfg.spec.storage_auth_token = tenantToken(d.tenant)
+  if (d.mode === 'primary') {
+    const sk = await safekeepersOf(d.tenant, d.timeline)
+    cfg.spec.safekeeper_connstrings = sk.members
+    cfg.spec.safekeepers_generation = sk.generation
+  }
+  await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`, { stringData: { 'config.json': JSON.stringify(cfg) } }, 'application/merge-patch+json')
+}
+
+/**
+ * The compute's readiness: the login works (the role and database exist); and for a replica, also caught up: it has replayed up to the
+ * wake's position (`wake-lsn` in its spec Secret, the safekeepers' commit position when it was started), or REPLICA_CATCHUP_S have passed
+ * since Postgres started (it then answers anyway, and the status says so: replicaCatchup).
+ */
+const readinessSql = (d: Pick<Db, 'mode'>) => {
+  const login = "select 1 from pg_roles r, pg_database d where r.rolname = 'app' and r.rolpassword is not null and d.datname = 'app'"
+  if (d.mode === 'primary') return `psql -h 127.0.0.1 -U cloud_admin -d postgres -Atc "${login}" | grep -q 1`
+  return `lsn=$(cat /config/wake-lsn 2>/dev/null || echo 0/0); psql -h 127.0.0.1 -U cloud_admin -d postgres -Atc "${login} and (pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn or now() - pg_postmaster_start_time() > interval '${REPLICA_CATCHUP_S} seconds')" | grep -q 1`
+}
+
+/** The safekeepers' commit position of a timeline now (the highest a member answers), or null when none answers. */
+export async function commitLsnOf(d: Db): Promise<string | null> {
+  const members = await safekeepersOf(d.tenant, d.timeline).then((x) => x.members, () => [] as string[])
+  let best: string | null = null
+  const n = (l: string) => { const [a, b] = l.split('/'); return BigInt(`0x${a}`) * 2n ** 32n + BigInt(`0x${b}`) }
+  for (const m of members) {
+    const r = await fetch(`http://${m.split(':')[0]}:7676/v1/tenant/${d.tenant}/timeline/${d.timeline}`, { headers: scoped('safekeeperdata'), signal: AbortSignal.timeout(2000) }).catch(() => null)
+    const lsn = r?.ok ? String(((await r.json()) as any).commit_lsn ?? '') : ''
+    if (/^[0-9A-F]+\/[0-9A-F]+$/i.test(lsn) && (!best || n(lsn) > n(best))) best = lsn
+  }
+  return best
+}
+
+/**
+ * After a replica's start, once its pod is Ready: whether it was Ready caught up or only at the bound (its Ready came REPLICA_CATCHUP_S
+ * or more after its container started), said in its status; a later wake that catches up takes the note back.
+ */
+const CATCHUP_NOTE = 'awake, but it answered before it had replayed its primary\'s writes up to the moment it was woken'
+export async function replicaCatchup(d: Db, lsn: string | null): Promise<void> {
+  const t0 = Date.now()
+  while (Date.now() - t0 < (REPLICA_CATCHUP_S + 120) * 1000) {
+    const pod = await livePod(d.name)
+    const ready = (pod?.status?.conditions ?? []).find((c: any) => c.type === 'Ready' && c.status === 'True')
+    const started = pod?.status?.containerStatuses?.find((c: any) => c.name === 'compute')?.state?.running?.startedAt
+    if (ready && started) {
+      const took = (Date.parse(ready.lastTransitionTime) - Date.parse(started)) / 1000
+      const o = (await dbObjects()).find((x) => x.metadata.name === d.name)
+      const message = String(o?.status?.message ?? '')
+      if (lsn && took >= REPLICA_CATCHUP_S) {
+        console.log(`replica ${d.name}: Ready ${took} s after starting, at the bound, not seen caught up to ${lsn}`)
+        await patchDbStatus(d.namespace, d.name, { message: `${CATCHUP_NOTE} (${lsn}) within ${REPLICA_CATCHUP_S} s: a read may miss the newest writes until it catches up (the safekeepers or the pageserver are slow)` })
+      } else if (message.startsWith(CATCHUP_NOTE)) await patchDbStatus(d.namespace, d.name, { message: 'ready: it sleeps until a client connects' })
+      return
+    }
+    await new Promise((res) => setTimeout(res, 1000))
+  }
+}
+
+/** A compute's pod. A move's target (`moveTarget`) carries the label its network rule selects and mounts the move's script at /move. */
+export const computePodTemplate = (d: Db, moveTarget = false) => {
+  const labels = { app: 'peat-compute', compute: d.name, tenant: d.tenant, ...(moveTarget ? { [MOVE_TARGET_LABEL]: 'target' } : {}) }
+  return {
+    metadata: { labels },
+    spec: {
+      restartPolicy: 'Always', terminationGracePeriodSeconds: 10, enableServiceLinks: false,
+      // a compute runs a tenant's SQL: it gets no service account token, and only the platform's machines (the nodeSelector and the toleration of the platform's taint; admission rule 10 refuses a compute without the
+      // selector)
+      automountServiceAccountToken: false,
+      securityContext: { fsGroup: 1000 }, // the postgres user's group: the key file is root-owned with group read, as Postgres allows
+      nodeSelector: PLACEMENT.nodeSelector,
+      // Kubernetes adds a 300 s toleration of an unreachable or not-ready machine to every pod, which would keep a compute on a dead machine for five minutes before it is replaced
+      tolerations: [
+        ...PLACEMENT.tolerations,
+        { key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
+        { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
+      ],
+      containers: [{
+        name: 'compute', image: computeImageFor(d.pg, COMPUTE_IMAGES),
+        // compute_ctl is run by a small shell. When compute_ctl exits on its own (a crash, or a fence by a newer compute) the shell asks the control layer whether this pod is still the current compute of its database
+        // (`GET /compute/current`, 3 s at most). Yes: it exits, and the pod restarts the container in place (a crash costs a restart, not a replacement). No, or no answer: it stays up and not Ready and never starts
+        // compute_ctl again, because a restarted compute re-elects itself at a still higher term and fences the compute that replaced it (seen 2026-11-19, the fence drill: three rounds in 75 s). A pod cut off from the control
+        // layer cannot get a yes, so it stays down: the safe side. A pod told to stop (SIGTERM) passes it on and exits.
+        command: ['/bin/sh', '-c', `term=; trap 'term=1; kill -TERM $p 2>/dev/null' TERM INT; /usr/local/bin/compute_ctl "$@" & p=$!; wait $p; wait $p; rc=$?; [ -n "$term" ] && exit $rc; if timeout 3 bash -c 'exec 3<>/dev/tcp/peat-control.${NS}.svc/8080 && printf "GET /compute/current?name=%s&pod=%s HTTP/1.0\\r\\nHost: peat-control\\r\\n\\r\\n" "$0" "$1" >&3 && grep -q "\\"current\\":true" <&3' "$COMPUTE_NAME" "$POD_NAME"; then echo "compute_ctl exited ($rc): this pod is still the current compute: restarting in place"; exit $rc; fi; echo "compute_ctl exited ($rc): not the current compute, or the control layer did not answer: not started again here; the control layer replaces this pod"; while :; do sleep 3600 & wait $!; done`, 'compute'],
+        args: ['--pgdata=/var/db/postgres/compute', '--connstr=postgresql://cloud_admin@localhost:5432/postgres', '--config=/config/config.json', '--pgbin=/usr/local/bin/postgres', `--compute-id=${d.name}`, '--dev'],
+        env: [{ name: 'OTEL_SDK_DISABLED', value: 'true' }, { name: 'COMPUTE_NAME', value: d.name }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } }],
+        ports: [{ containerPort: 5432 }, { containerPort: 3080 }],
+        resources: { requests: { cpu: '250m', memory: COMPUTE_MEMORY_REQUEST }, limits: { memory: COMPUTE_MEMORY_LIMIT } },
+        // Ready means the login works: compute_ctl starts Postgres first and creates the spec's role and database a little later (longer under load), and a pod that is only listening answers a client with
+        // "password authentication failed" (found 2026-11-17, making databases in batches of ten); so the probe asks Postgres whether the role and database exist (an exec probe judges only the exit code, so the answer is piped to grep: the first version of it passed on an empty answer). A tcp probe on 5432 was the first version.
+        readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d)] }, periodSeconds: 1, timeoutSeconds: 3 },
+        volumeMounts: [{ name: 'config', mountPath: '/config' }, { name: 'pgdata', mountPath: '/var/db/postgres' }, { name: 'tls', mountPath: '/tls', readOnly: true }, { name: 'hba', mountPath: '/hba', readOnly: true }, ...(moveTarget ? [{ name: 'move', mountPath: '/move', readOnly: true }] : [])],
+      }],
+      volumes: [
+        { name: 'config', secret: { secretName: `compute-${d.name}` } },
+        { name: 'pgdata', emptyDir: { sizeLimit: PGDATA_LIMIT } }, // a tenant's temporary files must not fill the machine's 30 GiB system disk (the pod is evicted at the limit)
+        { name: 'tls', secret: { secretName: tlsSecret(d.name), defaultMode: 0o440 } },
+        { name: 'hba', configMap: { name: 'peat-pg-hba' } },
+        ...(moveTarget ? [{ name: 'move', configMap: { name: MOVE_SCRIPT_CONFIG_MAP } }] : []),
+      ],
+    },
+  }
+}

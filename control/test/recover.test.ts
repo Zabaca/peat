@@ -2,12 +2,13 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ancestorFor, olderTimelineFor, ownMemberProbe, recoverDecision, recoverStep, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint, type MemberProbe, type RecoveryMark, type TimelineProbe } from '../src/storage-spec'
+import { controlImports, controlSource } from './control-source'
 
 /**
  * A database recovered under its own name after every safekeeper lost its data (`POST /db/<name>/recover`): the decisions are pure and judged here with literal rows; the calls (the storage controller, the pageserver,
  * the records) run only against a cluster and are for the hand test, so what is pinned for them is what the source shows (their order, and that nothing is deleted).
  */
-const control = readFileSync(join(import.meta.dir, '../src/control.ts'), 'utf8')
+const control = controlSource()
 const probe = (id: number, p: TimelineProbe, active = true): MemberProbe => ({ id, active, probe: p })
 const three = [probe(7, 'unknown'), probe(8, 'unknown'), probe(9, 'unknown')]
 const base = { mode: 'primary', probes: three, replacementOpen: null }
@@ -121,7 +122,7 @@ describe('the route in the control layer', () => {
   })
 
   test('its decisions come from the shared definitions the control layer already imports from', () => {
-    expect(control).toContain("import { ancestorFor, olderTimelineFor, ownMemberProbe, recoverDecision, recoverStep, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint, type MemberProbe, type RecoveryMark } from './storage-spec'")
+    expect(controlImports('./storage-spec')).toEqual(expect.arrayContaining(['ancestorFor', 'olderTimelineFor', 'ownMemberProbe', 'recoverDecision', 'recoverStep', 'recoveryPoint', 'recoveryScope', 'timelineOwnMembers', 'unfinishedRepoint', 'MemberProbe', 'RecoveryMark']))
   })
 
   test('a real call is for the acting control layer only (409 naming the lease holder, as a move does), a dry run is not', () => {
