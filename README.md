@@ -2,6 +2,8 @@
 
 **Peat is a fork of [Neon](https://github.com/neondatabase/neon), the open-source serverless Postgres.** It keeps Neon's storage engine running on current Postgres releases (18 and 19) and adds a Kubernetes operator that installs and runs it for you.
 
+Website and docs: [peat.zabaca.com](https://peat.zabaca.com).
+
 ## Why it exists
 
 Neon's design is what makes it worth keeping. One storage layer holds the whole history of a database, so a branch, a restore to any moment and a database that costs nothing while asleep all come from the same place.
@@ -38,11 +40,11 @@ peat/control/examples/try-it.sh
 
 It makes a throwaway kind cluster, installs the latest release (`release-2026-11-29`), makes a database, writes and reads it with `psql`, puts it to sleep and wakes it by connecting, then prints how to connect yourself and how to delete the cluster and the two small files it keeps in `$TMPDIR` (`kind delete cluster --name peat-try`; the cluster's name is `CLUSTER` if you set it). To run another release: `RELEASE=<release tag, or a commit of main with published images> peat/control/examples/try-it.sh`; to run another Kubernetes version: `NODE_IMAGE=kindest/node:v1.30.13 peat/control/examples/try-it.sh` (releases are listed at [github.com/Zabaca/peat/releases](https://github.com/Zabaca/peat/releases)).
 
-On a real cluster: [Install Peat on your cluster](INSTALL.md), a step-by-step guide from an empty cluster to a database you can connect to.
+On a real cluster: [Install Peat on your cluster](guide/install.md), a step-by-step guide from an empty cluster to a database you can connect to.
 
 ## More
 
-- [`INSTALL.md`](INSTALL.md): installing on your own cluster, step by step.
+- [The guide](guide/README.md), also at [peat.zabaca.com/docs](https://peat.zabaca.com/docs/): installing on your own cluster, connecting, branches and restore, replicas, upgrades, and every setting.
 - [`control/README.md`](control/README.md): the operator, databases, upgrades, the `peat` command, and installing on a real cluster.
 - [`FORK.md`](FORK.md): how Peat relates to Neon: what it is based on, what it changed, what has been tested.
 - [`NEON-README.md`](NEON-README.md): Neon's own README, with its build and local-run instructions.
