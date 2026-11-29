@@ -1,4 +1,4 @@
-import { autoscaleOf, growNow, mi, scaleStep, watcherScript } from '../src/usage'
+import { autoscaleOf, growNow, mi, scaledRequest, scaleStep, watcherScript } from '../src/usage'
 import { desiredMemory, liveResize, resizeMissing, resizeNote, resizePatch } from '../src/usage'
 import { expect, test } from 'bun:test'
 import { quantityBytes, usageLines } from '../src/usage'
@@ -97,7 +97,7 @@ test("a database's own memory wins part by part over the platform's, and a reque
 test('a running compute with another size gets one change to its resources, its CPU kept; one with the size gets none', () => {
   expect(resizePatch(running('512Mi', '1Gi'), platform)).toBeNull()
   expect(resizePatch(running('512Mi', '1024Mi'), platform)).toBeNull()
-  expect(resizePatch(running('512Mi', '1Gi'), { request: '1Gi', limit: '4Gi' })).toEqual([{ op: 'replace', path: '/spec/containers/0/resources', value: { requests: { cpu: '250m', memory: '1Gi' }, limits: { memory: '4Gi' } } }])
+  expect(resizePatch(running('512Mi', '1Gi'), { request: '1Gi', limit: '4Gi' })).toEqual([{ op: 'test', path: '/spec/containers/0/resources/limits/memory', value: '1Gi' }, { op: 'replace', path: '/spec/containers/0/resources', value: { requests: { cpu: '250m', memory: '1Gi' }, limits: { memory: '4Gi' } } }])
   expect(resizePatch({ spec: { containers: [] } }, platform)).toBeNull()
 })
 
@@ -112,8 +112,8 @@ test("a platform's size made smaller does not shrink a running compute; a databa
   const big = running('512Mi', '2Gi')
   expect(liveResize(big, undefined, platform)).toBeNull()
   expect(liveResize(big, { request: '256Mi' }, platform)).toBeNull()
-  expect(liveResize(big, { limit: '1Gi' }, platform)).toEqual([{ op: 'replace', path: '/spec/containers/0/resources', value: { requests: { cpu: '250m', memory: '512Mi' }, limits: { memory: '1Gi' } } }])
-  expect(liveResize(running('512Mi', '1Gi'), undefined, { request: '512Mi', limit: '4Gi' })?.[0]?.value).toEqual({ requests: { cpu: '250m', memory: '512Mi' }, limits: { memory: '4Gi' } })
+  expect(liveResize(big, { limit: '1Gi' }, platform)?.at(-1)).toEqual({ op: 'replace', path: '/spec/containers/0/resources', value: { requests: { cpu: '250m', memory: '512Mi' }, limits: { memory: '1Gi' } } })
+  expect((liveResize(running('512Mi', '1Gi'), undefined, { request: '512Mi', limit: '4Gi' })?.at(-1) as any)?.value).toEqual({ requests: { cpu: '250m', memory: '512Mi' }, limits: { memory: '4Gi' } })
   expect(liveResize(running('512Mi', '1Gi'), undefined, platform)).toBeNull()
 })
 
@@ -189,4 +189,11 @@ test("the watcher reads its own cgroup, asks only past three quarters of its lim
   expect(w).toContain('POST /compute/grow?name=%s&pod=%s&held=%s&limit=%s')
   expect(w).toContain('"$COMPUTE_NAME" "$POD_NAME"')
   expect(w).not.toContain("'")
+})
+
+test("an autoscaled compute's request is its own or the platform's, never above its least, so only its limit moves", () => {
+  expect(scaledRequest(undefined, '512Mi', 256 * Mi)).toBe('256Mi')
+  expect(scaledRequest(undefined, '512Mi', 1 * Gi)).toBe('512Mi')
+  expect(scaledRequest('2Gi', '512Mi', 1 * Gi)).toBe('1024Mi')
+  expect(scaledRequest('128Mi', '512Mi', 1 * Gi)).toBe('128Mi')
 })

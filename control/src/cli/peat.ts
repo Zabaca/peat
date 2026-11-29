@@ -202,6 +202,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         const min = size(opts['min'], '--min'), max = size(opts['max'], '--max')
         if (min || max) {
           // its size left to its use: both bounds, and no fixed limit beside them
+          if (min && /^0+(\.0+)?[A-Za-z]*$/.test(min)) throw new Refused('--min is the least it may use: more than nothing')
           if (!min || !max || limit) throw new Refused('peat resize <db> --min <size> --max <size> [--request <size>] leaves its size to its use; --memory sets a fixed one')
           await patch(o, { spec: { autoscale: { min, max }, ...(request ? { memory: { request } } : {}) } })
           out.line(`${o.metadata.namespace}/${o.metadata.name}: its size follows its use, between ${min} and ${max}${o.status?.awake === true ? '' : '; it starts at the least when it next wakes'}`)

@@ -81,7 +81,7 @@ describe('where the pods run', () => {
     expect(outside.map((m) => `${m.kind}/${m.metadata.namespace}/${m.metadata.name}`)).toEqual(['NetworkPolicy/peat-system/peat-operator-store'])
     for (const m of all) if (m.metadata.namespace && m !== outside[0]) expect([m.kind, m.metadata.name, nss.has(m.metadata.namespace)]).toEqual([m.kind, m.metadata.name, true])
     expect(all.filter((m) => !m.metadata.namespace).map((m) => m.kind).sort()).toEqual([
-      'ClusterRole', 'ClusterRole', 'ClusterRoleBinding', 'ClusterRoleBinding', 'Namespace', 'Namespace', 'Namespace', 'Namespace',
+      'ClusterRole', 'ClusterRole', 'ClusterRole', 'ClusterRoleBinding', 'ClusterRoleBinding', 'ClusterRoleBinding', 'Namespace', 'Namespace', 'Namespace', 'Namespace',
       ...Array(5).fill('ValidatingAdmissionPolicy'), ...Array(5).fill('ValidatingAdmissionPolicyBinding'),
     ])
   })
@@ -176,6 +176,7 @@ describe('the control layer\'s account', () => {
       { group: 'apps', resource: 'statefulsets', verbs: ['get', 'list', 'create', 'update', 'delete'] },
       { group: 'batch', resource: 'jobs', verbs: ['get'] },
       { group: 'coordination.k8s.io', resource: 'leases', verbs: ['get', 'list', 'create', 'update', 'patch'] },
+      { group: '', resource: 'serviceaccounts/token', verbs: ['create'] },
     ],
     'peat-compute': [
       { group: '', resource: 'pods', verbs: ['get', 'list', 'delete'] },
@@ -202,9 +203,17 @@ describe('the control layer\'s account', () => {
     for (const role of all.filter((m) => m.kind === 'Role' || m.kind === 'ClusterRole')) for (const x of role.rules) for (const v of [...x.apiGroups, ...x.resources, ...x.verbs]) expect([role.metadata.name, v]).not.toEqual([role.metadata.name, '*'])
   })
   test('the two cluster-wide grants: Nodes, get, list and patch, never create or delete (the node guard holds the patch to the platform\'s machines); and the Database objects, the databases\' records, with their status', () => {
-    const crs = all.filter((m) => m.kind === 'ClusterRole')
+    const crs = all.filter((m) => m.kind === 'ClusterRole' && m.metadata.name !== 'peat-stats')
     expect(crs.map((m) => m.metadata.name)).toEqual([`${CONTROL_ACCOUNT}-nodes`, `${CONTROL_ACCOUNT}-databases`])
-    expect(crs[0]!.rules).toEqual([{ apiGroups: [''], resources: ['nodes'], verbs: ['get', 'list', 'patch'] }, { apiGroups: [''], resources: ['nodes/stats'], verbs: ['get'] }])
+    expect(crs[0]!.rules).toEqual([{ apiGroups: [''], resources: ['nodes'], verbs: ['get', 'list', 'patch'] }])
+    // what is shown to a kubelet is a token of an account of its own, which reads a node's stats and nothing else; the control layer may only ask for that one account's token
+    const stats = all.filter((m) => m.metadata.name === 'peat-stats')
+    expect(stats.map((m) => m.kind).sort()).toEqual(['ClusterRole', 'ClusterRoleBinding', 'ServiceAccount'])
+    expect(stats.find((m) => m.kind === 'ClusterRole')!.rules).toEqual([{ apiGroups: [''], resources: ['nodes/stats'], verbs: ['get'] }])
+    expect(stats.find((m) => m.kind === 'ClusterRoleBinding')!.subjects).toEqual([{ kind: 'ServiceAccount', name: 'peat-stats', namespace: 'peat' }])
+    expect(stats.find((m) => m.kind === 'ServiceAccount')!.automountServiceAccountToken).toBe(false)
+    const own = all.find((m) => m.kind === 'Role' && m.metadata.namespace === 'peat' && m.metadata.name === CONTROL_ACCOUNT)!
+    expect(own.rules.find((x: any) => x.resources.includes('serviceaccounts/token'))).toEqual({ apiGroups: [''], resources: ['serviceaccounts/token'], resourceNames: ['peat-stats'], verbs: ['create'] })
     expect(crs[1]!.rules).toEqual([
       { apiGroups: ['peat.zabaca.com'], resources: ['databases'], verbs: ['get', 'list', 'watch', 'create', 'patch', 'update', 'delete'] },
       { apiGroups: ['peat.zabaca.com'], resources: ['databases/status'], verbs: ['get', 'patch', 'update'] },

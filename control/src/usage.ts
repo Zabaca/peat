@@ -66,7 +66,10 @@ export function resizePatch(pod: any, want: Memory): { op: string; path: string;
   const r = at.c.resources ?? {}
   const same = quantityBytes(r.requests?.memory) === quantityBytes(want.request) && quantityBytes(r.limits?.memory) === quantityBytes(want.limit)
   if (same) return null
-  return [{ op: 'replace', path: `/spec/containers/${at.index}/resources`, value: { ...r, requests: { ...(r.requests ?? {}), memory: want.request }, limits: { ...(r.limits ?? {}), memory: want.limit } } }]
+  // the change holds only for the pod as it was read: a `test` of the limit it was decided from, so that a slower writer (the size
+  // loop, with a reading some seconds old) cannot undo a change made meanwhile (a compute's own ask for room); it fails, and decides again
+  const path = `/spec/containers/${at.index}/resources`
+  return [...(r.limits?.memory !== undefined ? [{ op: 'test', path: `${path}/limits/memory`, value: r.limits.memory }] : []), { op: 'replace', path, value: { ...r, requests: { ...(r.requests ?? {}), memory: want.request }, limits: { ...(r.limits ?? {}), memory: want.limit } } }]
 }
 /**
  * What a person should know about a compute pod's size, or '' when it has what it asks for: the kubelet has not applied a new size
@@ -159,6 +162,15 @@ export function autoscaleOf(spec: any): { min: number; max: number } | undefined
   const min = quantityBytes(spec?.autoscale?.min), max = quantityBytes(spec?.autoscale?.max)
   return min !== undefined && max !== undefined && min > 0 && max >= min ? { min, max } : undefined
 }
+/**
+ * What an autoscaled compute asks for (its request) for the whole life of its pod: its database's own, or the platform's, lowered to
+ * its least where that is more. Only the limit moves with its use: a limit raised needs no room on its machine's books, where a
+ * request raised can be put off by the kubelet, the limit with it, at the moment the room is needed.
+ */
+export function scaledRequest(own: string | undefined, platform: string, minBytes: number): string {
+  const r = (quantityBytes(own) ?? 0) > 0 ? (own as string) : platform
+  return (quantityBytes(r) ?? Infinity) > minBytes ? mi(minBytes) : r
+}
 
 /**
  * The limit a compute that asks for room gets at once, in bytes (its own watcher saw it hold three quarters of its limit): enough
@@ -181,7 +193,8 @@ export function growNow(s: { limit: number; held: number; machineFree?: number }
  * saw it), so the compute watches itself, as Neon's does. After an ask it waits a second: a resize takes one or two to land.
  */
 export const watcherScript = (controlHost: string): string =>
-  `while :; do read -r max < /sys/fs/cgroup/memory.max; read -r cur < /sys/fs/cgroup/memory.current; inact=0; while read -r k v; do if [ "$k" = inactive_file ]; then inact=$v; break; fi; done < /sys/fs/cgroup/memory.stat; ` +
+  // a machine whose cgroups are of the first version has no such file: nothing to watch, and no line a pass in the log
+  `[ -r /sys/fs/cgroup/memory.max ] || exit 0; while :; do read -r max < /sys/fs/cgroup/memory.max; read -r cur < /sys/fs/cgroup/memory.current; inact=0; while read -r k v; do if [ "$k" = inactive_file ]; then inact=$v; break; fi; done < /sys/fs/cgroup/memory.stat; ` +
   `if [ "$max" != max ] && [ $(( (cur - inact) * 4 )) -gt $(( max * 3 )) ]; then ` +
   `if exec 3<>/dev/tcp/${controlHost}/8080; then printf "POST /compute/grow?name=%s&pod=%s&held=%s&limit=%s HTTP/1.0\\r\\nHost: peat-control\\r\\nContent-Length: 0\\r\\n\\r\\n" "$COMPUTE_NAME" "$POD_NAME" "$(( cur - inact ))" "$max" >&3; read -t 3 -r _ <&3; exec 3>&-; fi 2>/dev/null; sleep 1; ` +
   `fi; sleep 0.25; done`

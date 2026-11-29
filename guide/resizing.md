@@ -81,7 +81,7 @@ spec:
     max: 8Gi
 ```
 
-- **It starts at the least** each time it wakes.
+- **It starts at the least** each time it wakes, whatever it grew to before it slept, and climbs again in steps of a second or two.
 - **It grows at once.** A small watcher beside Postgres reads the database's own memory four times a second. When what its sessions
   and queries hold passes three quarters of its limit, it asks for room and gets enough that it sits at half: in our test a database
   went from 512 MiB to 3.7 GiB in four steps while fourteen sessions piled up 2.3 GB between them, and none was cut.

@@ -12,7 +12,7 @@ import { bump } from './watch'
 import { isLeader, ME } from './leader'
 import { forgetAddrs, forgetClusters } from './gateway-view'
 import { MOVE_TARGET_LABEL } from '../move'
-import { autoscaleOf, desiredMemory, mi, type Memory } from '../usage'
+import { autoscaleOf, desiredMemory, mi, type Memory, scaledRequest } from '../usage'
 
 // ---- a database's name and certificate
 // A client dials `<db>.<database namespace>.svc` (or `<db>.<DB_DOMAIN>` from outside): an ExternalName Service that leads to the gateways'
@@ -82,7 +82,7 @@ export async function sizeFor(d: { namespace: string; name: string }): Promise<{
   const spec = o.status === 200 ? o.json?.spec : undefined
   const platform = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }
   const scale = autoscaleOf(spec)
-  return scale ? { memory: desiredMemory({ request: spec?.memory?.request, limit: mi(scale.min) }, platform), autoscaled: true } : { memory: desiredMemory(spec?.memory, platform), autoscaled: false }
+  return scale ? { memory: { request: scaledRequest(spec?.memory?.request, platform.request, scale.min), limit: mi(scale.min) }, autoscaled: true } : { memory: desiredMemory(spec?.memory, platform), autoscaled: false }
 }
 export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarget?: boolean } = {}): Promise<string> {
   // a stop under way (its door, stopThroughDoor) runs to its end first, so the start makes a fresh compute, never takes the one that is ending

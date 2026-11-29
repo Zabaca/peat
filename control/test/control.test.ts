@@ -161,6 +161,7 @@ describe('what the control layer makes, and what its account must be granted', (
       { group: 'apps', resource: 'statefulsets', verbs: ['get', 'list', 'create', 'update', 'delete'] },
       { group: 'batch', resource: 'jobs', verbs: ['get'] },
       { group: 'coordination.k8s.io', resource: 'leases', verbs: ['get', 'list', 'create', 'update', 'patch'] },
+      { group: '', resource: 'serviceaccounts/token', verbs: ['create'] },
     ],
     CNS: [
       { group: '', resource: 'pods', verbs: ['get', 'list', 'delete'] },
@@ -186,13 +187,13 @@ describe('what the control layer makes, and what its account must be granted', (
       if (!m || !NEEDS[m[2]!]) continue
       const named = Boolean(m[4]) && m[4] !== '/'
       // a call on a pod's resize subresource is the right `pods/resize`, not a right on the pod
-      const resource = /\/resize$/.test(m[4] ?? '') ? `${m[3]}/resize` : m[3]
+      const resource = /\/resize$/.test(m[4] ?? '') ? `${m[3]}/resize` : /\/token$/.test(m[4] ?? '') ? `${m[3]}/token` : m[3]
       const granted = NEEDS[m[2]!]!.some((r) => r.group === (m[1] ?? '') && r.resource === resource && r.verbs.includes(verbOf(method!, named)))
       expect(granted, `${method} ${raw}`).toBe(true)
       checked++
     }
     expect(checked).toBeGreaterThan(30)
-    expect(NEEDS['NS']!.map((r) => r.resource).sort()).toEqual(['configmaps', 'jobs', 'leases', 'pods', 'secrets', 'statefulsets'])
+    expect(NEEDS['NS']!.map((r) => r.resource).sort()).toEqual(['configmaps', 'jobs', 'leases', 'pods', 'secrets', 'serviceaccounts/token', 'statefulsets'])
     // Nodes: read and the dead taint patched, never created or deleted (an admission rule holds the patch to the platform's machines)
     for (const m of control.matchAll(/kube\('(GET|POST|PUT|PATCH|DELETE)', `\/api\/v1\/nodes/g)) expect(['GET', 'PATCH']).toContain(m[1]!)
   })

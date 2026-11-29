@@ -1,7 +1,7 @@
 // Part of the control layer's program (src/control.ts says what the program is): what it talks to: the cluster's API as the pod sees it, Neon's own keys, the storage controller and the pageservers.
 import { readFileSync } from 'node:fs'
 import { createPrivateKey, createPublicKey, randomBytes, sign as edSign, verify as edVerify } from 'node:crypto'
-import { PS_SUFFIX, SK_MAX_ID, SK_SUFFIX, STORCON } from './config'
+import { NS, PS_SUFFIX, SK_MAX_ID, SK_SUFFIX, STORCON } from './config'
 
 // ---- Kubernetes, as the pod sees it
 export const API = `https://${process.env['KUBERNETES_SERVICE_HOST'] ?? 'kubernetes.default.svc'}:${process.env['KUBERNETES_SERVICE_PORT'] ?? '443'}`
@@ -21,23 +21,34 @@ export const kube = async (method: string, path: string, body?: unknown, content
   return { status: r.status, json: text ? safeJson(text) : {} }
 }
 /**
- * What a machine's kubelet says its pods hold: `GET /stats/summary` on the kubelet's own port, as this pod's account (the right
- * `nodes/stats`). The kubelet's certificate is its own, signed by no authority this pod knows, so it is not checked; the call goes only
- * to the address the Node object gives, on the port the network rule allows. Kept 4 s: every autoscaled compute of a machine reads one.
+ * What a machine's kubelet says its pods hold: `GET /stats/summary` on the kubelet's own port. The kubelet's certificate is its own,
+ * signed by no authority this pod knows, so it is not checked, and whoever answers at that address sees the token sent. So the token
+ * is never this pod's own: it is a ten-minute token of the account `peat-stats` (STATS_ACCOUNT), which may read a node's stats and
+ * nothing else, asked of the API server and kept until two minutes before it ends. The call goes only to the address the Node object
+ * gives, on the port the network rule allows. A reading is kept 4 s (every autoscaled compute of a machine reads one), a failure 30 s.
  */
-const summaries = new Map<string, { at: number; got: Promise<any> }>()
+const STATS_ACCOUNT = process.env['STATS_ACCOUNT'] ?? 'peat-stats'
+let statsToken: { token: string; until: number } | undefined
+async function tokenForStats(): Promise<string> {
+  if (statsToken && statsToken.until - 120_000 > Date.now()) return statsToken.token
+  const r = await kube('POST', `/api/v1/namespaces/${NS}/serviceaccounts/${STATS_ACCOUNT}/token`, { apiVersion: 'authentication.k8s.io/v1', kind: 'TokenRequest', spec: { expirationSeconds: 600 } })
+  if (r.status >= 300 || !r.json?.status?.token) throw new Error(`a token to read the machines' stats with: ${r.status} ${String(r.json?.message ?? '').slice(0, 120)}`)
+  statsToken = { token: r.json.status.token, until: Date.parse(r.json.status.expirationTimestamp) || Date.now() + 600_000 }
+  return statsToken.token
+}
+const summaries = new Map<string, { at: number; got: Promise<any>; failed?: boolean }>()
 export const kubeletSummary = (address: string): Promise<any> => {
   const had = summaries.get(address)
-  if (had && Date.now() - had.at < 4000) return had.got
-  const got = (async () => {
-    const token = readFileSync(`${SA}/token`, 'utf8').trim()
-    const r = await fetch(`https://${address.includes(':') ? `[${address}]` : address}:10250/stats/summary?only_cpu_and_memory=true`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000), tls: { rejectUnauthorized: false } } as RequestInit)
+  if (had && Date.now() - had.at < (had.failed ? 30_000 : 4000)) return had.got
+  const entry: { at: number; got: Promise<any>; failed?: boolean } = { at: Date.now(), got: Promise.resolve() }
+  entry.got = (async () => {
+    const r = await fetch(`https://${address.includes(':') ? `[${address}]` : address}:10250/stats/summary?only_cpu_and_memory=true`, { headers: { authorization: `Bearer ${await tokenForStats()}` }, signal: AbortSignal.timeout(5000), tls: { rejectUnauthorized: false } } as RequestInit)
     if (r.status !== 200) throw new Error(`the kubelet at ${address}: ${r.status} ${(await r.text()).slice(0, 120)}`)
     return r.json()
   })()
-  summaries.set(address, { at: Date.now(), got })
-  got.catch(() => { if (summaries.get(address)?.got === got) summaries.delete(address) })
-  return got
+  entry.got.catch(() => { entry.failed = true; entry.at = Date.now() })
+  summaries.set(address, entry)
+  return entry.got
 }
 export const ok = (r: { status: number; json: any }, what: string, also: number[] = []) => {
   if (r.status >= 300 && !also.includes(r.status)) throw new Error(`${what}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}`)
