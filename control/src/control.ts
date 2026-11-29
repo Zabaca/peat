@@ -28,7 +28,7 @@ import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafek
 import { acquireLease, gatewayPeers, isLeader, leaderTick, leaseSeen, ME } from './control/leader'
 import { notDeleting, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
-import { reconcileDatabases, recoverDatabase } from './control/databases-run'
+import { reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
 import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
 import { repoint, resafekeepers } from './control/hooks'
 
@@ -407,6 +407,7 @@ void loop('reconcile computes', PROBE_EVERY_MS + 1000, reconcileComputes)
 void loop('reload renewed certificates', 300_000, reloadRenewedCerts)
 void loop('renew the certificates this layer signs', 3_600_000, renewOwnCerts)
 void loop('databases', 2000, reconcileDatabases)
+void loop('sizes', 5000, reconcileSizes)
 void loop('restart hours', 60_000, restartStaleComputes)
 void loop('remove held data whose hold is over', 3_600_000, async () => { if (isLeader) await purgeHeld(RECORDS, await notDeleting()) })
 // JavaScriptCore collects lazily and does not know the container's memory limit: run in the pod, the garbage of the loops and of every call piled up until the kernel killed the process at 256 MiB (read 2026-11-21: with the

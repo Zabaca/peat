@@ -131,7 +131,10 @@ export class FakeKube implements Kube {
       if (!live) return { status: 404, json: { message: 'not found' } }
       const p = { ...(parsed as any) }
       if (p.stringData) { p.data = { ...(p.data ?? {}), ...Object.fromEntries(Object.entries(p.stringData).map(([a, v]) => [a, Buffer.from(String(v)).toString('base64')])) }; delete p.stringData }
-      return { status: 200, json: clone(this.put(merge(live, p))) }
+      // a merge patch that changes the spec is a new generation, as the API server counts it
+      const merged = merge(live, p)
+      merged.metadata = { ...merged.metadata, generation: (live.metadata.generation ?? 1) + (JSON.stringify(live.spec) === JSON.stringify(merged.spec) ? 0 : 1) }
+      return { status: 200, json: clone(this.put(merged)) }
     }
     if (method === 'DELETE') {
       if (!live) return { status: 404, json: { message: 'not found' } }

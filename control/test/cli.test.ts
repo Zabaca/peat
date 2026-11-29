@@ -77,6 +77,31 @@ describe('keeping them', () => {
     expect(await peat('open', 'orders')).toBe(0)
     expect(k.get(DB, 'databases', 'shop', 'orders').spec.closed).toBe(false)
   })
+  test('resize changes the memory and waits for the control layer to judge this change: applied, or why not', async () => {
+    made('orders')
+    const o = () => k.get(DB, 'databases', 'shop', 'orders')
+    o().status.awake = true
+    // an older refusal left in the status is not this change's answer
+    Object.assign(o().status, { resize: 'its new size was refused: no room', sizedAt: Number(o().metadata.generation ?? 0), memory: { request: '512Mi', limit: '1Gi' } })
+    setTimeout(() => { Object.assign(o().status, { memory: { request: '512Mi', limit: '2048Mi' }, sizedAt: Number(o().metadata.generation ?? 0) + 1 }); delete o().status.resize }, 30)
+    expect(await peat('resize', 'orders', '--memory', '2Gi')).toBe(0)
+    expect(o().spec.memory).toEqual({ limit: '2Gi' })
+    expect(lines.at(-1)).toBe('shop/orders: resized without a restart: it may use 2048Mi and asks for 512Mi')
+    // a size its machine cannot hold: the reason, in the control layer's words
+    setTimeout(() => { Object.assign(o().status, { resize: 'its new size does not fit its machine: no capacity; it keeps its size until it starts again', sizedAt: Number(o().metadata.generation ?? 0) + 1 }) }, 30)
+    expect(await peat('resize', 'orders', '--memory', '900Gi', '--request', '800Gi')).toBe(0)
+    expect(o().spec.memory).toEqual({ limit: '900Gi', request: '800Gi' })
+    expect(lines.at(-1)).toContain('shop/orders: its new size does not fit its machine')
+  })
+  test('resize of a sleeping database says when it takes effect; a size that is no size, or none, is refused', async () => {
+    made('orders')
+    k.get(DB, 'databases', 'shop', 'orders').status.awake = false
+    expect(await peat('resize', 'orders', '--memory', '4Gi')).toBe(0)
+    expect(lines.at(-1)).toBe('shop/orders: asleep; it takes the new size when it next starts')
+    expect(await peat('resize', 'orders', '--memory', '4GB')).toBe(1)
+    expect(lines.at(-1)).toContain('--memory is a size, like 4Gi or 512Mi')
+    expect(await peat('resize', 'orders')).toBe(1)
+  })
   test('delete needs --yes', async () => {
     made('orders')
     expect(await peat('delete', 'orders')).toBe(1)

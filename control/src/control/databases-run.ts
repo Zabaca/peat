@@ -1,9 +1,10 @@
 // Part of the control layer's program (src/control.ts says what the program is): the Database objects acted on, and a database recovered under its own name.
 import { claimPort, dbObjectPath, endMaking, hold, purgeHeld, readRecords, unfinishedMake, writeRecord } from '../records'
 import { COPYING, databaseAction, FINALIZER } from '../databases'
-import { type MoveStatus } from '../move'
+import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
+import { desiredMemory, liveResize, quantityBytes, resizeMissing, resizeNote } from '../usage'
 import { type MemberProbe, ownMemberProbe, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
-import { CNS, DB_NS, NS, PORT_BASE } from './config'
+import { CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE } from './config'
 import { apply, hex32, kube, ok, scoped, storcon } from './cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
 import { depPath, livePod, podReady } from './compute'
@@ -203,4 +204,51 @@ export async function recoverDatabase(name: string, dry: boolean): Promise<{ sta
     }
     return { status: 200, body: { ...preview, resumed: mark.status === 200, compute: awake ? (ready ? 'started and Ready' : 'started, not Ready after 60 s') : 'left asleep: the first client wakes it' } }
   } finally { recovering.delete(name) }
+}
+
+// ---- a running compute's memory, brought to what its database asks for without a restart
+// A change of a Database's spec.memory, or of the platform's, reaches a compute that is awake through the pod's `resize` subresource
+// (Kubernetes 1.33 or newer; stable in 1.35): the kubelet changes the container's limits where it runs, and Postgres and its sessions go
+// on. The Deployment's template is left as it is (a change to it would replace the pod); it is brought current at the next wake from
+// sleep (startCompute), and a pod the Deployment makes again meanwhile is resized again here. The local cache needs no word: its file is
+// on disk, and its pages in memory are page cache, which the kernel gives back as the limit falls (measured 2026-11-29: a limit lowered
+// to 512Mi under a 529 MB cache file, no kill). Where the cluster cannot resize a running pod the status says so, and the size is taken
+// at the next start.
+export const RESIZE_UNSUPPORTED = 'this cluster cannot resize a running pod (it needs Kubernetes 1.33 or newer): the new size is taken at its next start'
+let resizeUnsupported = false
+const resizeTried = new Map<string, number>()
+export async function reconcileSizes() {
+  if (!isLeader) return
+  const objects = new Map((await dbObjects()).map((o) => [String(o.metadata.name), o]))
+  const pods = (ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[])
+    .filter((p) => !p.metadata.deletionTimestamp && p.status?.phase === 'Running' && p.metadata.labels?.[MOVE_TARGET_LABEL] !== 'target')
+  for (const k of resizeTried.keys()) if (!pods.some((p) => k.startsWith(`${p.metadata.uid}:`))) resizeTried.delete(k)
+  for (const p of pods) {
+    const o = objects.get(String(p.metadata.labels?.compute))
+    if (!o || o.metadata.deletionTimestamp) continue
+    const ns = o.metadata.namespace, name = o.metadata.name
+    try {
+      const want = desiredMemory(o.spec?.memory, { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT })
+      const patch = liveResize(p, o.spec?.memory, { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT })
+      let note = resizeNote(p)
+      // one ask for a size, then the kubelet's own retries; asked again only for another size, or after a minute (a patch that failed)
+      const key = `${p.metadata.uid}`, asked = `${want.request}/${want.limit}`
+      if (patch && !resizeUnsupported && (resizeTried.get(`${key}:${asked}`) ?? 0) < Date.now() - 60_000) {
+        resizeTried.set(`${key}:${asked}`, Date.now())
+        const res = await kube('PATCH', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}/resize`, patch, 'application/json-patch+json')
+        if (resizeMissing(res.status, res.json)) resizeUnsupported = true
+        else if (res.status === 404) continue // the pod went between the list and the ask: nothing to say about it
+        else if (res.status >= 300) note = `its new size was refused: ${String(res.json?.message ?? res.status).slice(0, 200)}`
+        else { console.log(`database: ${ns}/${name}: its running compute resized to ${asked}`); note = 'its new size is being applied' }
+      }
+      if (patch && resizeUnsupported) note = RESIZE_UNSUPPORTED
+      // what the pod has now (the kubelet's own word where it gives one), and why it is not what was asked
+      const has = (p.status?.containerStatuses ?? []).find((c: any) => c.name === 'compute')?.resources ?? p.spec.containers?.[0]?.resources ?? {}
+      const memory = { request: String(has.requests?.memory ?? ''), limit: String(has.limits?.memory ?? '') }
+      const was = o.status?.memory ?? {}
+      // sizedAt: the generation judged here, so that a reader who changed the spec knows this answer is about its change and not an older one
+      const sizedAt = Number(o.metadata.generation ?? 0)
+      if (quantityBytes(was.request) !== quantityBytes(memory.request) || quantityBytes(was.limit) !== quantityBytes(memory.limit) || (o.status?.resize ?? '') !== note || o.status?.sizedAt !== sizedAt) await patchDbStatus(ns, name, { memory, resize: note || null, sizedAt })
+    } catch (e) { console.log(`database ${ns}/${name}: its size: ${e}`) }
+  }
 }

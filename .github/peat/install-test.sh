@@ -596,6 +596,16 @@ peatc branch cli-made cli-dev -n shop --timeout 120 || fail 'peat branch failed'
 peatc restore cli-made cli-then --at "$cli_moment" -n shop --timeout 120 || fail 'peat restore failed'
 t0=$(date +%s); until [ "$(cli 'select count(*) from n' cli-dev.peat-db.svc 2>/dev/null)" = 30 ]; do [ "$(since "$t0")" -lt 180 ] || fail 'the branch peat made does not read its parent'\''s 30 rows'; sleep 3; done
 t0=$(date +%s); until [ "$(cli 'select count(*) from n' cli-then.peat-db.svc 2>/dev/null)" = 10 ]; do [ "$(since "$t0")" -lt 180 ] || fail "the restore peat made does not read the 10 rows of $cli_moment"; sleep 3; done
+# a running compute's memory changed where it runs: the same pod, the same Postgres (its start time), no restart, and the limit the
+# kernel holds it to is the new one
+rs_pod=$(ready_pod peat-compute compute=cli-made); [ -n "$rs_pod" ] || fail 'cli-made has no ready pod to resize'
+rs_start=$(cli 'select pg_postmaster_start_time()' cli-made.peat-db.svc) || fail 'cli-made did not answer before the resize'
+rs_said=$(peatc resize cli-made --memory 2Gi --request 768Mi -n shop --timeout 120) || fail 'peat resize failed'
+grep -q 'resized without a restart: it may use 2Gi and asks for 768Mi' <<< "$rs_said" || fail "peat resize said: $rs_said"
+[ "$(k -n peat-compute exec "$rs_pod" -c compute -- cat /sys/fs/cgroup/memory.max)" = 2147483648 ] || fail "the resized compute's limit is not 2 GiB: $(k -n peat-compute exec "$rs_pod" -c compute -- cat /sys/fs/cgroup/memory.max 2>&1)"
+[ "$(cli 'select pg_postmaster_start_time()' cli-made.peat-db.svc)" = "$rs_start" ] || fail 'Postgres was restarted by the resize'
+[ "$(k -n peat-compute get pod "$rs_pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')" = 0 ] || fail 'the compute restarted during the resize'
+echo "  resized where it runs: $rs_said"
 # a connection right after a stop is never handed to the compute that is ending: ten rounds of peat stop, then a query at once; each meets a
 # fresh Postgres (a new start time) and no query is cut
 prev=$(cli 'select pg_postmaster_start_time()' cli-made.peat-db.svc) || fail 'cli-made did not answer before the stop rounds'
@@ -611,6 +621,7 @@ for round in 1 2 3 4 5 6 7 8 9 10; do
   [ "${got##*|}" = 30 ] || fail "round $round: the query read ${got##*|} rows, not 30"
   prev=$start; waked="$waked $(since "$t0")"
 done
+[ "$(k -n peat-compute get pods -l compute=cli-made -o jsonpath='{.items[0].spec.containers[0].resources.limits.memory}')" = 2Gi ] || fail "a woken compute does not start with its database's own memory: $(k -n peat-compute get pods -l compute=cli-made -o jsonpath='{.items[0].spec.containers[0].resources}')"
 echo "  ten rounds of peat stop, then a query at once: each a fresh Postgres, none cut; woken in (s):$waked"
 # two stops at once (a gateway's sleep and a person's peat stop) with a query between: the second joins the first and stops nothing, so the fresh
 # compute the query woke once the first ended is not stopped under it (a query of 8 s, longer than a door, runs to its end)
@@ -922,9 +933,9 @@ sw_password=$(k -n shop get secret sw18-login -o jsonpath='{.data.password}' | b
 swsql() { PGPASSWORD="$sw_password" psql "host=sw18.peat-db.svc hostaddr=127.0.0.1 port=15432 user=app dbname=${2:-app} sslmode=verify-full sslrootcert=$work/shop-ca.crt connect_timeout=30" -XAtq -v ON_ERROR_STOP=1 -c "$1"; }
 t0=$(date +%s); until swsql 'select 1' >/dev/null 2>&1; do [ "$(since "$t0")" -lt 180 ] || fail 'sw18 did not answer'; sleep 3; done
 swsql 'create table w (id int primary key)'
-# a database compared after app, large enough (1M rows) that the comparison lasts a while after app's own
+# a database compared after app, large enough (3M rows) that the comparison lasts a while, with the local cache on too (at 1M a rerun was needed once, 2026-11-29) after app's own
 swsql 'create database zbig'
-swsql "create table big as select g as id, md5(g::text) as note from generate_series(1, 1000000) g" zbig
+swsql "create table big as select g as id, md5(g::text) as note from generate_series(1, 3000000) g" zbig
 curl -fsS -X POST localhost:18080/db/sw18/stop >/dev/null || fail 'sw18 was not stopped'
 t0=$(date +%s); while k -n peat-compute get pods -l compute=sw18 -o name 2>/dev/null | grep -q .; do [ "$(since "$t0")" -lt 120 ] || fail 'sw18 did not stop'; sleep 2; done
 # moveVerify full: a comparison of every row (row counts take a moment), so the comparison lasts long enough to write during it

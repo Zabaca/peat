@@ -4,7 +4,7 @@ import { randomBytes, X509Certificate } from 'node:crypto'
 import { newLeaf } from '../operator/keys'
 import { type Db, dbObjectPath } from '../records'
 import { computeImageFor, startVerdict, within } from '../storage-spec'
-import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
+import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
 import { apply, kube, ok } from './cluster'
 import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus } from './db-records'
 import { commitLsnOf, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, writeSpec } from './compute'
@@ -12,6 +12,7 @@ import { bump } from './watch'
 import { isLeader, ME } from './leader'
 import { forgetAddrs, forgetClusters } from './gateway-view'
 import { MOVE_TARGET_LABEL } from '../move'
+import { desiredMemory, type Memory } from '../usage'
 
 // ---- a database's name and certificate
 // A client dials `<db>.<database namespace>.svc` (or `<db>.<DB_DOMAIN>` from outside): an ExternalName Service that leads to the gateways'
@@ -71,6 +72,11 @@ export class ClosedDb extends Error {}
  * Returns the pod's name when a pod already exists, else the Deployment's. A closed database is refused, except for the platform's own
  * one-off start (`evenClosed`: a safekeeper replacement's first start of a timeline never written, which no client reaches).
  */
+/** The memory a database's compute is started with: its own (`spec.memory` of its object) over the platform's. A compute that is no database's (a move's target) has the platform's. */
+export async function memoryFor(d: { namespace: string; name: string }): Promise<Memory> {
+  const o = await kube('GET', dbObjectPath(d.namespace, d.name))
+  return desiredMemory(o.status === 200 ? o.json?.spec?.memory : undefined, { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT })
+}
 export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarget?: boolean } = {}): Promise<string> {
   // a stop under way (its door, stopThroughDoor) runs to its end first, so the start makes a fresh compute, never takes the one that is ending
   for (let i = 0; i < 120; i++) {
@@ -96,7 +102,7 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
     // sleeps, or the restart hours) and with it its volumes and sizes, so that the spec just written (the local cache's file on the `cache` volume) is read by a pod that has what it
     // names. No pod of it runs at zero replicas, so a changed template replaces nothing. A move's target keeps what marks it (its label, the script's mount).
     const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'
-    ok(await kube('PATCH', depPath(d.name), [{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
+    ok(await kube('PATCH', depPath(d.name), [{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget, await memoryFor(d)) }, { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
   }
   else if (dep.status === 200) {
     // at one replica with no live pod (a pod being replaced): as before, only the image is brought current; the template's other parts wait for a wake from sleep
@@ -109,7 +115,7 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
       apiVersion: 'apps/v1', kind: 'Deployment',
       // `peat-pg` is the database's Postgres version: a move of every Deployment to a new compute image selects by it (`-l peat-compute-deploy,peat-pg!=19`), so that one version's image is never set on the other's databases
       metadata: { name: `compute-${d.name}`, namespace: CNS, labels: { 'peat-compute-deploy': 'true', 'peat-pg': String(d.pg), compute: d.name } },
-      spec: { replicas: 1, revisionHistoryLimit: 0, selector: { matchLabels: { app: 'peat-compute', compute: d.name } }, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 1, maxUnavailable: 1 } }, template: computePodTemplate(d, opts.moveTarget) },
+      spec: { replicas: 1, revisionHistoryLimit: 0, selector: { matchLabels: { app: 'peat-compute', compute: d.name } }, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 1, maxUnavailable: 1 } }, template: computePodTemplate(d, opts.moveTarget, await memoryFor(d)) },
     }), `create deployment compute-${d.name}`)
   }
   markAwake(d, true)

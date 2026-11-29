@@ -163,7 +163,7 @@ A database on the platform. Its name is the object's name (1 to 31 lowercase let
 - **`at`** (text): With parent: the moment (an RFC 3339 time) or the log position (X/Y) the copy is made at; none: now.
 - **`replicaOf`** (text): A database this one is a read replica of: a second compute on its parent's data, read only.
 - **`idleAfter`** (text): How long with no session before it sleeps; default the platform's (computes.idleAfter). A duration (30m), taken in whole minutes, at least one; a change applies to an awake database too.
-- **`memory`** (group): The memory of its compute; default the platform's.
+- **`memory`** (group): The memory of its compute; default the platform's, each part where none is named. A change reaches an awake database without a restart where the cluster can resize a running pod (Kubernetes 1.33 or newer; status.resize says when it cannot yet), and a sleeping one at its next start.
   - **`request`** (text): What it asks for.
   - **`limit`** (text): What it may use.
 - **`closed`** (true or false): True: every connection is refused and it stays asleep until this is false again. Default: `false`.

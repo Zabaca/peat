@@ -88,8 +88,9 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
     // every right on Secrets, in the platform's own namespaces only: its keys, the pieces' credentials, and what it grants the control layer
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(SECRETS_ROLE), rules: [{ apiGroups: [''], resources: ['secrets'], verbs: ALL }] },
     ...platformNamespaces.map((n) => ({ apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'RoleBinding', metadata: meta(SECRETS_ROLE, n), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: SECRETS_ROLE }, subjects: [subject] })),
-    // exec, in the compute namespace only: held so that a move's grant to the control layer can be given; the operator runs none (below)
-    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(EXEC_ROLE), rules: [{ apiGroups: [''], resources: ['pods/exec'], verbs: ['create', 'get'] }] },
+    // exec, in the compute namespace only: held so that a move's grant to the control layer can be given; the operator runs none (below).
+    // And the resize of a pod there, held for the same reason: the control layer changes a running compute's memory, the operator none.
+    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(EXEC_ROLE), rules: [{ apiGroups: [''], resources: ['pods/exec'], verbs: ['create', 'get'] }, { apiGroups: [''], resources: ['pods/resize'], verbs: ['patch'] }] },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'RoleBinding', metadata: meta(EXEC_ROLE, ns.computes), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: EXEC_ROLE }, subjects: [subject] },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRoleBinding', metadata: meta(OPERATOR_ACCOUNT), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: OPERATOR_ACCOUNT }, subjects: [{ kind: 'ServiceAccount', name: OPERATOR_ACCOUNT, namespace: OPERATOR_NAMESPACE }] },
     // The operator holds exec only to grant it to the control layer (the API server refuses a grant of a right the granter does not hold,
