@@ -1,4 +1,4 @@
-import { desiredMemory, resizeNote, resizePatch } from '../src/usage'
+import { desiredMemory, liveResize, resizeMissing, resizeNote, resizePatch } from '../src/usage'
 import { expect, test } from 'bun:test'
 import { quantityBytes, usageLines } from '../src/usage'
 
@@ -105,4 +105,27 @@ test('a size not applied yet is said in words: waiting for room, not fitting, or
   expect(resizeNote(running('1Gi', '4Gi', { conditions: [{ type: 'PodResizePending', status: 'True', reason: 'Deferred', message: 'Node didn\'t have enough resource: memory' }] }))).toContain('waits for room on its machine')
   expect(resizeNote(running('1Gi', '400Gi', { conditions: [{ type: 'PodResizePending', status: 'True', reason: 'Infeasible', message: 'Node didn\'t have enough capacity' }] }))).toContain('does not fit its machine')
   expect(resizeNote(running('1Gi', '4Gi', { applied: { requests: { memory: '512Mi' }, limits: { memory: '1Gi' } } }))).toBe('its new size is being applied')
+})
+
+test("a platform's size made smaller does not shrink a running compute; a database's own smaller limit does, and a larger size always reaches it", () => {
+  const big = running('512Mi', '2Gi')
+  expect(liveResize(big, undefined, platform)).toBeNull()
+  expect(liveResize(big, { request: '256Mi' }, platform)).toBeNull()
+  expect(liveResize(big, { limit: '1Gi' }, platform)).toEqual([{ op: 'replace', path: '/spec/containers/0/resources', value: { requests: { cpu: '250m', memory: '512Mi' }, limits: { memory: '1Gi' } } }])
+  expect(liveResize(running('512Mi', '1Gi'), undefined, { request: '512Mi', limit: '4Gi' })?.[0]?.value).toEqual({ requests: { cpu: '250m', memory: '512Mi' }, limits: { memory: '4Gi' } })
+  expect(liveResize(running('512Mi', '1Gi'), undefined, platform)).toBeNull()
+})
+
+test('a pod that went is not a cluster that cannot resize; a missing subresource is', () => {
+  expect(resizeMissing(404, { message: 'pods "compute-orders-x" not found', details: { name: 'compute-orders-x', kind: 'pods' } })).toBe(false)
+  expect(resizeMissing(404, { message: 'the server could not find the requested resource' })).toBe(true)
+  expect(resizeMissing(405, {})).toBe(true)
+  expect(resizeMissing(403, {})).toBe(false)
+})
+
+test("a size that is no whole number of bytes is read as the API server writes it back; a size of nothing is as if not named; a failed apply is said", () => {
+  expect(quantityBytes('1181116006400m')).toBe(1181116006)
+  expect(resizePatch(running('512Mi', '1181116006400m'), { request: '512Mi', limit: '1.1Gi' })).toBeNull()
+  expect(desiredMemory({ limit: '0' }, platform)).toEqual(platform)
+  expect(resizeNote(running('256Mi', '256Mi', { conditions: [{ type: 'PodResizeInProgress', status: 'True', reason: 'Error', message: 'attempting to set pod memory limit below current usage' }] }))).toBe('its new size could not be applied: attempting to set pod memory limit below current usage')
 })

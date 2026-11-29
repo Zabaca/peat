@@ -153,6 +153,7 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
   computes: obj('How the databases\' computes run.', {
     defaultPgVersion: int('The Postgres version of a database that names none.', { enum: [...PG_VERSIONS], default: 19 }),
     idleAfter: duration('A database with no session for this long is put to sleep (its compute removed); the next connection wakes it. A duration (30m).', { default: '30m' }),
+    // (a compute's: made larger, it reaches running computes without a restart; made smaller, each takes it at its next start. guide/resizing.md)
     memory: memory('a compute', '512Mi', '1Gi'),
     scratch: str('The size of a compute\'s scratch directory (temporary files, sorts). A Kubernetes quantity.', { default: '2Gi', pattern: QUANTITY }),
     cache: str('The size of a compute\'s local cache: pages it has read from storage, kept in a file on its machine\'s disk (a volume of its own, beside the scratch directory) so that reading them again does not go back to a pageserver; the machine\'s memory holds as much of the file as the compute\'s memory limit leaves room for. A Kubernetes quantity in whole MiB; 0 turns it off. A change reaches a database at its next start.', { default: '1Gi', pattern: QUANTITY }),

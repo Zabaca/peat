@@ -2,7 +2,7 @@
 import { claimPort, dbObjectPath, endMaking, hold, purgeHeld, readRecords, unfinishedMake, writeRecord } from '../records'
 import { COPYING, databaseAction, FINALIZER } from '../databases'
 import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
-import { desiredMemory, quantityBytes, resizeNote, resizePatch } from '../usage'
+import { desiredMemory, liveResize, quantityBytes, resizeMissing, resizeNote } from '../usage'
 import { type MemberProbe, ownMemberProbe, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
 import { CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE } from './config'
 import { apply, hex32, kube, ok, scoped, storcon } from './cluster'
@@ -229,14 +229,15 @@ export async function reconcileSizes() {
     const ns = o.metadata.namespace, name = o.metadata.name
     try {
       const want = desiredMemory(o.spec?.memory, { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT })
-      const patch = resizePatch(p, want)
+      const patch = liveResize(p, o.spec?.memory, { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT })
       let note = resizeNote(p)
       // one ask for a size, then the kubelet's own retries; asked again only for another size, or after a minute (a patch that failed)
       const key = `${p.metadata.uid}`, asked = `${want.request}/${want.limit}`
       if (patch && !resizeUnsupported && (resizeTried.get(`${key}:${asked}`) ?? 0) < Date.now() - 60_000) {
         resizeTried.set(`${key}:${asked}`, Date.now())
         const res = await kube('PATCH', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}/resize`, patch, 'application/json-patch+json')
-        if (res.status === 404 || res.status === 405) resizeUnsupported = true
+        if (resizeMissing(res.status, res.json)) resizeUnsupported = true
+        else if (res.status === 404) continue // the pod went between the list and the ask: nothing to say about it
         else if (res.status >= 300) note = `its new size was refused: ${String(res.json?.message ?? res.status).slice(0, 200)}`
         else { console.log(`database: ${ns}/${name}: its running compute resized to ${asked}`); note = 'its new size is being applied' }
       }

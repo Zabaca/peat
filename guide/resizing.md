@@ -42,7 +42,8 @@ It does not raise the number of connections a database takes. That is set when t
 | It says | What it means |
 |---|---|
 | resized without a restart | Done. `status.memory` shows what the compute has. |
-| its new size waits for room on its machine | The machine is full now. Kubernetes applies the size when room frees up. |
+| its new size waits for room on its machine | The machine is full now. Kubernetes applies the size when room frees up. A larger `--request` holds that room on its machine while it waits, so other databases may not be placed there: set it back if it should not wait. |
+| its new size could not be applied | A limit lowered below what the database holds right now. It keeps its size; try again when it is quieter, or ask for more. |
 | its new size was refused, or does not fit its machine | The machine can never hold that request. The database keeps its size. Ask for less, or see below. |
 | this cluster cannot resize a running pod | Kubernetes older than 1.33. The size is taken at the database's next start: `peat stop`, then connect. |
 
@@ -51,8 +52,19 @@ next start, when it is placed again: `peat stop orders`, then connect.
 
 ## Shrinking
 
-Lowering the size works the same way. The cache's pages in memory are given back as the limit falls, so a database is not stopped for
-holding cached data. Do not set a limit below what its sessions and queries actually need.
+Lowering a database's own size works the same way on Kubernetes 1.35 or newer. The cache's pages in memory are given back as the limit
+falls, so a database is not stopped for holding cached data. Do not set a limit below what its sessions and queries actually need: a
+database that goes over its limit is restarted, and its sessions end.
+
+- **Kubernetes 1.33 and 1.34** may refuse to lower a running pod's memory limit. The answer then says it was refused, and the size is
+  taken at the database's next start.
+- **The platform's size made smaller** (`computes.memory` on the Platform) does not shrink running databases. Each takes it at its
+  next start. A larger platform size does reach running databases at once.
+
+## Which databases take a size
+
+A size set on a database is that database's alone. Its branches, its read replicas and the copy a version move works on each have the
+platform's size unless you set their own.
 
 ## What is not here yet
 
