@@ -129,7 +129,7 @@ each one wrote and the pageservers uploaded to the store is kept; what was writt
 
 ## Install on a real cluster
 
-To try Peat on a laptop first, run `examples/try-it.sh` (about two minutes; the root README says what it needs). The same install as a step-by-step guide is [`INSTALL.md`](../INSTALL.md); this section is the reference. For a real cluster:
+To try Peat on a laptop first, run `examples/try-it.sh` (about two minutes; the root README says what it needs). The same install as a step-by-step guide is [the guide](../guide/install.md); this section is the reference. For a real cluster:
 
 What the cluster needs:
 

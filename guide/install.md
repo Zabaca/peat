@@ -1,6 +1,6 @@
 # Install Peat on your cluster
 
-This is the path from an empty Kubernetes cluster to a Postgres database you can connect to. It is a few minutes of typing and a wait for images to pull. To see Peat work before you give it a cluster, run the two-minute laptop trial in the [README](README.md#quickstart)
+This is the path from an empty Kubernetes cluster to a Postgres database you can connect to. It is a few minutes of typing and a wait for images to pull. To see Peat work before you give it a cluster, run the two-minute laptop trial in the [README](../README.md#quickstart)
 first.
 
 Every command below names `release-2026-11-29`. Newer releases are listed at
@@ -11,7 +11,7 @@ Every command below names `release-2026-11-29`. Newer releases are listed at
 | You need | Detail |
 |---|---|
 | A Kubernetes cluster, 1.30 or newer | Tested on 1.30 and 1.34. amd64 or arm64. IPv6-only clusters are not supported yet. |
-| Three machines (nodes) for Peat | Each keeps data on a local directory (`/var/lib/peat` by default, which Peat makes) or on a storage class you name. With three, the platform survives the loss of one. One machine is enough for a trial. |
+| Three machines (nodes) for Peat | Each keeps data on a local directory (`/var/lib/peat` by default, which Peat makes) or on a storage class you name. Three is the fewest that survives the loss of one ([why](how-it-works.md#why-three-machines)). One machine is enough for a trial. |
 | An S3-compatible bucket and a key for it | Made by you, before the install. AWS S3, Cloudflare R2, MinIO and others work. This is where the databases' data lives for good. |
 | `kubectl` with cluster-admin rights | The install file makes namespaces, object kinds and admission rules. |
 | `psql`, or any Postgres client | To connect at the end. |
@@ -112,6 +112,8 @@ It reads `Installing`, then `Ready`, once the images are pulled and every piece 
 
 ## 5. If it does not become Ready
 
+The short list is here; [When something is wrong](troubleshooting.md) has more.
+
 ```sh
 kubectl get platform peat -o wide
 ```
@@ -128,7 +130,7 @@ reported with the command that fixes it:
 | a pod cannot be placed | Too few labelled machines for the spread, or not enough memory on them. |
 
 A store behind a private address under a public name (an S3 interface endpoint, a private MinIO with a public DNS name) needs
-`objectStore.egressExcept: []`; [Installing](control/README.md#installing) says why.
+`objectStore.egressExcept: []`; [Installing](../control/README.md#installing) says why.
 
 ## 6. Make a database
 
@@ -182,33 +184,15 @@ address ranges.
 
 ## 8. What you have now
 
-- **It sleeps when idle.** A database nobody uses is stopped after `computes.idleAfter`; the next connection wakes it in seconds. A
-  client should allow a connect timeout of a minute for that first connection.
-- **Branches:** `peat branch orders orders-dev` makes a copy-on-write copy at once.
-- **Back to a moment:** `peat restore orders orders-tuesday --at 2026-12-01T09:30:00Z` makes a new database as `orders` was then, and
-  leaves `orders` untouched.
-- **Read replicas:** `peat replica orders orders-read`.
-- **Delete:** `peat delete orders --yes`.
+- **It sleeps when idle** and wakes on the next connection: [Sleep and wake](sleep-and-wake.md).
+- **Branches and going back to a moment:** [Branches and restore](branches-and-restore.md).
+- **Read replicas:** [Read replicas](replicas.md).
+- **Every command:** [The peat command](command.md).
 
-## Upgrading
-
-Apply the new release's install file, then change `release` in your Platform and apply it. Peat moves one piece at a time, checks the
-whole platform before and after each step, and halts with the reason in its status if a check fails. A connection open when a piece restarts may be dropped, so clients should retry. Set `upgrades.quietHours` to keep upgrades out of
-your busy hours. [Upgrades](control/README.md#upgrades) has the details and the way back.
-
-## Removing it
-
-Deleting the Platform object does not take the platform apart; this is on purpose, so a deletion by mistake costs nothing.
-[Deleting a Platform](control/README.md#deleting-a-platform) gives the order to remove it for good.
+When a new release comes out: [Upgrading](upgrading.md). To take Peat out of a cluster: [Removing Peat](removing.md).
 
 ## Limits to know
 
 - **Alpha:** the API is `peat.zabaca.com/v1alpha1`, and a field may change between releases.
 - **One Platform per cluster.** Peat takes over nothing it did not make, so it cannot adopt an existing Neon install.
 - **There is no `latest`:** images are named by release.
-
-## Where to read more
-
-- [`control/README.md`](control/README.md): every setting, the network rules, moving a database to a newer Postgres version.
-- `kubectl explain platform.spec` and `kubectl explain database.spec`: every field with its meaning and default.
-- [`FORK.md`](FORK.md): how Peat relates to Neon.

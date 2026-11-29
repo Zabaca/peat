@@ -1,0 +1,175 @@
+# Every setting
+
+Every field of the two objects Peat reads, with its meaning and its default. This page is written from the same definitions as the
+objects themselves, so `kubectl explain platform.spec` and `kubectl explain database.spec` print the same text in your cluster.
+
+A duration is a number and a unit: `30m`, `12h`, `7d`.
+
+## Platform
+
+One Peat platform: its storage, its control layer, its gateways and how its databases run. One per cluster. Everything goes under `spec`.
+
+- **`release`** (text, required): The Peat release every piece runs: a release tag (release-...) or a commit of Peat main. Changing it upgrades the platform in the safe order; setting the earlier one back takes back what had moved.
+- **`images`** (group): The images, when they are not the release's own from the registry (an install that pins images by digest names them here).
+  - **`registry`** (text): Where the release's images are. Default: `ghcr.io/zabaca/peat`.
+  - **`storage`** (text): The storage image (pageserver, safekeeper, storage controller, broker).
+  - **`control`** (text): The control image (the operator, the control layer and the gateways).
+  - **`compute`** (group): The compute image of each Postgres version.
+    - **`18`** (text): Postgres 18.
+    - **`19`** (text): Postgres 19.
+- **`namespaces`** (group): The namespaces the platform uses (the status records them). They cannot change once the platform is made (its pieces and its data live in them), and none may be a namespace of the cluster's own.
+  - **`platform`** (text): The storage, the control layer and its records. Default: `peat`.
+  - **`computes`** (text): The databases' computes. Default: `peat-compute`.
+  - **`gateways`** (text): The gateways and the front door. Default: `peat-gateway`.
+  - **`databases`** (text): Each database's name inside the cluster (an ExternalName Service per database), and the ConfigMap peat-ca: the authority's public certificate (ca.crt), which every namespace that holds a Database also gets. Default: `peat-db`.
+- **`machines`** (group): The machines the platform runs on.
+  - **`label`** (group): The label that marks them: the operator places every piece on these and the control layer probes and taints these and no other.
+    - **`key`** (text, required): The label key.
+    - **`value`** (text, required): The label value.
+  - **`taint`** (group): A taint the machines carry, which every piece tolerates (none: the machines are shared with other work).
+    - **`key`** (text, required): The taint key.
+    - **`value`** (text): The taint value.
+    - **`effect`** (`NoSchedule` or `PreferNoSchedule` or `NoExecute`, required): The taint effect.
+  - **`deadTaint`** (group): The taint the control layer puts on a machine it has declared dead.
+    - **`key`** (text, required): The taint key.
+    - **`value`** (text): The taint value.
+    - **`effect`** (`NoSchedule` or `PreferNoSchedule` or `NoExecute`, required): The taint effect.
+- **`spread`** (`machines` or `none`): machines (the default): keepers on distinct zones, the controller never beside a pageserver, and a placement that breaks these is refused. none: a one-machine trial in which every piece may share a machine; the status says the platform survives no machine's loss. Default: `machines`.
+- **`objectStore`** (group, required): The S3-compatible store that holds the data. One bucket and one Secret serve every piece (each under a folder of its own), unless a piece is given its own.
+  - **`endpoint`** (text, required): The store's URL.
+  - **`region`** (text): The region of its buckets. Default: `us-east-1`.
+  - **`bucket`** (text): The one bucket.
+  - **`credentialsSecret`** (text): A Secret in the platform namespace holding AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+  - **`pageservers`** (group): The bucket the pageservers use, when it is not the platform's one bucket.
+    - **`bucket`** (text, required): The bucket.
+    - **`credentialsSecret`** (text, required): A Secret in the platform namespace holding AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for this bucket.
+    - **`prefix`** (text): The folder of the bucket this piece writes under; default the piece's own name.
+  - **`safekeepers`** (group): The bucket the safekeepers use, when it is not the platform's one bucket.
+    - **`bucket`** (text, required): The bucket.
+    - **`credentialsSecret`** (text, required): A Secret in the platform namespace holding AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for this bucket.
+    - **`prefix`** (text): The folder of the bucket this piece writes under; default the piece's own name.
+  - **`records`** (group): The bucket the copy of the storage controller's records use, when it is not the platform's one bucket.
+    - **`bucket`** (text, required): The bucket.
+    - **`credentialsSecret`** (text, required): A Secret in the platform namespace holding AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for this bucket.
+    - **`prefix`** (text): The folder of the bucket this piece writes under; default the piece's own name.
+  - **`egressExcept`** (list of texts): The address ranges the pieces' way out to the store leaves out, as CIDRs (IPv4). Default: when the endpoint is a public host, the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10), so a piece on a machine of a home or office network cannot reach that network's devices on the store's port; when it is a cluster Service, a single-label or private name, or a private address, none, so an in-cluster or private-network store keeps working. [] leaves none out.
+  - **`walTrim`** (group): The key the control layer's WAL trim lists and deletes the safekeepers' old WAL with, when it is not the safekeepers' own.
+    - **`credentialsSecret`** (text, required): A Secret holding AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+- **`pageservers`** (group): The pageservers: where the databases' pages are kept and served.
+  - **`count`** (number): How many; default 2, and 1 with spread none (which allows no more: two would share one machine's directory).
+  - **`machines`** (list of texts): The machine of each, by node name, in order; default the operator chooses from the labelled machines.
+  - **`memory`** (group): The memory a pageserver asks for and may use.
+    - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `768Mi`.
+    - **`limit`** (text): What it may use before it is killed. Default: `1536Mi`.
+  - **`storage`** (group): Where the pageservers keep their data on their machine: a host directory (the default) or a volume of a storage class.
+    - **`hostPath`** (group): A directory on the machine.
+      - **`path`** (text): The directory. Default: `/var/lib/peat/pageserver`.
+      - **`create`** (true or false): Make the directory when it is missing. False (the default) fails the pod instead, so a volume that did not provision never fills the system disk. Default: `false`.
+    - **`storageClass`** (group): A PersistentVolumeClaim per piece, of this storage class.
+      - **`name`** (text, required): The storage class.
+      - **`size`** (text, required): The size of each volume (a Kubernetes quantity).
+- **`safekeepers`** (group): The safekeepers: the write-ahead log, kept on a majority before a commit is acknowledged.
+  - **`count`** (`3` or `5`): Three or five. Default: `3`.
+  - **`zoneLabel`** (text): The node label whose value is a machine's zone: no two members of a timeline's set are in one zone. Default: `kubernetes.io/hostname`.
+  - **`machines`** (list of texts): The machine of each of the first members, by node name, in order; default the operator chooses.
+  - **`outside`** (group): Machines outside the platform's that may hold one member, so a timeline's set does not live on the platform's machines alone. A member is moved there by an operator's call; a replacement of that member comes back to it.
+    - **`machines`** (list of texts): The machines, by node name.
+    - **`label`** (group): The label those machines carry.
+      - **`key`** (text, required): The label key.
+      - **`value`** (text, required): The label value.
+    - **`tolerations`** (list of groups): Tolerations, as a pod spec carries them.
+  - **`memory`** (group): The memory a safekeeper asks for and may use.
+    - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `128Mi`.
+    - **`limit`** (text): What it may use before it is killed. Default: `512Mi`.
+  - **`storage`** (group): Where the safekeepers keep their data on their machine: a host directory (the default) or a volume of a storage class.
+    - **`hostPath`** (group): A directory on the machine.
+      - **`path`** (text): The directory. Default: `/var/lib/peat/safekeeper`.
+      - **`create`** (true or false): Make the directory when it is missing. False (the default) fails the pod instead, so a volume that did not provision never fills the system disk. Default: `false`.
+    - **`storageClass`** (group): A PersistentVolumeClaim per piece, of this storage class.
+      - **`name`** (text, required): The storage class.
+      - **`size`** (text, required): The size of each volume (a Kubernetes quantity).
+- **`controller`** (group): The storage controller and the broker: where each database's data is placed, and the storage pieces' meeting point.
+  - **`records`** (`kubernetes` or `postgres`): Where the controller keeps its records: kubernetes (the default: objects in the platform namespace, copied to the store after every change) or postgres (a database you run, named below). Default: `kubernetes`.
+  - **`postgres`** (group): The Postgres the records are kept in, for records postgres.
+    - **`urlSecret`** (text, required): A Secret in the platform namespace holding the database URL.
+    - **`key`** (text): The key of that Secret. Default: `uri`.
+  - **`machine`** (text): The machine of the controller and the broker, by node name; never a pageserver's (spread machines); default the operator chooses.
+  - **`memory`** (group): The memory the controller asks for and may use.
+    - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `64Mi`.
+    - **`limit`** (text): What it may use before it is killed. Default: `256Mi`.
+- **`gateways`** (group): The gateways: the one front door every database is reached through, which wakes a sleeping database when a client connects.
+  - **`count`** (number): How many, each on its own machine. Default: `2`.
+  - **`domain`** (text): The domain the databases are reached under from outside the cluster: a client connects to &lt;database&gt;.&lt;domain&gt; and the front door reads the name from TLS. Point its wildcard at the front door.
+  - **`service`** (group): How the front door is exposed.
+    - **`type`** (`ClusterIP` or `LoadBalancer` or `NodePort`): The Service type. Default: `ClusterIP`.
+    - **`annotations`** (group): Annotations of the Service (a load balancer's settings).
+  - **`memory`** (group): The memory a gateway asks for and may use.
+    - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `48Mi`.
+    - **`limit`** (text): What it may use before it is killed. Default: `192Mi`.
+  - **`allowFrom`** (list of texts): The address ranges a client outside the cluster may reach the front door from, as CIDRs. Default: all (0.0.0.0/0). A pod of the cluster may always reach it. A client's own address is seen only where the way in keeps it (a Service with externalTrafficPolicy Local, or a load balancer that does): through one that does not, every client comes from a machine's address. Default: `["0.0.0.0/0"]`.
+- **`network`** (group): How the pieces reach the cluster itself.
+  - **`apiServer`** (group): Where the control layer and the storage controller (with records kubernetes) may reach the API server. Default: the addresses and ports of the cluster's own endpoint for it (the EndpointSlice kubernetes in default), read at every pass; given here, these instead (a cluster whose pods reach the API server through another address).
+    - **`addresses`** (list of texts, required): Its addresses, as CIDRs.
+    - **`ports`** (list of numbers, required): Its ports.
+- **`certificates`** (group): The databases' certificates.
+  - **`issuer`** (group): A cert-manager issuer to sign them; none (the default): the platform's own certificate authority signs them. With an issuer, the ConfigMap peat-ca clients verify with carries the authority keys.caSecret names, or is not published (the platform's own authority would sign nothing).
+    - **`name`** (text, required): The issuer.
+    - **`kind`** (`Issuer` or `ClusterIssuer`): Issuer (in the compute namespace) or ClusterIssuer. Default: `Issuer`.
+- **`computes`** (group): How the databases' computes run.
+  - **`defaultPgVersion`** (`18` or `19`): The Postgres version of a database that names none. Default: `19`.
+  - **`idleAfter`** (text): A database with no session for this long is put to sleep (its compute removed); the next connection wakes it. A duration (30m). Default: `30m`.
+  - **`memory`** (group): The memory a compute asks for and may use.
+    - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `512Mi`.
+    - **`limit`** (text): What it may use before it is killed. Default: `1Gi`.
+  - **`scratch`** (text): The size of a compute's scratch directory (temporary files, sorts). Default: `2Gi`.
+- **`databases`** (group): How databases are kept.
+  - **`deleteHold`** (text): How long a deleted database's data stays in the store before it is removed: a duration (7d, 36h), or never. Default: `7d`.
+- **`upgrades`** (group): How an upgrade moves.
+  - **`quietHours`** (list of groups): Windows in which no upgrade step and no drill starts. An upgrade under way pauses at the next step and goes on when they end.
+    - **`start`** (text, required): HH:MM, 24-hour.
+    - **`end`** (text, required): HH:MM, 24-hour.
+    - **`timeZone`** (text): An IANA time zone; UTC when absent.
+    - **`days`** (list of texts): The days the window starts on.
+  - **`restartHours`** (list of groups): Windows in which an awake database is restarted onto a new compute image; outside them a compute takes it at its next sleep. None: only at sleep.
+    - **`start`** (text, required): HH:MM, 24-hour.
+    - **`end`** (text, required): HH:MM, 24-hour.
+    - **`timeZone`** (text): An IANA time zone; UTC when absent.
+    - **`days`** (list of texts): The days the window starts on.
+  - **`checkTimeout`** (text): How long each check between steps waits for the platform to settle before the upgrade halts there. A duration (10m). Default: `10m`.
+- **`keys`** (group): The keys the platform signs with. None given: the operator makes them once and keeps them.
+  - **`authSecret`** (text): A Secret in the platform namespace holding the Ed25519 pair the storage's tokens are signed with (auth_private_key.pem, auth_public_key.pem).
+  - **`caSecret`** (text): A Secret in the platform namespace holding the certificate authority that signs the databases' certificates (tls.crt, tls.key): the platform namespace holds every key; clients get only its certificate (the ConfigMap peat-ca). With certificates.issuer, a Secret holding the issuer's certificate alone (ca.crt, the authority above an intermediate issuer, or tls.crt), so peat-ca carries the certificate that signs the databases': its key is never needed or kept, and a Secret that holds it (tls.key) is refused. The status warns 30 days before the certificate expires.
+- **`control`** (group): The control layer.
+  - **`replicas`** (number): How many pods; one acts at a time. Default: `2`.
+  - **`memory`** (group): The memory a control layer pod asks for and may use.
+    - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `64Mi`.
+    - **`limit`** (text): What it may use before it is killed. Default: `256Mi`.
+- **`adopt`** (list of groups): Not in this release: a Platform that names it is refused (the operator takes over nothing it did not make).
+  - **`kind`** (text): Its kind.
+  - **`namespace`** (text): Its namespace.
+  - **`name`** (text): Its name.
+- **`suspend`** (true or false): True: the operator changes nothing (it reports). The way to hand the platform back to another way of running it. Default: `false`.
+- **`requests`** (group): One-off requests: set a new value to ask again.
+  - **`retry`** (text): Go on with a halted upgrade from the step that halted.
+  - **`applyPending`** (text): Not in this release (it belonged to adoption): a Platform that names it is refused.
+
+## Database
+
+A database on the platform. Its name is the object's name (1 to 31 lowercase letters, digits or hyphens, starting with a letter), unique across the platform; it is reached at &lt;name&gt;.&lt;the platform's domain&gt; through the front door, and inside the cluster at &lt;name&gt;.&lt;database namespace&gt;.svc. Everything goes under `spec`.
+
+- **`pgVersion`** (`18` or `19`): Its Postgres version; default the platform's. Raising it moves the database to the newer version under its own name, address and login (the door is shut for the copy, the two sides are checked as moveVerify says, the old copy is kept stopped); lowering it is refused, and so is any version below the one it runs (status.pgVersion), as for a database made without one and later given an older one.
+- **`parent`** (text): A database (in the same namespace) this one is made from: a copy-on-write branch of it, or, with at, a restore of it to a moment. The parent is untouched.
+- **`at`** (text): With parent: the moment (an RFC 3339 time) or the log position (X/Y) the copy is made at; none: now.
+- **`replicaOf`** (text): A database this one is a read replica of: a second compute on its parent's data, read only.
+- **`idleAfter`** (text): How long with no session before it sleeps; default the platform's (computes.idleAfter). A duration (30m), taken in whole minutes, at least one; a change applies to an awake database too.
+- **`memory`** (group): The memory of its compute; default the platform's.
+  - **`request`** (text): What it asks for.
+  - **`limit`** (text): What it may use.
+- **`closed`** (true or false): True: every connection is refused and it stays asleep until this is false again. Default: `false`.
+- **`keepOldFor`** (text): After a move to a newer Postgres version, how long the old copy is kept, stopped, as the way back. A duration (30d). Default: `30d`.
+- **`moveVerify`** (`counts` or `full`): How a real move checks its copy before it switches: counts (the default: the same databases, roles, settings and objects, and every table's row count) or full (every row compared as well, as a rehearsal always does).
+- **`requests`** (group): One-off requests: set a new value to ask again; the status says which value was answered.
+  - **`stop`** (text): Put it to sleep now (the next connection wakes it).
+  - **`rehearseMove`** (text): Copy and compare to a newer version without shutting the door or switching, to learn how long the move would take: the version, then @ and anything (19@2026-12-01T12:00:00Z; a new value asks again).
+  - **`retryMove`** (text): Try a failed move again (a new value asks again).
+  - **`moveBack`** (text): Go back to the version the last move came from, while its old copy is kept: refused when the database was written since the move (a new value asks again).
