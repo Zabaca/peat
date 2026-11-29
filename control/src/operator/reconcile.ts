@@ -7,13 +7,13 @@
 // Platform names is the one exception, as a person makes it first to hold the store's Secret), delete an object it did not make, delete a
 // namespace, or copy the Platform's labels onto anything.
 import { API_VERSION, GROUP, type Platform, type PlatformSpec } from '../api/v1alpha1'
-import { ok, pathOf, serverApply, type Kube } from '../kube'
+import { ok, pathOf, serverApply, serverApplyPreview, type Kube } from '../kube'
 import { NONCE_ANNOTATION, Owned } from './owned'
 import { issuerCaFindings, keyProblems, makeMissing, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
 import { issuerProblems, podReasons, secretProblems, storeProblems, type StoreProbe } from './prereqs'
 import { choosePlacements, imagesOf, resolve, specOf, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved } from './platform'
 import { storageOf, type Storage } from './storage'
-import { UNRECORDED, decide, identicalImages, imagesFor, sameImages, stepsOf, type UpgradeState } from './upgrade'
+import { UNRECORDED, decide, identicalImages, imagesFor, pageserverOf, sameImages, settingsOf, stepApplies, stepsOf, type UpgradeState } from './upgrade'
 import { piecesOf, runStep } from './upgrade-run'
 import { differences } from './differences'
 import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
@@ -428,7 +428,34 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     : running?.release === UNRECORDED && !sameImages(running.images, r.images) ? `the pieces run images no release records (storage ${running.images.storage}, control ${running.images.control}): pin spec.images to what runs (the release is then recorded under the spec's name), then change it` : ''
   const sks = await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`)
   const skNames = sks.status === 200 ? (sks.json.items as any[]).map((x) => String(x.metadata.name)) : []
-  const decision = decide({ release: spec.release, images: r.images, running, state: status.upgrade as UpgradeState | undefined, steps: stepsOf(r.placements.pageservers.map((x) => x.id), skNames), retry: spec.requests?.retry, quietHours: spec.upgrades.quietHours, now })
+  // a piece's pod template is only ever changed in that piece's own step: the step of a workload the operator renders, and whether an
+  // apply would change its template (the API server's dry run against the live one, so defaults and a field no longer set both count)
+  const stepOfWorkload = (m: Manifest): string | undefined => {
+    const [ns, name] = [m.metadata.namespace, m.metadata.name]
+    if (m.kind === 'Deployment' && ns === r.names.namespace && (name === 'storage-controller' || name === 'storage-broker')) return 'controller'
+    if (m.kind === 'Deployment' && ns === r.names.namespace && name === 'peat-control') return 'control'
+    if (m.kind === 'Deployment' && ns === r.names.gatewayNamespace && name === 'peat-gateway') return 'gateways'
+    if (m.kind === 'StatefulSet' && ns === r.names.namespace && pageserverOf(name)) return name
+    return undefined
+  }
+  const canon = (x: unknown): string => JSON.stringify(x, (_k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v))
+  const templateChanges = async (m: Manifest): Promise<boolean> => {
+    // a platform that has never been Ready serves nothing yet: its install changes its pieces freely
+    if (!status.firstReadyAt) return false
+    const now2 = await k.request('GET', pathOf(m))
+    if (now2.status !== 200) return false
+    const would = await serverApplyPreview(k, m, FIELD_MANAGER)
+    // a preview the API server refuses decides nothing: the apply itself says why
+    return would.status === 200 && canon(would.json?.spec?.template) !== canon(now2.json?.spec?.template)
+  }
+  const under = status.upgrade && !status.upgrade.complete ? (status.upgrade as UpgradeState) : undefined
+  // read while no upgrade of release is under way (it holds each piece to its own step by itself): the pieces rendered at what runs
+  const changed: string[] = []
+  if (!under || settingsOf(under)) {
+    const base = under?.toImages ?? running?.images ?? r.images
+    for (const m of render(r, keys, () => base)) { const s = stepOfWorkload(m); if (s && !changed.includes(s) && (await templateChanges(m))) changed.push(s) }
+  }
+  const decision = decide({ release: spec.release, images: r.images, running, state: status.upgrade as UpgradeState | undefined, steps: stepsOf(r.placements.pageservers.map((x) => x.id), skNames), changed, retry: spec.requests?.retry, quietHours: spec.upgrades.quietHours, now })
   // an upgrade (none under way: one finished keeps complete) does not start from pieces it cannot start from
   const startHeld = (!status.upgrade || status.upgrade.complete) && decision.kind !== 'none' && decision.kind !== 'finish' && Boolean(unstartable)
   let upgrade: UpgradeState | undefined = decision.kind === 'none' || startHeld ? undefined : decision.state
@@ -450,7 +477,13 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const caPublished = !r.spec.certificates.issuer || Boolean(r.spec.keys.caSecret)
   const pub = await published(k, r, keys, caPublished)
   const rendered = [...render(r, keys, at, live ? [live.fromImages.storage, live.toImages.storage] : steady ? [steady.storage, r.images.storage] : [r.images.storage]), ...pub.manifests]
-  for (const m of rendered.filter((x) => x.kind !== 'Namespace')) await applyOne(m)
+  // a piece whose pod template would change is left as it runs until its own step applies it (in an upgrade, or in a change of settings)
+  const heldBack: string[] = []
+  for (const m of rendered.filter((x) => x.kind !== 'Namespace')) {
+    const s = stepOfWorkload(m)
+    if (s && !stepApplies(live, s) && (await templateChanges(m))) { heldBack.push(m.metadata.name); continue }
+    await applyOne(m)
+  }
   // a database's status names its copies once they are there: its login written (not a person's own Secret of that name, refused above)
   const loginsWritten = new Set(pub.manifests.filter((m) => m.kind === 'Secret').map(key).filter((k2) => !refused.some((x) => x.startsWith(`${k2} `))))
   for (const d of pub.dbs) {
@@ -490,6 +523,16 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const more = { pieces: ps, survives: r.survives, ...(upgrade ? { upgrade } : {}) }
   // while an upgrade is under way no one release is what every piece runs: status.release is cleared until it ends (the upgrade holds both ends)
   const midway = live ? { release: null, images: null } : {}
+  // a change of settings reads as one: it has one release at both ends, and no way back of its own
+  const ofSettings = Boolean(live && settingsOf(live)) || (decision.kind === 'finish' && settingsOf(decision.state))
+  if (live?.halted && ofSettings) return done('Halted', `the change of settings on ${live.to} halted at ${live.halted.step}: ${live.halted.reason}. peat retry goes on from there`, { ...more, ...midway }, counts)
+  if (decision.kind === 'pause' && live && ofSettings) return done('Paused', `the change of settings on ${live.to} waits for the quiet hours (${decision.window}) to end: ${live.steps.length - live.moved.length} of ${live.steps.length} pieces still to change`, { ...more, ...midway }, counts)
+  if (live && ofSettings) return done('Upgrading', `a change of settings on ${live.to}, one piece at a time: ${stepMessage}`, { ...more, ...midway }, counts)
+  if (decision.kind === 'finish' && ofSettings) {
+    // ended at a step boundary by a changed release: the upgrade starts from the release recorded here, and carries what is left
+    const givesWay = spec.release !== decision.release || !sameImages(r.images, decision.images)
+    return done(notReady.length || heldBack.length || givesWay ? 'Installing' : 'Ready', givesWay ? `the change of settings on ${decision.release} ends here: the upgrade to ${spec.release} starts, and its steps carry what is left` : `the change of settings on ${decision.release} is done: every piece runs it`, { ...more, release: decision.release, images: decision.images }, counts)
+  }
   if (live?.halted) return done('Halted', `the upgrade to ${live.direction === 'forward' ? live.to : live.from} halted at ${live.halted.step}: ${live.halted.reason}. peat retry goes on from there; setting ${live.direction === 'forward' ? live.from : live.to} takes back what moved`, { ...more, ...midway }, counts)
   if (decision.kind === 'pause' && live) return done('Paused', `the upgrade to ${live!.direction === 'forward' ? live!.to : live!.from} waits for the quiet hours (${decision.window}) to end: ${live!.moved.length} of ${live!.steps.length} steps moved`, { ...more, ...midway }, counts)
   if (live) return done('Upgrading', `${live.direction === 'forward' ? `${live.from} to ${live.to}` : `back from ${live.to} to ${live.from}`}: ${stepMessage}`, { ...more, ...midway }, counts)
@@ -500,7 +543,8 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const mapNote = map && (map.release !== spec.release || map.registry !== spec.images.registry.replace(/\/$/, '')) ? `; the operator's image map is of release ${map.release} on ${map.registry}, not ${spec.release} on ${spec.images.registry.replace(/\/$/, '')}: the images it does not pin are the registry's tags` : ''
   // the pieces' way out to the API server when neither the Platform nor the cluster's endpoint names it: said, as it is the broad rule
   const apiNote = r.network.apiServerFrom === 'any' ? '; the pieces reach the API server at any address on 443 and 6443 (no EndpointSlice kubernetes in default to read, and no network.apiServer)' : ''
-  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + mapNote + apiNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
+  const heldNote = heldBack.length ? `; ${heldBack.join(', ')} ${heldBack.length > 1 ? 'keep their' : 'keeps its'} running settings until a step applies the change` : ''
+  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + heldNote + mapNote + apiNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
   // the release every piece runs, recorded once all are ready on it, whatever is refused: what the next upgrade starts from; never a
   // release no record names, nor images the pieces do not agree on (the images recorded under the release recorded)
   const record = !notReady.length && !status.release && (decision.kind === 'none' || startHeld) && !unstartable && running?.release !== UNRECORDED

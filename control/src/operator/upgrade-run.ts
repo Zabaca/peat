@@ -125,11 +125,14 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
     if (sts.status !== 200 || imageOf(sts.json) !== target.storage) return wait(`its StatefulSet's template does not carry ${target.storage}${sts.status === 200 ? ` (it has ${imageOf(sts.json)})` : ''}`)
     const podPath = `/api/v1/namespaces/${ns}/pods/${step}-0`
     const pod = await k.request('GET', podPath)
-    if (pod.status === 200 && imageOf(pod.json) !== target.storage && !pod.json.metadata?.deletionTimestamp) {
+    // a pod of an older template: another image, or (the image kept, its settings changed) another revision of the StatefulSet's template
+    const revision = sts.json.status?.updateRevision
+    const stale = (p: any) => imageOf(p) !== target.storage || Boolean(revision && p.metadata?.labels?.['controller-revision-hash'] && p.metadata.labels['controller-revision-hash'] !== revision)
+    if (pod.status === 200 && stale(pod.json) && !pod.json.metadata?.deletionTimestamp) {
       await k.request('DELETE', podPath)
-      return wait('its pod restarting on the new image')
+      return wait('its pod restarting on the new template')
     }
-    if (pod.status !== 200 || imageOf(pod.json) !== target.storage || !podReady(pod.json)) return wait('its pod not ready on the new image yet')
+    if (pod.status !== 200 || stale(pod.json) || !podReady(pod.json)) return wait('its pod not ready on the new template yet')
     if (count > 1) await storage.fill(pageserverId).catch(() => undefined)
     return advance(`${step}: restarted on the new image`)
   }

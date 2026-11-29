@@ -103,10 +103,13 @@ const platform = (release: string, more: Record<string, unknown> = {}) => ({ api
 const statusOf = () => k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status
 /** A change to the Platform's spec, as kubectl apply makes one: the status stays. */
 const respec = (release: string, more: Record<string, unknown> = {}) => { const o = k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat'); o.spec = platform(release, more).spec; o.metadata.generation = (o.metadata.generation ?? 1) + 1 }
+const revisionOf = (s: any) => `${s.metadata.name}-${Bun.hash(JSON.stringify(s.spec.template)).toString(36)}`
 const ready = () => {
   // the cluster's controllers, played here: every workload rolled out on its template, every pod made again from its template
   for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas ?? 1, updatedReplicas: o.spec.replicas ?? 1, replicas: o.spec.replicas ?? 1, observedGeneration: o.metadata.generation ?? 1 }
-  for (const s of k.all('statefulsets')) if (!k.get('v1', 'pods', 'peat', `${s.metadata.name}-0`)) k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `${s.metadata.name}-0`, namespace: 'peat' }, spec: { containers: [{ image: s.spec.template.spec.containers[0].image }] }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })
+  // a pageserver's StatefulSet names its template's revision, and a pod carries the revision it was made from (never made again unless deleted)
+  for (const s of k.all('statefulsets')) if (s.metadata.name.startsWith('pageserver-')) s.status.updateRevision = revisionOf(s)
+  for (const s of k.all('statefulsets')) if (!k.get('v1', 'pods', 'peat', `${s.metadata.name}-0`)) k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `${s.metadata.name}-0`, namespace: 'peat', labels: { 'controller-revision-hash': revisionOf(s) } }, spec: { containers: [{ image: s.spec.template.spec.containers[0].image }] }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })
 }
 const pass = async () => { const r = await reconcile(k, { storage: () => storage, now: () => clock }); ready(); clock = new Date(clock.getTime() + 10_000); return r }
 const image = (kind: string, ns: string, name: string) => k.get('apps/v1', kind, ns, name).spec.template.spec.containers[0].image as string
@@ -383,7 +386,7 @@ describe('the third review\'s faults', () => {
     // as a platform installed another way: no release stamp on any piece, images pinned by digest, no release recorded
     for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) {
       if (o.metadata.annotations) delete o.metadata.annotations['peat.zabaca.com/release']
-      for (const c of o.spec.template.spec.containers ?? []) c.image = c.image.replace(/storage:release-a$/, 'storage@sha256:aaa').replace(/control:release-a$/, 'control@sha256:bbb')
+      for (const c of [...(o.spec.template.spec.containers ?? []), ...(o.spec.template.spec.initContainers ?? [])]) c.image = c.image.replace(/storage:release-a$/, 'storage@sha256:aaa').replace(/control:release-a$/, 'control@sha256:bbb')
     }
     const p = k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat')
     delete p.status.release; delete p.status.images; delete p.status.upgrade
@@ -399,7 +402,8 @@ describe('the third review\'s faults', () => {
     expect(image('deployments', 'peat', 'storage-controller')).toBe('ghcr.io/zabaca/peat/storage@sha256:aaa')
     expect(image('deployments', 'peat', 'peat-control')).toBe('ghcr.io/zabaca/peat/control@sha256:bbb')
     respec('release-b', pinned('ghcr.io/zabaca/peat/storage@sha256:aaa', 'ghcr.io/zabaca/peat/control@sha256:bbb'))
-    for (let i = 0; i < 3; i++) await pass()
+    // the control layer is told the release's name: a change of its settings, which goes through its own step
+    for (let i = 0; i < 20 && (i < 3 || statusOf().phase !== 'Ready'); i++) await pass()
     expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-b' })
     // and from there an ordinary upgrade
     respec('release-c')
@@ -538,5 +542,120 @@ describe('the fourth review\'s upgrade points, adoption cut', () => {
     const r = await reconcile(k, { storage: () => storage, now: () => clock })
     expect(r.phase).toBe('Installing')
     expect(r.message).toContain('the pieces do not all run the same images (storage-broker runs ghcr.io/zabaca/peat/storage:by-hand')
+  })
+})
+
+describe('a change of settings, the release kept', () => {
+  const limit = (kind: string, ns: string, name: string) => k.get('apps/v1', kind, ns, name).spec.template.spec.containers[0].resources.limits.memory as string
+  const more = { pageservers: { memory: { request: '768Mi', limit: '2Gi' } }, control: { memory: { request: '64Mi', limit: '300Mi' } } }
+  const untilReady = async (each: () => void = () => undefined) => { for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) { await pass(); each() } }
+
+  test('only the pieces it changes move, one at a time in the upgrade\'s order, each checked, a pageserver drained and its pod made again', async () => {
+    const pods = ['pageserver-w1-0', 'pageserver-w2-0'].map((n) => k.get('v1', 'pods', 'peat', n).metadata.uid)
+    const controller = JSON.stringify(k.get('apps/v1', 'deployments', 'peat', 'storage-controller').spec.template)
+    const gateway = JSON.stringify(k.get('apps/v1', 'deployments', 'peat-gateway', 'peat-gateway').spec.template)
+    respec('release-a', more)
+    const order: string[] = []
+    const seen: string[] = []
+    await untilReady(() => {
+      const u = statusOf().upgrade
+      if (u?.step && order.at(-1) !== u.step) order.push(u.step)
+      // while the first pageserver is in its step, the second and the control layer run their old settings
+      if (u?.step === 'pageserver-w1') seen.push(`${limit('statefulsets', 'peat', 'pageserver-w2')} ${limit('deployments', 'peat', 'peat-control')}`)
+    })
+    expect(order).toEqual(['pageserver-w1', 'pageserver-w2', 'control'])
+    expect(new Set(seen)).toEqual(new Set(['1536Mi 256Mi']))
+    expect(calls).toEqual(['drain 1', 'fill 1', 'drain 2', 'fill 2'])
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-a' })
+    expect(statusOf().message).toContain('the change of settings on release-a is done')
+    expect(limit('statefulsets', 'peat', 'pageserver-w1')).toBe('2Gi')
+    expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('2Gi')
+    expect(limit('deployments', 'peat', 'peat-control')).toBe('300Mi')
+    // each pageserver's pod was made again from its new template; the pieces whose settings did not change were not touched
+    expect(['pageserver-w1-0', 'pageserver-w2-0'].map((n) => k.get('v1', 'pods', 'peat', n).metadata.uid)).not.toEqual(pods)
+    expect(k.get('v1', 'pods', 'peat', 'pageserver-w1-0').metadata.labels['controller-revision-hash']).toBe(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1').status.updateRevision)
+    expect(JSON.stringify(k.get('apps/v1', 'deployments', 'peat', 'storage-controller').spec.template)).toBe(controller)
+    expect(JSON.stringify(k.get('apps/v1', 'deployments', 'peat-gateway', 'peat-gateway').spec.template)).toBe(gateway)
+    // and nothing more to do: the next passes change nothing
+    const calls0 = calls.length
+    await pass()
+    expect(statusOf().phase).toBe('Ready')
+    expect(calls.length).toBe(calls0)
+  })
+  test('quiet hours hold it: no piece changes inside them, and it goes on after', async () => {
+    respec('release-a', { ...more, upgrades: { checkTimeout: '1m', quietHours: [{ start: '12:00', end: '12:30' }] } })
+    await pass()
+    await pass()
+    expect(statusOf().phase).toBe('Paused')
+    expect(statusOf().message).toContain('the change of settings on release-a waits for the quiet hours')
+    expect(limit('statefulsets', 'peat', 'pageserver-w1')).toBe('1536Mi')
+    expect(limit('deployments', 'peat', 'peat-control')).toBe('256Mi')
+    clock = new Date('2026-12-01T12:31:00Z')
+    await untilReady()
+    expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('2Gi')
+    expect(limit('deployments', 'peat', 'peat-control')).toBe('300Mi')
+  })
+  test('a failed check halts it there, the pieces after it unchanged; a retry goes on', async () => {
+    respec('release-a', more)
+    for (let i = 0; i < 40 && statusOf().upgrade?.step !== 'pageserver-w2'; i++) await pass()
+    unsettled = ['a shard is not settled']
+    // its check before had passed: the pageserver takes its change, and the check after it fails
+    for (let i = 0; i < 20; i++) await pass()
+    expect(statusOf().phase).toBe('Halted')
+    expect(statusOf().message).toContain('the change of settings on release-a halted at pageserver-w2')
+    expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('2Gi')
+    expect(limit('deployments', 'peat', 'peat-control')).toBe('256Mi')
+    unsettled = []
+    respec('release-a', { ...more, requests: { retry: 'again-1' } })
+    await untilReady()
+    expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('2Gi')
+    expect(limit('deployments', 'peat', 'peat-control')).toBe('300Mi')
+  })
+  test('the settings set back between steps end it: the pieces not reached never change, the one changed goes back in a step of its own', async () => {
+    respec('release-a', more)
+    for (let i = 0; i < 40 && statusOf().upgrade?.step !== 'pageserver-w2'; i++) await pass()
+    expect(limit('statefulsets', 'peat', 'pageserver-w1')).toBe('2Gi')
+    respec('release-a')
+    const order: string[] = []
+    await untilReady(() => { const u = statusOf().upgrade; if (u?.step && order.at(-1) !== u.step) order.push(u.step) })
+    expect(limit('statefulsets', 'peat', 'pageserver-w1')).toBe('1536Mi')
+    expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('1536Mi')
+    expect(limit('deployments', 'peat', 'peat-control')).toBe('256Mi')
+    expect(order).not.toContain('control')
+  })
+  test('an upgrade carries a change of settings: each piece takes both in its own step, none before', async () => {
+    respec('release-b', more)
+    const seen: string[] = []
+    await untilReady(() => {
+      const u = statusOf().upgrade
+      if (u?.step === 'controller' || u?.step === 'pageserver-w1') seen.push(`${limit('statefulsets', 'peat', 'pageserver-w2')} ${image('statefulsets', 'peat', 'pageserver-w2')} ${limit('deployments', 'peat', 'peat-control')}`)
+    })
+    expect(new Set(seen)).toEqual(new Set(['1536Mi ghcr.io/zabaca/peat/storage:release-a 256Mi']))
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-b' })
+    expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('2Gi')
+    expect(limit('deployments', 'peat', 'peat-control')).toBe('300Mi')
+    expect(calls).toEqual(['drain 1', 'fill 1', 'drain 2', 'fill 2'])
+  })
+  test('a release set while settings change: the step under way finishes, then the upgrade runs and carries what is left', async () => {
+    respec('release-a', more)
+    for (let i = 0; i < 40 && statusOf().upgrade?.step !== 'pageserver-w1'; i++) await pass()
+    respec('release-b', more)
+    await untilReady()
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-b' })
+    expect(image('statefulsets', 'peat', 'pageserver-w1')).toBe('ghcr.io/zabaca/peat/storage:release-b')
+    expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('2Gi')
+    expect(limit('deployments', 'peat', 'peat-control')).toBe('300Mi')
+  })
+  test('a first install changes its pieces freely: nothing is held before the platform has been Ready', async () => {
+    k = new FakeKube()
+    for (const n of ['machine-1', 'machine-2', 'machine-3']) k.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: n, labels: LABEL } })
+    k.put(storeSecret('s'))
+    k.put(platform('release-a'))
+    await reconcile(k, { storage: () => storage, now: () => clock })
+    respec('release-a', more)
+    await reconcile(k, { storage: () => storage, now: () => clock })
+    expect(statusOf().upgrade).toBeUndefined()
+    expect(limit('statefulsets', 'peat', 'pageserver-w1')).toBe('2Gi')
+    expect(limit('deployments', 'peat', 'peat-control')).toBe('300Mi')
   })
 })

@@ -145,3 +145,7 @@ export function pathOf(o: { apiVersion: string; kind: string; metadata: { name?:
 export async function serverApply(k: Kube, o: { apiVersion: string; kind: string; metadata: { name: string; namespace?: string } }, manager: string): Promise<Answer> {
   return k.request('PATCH', `${pathOf(o)}?fieldManager=${encodeURIComponent(manager)}&force=true`, JSON.stringify(o), 'application/apply-patch+yaml')
 }
+/** What that apply would make, nothing stored (the API server's dry run): the object as it would be, defaults and other managers' fields in. */
+export async function serverApplyPreview(k: Kube, o: { apiVersion: string; kind: string; metadata: { name: string; namespace?: string } }, manager: string): Promise<Answer> {
+  return k.request('PATCH', `${pathOf(o)}?fieldManager=${encodeURIComponent(manager)}&force=true&dryRun=All`, JSON.stringify(o), 'application/apply-patch+yaml')
+}
