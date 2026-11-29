@@ -7,10 +7,11 @@ import { computeImageFor, startVerdict, within } from '../storage-spec'
 import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
 import { apply, kube, ok } from './cluster'
 import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus } from './db-records'
-import { commitLsnOf, computePodTemplate, computeSelector, depPath, livePod, replicaCatchup, writeSpec } from './compute'
+import { commitLsnOf, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, writeSpec } from './compute'
 import { bump } from './watch'
 import { isLeader, ME } from './leader'
 import { forgetAddrs, forgetClusters } from './gateway-view'
+import { MOVE_TARGET_LABEL } from '../move'
 
 // ---- a database's name and certificate
 // A client dials `<db>.<database namespace>.svc` (or `<db>.<DB_DOMAIN>` from outside): an ExternalName Service that leads to the gateways'
@@ -83,12 +84,22 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
   if (!opts.evenClosed && (await freshDb(d))?.closed) throw new ClosedDb(`${d.name} is closed: it is opened before anything connects`)
   // created once and left to cert-manager to renew: `apply` replaces on a conflict, and a replace of a custom resource needs its resourceVersion (found 2026-11-19, the first wake: 422), so an existing one is not touched
   await ensureCertificate(d.name)
-  await writeSpec(d)
+  // the spec is written new for a pod made from a new template (a wake from sleep, a first start); at one replica with no live pod the pod is made from the template as it
+  // stands, so the stored spec, the one that template was made for, is only kept current (as a replacement does): a cache size changed since must not meet the older volume
+  if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)
+  else await writeSpec(d)
   // a replica's wake position, read before its pod starts (its probe holds it not Ready until it has replayed that far)
   const wake = d.mode === 'replica' ? await commitLsnOf(d).catch(() => null) : null
   if (d.mode === 'replica') ok(await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`, { stringData: { 'wake-lsn': wake ?? '0/0' } }, 'application/merge-patch+json'), `write ${d.name}'s wake position`)
-  // a compute takes the platform's current image for its version at its next start (an upgrade changes the image; an awake compute keeps its own until it sleeps, or the restart hours)
-  if (dep.status === 200) {
+  if (dep.status === 200 && dep.json.spec.replicas === 0) {
+    // a wake from sleep: the compute takes the platform's current pod template, its image for its version (an upgrade changes the image; an awake compute keeps its own until it
+    // sleeps, or the restart hours) and with it its volumes and sizes, so that the spec just written (the local cache's file on the `cache` volume) is read by a pod that has what it
+    // names. No pod of it runs at zero replicas, so a changed template replaces nothing. A move's target keeps what marks it (its label, the script's mount).
+    const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'
+    ok(await kube('PATCH', depPath(d.name), [{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
+  }
+  else if (dep.status === 200) {
+    // at one replica with no live pod (a pod being replaced): as before, only the image is brought current; the template's other parts wait for a wake from sleep
     const image = computeImageFor(d.pg, COMPUTE_IMAGES)
     const stale = dep.json.spec?.template?.spec?.containers?.[0]?.image !== image
     ok(await kube('PATCH', depPath(d.name), stale ? [{ op: 'replace', path: '/spec/template/spec/containers/0/image', value: image }, { op: 'replace', path: '/spec/replicas', value: 1 }] : [{ op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
