@@ -1,0 +1,269 @@
+// Part of the control layer's program (src/control.ts says what the program is): a database's name and certificate.
+import { readFileSync } from 'node:fs'
+import { randomBytes, X509Certificate } from 'node:crypto'
+import { newLeaf } from '../operator/keys'
+import { type Db, dbObjectPath } from '../records'
+import { computeImageFor, startVerdict, within } from '../storage-spec'
+import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
+import { apply, kube, ok } from './cluster'
+import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus } from './db-records'
+import { commitLsnOf, computePodTemplate, computeSelector, depPath, livePod, replicaCatchup, writeSpec } from './compute'
+import { bump } from './watch'
+import { isLeader, ME } from './leader'
+import { forgetAddrs, forgetClusters } from './gateway-view'
+
+// ---- a database's name and certificate
+// A client dials `<db>.<database namespace>.svc` (or `<db>.<DB_DOMAIN>` from outside): an ExternalName Service that leads to the gateways'
+// one front door (`pg-front`), which learns the database from the TLS server name. kube-proxy programs nothing for an ExternalName Service
+// (it is a DNS answer), so a thousand databases do not add two thousand Services to every machine's rules. The compute's certificate names
+// the database's names and is signed by the platform's authority: by a cert-manager issuer when one is named (a Certificate, which fills the
+// Secret `tls-<db>`), or by this layer itself (it writes the Secret, and renews it 30 days before it expires). The compute mounts the Secret;
+// both go with the database.
+export const tlsSecret = (name: string) => `tls-${name}`
+const dnsNamesOf = (name: string) => [`${name}.${DB_NS}.svc`, `${name}.${DB_NS}.svc.cluster.local`, ...(DB_DOMAIN ? [`${name}.${DB_DOMAIN}`] : [])]
+const certificate = (name: string) => {
+  const [kind, issuer] = CERT_ISSUER.includes('/') ? CERT_ISSUER.split('/', 2) : ['Issuer', CERT_ISSUER]
+  return {
+    apiVersion: 'cert-manager.io/v1', kind: 'Certificate',
+    metadata: { name: tlsSecret(name), namespace: CNS, labels: { 'peat-db-cert': 'true' } },
+    spec: {
+      secretName: tlsSecret(name), issuerRef: { name: issuer, kind },
+      dnsNames: dnsNamesOf(name),
+      duration: '8760h', renewBefore: '720h', privateKey: { algorithm: 'ECDSA', size: 256 }, usages: ['digital signature', 'key encipherment', 'server auth'],
+    },
+  }
+}
+const RENEW_BEFORE_MS = 30 * 86_400_000
+let caPair: { certPem: string; keyPem: string } | undefined
+const ca = () => (caPair ??= { certPem: readFileSync(`${CA_DIR}/tls.crt`, 'utf8'), keyPem: readFileSync(`${CA_DIR}/tls.key`, 'utf8') })
+/** The database's certificate exists and is not about to expire: made once by the issuer, or signed here and renewed here. */
+async function ensureCertificate(name: string): Promise<void> {
+  if (CERT_ISSUER) {
+    // created once and left to cert-manager to renew: a replace of a custom resource needs its resourceVersion (found 2026-11-19, the first wake: 422), so an existing one is not touched
+    ok(await kube('POST', `/apis/cert-manager.io/v1/namespaces/${CNS}/certificates`, certificate(name)), `create certificate ${tlsSecret(name)}`, [409])
+    return
+  }
+  const got = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/${tlsSecret(name)}`)
+  if (got.status === 200) {
+    const notAfter = (() => { try { return Date.parse(new X509Certificate(Buffer.from(String(got.json?.data?.['tls.crt'] ?? ''), 'base64').toString()).validTo) } catch { return 0 } })()
+    if (notAfter - Date.now() > RENEW_BEFORE_MS) return
+  }
+  const leaf = newLeaf(ca(), dnsNamesOf(name))
+  await apply(`/api/v1/namespaces/${CNS}/secrets`, tlsSecret(name), { apiVersion: 'v1', kind: 'Secret', type: 'kubernetes.io/tls', metadata: { name: tlsSecret(name), namespace: CNS, labels: { 'peat-db-cert': 'true' } }, stringData: { 'tls.crt': leaf.certPem, 'tls.key': leaf.keyPem, 'ca.crt': ca().certPem } })
+  if (got.status === 200) console.log(`cert: ${name}'s certificate renewed`)
+}
+/** Every database's own certificate renewed in time (this layer signs them when no issuer does): the acting layer, once an hour. */
+export async function renewOwnCerts() {
+  if (!isLeader || CERT_ISSUER) return
+  for (const d of await listDbs()) await ensureCertificate(d.name).catch((e) => console.log(`cert ${d.name}: ${e}`)) // a replica's compute has a certificate of its own too
+}
+export const nameService = (name: string) => ({
+  apiVersion: 'v1', kind: 'Service',
+  metadata: { name, namespace: DB_NS, labels: { 'peat-route': 'true' } },
+  spec: { type: 'ExternalName', externalName: FRONT_DOOR },
+})
+
+/** A start refused because the database is closed (its object, read past every cache, says so). */
+export class ClosedDb extends Error {}
+/**
+ * Make the database's compute exist: the spec Secret current, the Service, and the Deployment at one replica (made if it is not there).
+ * Returns the pod's name when a pod already exists, else the Deployment's. A closed database is refused, except for the platform's own
+ * one-off start (`evenClosed`: a safekeeper replacement's first start of a timeline never written, which no client reaches).
+ */
+export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarget?: boolean } = {}): Promise<string> {
+  // a stop under way (its door, stopThroughDoor) runs to its end first, so the start makes a fresh compute, never takes the one that is ending
+  for (let i = 0; i < 120; i++) {
+    const o = ok(await kube('GET', dbObjectPath(d.namespace, d.name)), `read ${d.name}`, [404]).json
+    if (!isStopping(o)) break
+    await new Promise((res) => setTimeout(res, 250))
+  }
+  const existing = await livePod(d.name)
+  const dep = await kube('GET', depPath(d.name))
+  if (existing && dep.status === 200 && dep.json.spec.replicas === 1) return existing.metadata.name
+  if (!opts.evenClosed && (await freshDb(d))?.closed) throw new ClosedDb(`${d.name} is closed: it is opened before anything connects`)
+  // created once and left to cert-manager to renew: `apply` replaces on a conflict, and a replace of a custom resource needs its resourceVersion (found 2026-11-19, the first wake: 422), so an existing one is not touched
+  await ensureCertificate(d.name)
+  await writeSpec(d)
+  // a replica's wake position, read before its pod starts (its probe holds it not Ready until it has replayed that far)
+  const wake = d.mode === 'replica' ? await commitLsnOf(d).catch(() => null) : null
+  if (d.mode === 'replica') ok(await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`, { stringData: { 'wake-lsn': wake ?? '0/0' } }, 'application/merge-patch+json'), `write ${d.name}'s wake position`)
+  // a compute takes the platform's current image for its version at its next start (an upgrade changes the image; an awake compute keeps its own until it sleeps, or the restart hours)
+  if (dep.status === 200) {
+    const image = computeImageFor(d.pg, COMPUTE_IMAGES)
+    const stale = dep.json.spec?.template?.spec?.containers?.[0]?.image !== image
+    ok(await kube('PATCH', depPath(d.name), stale ? [{ op: 'replace', path: '/spec/template/spec/containers/0/image', value: image }, { op: 'replace', path: '/spec/replicas', value: 1 }] : [{ op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
+  }
+  else {
+    ok(await kube('POST', `/apis/apps/v1/namespaces/${CNS}/deployments`, {
+      apiVersion: 'apps/v1', kind: 'Deployment',
+      // `peat-pg` is the database's Postgres version: a move of every Deployment to a new compute image selects by it (`-l peat-compute-deploy,peat-pg!=19`), so that one version's image is never set on the other's databases
+      metadata: { name: `compute-${d.name}`, namespace: CNS, labels: { 'peat-compute-deploy': 'true', 'peat-pg': String(d.pg), compute: d.name } },
+      spec: { replicas: 1, revisionHistoryLimit: 0, selector: { matchLabels: { app: 'peat-compute', compute: d.name } }, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 1, maxUnavailable: 1 } }, template: computePodTemplate(d, opts.moveTarget) },
+    }), `create deployment compute-${d.name}`)
+  }
+  markAwake(d, true)
+  if (d.mode === 'replica') void replicaCatchup(d, wake).catch((e) => console.log(`replica ${d.name}: the catch-up look: ${e}`))
+  return `compute-${d.name}`
+}
+/**
+ * A start that says whether the machines had room (the wake path's route, `POST /db/<name>/start`). The look is bounded by the request's own clock: the gateway calls this with a 10 s limit, so the look ends at
+ * `START_LOOK_S` after the request began (default 6) and never later, and a `startCompute` that was itself slow leaves no look at all: the start then answers as it always did. Refused only when the pod was
+ * Unschedulable at every look for at least `REFUSE_AFTER_LOOKS` in a row, up to the end of the look, and no compute pod is on its way out anywhere (a stopping compute frees its memory within seconds, and the
+ * wake the old code held 120 s for would have been placed): otherwise the start goes on and the gateway holds its callers as before. A refusal puts the compute back to sleep (a Pending pod left alone would be replaced as
+ * "stuck" every `STUCK_S`, and keeps asking for room) after reading the pod once more, so that two gateways waking one database cannot stop a pod the other saw placed. The next client asks again. The decision is `startVerdict`.
+ */
+const START_LOOK_S = Number(process.env['START_LOOK_S'] ?? '6')
+const START_HARD_S = Number(process.env['START_HARD_S'] ?? '8') // nothing inside the look runs past this, measured from the request: the gateway gives up at 10 s
+const STOP_RESERVE_MS = 1500 // a refusal is begun only with this much of the hard limit left
+const REFUSE_AFTER_LOOKS = Number(process.env['REFUSE_AFTER_LOOKS'] ?? '3')
+const LOOK_EVERY_MS = 500
+class LookOver extends Error {}
+/** The compute is already started when the look begins, so the look may only ever improve the answer: any error in it (an API 5xx or 429 through `ok()`, a read that outlives the hard limit) is answered as the old success. */
+export async function startPlaced(d: Db, requestAt: number): Promise<{ pod: string } | { refused: string }> {
+  const name = await startCompute(d)
+  try {
+    return await look(d, name, requestAt)
+  } catch (e) {
+    if (!(e instanceof LookOver)) { bump('start_look_failed_total'); console.log(`start ${d.name}: the look failed (${e}); answered as started`) }
+    return { pod: name }
+  }
+}
+async function look(d: Db, name: string, requestAt: number): Promise<{ pod: string } | { refused: string }> {
+  const lookEnds = requestAt + START_LOOK_S * 1000
+  const hardEnds = requestAt + START_HARD_S * 1000
+  const bounded = async <T>(work: Promise<T>): Promise<T> => {
+    const r = await within(hardEnds - Date.now(), work)
+    if (!r.done) throw new LookOver()
+    return r.value
+  }
+  const allComputes = async (): Promise<any[]> => (await bounded(kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`)).then((r) => ok(r, 'list pods'))).json.items as any[]
+  let refusedLooks = 0
+  while (Date.now() < lookEnds) {
+    const pods = await allComputes()
+    const mine = pods.filter((p) => p.metadata?.labels?.compute === d.name)
+    const v = startVerdict({ mine, pods, refusedLooks, lookEnded: Date.now() + LOOK_EVERY_MS >= lookEnds, refuseAfter: REFUSE_AFTER_LOOKS })
+    refusedLooks = v.refusedLooks
+    if (v.kind === 'placed') return { pod: name }
+    if (v.kind === 'refused') {
+      if (hardEnds - Date.now() < STOP_RESERVE_MS) return { pod: name }
+      const latest = await allComputes()
+      const again = startVerdict({ mine: latest.filter((p) => p.metadata?.labels?.compute === d.name), pods: latest, refusedLooks: REFUSE_AFTER_LOOKS, lookEnded: true, refuseAfter: REFUSE_AFTER_LOOKS })
+      if (again.kind !== 'refused') return { pod: name }
+      if (hardEnds - Date.now() < STOP_RESERVE_MS) return { pod: name }
+      await bounded(stopCompute(d.name))
+      bump('start_refused_total')
+      console.log(`start ${d.name}: refused, no machine has room (${v.reason}); put back to sleep`)
+      return { refused: v.reason }
+    }
+    await new Promise((res) => setTimeout(res, LOOK_EVERY_MS))
+  }
+  return { pod: name } // not decided: the start goes on and the gateway holds its callers as before
+}
+export const rootOf = (d: Db): string => d.parent.split('/')[0] === '' ? d.name : d.parent // a branch's login is its root's; parent holds the root's name for a branch of a branch too (see makeBranch)
+
+export async function stopCompute(name: string, waitGone = false, markAsleep = true): Promise<void> {
+  // scale to zero first (so nothing makes the pod again), then delete what is left (a pod on a machine that is gone would otherwise sit `Terminating` for as long as the machine is off)
+  const sc = await kube('PATCH', depPath(name), { spec: { replicas: 0 } }, 'application/merge-patch+json')
+  if (sc.status >= 300 && sc.status !== 404) ok(sc, `scale compute-${name} down`)
+  const r = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods')
+  for (const p of r.json.items as any[]) await kube('DELETE', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 5 })
+  // asleep once the compute has ended: when the caller waits for its pod to go, then; else now (the caller says when, markAsleep false)
+  const asleep = () => void getDb(name).then((d) => { if (d) markAwake(d, false) }, () => {})
+  if (markAsleep && !waitGone) asleep()
+  // a sleeping database has no compute Service: every Service is a rule on every machine's kube-proxy, and 2,000 of them (a route and a compute Service for each of 1,001 databases) made a Service's endpoint change
+  // take 45 to 60 s to reach a client (seen 2026-11-19, the compute-worker cut: the pod and the gateway's own address answered at +13 to +27 s, the Service at +44 to +62 s). It is made again by the next start.
+  // waitGone: the caller is about to delete the compute's timeline. A compute that is still shutting down keeps its walproposer reconnecting to the safekeepers, which answer "timeline not found" (3 ERROR lines on the
+  // safekeepers per deleted compute, found 2026-11-18: an earlier version deleted the timeline right after asking the pod to go). So wait until the pod is gone (at most 20 s) before the timeline is deleted.
+  if (!waitGone) return
+  await computeGone(name)
+  if (markAsleep) asleep()
+}
+/** Waits until the database's compute pods are gone (at most 20 s). */
+async function computeGone(name: string): Promise<void> {
+  for (let i = 0; i < 40; i++) {
+    const left = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods').json.items as any[]
+    if (left.length === 0) return
+    await new Promise((res) => setTimeout(res, 500))
+  }
+}
+
+/**
+ * A stop of a database a client may connect to (a person's stop, a gateway's sleep, a restart onto a new image), through a door, as a move's and a
+ * close's: first the database is marked stopping (status.stopping), which takes its compute out of the addresses the gateways dial and shows it asleep in
+ * the rows they read; then STOP_SETTLE_MS, longer than the gateways' and this layer's caches of the addresses (1 s each, and the records' 1 s), so no
+ * gateway still holds the address of a compute about to end; only then is it stopped. A connection meanwhile is never handed to it: its gateway finds no
+ * address, reads the database asleep, and wakes it, and the start waits for the door to close (startCompute), so it meets a fresh compute. The mark goes
+ * once the pod is on its way out (no address lists a pod that is); status.awake turns false once the pod is gone.
+ */
+const STOP_SETTLE_MS = Number(process.env['STOP_SETTLE_MS'] ?? '4000')
+/**
+ * A stopping mark older than this is a door its stopper left open (the control layer pod running the stop died): no longer read as one, so its
+ * compute is back in the addresses within this. A door's own mark lives about STOP_SETTLE_MS and the stop's few calls.
+ */
+const STOPPING_STALE_MS = 15_000
+export const isStopping = (o: any) => { const at = Date.parse(String(o?.status?.stopping ?? '')); return Number.isFinite(at) && Date.now() - at < STOPPING_STALE_MS }
+export async function stopThroughDoor(name: string): Promise<void> {
+  const shut = await shutTheDoor(name)
+  if (shut === 'joined') return
+  if (shut) await stopBehindTheDoor(shut)
+  else await stopCompute(name)
+}
+/**
+ * The door shut: the database marked stopping, with a token of this stop's own (status.stoppingBy), so that only this stop takes the mark back. A
+ * door already shut by another stop (a person's and a gateway's at once, or another pod's) is joined: this one waits for that stop to end and
+ * stops nothing itself, so no second stop ends a compute a caller woke after the first. Null when there is no such database.
+ */
+export async function shutTheDoor(name: string, opts: { waitIfJoined?: boolean } = {}): Promise<{ d: Db; token: string } | 'joined' | null> {
+  const d = await getDb(name)
+  if (!d) return null
+  const token = `${ME}/${randomBytes(4).toString('hex')}`
+  // the mark is set only on the object as it was read (its resourceVersion a precondition): of two stops in the same moment, one marks and the
+  // other is refused (409), reads the object again, and joins the mark it then finds
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const fresh = ok(await kube('GET', dbObjectPath(d.namespace, name)), `read ${name}`, [404])
+    if (fresh.status === 404) return null
+    if (isStopping(fresh.json)) {
+      console.log(`stop ${name}: a stop is under way: joined`)
+      if (opts.waitIfJoined !== false) await joinTheStop(d)
+      return 'joined'
+    }
+    const marked = await kube('PATCH', `${dbObjectPath(d.namespace, name)}/status`, { metadata: { resourceVersion: fresh.json.metadata.resourceVersion }, status: { stopping: new Date().toISOString(), stoppingBy: token } }, 'application/merge-patch+json')
+    if (marked.status === 409) continue
+    ok(marked, `mark ${name} stopping`)
+    forgetDbs(); forgetAddrs(); forgetClusters()
+    return { d, token }
+  }
+  throw new Error(`stop ${name}: the object kept changing as it was marked stopping`)
+}
+/** A stop that met another's mark: waits for that stop to end (the mark gone) and its compute to go. */
+async function joinTheStop(d: Db): Promise<void> {
+  for (let i = 0; i < 4 * (STOPPING_STALE_MS / 1000); i++) {
+    const o = ok(await kube('GET', dbObjectPath(d.namespace, d.name)), `read ${d.name}`, [404])
+    if (o.status === 404 || !isStopping(o.json)) break
+    await new Promise((res) => setTimeout(res, 250))
+  }
+  await computeGone(d.name)
+}
+/**
+ * Behind a shut door: the settle, the stop, the mark taken back (only this stop's own) once the pod is on its way out, and asleep once it is gone,
+ * unless a fresh compute was started meanwhile (its Deployment is back at one).
+ */
+export async function stopBehindTheDoor({ d, token }: { d: Db; token: string }): Promise<void> {
+  const name = d.name
+  try {
+    await new Promise((res) => setTimeout(res, STOP_SETTLE_MS))
+    // the mark stamped again just before the stop (still this stop's own): an API server slow through the settle cannot let the stale rule
+    // (STOPPING_STALE_MS) open the door before the compute is stopped
+    const now = await kube('GET', dbObjectPath(d.namespace, name)).catch(() => null)
+    if (now?.status === 200 && now.json.status?.stoppingBy === token) await patchDbStatus(d.namespace, name, { stopping: new Date().toISOString() })
+    await stopCompute(name, false, false)
+  } finally {
+    const o = await kube('GET', dbObjectPath(d.namespace, name)).catch(() => null)
+    if (o?.status === 200 && o.json.status?.stoppingBy === token) await patchDbStatus(d.namespace, name, { stopping: null, stoppingBy: null }).catch((e) => console.log(`stop ${name}: clear the stopping mark: ${e}`))
+    forgetAddrs(); forgetClusters()
+  }
+  await computeGone(name)
+  const dep = await kube('GET', depPath(name)).catch(() => null)
+  if (dep?.status === 200 && dep.json.spec?.replicas === 1) return
+  markAwake(d, false)
+}

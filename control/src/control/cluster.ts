@@ -1,0 +1,93 @@
+// Part of the control layer's program (src/control.ts says what the program is): what it talks to: the cluster's API as the pod sees it, Neon's own keys, the storage controller and the pageservers.
+import { readFileSync } from 'node:fs'
+import { createPrivateKey, createPublicKey, randomBytes, sign as edSign, verify as edVerify } from 'node:crypto'
+import { PS_SUFFIX, SK_MAX_ID, SK_SUFFIX, STORCON } from './config'
+
+// ---- Kubernetes, as the pod sees it
+export const API = `https://${process.env['KUBERNETES_SERVICE_HOST'] ?? 'kubernetes.default.svc'}:${process.env['KUBERNETES_SERVICE_PORT'] ?? '443'}`
+export const SA = '/var/run/secrets/kubernetes.io/serviceaccount'
+export const kube = async (method: string, path: string, body?: unknown, contentType = 'application/json'): Promise<{ status: number; json: any }> => {
+  const token = readFileSync(`${SA}/token`, 'utf8').trim()
+  const ca = readFileSync(`${SA}/ca.crt`, 'utf8')
+  const r = await fetch(`${API}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { 'content-type': contentType } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+    tls: { ca },
+  } as RequestInit)
+  const text = await r.text()
+  // an API group the cluster does not have (cert-manager's, when none is installed) answers 404 in plain text
+  return { status: r.status, json: text ? safeJson(text) : {} }
+}
+export const ok = (r: { status: number; json: any }, what: string, also: number[] = []) => {
+  if (r.status >= 300 && !also.includes(r.status)) throw new Error(`${what}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}`)
+  return r
+}
+export const apply = async (collection: string, name: string, obj: any) => {
+  // create, or replace when it exists
+  const made = await kube('POST', collection, obj)
+  if (made.status === 409) return ok(await kube('PUT', `${collection}/${name}`, obj), `replace ${name}`)
+  return ok(made, `create ${name}`)
+}
+export const del = (path: string) => kube('DELETE', path)
+
+// ---- Neon's own keys
+// The control layer is the control plane, so it holds the private key (a Secret mounted at /keys, which the operator makes when the install gives none) and signs what it needs: a token of scope `admin` or `pageserverapi` for the storage
+// controller, `pageserverapi` for a pageserver's HTTP API, `safekeeperdata` for a safekeeper's, and for each compute a token of scope `tenant` for its own tenant (the spec's `storage_auth_token`: the compute
+// presents it to the pageserver and the safekeepers, which accept it only for that tenant). Neon's tokens carry no expiry. It also checks the token the storage controller sends its compute hook (`generations_api`).
+const KEY_DIR = process.env['KEY_DIR'] ?? '/keys'
+let signingKey: ReturnType<typeof createPrivateKey> | undefined
+let verifyKey: ReturnType<typeof createPublicKey> | undefined
+try {
+  signingKey = createPrivateKey(readFileSync(`${KEY_DIR}/auth_private_key.pem`, 'utf8'))
+  verifyKey = createPublicKey(signingKey)
+} catch { throw new Error(`no signing key at ${KEY_DIR}/auth_private_key.pem: the platform's storage pieces all check tokens, so a control layer without it can do nothing`) }
+const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64url')
+const mintToken = (claims: Record<string, unknown>): string | null => {
+  if (!signingKey) return null
+  const head = b64url(JSON.stringify({ alg: 'EdDSA', typ: 'JWT' }))
+  const body = b64url(JSON.stringify(claims))
+  return `${head}.${body}.${b64url(edSign(null, Buffer.from(`${head}.${body}`), signingKey))}`
+}
+export const scoped = (scope: string): Record<string, string> => { const t = mintToken({ scope }); return t ? { authorization: `Bearer ${t}` } : {} }
+export const tenantToken = (tenant: string): string | null => mintToken({ scope: 'tenant', tenant_id: tenant })
+export const hookTokenOk = (header: string | null): boolean => {
+  if (!verifyKey) return true
+  const t = (header ?? '').replace(/^Bearer /, '').split('.')
+  if (t.length !== 3) return false
+  try {
+    if (!edVerify(null, Buffer.from(`${t[0]}.${t[1]}`), verifyKey, Buffer.from(t[2]!, 'base64url'))) return false
+    return JSON.parse(Buffer.from(t[1]!, 'base64url').toString()).scope === 'generations_api'
+  } catch { return false }
+}
+
+// ---- Neon's storage controller and pageserver
+export const storcon = async (method: string, path: string, body?: unknown, timeoutMs = 60_000) => {
+  const r = await fetch(`${STORCON}${path}`, { method, headers: { ...scoped(path.startsWith('/control/') || path.startsWith('/debug/') ? 'admin' : 'pageserverapi'), ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) })
+  const text = await r.text()
+  return { status: r.status, json: text ? safeJson(text) : {} }
+}
+const safeJson = (t: string) => { try { return JSON.parse(t) } catch { return { raw: t } } }
+export const hex32 = () => randomBytes(16).toString('hex')
+export const pageserverHost = (nodeId: number) => `pageserver-w${nodeId}-0${PS_SUFFIX}`
+
+export async function attachedNode(tenant: string): Promise<number> {
+  const r = ok(await storcon('GET', `/control/v1/tenant/${tenant}`), 'describe tenant')
+  return r.json.shards[0].node_attached as number
+}
+
+/** The safekeepers' own answer about a timeline: its members and membership generation (the controller creates the timeline on them; the compute must carry the same two facts). */
+export async function safekeepersOf(tenant: string, timeline: string): Promise<{ members: string[]; generation: number }> {
+  let last = ''
+  // any safekeeper that knows the timeline answers with its members; a replaced safekeeper has a new id, so every id up to SK_MAX_ID is tried, not just 1 to 3
+  for (let i = 1; i <= SK_MAX_ID; i++) {
+    try {
+      const r = await fetch(`http://safekeeper-w${i}-0${SK_SUFFIX}:7676/v1/tenant/${tenant}/timeline/${timeline}`, { headers: scoped('safekeeperdata'), signal: AbortSignal.timeout(3000) })
+      if (!r.ok) { last = `${r.status}`; continue }
+      const m = ((await r.json()) as any).mconf
+      return { members: m.members.map((x: any) => `${x.host}:${x.pg_port}`), generation: m.generation }
+    } catch (e) { last = String(e) }
+  }
+  throw new Error(`no safekeeper knows timeline ${timeline}: ${last}`)
+}

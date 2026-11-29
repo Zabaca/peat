@@ -54,6 +54,7 @@ import {
   type SafekeeperOptions,
   type ShardLocations,
 } from '../src/storage-spec'
+import { CONTROL_FILES, controlImports, controlSource } from './control-source'
 
 // The control layer's program (src/control.ts) and its pure decisions (src/storage-spec.ts). The decisions are judged with literal rows;
 // what the program does with them runs only against a cluster, so what is pinned for it here is what its source shows: the order of its
@@ -61,7 +62,7 @@ import {
 // storage pieces) are judged with the operator.
 
 const src = (p: string) => readFileSync(join(import.meta.dir, '../src', p), 'utf8')
-const control = src('control.ts')
+const control = controlSource()
 const LABEL = DEFAULT_NAMES.machineLabel
 const KEEPER = { key: `${GROUP}/keeper`, value: 'true' }
 
@@ -88,7 +89,7 @@ const callerRoutes = (): Record<string, [string, RegExp][]> => {
 
 describe('the names and settings the program reads', () => {
   test('the namespaces, the machine label and taint and the dead taint come from the environment through names.ts, each unset one a neutral default', () => {
-    expect(control).toContain("import { GROUP, controlUrl, fromEnv, frontDoor, parseLabel, placement } from './names'")
+    expect(controlImports('./names')).toEqual(expect.arrayContaining(['GROUP', 'controlUrl', 'fromEnv', 'frontDoor', 'parseLabel', 'placement']))
     expect(control).toContain('const NAMES = fromEnv()')
     expect(control).toContain('const PLACEMENT = placement(NAMES)')
     expect(control).toContain('const DEAD_TAINT = NAMES.deadTaint.key')
@@ -135,9 +136,11 @@ describe('the names and settings the program reads', () => {
     expect(rebuild).toContain('{ answered }')
   })
   test('its program imports nothing but Node\'s own and the folder\'s shared modules', () => {
-    for (const f of ['control.ts', 'storage-spec.ts']) {
+    for (const f of [...CONTROL_FILES, 'storage-spec.ts']) {
       const specifiers = [...src(f).matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]!)
-      for (const s of specifiers) expect(s.startsWith('node:') || ['./storage-spec', './names', './operator/keys', './databases', './records', './quiet-hours', './move', './exec', './api/schema'].includes(s), `${f}: ${s}`).toBe(true)
+      // a file of src/control/ reaches the folder's shared modules one level up, and the program's other files beside it
+      const own = CONTROL_FILES.filter((x) => x.startsWith('control/')).map((x) => x.slice('control/'.length, -3))
+      for (const s0 of specifiers) { const s = f.startsWith('control/') ? s0.replace(/^\.\.\//, './') : s0; if ((f.startsWith('control/') && s0.startsWith('./') && own.includes(s0.slice(2))) || (f === 'control.ts' && s0.startsWith('./control/') && own.includes(s0.slice('./control/'.length)))) continue; expect(s.startsWith('node:') || ['./storage-spec', './names', './operator/keys', './databases', './records', './quiet-hours', './move', './exec', './api/schema'].includes(s), `${f}: ${s}`).toBe(true) }
     }
   })
 })
@@ -367,7 +370,7 @@ describe('who may call which route', () => {
     const DB = /^[a-z][a-z0-9-]{0,30}$/
     const POD = /^[a-z0-9]([a-z0-9-]{0,250}[a-z0-9])?$/
     expect(readFileSync(join(import.meta.dir, '../src/databases.ts'), 'utf8')).toContain('export const DB_NAME = /^[a-z][a-z0-9-]{0,30}$/')
-    expect(control).toContain("import { COPYING, DB_NAME,")
+    expect(controlImports('./databases')).toEqual(expect.arrayContaining(['COPYING', 'DB_NAME']))
     expect(control).toContain('const POD_NAME = /^[a-z0-9]([a-z0-9-]{0,250}[a-z0-9])?$/')
     for (const bad of ['..', '../x', 'a/b', '', 'A', '-a', 'a.b']) { expect(DB.test(bad), bad).toBe(false); expect(POD.test(bad), bad).toBe(false) }
     for (const p of ['/pod/..', '/pod/a/b', '/cluster/..', '/cluster/a.b', '/route/../x', '/cluster/' + 'a'.repeat(32)]) expect(allowed('gateway', 'GET', p), p).toBe(false)
@@ -433,7 +436,7 @@ describe('the program\'s settings for the pieces it makes', () => {
   })
 
   test('nothing the program writes turns on rel_size_v2 (under which a drop_dbdir change of the storage reaches Postgres 18)', () => {
-    for (const f of ['control.ts', 'storage-spec.ts', 'storage/roll.ts', 'storage/state.ts', 'storage/api.ts']) expect(src(f), f).not.toMatch(/rel_size|default_tenant_conf/)
+    for (const f of [...CONTROL_FILES, 'storage-spec.ts', 'storage/roll.ts', 'storage/state.ts', 'storage/api.ts']) expect(src(f), f).not.toMatch(/rel_size|default_tenant_conf/)
   })
 })
 
@@ -658,7 +661,7 @@ describe('the safekeepers: closing, seeding, moving, deciding', () => {
   })
 
   test('a safekeeper the control layer replaces is made from the shared definition, with the install\'s Secret names and volume', () => {
-    expect(control).toContain("import { SAFEKEEPER_RESOURCES, SEED_GROUP_ANNOTATION, closeDecision, decommissionDecision, lostEverywhere, reopenDecision, totalLossEvidence, formatSeedGroup, parseSeedGroup, membersOffBox, moveDecision, otherReplacementOpen, placementFor, replaceDecision, replacementMachines, replacementPool, safekeeperStatefulSet, seedCompletion, seedDecision, seedGroup, seedIds, neverWritten, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, certInfo, certNeedsReload, tcpUp, memoryGauges, placementVerdict, startVerdict, within, type MemberAt, type ReplacementMark, type SkRecord, type TimelineRead } from './storage-spec'")
+    expect(controlImports('./storage-spec')).toEqual(expect.arrayContaining(['SAFEKEEPER_RESOURCES', 'SEED_GROUP_ANNOTATION', 'closeDecision', 'decommissionDecision', 'lostEverywhere', 'reopenDecision', 'totalLossEvidence', 'formatSeedGroup', 'parseSeedGroup', 'membersOffBox', 'moveDecision', 'otherReplacementOpen', 'placementFor', 'replaceDecision', 'replacementMachines', 'replacementPool', 'safekeeperStatefulSet', 'seedCompletion', 'seedDecision', 'seedGroup', 'seedIds', 'neverWritten', 'isPullTimelineFailure', 'keeperNodeProblem', 'keeperReplacementVerdict', 'certInfo', 'certNeedsReload', 'tcpUp', 'memoryGauges', 'startVerdict', 'within', 'MemberAt', 'ReplacementMark', 'SkRecord', 'TimelineRead']))
     expect(control).toContain('secrets: SK_SECRETS,')
     expect(control).toContain('volumeRoot: SK_VOLUME')
   })
@@ -945,7 +948,7 @@ describe('a running compute reloads a renewed certificate (Postgres reads ssl_ce
     expect(fn).not.toContain("'DELETE'")
     expect(fn).not.toContain('stopCompute')
     expect(control).toContain("void loop('reload renewed certificates', 300_000, reloadRenewedCerts)")
-    expect(control).toContain('certInfo, certNeedsReload, tcpUp, memoryGauges, placementVerdict, startVerdict, within, type MemberAt')
+    expect(controlImports('./storage-spec')).toEqual(expect.arrayContaining(['certInfo', 'certNeedsReload', 'tcpUp', 'memoryGauges', 'startVerdict', 'within', 'MemberAt']))
   })
 })
 
