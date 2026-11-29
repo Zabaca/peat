@@ -18,7 +18,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { crds } from '../api/crds'
 import { DEFAULT_NAMES, GROUP } from '../names'
-import { COMPUTE_POLICY, EXEC_SHAPE_POLICY, NODE_POLICY, OPERATOR_NAMESPACE, PORTS, SERVICE_POLICY, STATEFULSET_POLICY } from '../operator/render'
+import { COMPUTE_POLICY, EXEC_SHAPE_POLICY, NODE_POLICY, OPERATOR_NAMESPACE, PORTS, SERVICE_POLICY, STATEFULSET_POLICY, STATS_ACCOUNT } from '../operator/render'
 import { RELEASE_IMAGES_ENV, parseReleaseImages, type ReleaseImages } from '../operator/platform'
 
 export const OPERATOR_ACCOUNT = 'peat-operator'
@@ -41,6 +41,7 @@ export const DEFAULT_INSTALL_NAMESPACES: InstallNamespaces = { platform: DEFAULT
 export const OPERATOR_POLICIES = [NODE_POLICY, STATEFULSET_POLICY, SERVICE_POLICY, COMPUTE_POLICY, EXEC_SHAPE_POLICY, 'peat-control-exec-only-for-a-move']
 export const SECRETS_ROLE = 'peat-operator-secrets'
 export const EXEC_ROLE = 'peat-operator-exec'
+export const STATS_TOKEN_ROLE = 'peat-operator-stats-token'
 
 /** The address ranges the operator may reach the API server at: any, on its usual ports, unless the install names them (--api-server). */
 export const ANY_API_SERVER = ['0.0.0.0/0']
@@ -70,10 +71,8 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
         // pods: read, and deleted (an upgrade restarts a pageserver by deleting its pod); the operator makes none. patch on nodes: the control layer's grant, held so it can be given
         { apiGroups: [''], resources: ['pods'], verbs: ['get', 'list', 'watch', 'delete'] },
         { apiGroups: [''], resources: ['nodes'], verbs: ['get', 'list', 'watch', 'patch'] },
-        // a node's stats, as its kubelet gives them, and a token of a service account: held so that they can be given (the first to the
-        // account peat-stats alone, the second to the control layer for that one account's token: what it shows a kubelet)
+        // a node's stats, as its kubelet gives them: held so that it can be given to the account peat-stats (what the control layer shows a kubelet)
         { apiGroups: [''], resources: ['nodes/stats'], verbs: ['get'] },
-        { apiGroups: [''], resources: ['serviceaccounts/token'], verbs: ['create'] },
         { apiGroups: ['apps'], resources: ['deployments', 'statefulsets'], verbs: ALL },
         { apiGroups: ['batch'], resources: ['jobs'], verbs: ALL },
         { apiGroups: ['networking.k8s.io'], resources: ['networkpolicies'], verbs: ALL },
@@ -92,6 +91,10 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
     // every right on Secrets, in the platform's own namespaces only: its keys, the pieces' credentials, and what it grants the control layer
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(SECRETS_ROLE), rules: [{ apiGroups: [''], resources: ['secrets'], verbs: ALL }] },
     ...platformNamespaces.map((n) => ({ apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'RoleBinding', metadata: meta(SECRETS_ROLE, n), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: SECRETS_ROLE }, subjects: [subject] })),
+    // a token of the account peat-stats, in the platform namespace only: held so that the control layer can be granted exactly that (it shows
+    // a kubelet that token, never its own); no other account's token, in no other namespace
+    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(STATS_TOKEN_ROLE), rules: [{ apiGroups: [''], resources: ['serviceaccounts/token'], resourceNames: [STATS_ACCOUNT], verbs: ['create'] }] },
+    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'RoleBinding', metadata: meta(STATS_TOKEN_ROLE, ns.platform), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: STATS_TOKEN_ROLE }, subjects: [subject] },
     // exec, in the compute namespace only: held so that a move's grant to the control layer can be given; the operator runs none (below).
     // And the resize of a pod there, held for the same reason: the control layer changes a running compute's memory, the operator none.
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(EXEC_ROLE), rules: [{ apiGroups: [''], resources: ['pods/exec'], verbs: ['create', 'get'] }, { apiGroups: [''], resources: ['pods/resize'], verbs: ['patch'] }] },

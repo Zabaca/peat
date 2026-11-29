@@ -506,14 +506,15 @@ describe('the install file', () => {
     const everywhere = m.find((x) => x.kind === 'ClusterRole' && x.metadata.name === 'peat-operator').rules as any[]
     const inNamespace = (ns: string) => m.filter((x) => x.kind === 'RoleBinding' && x.metadata.namespace === ns).flatMap((b) => clusterRole(b.roleRef.name).rules as any[])
     const unnamed = (r: any) => !r.resourceNames
-    const holds = (rules: any[], group: string, resource: string, verb: string) => rules.filter(unnamed).some((r: any) => r.apiGroups.includes(group) && (r.resources.includes(resource) || r.resources.includes('*')) && (r.verbs.includes(verb) || r.verbs.includes('*')))
+    // a right on named objects only is held by one on every object, or by one that names at least the same objects
+    const holds = (rules: any[], group: string, resource: string, verb: string, names?: string[]) => rules.filter((r: any) => unnamed(r) || (names !== undefined && names.every((n) => r.resourceNames.includes(n)))).some((r: any) => r.apiGroups.includes(group) && (r.resources.includes(resource) || r.resources.includes('*')) && (r.verbs.includes(verb) || r.verbs.includes('*')))
     k.put(platform())
     await reconcile(k)
     const missing: string[] = []
     // a Role's rules are held in its namespace; a ClusterRole's, everywhere
     for (const x of [...k.all('roles'), ...k.all('clusterroles')].filter((y) => !String(y.metadata.name).startsWith('peat-operator'))) {
       const rules = x.kind === 'Role' ? [...everywhere, ...inNamespace(x.metadata.namespace)] : everywhere
-      for (const r of (x.rules ?? []) as any[]) for (const g of r.apiGroups) for (const res of r.resources) for (const v of r.verbs) if (!holds(rules, g, res, v)) missing.push(`${x.kind} ${x.metadata.namespace ?? ''}/${x.metadata.name}: ${g}/${res} ${v}`)
+      for (const r of (x.rules ?? []) as any[]) for (const g of r.apiGroups) for (const res of r.resources) for (const v of r.verbs) if (!holds(rules, g, res, v, r.resourceNames)) missing.push(`${x.kind} ${x.metadata.namespace ?? ''}/${x.metadata.name}: ${g}/${res} ${v}`)
     }
     expect(missing).toEqual([])
   })

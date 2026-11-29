@@ -277,7 +277,7 @@ export async function reconcileSizes() {
         if (resizeMissing(res.status, res.json)) resizeUnsupported = true
         else if (res.status === 404) continue // the pod went between the list and the ask: nothing to say about it
         // 409/422 on the `test` of the limit: the pod's size changed since it was read (its own ask for room): decided again next pass
-        else if (/test(ing)? /i.test(String(res.json?.message ?? '')) && (res.status === 409 || res.status === 422 || res.status === 500)) { resizeTried.delete(`${key}:${asked}`); continue }
+        else if (res.status === 422 && /testing value .* failed/i.test(String(res.json?.message ?? ''))) { resizeTried.delete(`${key}:${asked}`); continue }
         else if (res.status >= 300) note = `its new size was refused: ${String(res.json?.message ?? res.status).slice(0, 200)}`
         else { console.log(`database: ${ns}/${name}: its running compute resized to ${asked}`); note = 'its new size is being applied' }
       }
@@ -305,21 +305,22 @@ export async function growCompute(name: string, podName: string, held: number, c
   if ((growAsked.get(from) ?? 0) > Date.now() - 1000) return { status: 429, body: { grown: false, why: 'asked a moment ago' } }
   growAsked.set(from, Date.now())
   if (growAsked.size > 5000) growAsked.clear()
-  if (resizeUnsupported) return { status: 200, body: { grown: false, why: RESIZE_UNSUPPORTED } }
+  if (resizeUnsupported) return { status: 200, body: { grown: false, why: RESIZE_UNSUPPORTED, wait: 30 } }
   // either control pod answers (the ask comes through the Service): the change is one patch of the pod, the same from both
   const pod = await kube('GET', `/api/v1/namespaces/${CNS}/pods/${podName}`)
   if (pod.status !== 200 || pod.json.metadata?.labels?.compute !== name || pod.json.metadata?.deletionTimestamp) return { status: 404, body: { grown: false, why: 'no such compute' } }
   if (!callerIp || pod.json.status?.podIP !== callerIp.replace(/^::ffff:/, '')) return { status: 403, body: { grown: false, why: 'a compute asks for itself only' } }
   const o = (await dbObjects()).find((x) => x.metadata.name === name)
   const scale = o && !o.metadata.deletionTimestamp ? autoscaleOf(o.spec) : undefined
-  if (!o || !scale) return { status: 200, body: { grown: false, why: 'its size is fixed' } }
+  // `wait`: an answer that will not be another a second from now (its size is fixed, it is at its most, its machine is full): the watcher asks again after that many seconds
+  if (!o || !scale) return { status: 200, body: { grown: false, why: 'its size is fixed', wait: 30 } }
   const limit = quantityBytes(pod.json.spec.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory)
   if (limit === undefined || !(held > 0)) return { status: 400, body: { grown: false, why: 'no size to judge' } }
   const address = pod.json.spec?.nodeName ? await addressOf(pod.json.spec.nodeName).catch(() => undefined) : undefined
   const free = address ? Number((await kubeletSummary(address).catch(() => null))?.node?.memory?.availableBytes) : NaN
   const step = growNow({ limit, held, machineFree: Number.isFinite(free) ? free : undefined }, scale)
   const ns = o.metadata.namespace
-  if (step.limit === limit) { if (o.status?.scaled !== step.why) await patchDbStatus(ns, name, { scaled: step.why }).catch(() => {}); return { status: 200, body: { grown: false, why: step.why } } }
+  if (step.limit === limit) { if (o.status?.scaled !== step.why) await patchDbStatus(ns, name, { scaled: step.why }).catch(() => {}); return { status: 200, body: { grown: false, why: step.why, wait: 30 } } }
   const patch = liveResize(pod.json, { request: scaledRequest(o.spec?.memory?.request, COMPUTE_MEMORY_REQUEST, scale.min), limit: mi(step.limit) }, { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT })
   if (!patch) return { status: 200, body: { grown: false, why: 'it has that size' } }
   const res = await kube('PATCH', `/api/v1/namespaces/${CNS}/pods/${podName}/resize`, patch, 'application/json-patch+json')

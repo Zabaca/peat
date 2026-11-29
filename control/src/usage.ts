@@ -190,11 +190,12 @@ export function growNow(s: { limit: number; held: number; machineFree?: number }
  * own cgroup holds that cannot be given back at once (memory.current less inactive_file, as the kubelet counts a working set) and, past
  * three quarters of its limit, asks the control layer for room (`POST /compute/grow`, which answers only the pod itself). The kubelet's
  * own reading is 10 to 15 s old, and a compute can pass its limit in less (measured 2026-11-29: 80 MB a second, killed before a 5 s loop
- * saw it), so the compute watches itself, as Neon's does. After an ask it waits a second: a resize takes one or two to land.
+ * saw it), so the compute watches itself, as Neon's does. After an ask it waits a second (a resize takes one or two to land), or thirty
+ * when the answer says nothing will be different sooner (`"wait":30`: its size is fixed, it is at its most, its machine is full).
  */
 export const watcherScript = (controlHost: string): string =>
   // a machine whose cgroups are of the first version has no such file: nothing to watch, and no line a pass in the log
   `[ -r /sys/fs/cgroup/memory.max ] || exit 0; while :; do read -r max < /sys/fs/cgroup/memory.max; read -r cur < /sys/fs/cgroup/memory.current; inact=0; while read -r k v; do if [ "$k" = inactive_file ]; then inact=$v; break; fi; done < /sys/fs/cgroup/memory.stat; ` +
   `if [ "$max" != max ] && [ $(( (cur - inact) * 4 )) -gt $(( max * 3 )) ]; then ` +
-  `if exec 3<>/dev/tcp/${controlHost}/8080; then printf "POST /compute/grow?name=%s&pod=%s&held=%s&limit=%s HTTP/1.0\\r\\nHost: peat-control\\r\\nContent-Length: 0\\r\\n\\r\\n" "$COMPUTE_NAME" "$POD_NAME" "$(( cur - inact ))" "$max" >&3; read -t 3 -r _ <&3; exec 3>&-; fi 2>/dev/null; sleep 1; ` +
+  `nap=1; if exec 3<>/dev/tcp/${controlHost}/8080; then printf "POST /compute/grow?name=%s&pod=%s&held=%s&limit=%s HTTP/1.0\\r\\nHost: peat-control\\r\\nContent-Length: 0\\r\\n\\r\\n" "$COMPUTE_NAME" "$POD_NAME" "$(( cur - inact ))" "$max" >&3; while read -t 3 -r line <&3; do case "$line" in *\\"wait\\":30*) nap=30;; esac; done; exec 3>&-; fi 2>/dev/null; sleep $nap; ` +
   `fi; sleep 0.25; done`

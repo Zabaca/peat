@@ -189,6 +189,10 @@ test("the watcher reads its own cgroup, asks only past three quarters of its lim
   expect(w).toContain('POST /compute/grow?name=%s&pod=%s&held=%s&limit=%s')
   expect(w).toContain('"$COMPUTE_NAME" "$POD_NAME"')
   expect(w).not.toContain("'")
+  // an answer that will not change soon is asked again after thirty seconds, any other after one
+  expect(w).toContain('case "$line" in *\\"wait\\":30*) nap=30;; esac')
+  expect(w).toContain('nap=1;')
+  expect(w).toContain('sleep $nap;')
 })
 
 test("an autoscaled compute's request is its own or the platform's, never above its least, so only its limit moves", () => {
