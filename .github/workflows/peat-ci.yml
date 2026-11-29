@@ -190,6 +190,32 @@ jobs:
           cargo nextest run "${flags[@]}" --release --no-fail-fast -E "package(pageserver) & !($old_pg)"
           cargo test --doc "${flags[@]}" --release
 
+      # TEMPORARY, removed before this branch merges: the safekeeper's random schedules run many
+      # times with core dumps on, to catch the SIGSEGV of run 46196643157 with its seed and a
+      # backtrace.
+      - name: (temporary) the random schedules, many times
+        run: |
+          sudo apt-get install -y -q gdb >/dev/null 2>&1 || true
+          sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/core.%p" >/dev/null
+          ulimit -c unlimited
+          bin=$(find target/release/deps -maxdepth 1 -type f -executable -name 'random_test-*' | head -1)
+          echo "binary: $bin"
+          fails=0
+          for i in $(seq 1 400); do
+            if ! "$bin" test_random_schedules > "$RUNNER_TEMP/rand.log" 2>&1; then
+              fails=$((fails + 1))
+              echo "::group::run $i failed"
+              grep 'Running test with seed' "$RUNNER_TEMP/rand.log" | tail -2
+              tail -6 "$RUNNER_TEMP/rand.log"
+              core=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'core.*' -newer "$RUNNER_TEMP/rand.log" | head -1)
+              [ -n "$core" ] || core=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'core.*' | head -1)
+              if [ -n "$core" ]; then gdb -batch -ex 'bt 40' -ex 'info registers rip' -ex 'thread apply all bt 12' "$bin" "$core" 2>&1 | tail -120; rm -f "$core"; fi
+              echo "::endgroup::"
+              if [ "$fails" -ge 3 ]; then break; fi
+            fi
+          done
+          echo "RANDOM SCHEDULES: $i runs, $fails failed"
+
       # The storage controller's records on both of its stores: every operation, run the same way
       # against a real Kubernetes API server (the envtest build of 1.31) and against a Postgres
       # from this build, the two required to agree (storage_controller/src/persistence/tests.rs);

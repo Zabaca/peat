@@ -19,8 +19,10 @@ fn test_random_schedules() -> anyhow::Result<()> {
         let seed: u64 = rand::rng().random();
         config.network = generate_network_opts(seed);
 
-        let test = config.start(seed);
+        // Peat: the seed is said before anything is started with it, so a run that dies in the
+        // start (a crash prints nothing more) still names its seed.
         warn!("Running test with seed {}", seed);
+        let test = config.start(seed);
 
         let schedule = generate_schedule(seed);
         test.run_schedule(&schedule).unwrap();
