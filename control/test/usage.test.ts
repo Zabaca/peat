@@ -1,3 +1,4 @@
+import { desiredMemory, resizeNote, resizePatch } from '../src/usage'
 import { expect, test } from 'bun:test'
 import { quantityBytes, usageLines } from '../src/usage'
 
@@ -53,7 +54,7 @@ test('a compute is started with the local cache at the size the control layer wa
   // and the spec is written new only for a pod made from the new template
   expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)\n  else await writeSpec(d)")
   expect(database).toContain("const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'")
-  expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
+  expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget, await memoryFor(d)) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
 })
 
 test('the cache volume is the cache and a little over: a tenth, at least 64 MiB', async () => {
@@ -73,4 +74,35 @@ test('the cache, the scratch and a compute\'s memory take a quantity of bytes an
   }
   // a start writes the whole pod template, so a memory that is no quantity would stop every database from waking
   for (const f of ['request', 'limit']) expect(c['memory']!.properties![f]!.pattern).toBe(c['cache']!.pattern)
+})
+
+// ---- a compute's memory, resized while it runs
+const platform = { request: '512Mi', limit: '1Gi' }
+const running = (request: string, limit: string, more: any = {}) => ({
+  metadata: { name: 'compute-orders-x', labels: { compute: 'orders' } },
+  spec: { containers: [{ name: 'compute', resources: { requests: { cpu: '250m', memory: request }, limits: { memory: limit } } }] },
+  status: { phase: 'Running', containerStatuses: [{ name: 'compute', resources: more.applied ?? { requests: { cpu: '250m', memory: request }, limits: { memory: limit } } }], conditions: more.conditions ?? [] },
+})
+
+test("a database's own memory wins part by part over the platform's, and a request never exceeds its limit", () => {
+  expect(desiredMemory(undefined, platform)).toEqual(platform)
+  expect(desiredMemory({}, platform)).toEqual(platform)
+  expect(desiredMemory({ limit: '4Gi' }, platform)).toEqual({ request: '512Mi', limit: '4Gi' })
+  expect(desiredMemory({ request: '2Gi', limit: '4Gi' }, platform)).toEqual({ request: '2Gi', limit: '4Gi' })
+  expect(desiredMemory({ limit: '256Mi' }, platform)).toEqual({ request: '256Mi', limit: '256Mi' })
+  expect(desiredMemory({ limit: 'lots' }, platform)).toEqual(platform)
+})
+
+test('a running compute with another size gets one change to its resources, its CPU kept; one with the size gets none', () => {
+  expect(resizePatch(running('512Mi', '1Gi'), platform)).toBeNull()
+  expect(resizePatch(running('512Mi', '1024Mi'), platform)).toBeNull()
+  expect(resizePatch(running('512Mi', '1Gi'), { request: '1Gi', limit: '4Gi' })).toEqual([{ op: 'replace', path: '/spec/containers/0/resources', value: { requests: { cpu: '250m', memory: '1Gi' }, limits: { memory: '4Gi' } } }])
+  expect(resizePatch({ spec: { containers: [] } }, platform)).toBeNull()
+})
+
+test('a size not applied yet is said in words: waiting for room, not fitting, or being applied', () => {
+  expect(resizeNote(running('512Mi', '1Gi'))).toBe('')
+  expect(resizeNote(running('1Gi', '4Gi', { conditions: [{ type: 'PodResizePending', status: 'True', reason: 'Deferred', message: 'Node didn\'t have enough resource: memory' }] }))).toContain('waits for room on its machine')
+  expect(resizeNote(running('1Gi', '400Gi', { conditions: [{ type: 'PodResizePending', status: 'True', reason: 'Infeasible', message: 'Node didn\'t have enough capacity' }] }))).toContain('does not fit its machine')
+  expect(resizeNote(running('1Gi', '4Gi', { applied: { requests: { memory: '512Mi' }, limits: { memory: '1Gi' } } }))).toBe('its new size is being applied')
 })

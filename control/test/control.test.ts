@@ -164,6 +164,7 @@ describe('what the control layer makes, and what its account must be granted', (
     ],
     CNS: [
       { group: '', resource: 'pods', verbs: ['get', 'list', 'delete'] },
+      { group: '', resource: 'pods/resize', verbs: ['patch'] },
       { group: '', resource: 'secrets', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'apps', resource: 'deployments', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'cert-manager.io', resource: 'certificates', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
@@ -184,7 +185,9 @@ describe('what the control layer makes, and what its account must be granted', (
       const m = /^\/apis?\/(?:(?:v1)|([a-z.0-9-]+)\/v1)\/namespaces\/\$\{(\w+)\}\/([a-z]+)(\/[^?]*)?/.exec(raw!)
       if (!m || !NEEDS[m[2]!]) continue
       const named = Boolean(m[4]) && m[4] !== '/'
-      const granted = NEEDS[m[2]!]!.some((r) => r.group === (m[1] ?? '') && r.resource === m[3] && r.verbs.includes(verbOf(method!, named)))
+      // a call on a pod's resize subresource is the right `pods/resize`, not a right on the pod
+      const resource = /\/resize$/.test(m[4] ?? '') ? `${m[3]}/resize` : m[3]
+      const granted = NEEDS[m[2]!]!.some((r) => r.group === (m[1] ?? '') && r.resource === resource && r.verbs.includes(verbOf(method!, named)))
       expect(granted, `${method} ${raw}`).toBe(true)
       checked++
     }

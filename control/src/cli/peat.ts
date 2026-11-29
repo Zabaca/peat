@@ -10,6 +10,7 @@
 //   peat restore <from> <db> --at <time | log position>    <from> as it was at a moment, as a new database (<from> is untouched)
 //   peat replica <of> <db>                                 a read replica of <of>
 //   peat stop <db>                                         put it to sleep now (the next connection wakes it)
+//   peat resize <db> --memory <size> [--request <size>]    the memory its compute may use (and asks for): a running compute takes it without a restart
 //   peat close <db> | peat open <db>                       refuse every connection until it is opened
 //   peat move <db> --pg <version> [--rehearse | --verify counts|full]  move it to a newer Postgres version under its own name, address and login (a rehearsal copies and compares every row, and switches nothing; --verify full has the move compare every row too)
 //   peat move <db> --retry | --back                        try a failed move again; go back to the last move's version while its old copy is kept
@@ -56,7 +57,7 @@ export function parsePg(v: string | undefined): 18 | 19 {
  */
 export function parseArgs(argv: string[]): { words: string[]; opts: Record<string, string | true> } {
   const words: string[] = [], opts: Record<string, string | true> = {}
-  const takes = new Set(['n', 'namespace', 'kubeconfig', 'context', 'timeout', 'pg', 'at', 'verify'])
+  const takes = new Set(['n', 'namespace', 'kubeconfig', 'context', 'timeout', 'pg', 'at', 'verify', 'memory', 'request'])
   const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'help', 'h'])
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
@@ -189,6 +190,32 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         out.line(`${o.metadata.namespace}/${o.metadata.name}: ${x && woke(x) ? 'stopped, then woken again by a connection' : 'asleep; the next connection wakes it'}`)
         return 0
       }
+      case 'resize': {
+        const o = await find(checkName(a))
+        const size = (v: unknown, what: string): string | undefined => {
+          if (v === undefined) return undefined
+          if (typeof v !== 'string' || !/^[0-9]+(\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$/.test(v)) throw new Refused(`${what} is a size, like 4Gi or 512Mi`)
+          return v
+        }
+        const limit = size(opts['memory'], '--memory'), request = size(opts['request'], '--request')
+        if (!limit && !request) throw new Refused('peat resize <db> --memory <size> [--request <size>]')
+        const changed = await patch(o, { spec: { memory: { ...(limit ? { limit } : {}), ...(request ? { request } : {}) } } })
+        const generation = Number(changed?.metadata?.generation ?? 0)
+        const id = `${o.metadata.namespace}/${o.metadata.name}`
+        if (o.status?.awake !== true) { out.line(`${id}: asleep; it takes the new size when it next starts`); return 0 }
+        // awake: done once its compute reports the size, or says why it cannot have it yet
+        const bytes = (q: unknown) => { const m = /^([0-9.]+)(Ki|Mi|Gi|Ti|k|M|G|T)?$/.exec(String(q ?? '')); return m ? Number(m[1]) * ({ '': 1, k: 1e3, M: 1e6, G: 1e9, T: 1e12, Ki: 2 ** 10, Mi: 2 ** 20, Gi: 2 ** 30, Ti: 2 ** 40 } as Record<string, number>)[m[2] ?? '']! : NaN }
+        const has = (x: any) => (!limit || bytes(x.status?.memory?.limit) === bytes(limit)) && (!request || bytes(x.status?.memory?.request) === bytes(request))
+        const stuck = (x: any) => typeof x.status?.resize === 'string' && x.status.resize !== '' && x.status.resize !== 'its new size is being applied'
+        // an answer counts once the control layer has judged this change (status.sizedAt), not an earlier one's leftover
+        const judged = (y: any) => Number(y.status?.sizedAt ?? -1) >= generation
+        const x = wait ? await waitFor(k, o.metadata.namespace, o.metadata.name, (y) => (judged(y) && ((has(y) && !y.status?.resize) || stuck(y))) || y.status?.awake === false, { ...w, what: 'resized' }) : null
+        if (!x) out.line(`${id}: asked`)
+        else if (stuck(x)) out.line(`${id}: ${x.status.resize}`)
+        else if (x.status?.awake === false) out.line(`${id}: asleep; it takes the new size when it next starts`)
+        else out.line(`${id}: resized without a restart: it may use ${x.status.memory.limit} and asks for ${x.status.memory.request}`)
+        return 0
+      }
       case 'close': case 'open': {
         const o = await find(checkName(a))
         await patch(o, { spec: { closed: verb === 'close' } })
@@ -304,7 +331,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
 const HELP = [
   'peat: a platform\'s databases, through your own Kubernetes login',
   '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>',
-  '  peat replica <of> <db>', '  peat stop <db>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
+  '  peat replica <of> <db>', '  peat stop <db>', '  peat resize <db> --memory <size> [--request <size>]', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
   'options: -n/--namespace (default: the kubeconfig context\'s), -A (look a database up in every namespace), --kubeconfig, --context, --no-wait, --timeout <seconds>',
 ]
 

@@ -35,3 +35,47 @@ export function usageLines(pods: any[]): string[] {
 
 /** The size in MiB of the volume that holds a local cache of `mb` MiB: the cache and a little over (a tenth, at least 64 MiB), so the file's own bookkeeping never fills it. */
 export const cacheVolumeMi = (mb: number): number => mb + Math.max(64, Math.ceil(mb / 10))
+
+// ---- a compute's memory: what a database asks for, and what its pod has
+
+export interface Memory { request: string; limit: string }
+/**
+ * The memory a database's compute should have: its own (`spec.memory` of its Database object), each part where it names one, else the
+ * platform's. A request above the limit is lowered to it (Kubernetes refuses a pod whose request exceeds its limit), so a database
+ * that names only a small limit still starts.
+ */
+export function desiredMemory(own: { request?: string; limit?: string } | undefined, platform: Memory): Memory {
+  const limit = quantityBytes(own?.limit) !== undefined ? (own!.limit as string) : platform.limit
+  const request = quantityBytes(own?.request) !== undefined ? (own!.request as string) : platform.request
+  return (quantityBytes(request) ?? 0) > (quantityBytes(limit) ?? Infinity) ? { request: limit, limit } : { request, limit }
+}
+const computeContainer = (pod: any): { index: number; c: any } | undefined => {
+  const cs: any[] = pod?.spec?.containers ?? []
+  const index = Math.max(0, cs.findIndex((x) => x.name === 'compute'))
+  return cs[index] ? { index, c: cs[index] } : undefined
+}
+/**
+ * The change that gives a running compute pod the memory `want`, for the pod's `resize` subresource (a JSON patch of its compute
+ * container's resources, its CPU kept); null when the pod already asks for it. Sizes are compared in bytes, so 1Gi and 1024Mi are one.
+ */
+export function resizePatch(pod: any, want: Memory): { op: string; path: string; value: unknown }[] | null {
+  const at = computeContainer(pod)
+  if (!at) return null
+  const r = at.c.resources ?? {}
+  const same = quantityBytes(r.requests?.memory) === quantityBytes(want.request) && quantityBytes(r.limits?.memory) === quantityBytes(want.limit)
+  if (same) return null
+  return [{ op: 'replace', path: `/spec/containers/${at.index}/resources`, value: { ...r, requests: { ...(r.requests ?? {}), memory: want.request }, limits: { ...(r.limits ?? {}), memory: want.limit } } }]
+}
+/**
+ * What a person should know about a compute pod's size, or '' when it has what it asks for: the kubelet has not applied a new size
+ * yet, cannot now (no room on the machine: it retries), or never can on this machine.
+ */
+export function resizeNote(pod: any): string {
+  const at = computeContainer(pod)
+  const pending = (pod?.status?.conditions ?? []).find((c: any) => c.type === 'PodResizePending' && c.status === 'True')
+  if (pending?.reason === 'Infeasible') return `its new size does not fit its machine: ${String(pending.message ?? '').slice(0, 200)}; it keeps its size until it starts again`
+  if (pending) return `its new size waits for room on its machine: ${String(pending.message ?? '').slice(0, 200)}`
+  const applied = (pod?.status?.containerStatuses ?? []).find((s: any) => s.name === at?.c.name)?.resources
+  if (at && applied && (quantityBytes(applied.limits?.memory) !== quantityBytes(at.c.resources?.limits?.memory) || quantityBytes(applied.requests?.memory) !== quantityBytes(at.c.resources?.requests?.memory))) return 'its new size is being applied'
+  return ''
+}

@@ -7,7 +7,7 @@ import { CNS, COMPUTE_CACHE_MB, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_ME
 import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
-import { cacheVolumeMi } from '../usage'
+import { cacheVolumeMi, type Memory } from '../usage'
 
 // The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
 
@@ -187,7 +187,7 @@ export async function replicaCatchup(d: Db, lsn: string | null): Promise<void> {
 }
 
 /** A compute's pod. A move's target (`moveTarget`) carries the label its network rule selects and mounts the move's script at /move. */
-export const computePodTemplate = (d: Db, moveTarget = false) => {
+export const computePodTemplate = (d: Db, moveTarget = false, memory: Memory = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }) => {
   const labels = { app: 'peat-compute', compute: d.name, tenant: d.tenant, ...(moveTarget ? { [MOVE_TARGET_LABEL]: 'target' } : {}) }
   return {
     metadata: { labels },
@@ -214,7 +214,7 @@ export const computePodTemplate = (d: Db, moveTarget = false) => {
         args: ['--pgdata=/var/db/postgres/compute', '--connstr=postgresql://cloud_admin@localhost:5432/postgres', '--config=/config/config.json', '--pgbin=/usr/local/bin/postgres', `--compute-id=${d.name}`, '--dev'],
         env: [{ name: 'OTEL_SDK_DISABLED', value: 'true' }, { name: 'COMPUTE_NAME', value: d.name }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } }],
         ports: [{ containerPort: 5432 }, { containerPort: 3080 }],
-        resources: { requests: { cpu: '250m', memory: COMPUTE_MEMORY_REQUEST }, limits: { memory: COMPUTE_MEMORY_LIMIT } },
+        resources: { requests: { cpu: '250m', memory: memory.request }, limits: { memory: memory.limit } },
         // Ready means the login works: compute_ctl starts Postgres first and creates the spec's role and database a little later (longer under load), and a pod that is only listening answers a client with
         // "password authentication failed" (found 2026-11-17, making databases in batches of ten); so the probe asks Postgres whether the role and database exist (an exec probe judges only the exit code, so the answer is piped to grep: the first version of it passed on an empty answer). A tcp probe on 5432 was the first version.
         readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d)] }, periodSeconds: 1, timeoutSeconds: 3 },
