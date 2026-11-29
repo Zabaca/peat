@@ -7,7 +7,7 @@ import { CNS, COMPUTE_CACHE_MB, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_ME
 import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
-import { cacheVolumeMi, type Memory } from '../usage'
+import { cacheVolumeMi, type Memory, watcherScript } from '../usage'
 
 // The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
 
@@ -187,7 +187,7 @@ export async function replicaCatchup(d: Db, lsn: string | null): Promise<void> {
 }
 
 /** A compute's pod. A move's target (`moveTarget`) carries the label its network rule selects and mounts the move's script at /move. */
-export const computePodTemplate = (d: Db, moveTarget = false, memory: Memory = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }) => {
+export const computePodTemplate = (d: Db, moveTarget = false, memory: Memory = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }, watch = false) => {
   const labels = { app: 'peat-compute', compute: d.name, tenant: d.tenant, ...(moveTarget ? { [MOVE_TARGET_LABEL]: 'target' } : {}) }
   return {
     metadata: { labels },
@@ -210,7 +210,8 @@ export const computePodTemplate = (d: Db, moveTarget = false, memory: Memory = {
         // (`GET /compute/current`, 3 s at most). Yes: it exits, and the pod restarts the container in place (a crash costs a restart, not a replacement). No, or no answer: it stays up and not Ready and never starts
         // compute_ctl again, because a restarted compute re-elects itself at a still higher term and fences the compute that replaced it (seen 2026-11-19, the fence drill: three rounds in 75 s). A pod cut off from the control
         // layer cannot get a yes, so it stays down: the safe side. A pod told to stop (SIGTERM) passes it on and exits.
-        command: ['/bin/sh', '-c', `term=; trap 'term=1; kill -TERM $p 2>/dev/null' TERM INT; /usr/local/bin/compute_ctl "$@" & p=$!; wait $p; wait $p; rc=$?; [ -n "$term" ] && exit $rc; if timeout 3 bash -c 'exec 3<>/dev/tcp/peat-control.${NS}.svc/8080 && printf "GET /compute/current?name=%s&pod=%s HTTP/1.0\\r\\nHost: peat-control\\r\\n\\r\\n" "$0" "$1" >&3 && grep -q "\\"current\\":true" <&3' "$COMPUTE_NAME" "$POD_NAME"; then echo "compute_ctl exited ($rc): this pod is still the current compute: restarting in place"; exit $rc; fi; echo "compute_ctl exited ($rc): not the current compute, or the control layer did not answer: not started again here; the control layer replaces this pod"; while :; do sleep 3600 & wait $!; done`, 'compute'],
+        // a compute whose size is left to its use (`watch`) runs a watcher of its own memory beside compute_ctl (watcherScript, usage.ts): it ends with the container
+        command: ['/bin/sh', '-c', `term=; trap 'term=1; kill -TERM $p 2>/dev/null' TERM INT; ${watch ? `bash -c '${watcherScript(`peat-control.${NS}.svc`)}' & ` : ''}/usr/local/bin/compute_ctl "$@" & p=$!; wait $p; wait $p; rc=$?; [ -n "$term" ] && exit $rc; if timeout 3 bash -c 'exec 3<>/dev/tcp/peat-control.${NS}.svc/8080 && printf "GET /compute/current?name=%s&pod=%s HTTP/1.0\\r\\nHost: peat-control\\r\\n\\r\\n" "$0" "$1" >&3 && grep -q "\\"current\\":true" <&3' "$COMPUTE_NAME" "$POD_NAME"; then echo "compute_ctl exited ($rc): this pod is still the current compute: restarting in place"; exit $rc; fi; echo "compute_ctl exited ($rc): not the current compute, or the control layer did not answer: not started again here; the control layer replaces this pod"; while :; do sleep 3600 & wait $!; done`, 'compute'],
         args: ['--pgdata=/var/db/postgres/compute', '--connstr=postgresql://cloud_admin@localhost:5432/postgres', '--config=/config/config.json', '--pgbin=/usr/local/bin/postgres', `--compute-id=${d.name}`, '--dev'],
         env: [{ name: 'OTEL_SDK_DISABLED', value: 'true' }, { name: 'COMPUTE_NAME', value: d.name }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } }],
         ports: [{ containerPort: 5432 }, { containerPort: 3080 }],

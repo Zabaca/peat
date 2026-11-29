@@ -161,6 +161,7 @@ describe('what the control layer makes, and what its account must be granted', (
       { group: 'apps', resource: 'statefulsets', verbs: ['get', 'list', 'create', 'update', 'delete'] },
       { group: 'batch', resource: 'jobs', verbs: ['get'] },
       { group: 'coordination.k8s.io', resource: 'leases', verbs: ['get', 'list', 'create', 'update', 'patch'] },
+      { group: '', resource: 'serviceaccounts/token', verbs: ['create'] },
     ],
     CNS: [
       { group: '', resource: 'pods', verbs: ['get', 'list', 'delete'] },
@@ -186,13 +187,13 @@ describe('what the control layer makes, and what its account must be granted', (
       if (!m || !NEEDS[m[2]!]) continue
       const named = Boolean(m[4]) && m[4] !== '/'
       // a call on a pod's resize subresource is the right `pods/resize`, not a right on the pod
-      const resource = /\/resize$/.test(m[4] ?? '') ? `${m[3]}/resize` : m[3]
+      const resource = /\/resize$/.test(m[4] ?? '') ? `${m[3]}/resize` : /\/token$/.test(m[4] ?? '') ? `${m[3]}/token` : m[3]
       const granted = NEEDS[m[2]!]!.some((r) => r.group === (m[1] ?? '') && r.resource === resource && r.verbs.includes(verbOf(method!, named)))
       expect(granted, `${method} ${raw}`).toBe(true)
       checked++
     }
     expect(checked).toBeGreaterThan(30)
-    expect(NEEDS['NS']!.map((r) => r.resource).sort()).toEqual(['configmaps', 'jobs', 'leases', 'pods', 'secrets', 'statefulsets'])
+    expect(NEEDS['NS']!.map((r) => r.resource).sort()).toEqual(['configmaps', 'jobs', 'leases', 'pods', 'secrets', 'serviceaccounts/token', 'statefulsets'])
     // Nodes: read and the dead taint patched, never created or deleted (an admission rule holds the patch to the platform's machines)
     for (const m of control.matchAll(/kube\('(GET|POST|PUT|PATCH|DELETE)', `\/api\/v1\/nodes/g)) expect(['GET', 'PATCH']).toContain(m[1]!)
   })
@@ -304,15 +305,20 @@ describe('who may call which route', () => {
     expect(control).toContain('server.requestIP(req)')
   })
 
-  test('a caller in no class fails closed (only /healthz and /metrics), a compute is held to the one route it asks, and only the pod\'s own loopback is not narrowed', () => {
+  test('a caller in no class fails closed (only /healthz and /metrics), a compute is held to the two routes it asks about itself, and only the pod\'s own loopback is not narrowed', () => {
     const routes = callerRoutes()
     const allowed = (cls: string, method: string, path: string) => routes[cls]!.some(([m, re]) => m === method && re.test(path))
     const handler = control.slice(control.indexOf('async fetch(req, server)'))
     const served = [...handler.matchAll(/path === '(\/[^']+)'/g)].map((m) => m[1]!).concat([...handler.matchAll(/path\.startsWith\('(\/[^']+)'\)/g)].map((m) => m[1]! + 'x'))
     expect(served.length).toBeGreaterThan(20)
-    for (const p of served.filter((p) => p !== '/compute/current')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('compute', method, p), `a compute may not ${method} ${p}`).toBe(false)
+    // a compute asks two things, each about itself: whether it is still its database's compute, and (its size left to its use) for room
+    for (const p of served.filter((p) => p !== '/compute/current' && p !== '/compute/grow')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('compute', method, p), `a compute may not ${method} ${p}`).toBe(false)
     expect(allowed('compute', 'GET', '/compute/current')).toBe(true)
     expect(allowed('compute', 'POST', '/compute/current')).toBe(false)
+    expect(allowed('compute', 'POST', '/compute/grow')).toBe(true)
+    expect(allowed('compute', 'GET', '/compute/grow')).toBe(false)
+    // and the ask is answered only to the pod it names: its address is that pod's
+    expect(control).toContain("if (!callerIp || pod.json.status?.podIP !== callerIp.replace(/^::ffff:/, '')) return { status: 403, body: { grown: false, why: 'a compute asks for itself only' } }")
     for (const p of served.filter((p) => p !== '/healthz' && p !== '/metrics')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('unknown', method, p), `an unknown caller may not ${method} ${p}`).toBe(false)
     expect(allowed('unknown', 'GET', '/healthz')).toBe(true)
     expect(allowed('unknown', 'GET', '/metrics')).toBe(true)

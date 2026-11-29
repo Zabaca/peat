@@ -341,6 +341,7 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'COMPUTE_MEMORY_REQUEST', value: s.computes.memory.request },
     { name: 'COMPUTE_MEMORY_LIMIT', value: s.computes.memory.limit },
     { name: 'PGDATA_LIMIT', value: s.computes.scratch },
+    { name: 'STATS_ACCOUNT', value: STATS_ACCOUNT },
     { name: 'COMPUTE_CACHE', value: s.computes.cache },
     // a compute waits 10 s, not Neon's 150 s, on a pageserver that stopped answering, and a dial to a machine that lost power gives up after 5 s
     { name: 'PS_RESPONSE_DISCONNECT_MS', value: '10000' },
@@ -388,11 +389,19 @@ const CRUD = ['get', 'list', 'create', 'update', 'patch', 'delete']
  * database its name; in the gateways' namespace, read and delete the gateways' pods (one on a dead machine is replaced at once); cluster-wide,
  * read Nodes and patch them (the dead taint, the one change the node guard allows, and only on a platform machine).
  */
+/** The account whose token the control layer shows a machine's kubelet, and nothing else: it may read a node's stats and has no other right. */
+export const STATS_ACCOUNT = 'peat-stats'
 export function controlAccount(r: Resolved): Manifest[] {
   const n = r.names
   return [
     { apiVersion: 'v1', kind: 'ServiceAccount', metadata: meta(r, CONTROL_ACCOUNT, n.namespace) },
-    ...role(r, n.namespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['secrets', 'configmaps'], CRUD), rule(['apps'], ['statefulsets'], ['get', 'list', 'create', 'update', 'delete']), rule(['batch'], ['jobs'], ['get']), rule(['coordination.k8s.io'], ['leases'], ['get', 'list', 'create', 'update', 'patch'])]),
+    // What an autoscaled compute holds is read from its machine's kubelet, whose certificate no authority here signs, so whoever answers
+    // at that address sees the token sent. The control layer therefore never sends its own: it asks for a short-lived token of this
+    // account (the one right below: create on this account's token), which can read a node's stats and do nothing else.
+    { apiVersion: 'v1', kind: 'ServiceAccount', metadata: meta(r, STATS_ACCOUNT, n.namespace), automountServiceAccountToken: false },
+    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(r, STATS_ACCOUNT), rules: [rule([''], ['nodes/stats'], ['get'])] },
+    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRoleBinding', metadata: meta(r, STATS_ACCOUNT), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: STATS_ACCOUNT }, subjects: [{ kind: 'ServiceAccount', name: STATS_ACCOUNT, namespace: n.namespace }] },
+    ...role(r, n.namespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['secrets', 'configmaps'], CRUD), rule(['apps'], ['statefulsets'], ['get', 'list', 'create', 'update', 'delete']), rule(['batch'], ['jobs'], ['get']), rule(['coordination.k8s.io'], ['leases'], ['get', 'list', 'create', 'update', 'patch']), { apiGroups: [''], resources: ['serviceaccounts/token'], resourceNames: [STATS_ACCOUNT], verbs: ['create'] }]),
     // no pods/exec: the operator grants it for a move's own pods while the move needs them (moveExecGrant), and takes it back after
     // pods/resize: a running compute's memory changed where it runs (reconcileSizes); it changes a pod's resources and nothing else of it
     ...role(r, n.computeNamespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['pods/resize'], ['patch']), rule([''], ['secrets'], CRUD), rule(['apps'], ['deployments'], CRUD), rule(['cert-manager.io'], ['certificates'], CRUD)]),

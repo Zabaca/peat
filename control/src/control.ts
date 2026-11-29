@@ -28,7 +28,7 @@ import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafek
 import { acquireLease, gatewayPeers, isLeader, leaderTick, leaseSeen, ME } from './control/leader'
 import { notDeleting, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
-import { reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
+import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
 import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
 import { repoint, resafekeepers } from './control/hooks'
 
@@ -50,7 +50,7 @@ const CALLER_ROUTES: Record<string, [string, RegExp][]> = {
   ],
   safekeeper: [['GET', /^\/sk\/\d+\/may-start-empty$/]],
   controller: [['PUT', /^\/hook\/[^/]+$/]],
-  compute: [['GET', /^\/compute\/current$/]],
+  compute: [['GET', /^\/compute\/current$/], ['POST', /^\/compute\/grow$/]],
   unknown: [['GET', /^\/(healthz|metrics)$/]],
 }
 let callerCache: { at: number; ips: Promise<Map<string, string>> } | undefined
@@ -229,6 +229,13 @@ Bun.serve({
         const cur = await livePod(name)
         // newline-terminated: the pod's shell reads the answer with grep, which does not act on an unterminated last line until the connection closes
         return new Response(JSON.stringify({ current: dep.status === 200 && dep.json.spec.replicas === 1 && cur?.metadata?.name === pod }) + '\n', { headers: { 'content-type': 'application/json' } })
+      }
+      if (req.method === 'POST' && path === '/compute/grow') {
+        // a compute whose size is left to its use asks for room (its own watcher saw it hold three quarters of its limit)
+        const name = url.searchParams.get('name') ?? '', pod = url.searchParams.get('pod') ?? '', held = Number(url.searchParams.get('held'))
+        if (!DB_NAME.test(name) || !POD_NAME.test(pod) || !Number.isFinite(held)) return json({ grown: false, why: 'bad ask' }, 400)
+        const r = await growCompute(name, pod, held, server.requestIP(req)?.address)
+        return new Response(JSON.stringify(r.body) + '\n', { status: r.status, headers: { 'content-type': 'application/json' } })
       }
       if (req.method === 'POST' && path === '/wal-trim') {
         // one database now: ?db=<name>&dry=1 reads and reports without deleting; without dry it deletes (needs a look before: the first call with dry=0 only records the floor)

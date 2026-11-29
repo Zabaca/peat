@@ -93,6 +93,19 @@ describe('keeping them', () => {
     expect(o().spec.memory).toEqual({ limit: '900Gi', request: '800Gi' })
     expect(lines.at(-1)).toContain('shop/orders: its new size does not fit its machine')
   })
+  test('resize --min --max leaves the size to its use; a fixed size ends that; one bound alone, or a fixed size beside them, is refused', async () => {
+    made('orders')
+    const o = () => k.get(DB, 'databases', 'shop', 'orders')
+    expect(await peat('resize', 'orders', '--min', '512Mi', '--max', '4Gi')).toBe(0)
+    expect(o().spec.autoscale).toEqual({ min: '512Mi', max: '4Gi' })
+    expect(lines.at(-1)).toContain('shop/orders: its size follows its use, between 512Mi and 4Gi')
+    expect(await peat('resize', 'orders', '--min', '512Mi')).toBe(1)
+    expect(await peat('resize', 'orders', '--min', '512Mi', '--max', '4Gi', '--memory', '2Gi')).toBe(1)
+    o().status.awake = false
+    expect(await peat('resize', 'orders', '--memory', '2Gi')).toBe(0)
+    expect(o().spec.autoscale ?? null).toBeNull()
+    expect(o().spec.memory).toEqual({ limit: '2Gi' })
+  })
   test('resize of a sleeping database says when it takes effect; a size that is no size, or none, is refused', async () => {
     made('orders')
     k.get(DB, 'databases', 'shop', 'orders').status.awake = false

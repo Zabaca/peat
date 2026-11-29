@@ -66,7 +66,10 @@ export function resizePatch(pod: any, want: Memory): { op: string; path: string;
   const r = at.c.resources ?? {}
   const same = quantityBytes(r.requests?.memory) === quantityBytes(want.request) && quantityBytes(r.limits?.memory) === quantityBytes(want.limit)
   if (same) return null
-  return [{ op: 'replace', path: `/spec/containers/${at.index}/resources`, value: { ...r, requests: { ...(r.requests ?? {}), memory: want.request }, limits: { ...(r.limits ?? {}), memory: want.limit } } }]
+  // the change holds only for the pod as it was read: a `test` of the limit it was decided from, so that a slower writer (the size
+  // loop, with a reading some seconds old) cannot undo a change made meanwhile (a compute's own ask for room); it fails, and decides again
+  const path = `/spec/containers/${at.index}/resources`
+  return [...(r.limits?.memory !== undefined ? [{ op: 'test', path: `${path}/limits/memory`, value: r.limits.memory }] : []), { op: 'replace', path, value: { ...r, requests: { ...(r.requests ?? {}), memory: want.request }, limits: { ...(r.limits ?? {}), memory: want.limit } } }]
 }
 /**
  * What a person should know about a compute pod's size, or '' when it has what it asks for: the kubelet has not applied a new size
@@ -106,3 +109,93 @@ export function resizeMissing(status: number, body: any): boolean {
   if (status !== 404) return false
   return !(body?.details?.kind === 'pods' || /^pods? "/.test(String(body?.message ?? '')))
 }
+
+// ---- a compute's memory, set by its use (spec.autoscale)
+
+/** What decides a database's size when it is left to its use: the least and the most its compute may use. */
+export interface Autoscale { min: string; max: string }
+export interface ScaleState { quietSince?: number }
+export interface ScaleSample {
+  /** The limit the compute has now, in bytes. */
+  limit: number
+  /** What it holds that cannot be given back at once (the kubelet's working set: its processes' memory and the cache pages in use), in bytes. */
+  working: number
+  /** What its machine has free, in bytes; undefined when not known. */
+  machineFree?: number
+  now: number
+}
+/** A compute grows when it holds this share of its limit, and is quiet when it holds less than QUIET of it. */
+export const SCALE_GROW_AT = 0.85
+export const SCALE_QUIET_AT = 0.4
+const MI = 2 ** 20
+const wholeMi = (bytes: number) => Math.ceil(bytes / (64 * MI)) * 64 * MI
+/**
+ * The limit a compute left to its use should have now, in bytes, and the state to keep. Pure.
+ * - It grows at once, by half again (at least 256 MiB), when it holds 85% of its limit: a compute that reaches its limit is killed, and
+ *   more room is cheap to give. Never past `max`, and never when its machine has less free than the step and a tenth of the step over.
+ * - It shrinks slowly: only after `quietMs` in a row below 40% of its limit, and then to twice what it holds, so it lands at half full.
+ *   Never below `min`. (A limit lowered below what a compute holds is refused by the kubelet, so a wrong guess here costs nothing.)
+ * - A limit outside min..max (the bounds changed, or it started elsewhere) is brought inside at once.
+ */
+export function scaleStep(s: ScaleSample, a: { min: number; max: number }, state: ScaleState, quietMs: number): { limit: number; state: ScaleState; why: string } {
+  const min = wholeMi(a.min), max = Math.max(min, wholeMi(a.max))
+  if (s.limit < min) return { limit: min, state: {}, why: 'below its least' }
+  if (s.limit > max && s.working < max * SCALE_GROW_AT) return { limit: max, state: {}, why: 'above its most' }
+  if (s.working >= s.limit * SCALE_GROW_AT && s.limit < max) {
+    const step = Math.max(256 * MI, Math.floor(s.limit / 2))
+    const next = Math.min(max, wholeMi(s.limit + step))
+    if (s.machineFree !== undefined && s.machineFree < (next - s.limit) * 1.1) return { limit: s.limit, state: {}, why: 'its machine has no room to grow it' }
+    return { limit: next, state: {}, why: `it held ${Math.round((s.working / s.limit) * 100)}% of its limit` }
+  }
+  if (s.working < s.limit * SCALE_QUIET_AT && s.limit > min) {
+    const since = state.quietSince ?? s.now
+    if (s.now - since < quietMs) return { limit: s.limit, state: { quietSince: since }, why: '' }
+    const next = Math.max(min, wholeMi(s.working * 2))
+    if (next < s.limit) return { limit: next, state: {}, why: `quiet for ${Math.round(quietMs / 60_000)} min at ${Math.round((s.working / s.limit) * 100)}% of its limit` }
+  }
+  return { limit: s.limit, state: {}, why: '' }
+}
+/** A size in bytes as a quantity of whole MiB (the unit the limits are stepped in). */
+export const mi = (bytes: number): string => `${Math.round(bytes / MI)}Mi`
+/** A database's autoscale bounds when both are sizes and the least is no more than the most; undefined otherwise (it then has a fixed size). */
+export function autoscaleOf(spec: any): { min: number; max: number } | undefined {
+  const min = quantityBytes(spec?.autoscale?.min), max = quantityBytes(spec?.autoscale?.max)
+  return min !== undefined && max !== undefined && min > 0 && max >= min ? { min, max } : undefined
+}
+/**
+ * What an autoscaled compute asks for (its request) for the whole life of its pod: its database's own, or the platform's, lowered to
+ * its least where that is more. Only the limit moves with its use: a limit raised needs no room on its machine's books, where a
+ * request raised can be put off by the kubelet, the limit with it, at the moment the room is needed.
+ */
+export function scaledRequest(own: string | undefined, platform: string, minBytes: number): string {
+  const r = (quantityBytes(own) ?? 0) > 0 ? (own as string) : platform
+  return (quantityBytes(r) ?? Infinity) > minBytes ? mi(minBytes) : r
+}
+
+/**
+ * The limit a compute that asks for room gets at once, in bytes (its own watcher saw it hold three quarters of its limit): enough
+ * that what it holds is half of it, and at least half again. Never past `max`; the limit it has when there is nothing to give, or its
+ * machine has less free than the step and a tenth of the step over. Pure.
+ */
+export function growNow(s: { limit: number; held: number; machineFree?: number }, a: { min: number; max: number }): { limit: number; why: string } {
+  const max = Math.max(wholeMi(a.min), wholeMi(a.max))
+  if (s.limit >= max) return { limit: s.limit, why: 'it is at its most' }
+  const next = Math.min(max, wholeMi(Math.max(s.limit * 1.5, s.held * 2)))
+  if (s.machineFree !== undefined && s.machineFree < (next - s.limit) * 1.1) return { limit: s.limit, why: 'its machine has no room to grow it' }
+  return { limit: next, why: `it held ${Math.round((s.held / s.limit) * 100)}% of its limit` }
+}
+
+/**
+ * The watcher a compute left to its use runs beside Postgres (bash, started by the pod's shell): four times a second it reads what its
+ * own cgroup holds that cannot be given back at once (memory.current less inactive_file, as the kubelet counts a working set) and, past
+ * three quarters of its limit, asks the control layer for room (`POST /compute/grow`, which answers only the pod itself). The kubelet's
+ * own reading is 10 to 15 s old, and a compute can pass its limit in less (measured 2026-11-29: 80 MB a second, killed before a 5 s loop
+ * saw it), so the compute watches itself, as Neon's does. After an ask it waits a second (a resize takes one or two to land), or thirty
+ * when the answer says nothing will be different sooner (`"wait":30`: its size is fixed, it is at its most, its machine is full).
+ */
+export const watcherScript = (controlHost: string): string =>
+  // a machine whose cgroups are of the first version has no such file: nothing to watch, and no line a pass in the log
+  `[ -r /sys/fs/cgroup/memory.max ] || exit 0; while :; do read -r max < /sys/fs/cgroup/memory.max; read -r cur < /sys/fs/cgroup/memory.current; inact=0; while read -r k v; do if [ "$k" = inactive_file ]; then inact=$v; break; fi; done < /sys/fs/cgroup/memory.stat; ` +
+  `if [ "$max" != max ] && [ $(( (cur - inact) * 4 )) -gt $(( max * 3 )) ]; then ` +
+  `nap=1; if exec 3<>/dev/tcp/${controlHost}/8080; then printf "POST /compute/grow?name=%s&pod=%s&held=%s&limit=%s HTTP/1.0\\r\\nHost: peat-control\\r\\nContent-Length: 0\\r\\n\\r\\n" "$COMPUTE_NAME" "$POD_NAME" "$(( cur - inact ))" "$max" >&3; while read -t 3 -r line <&3; do case "$line" in *\\"wait\\":30*) nap=30;; esac; done; exec 3>&-; fi 2>/dev/null; sleep $nap; ` +
+  `fi; sleep 0.25; done`

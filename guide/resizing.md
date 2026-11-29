@@ -66,6 +66,40 @@ database that goes over its limit is restarted, and its sessions end.
 A size set on a database is that database's alone. Its branches, its read replicas and the copy a version move works on each have the
 platform's size unless you set their own.
 
-## What is not here yet
+## A size that follows use
 
-Peat does not resize a database by itself as load changes. The size is what you set.
+Give a database a least and a most, and Peat sets its size between them by itself:
+
+```sh
+peat resize orders --min 512Mi --max 8Gi
+```
+
+```yaml
+spec:
+  autoscale:
+    min: 512Mi
+    max: 8Gi
+```
+
+- **It starts at the least** each time it wakes, whatever it grew to before it slept, and climbs again in steps of a second or two.
+- **It grows at once.** A small watcher beside Postgres reads the database's own memory four times a second. When what its sessions
+  and queries hold passes three quarters of its limit, it asks for room and gets enough that it sits at half: in our test a database
+  went from 512 MiB to 3.7 GiB in four steps while fourteen sessions piled up 2.3 GB between them, and none was cut.
+- **It shrinks slowly.** After five quiet minutes below 40% of its limit it comes down to twice what it holds, never below the least.
+  Kubernetes refuses to lower a limit below what a database holds, so a shrink cannot squeeze a busy one.
+- **It does not grow into a full machine.** The Database's `status.scaled` says the last change and why, or that its machine had no
+  room.
+- **`peat resize orders --memory 4Gi`** sets a fixed size again.
+
+What it follows is the memory that sessions and queries hold. Cached data does not count: it is given back whenever something else
+needs the room, and it is read from the machine's disk nearly as fast. So a database under a heavy read load can stay at its least
+and still be fast.
+
+**What it cannot outrun:** one query that takes gigabytes within a second or two. A resize takes a second or two to land, and a
+database that passes its limit first is restarted. Set a least large enough for your heaviest single query, or cap what one query may
+use (`work_mem`).
+
+A database given a least and a most while it is running takes the watcher at its next start; until then its size is still adjusted,
+from a reading that is some seconds old.
+
+It needs Kubernetes 1.33 or newer. On an older cluster the database runs at its least.
