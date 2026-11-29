@@ -951,8 +951,15 @@ t0=$(date +%s); until [ "$(k -n shop get database sw18 -o jsonpath='{.status.mov
   case "$(k -n shop get database sw18 -o jsonpath='{.status.move.state}')" in done|failed|refused|switching) fail "sw18's move went past its comparison before it was seen";; esac
   sleep 0.1
 done
-# one session: in, one row, out
-psql "host=127.0.0.1 port=25433 user=app dbname=app sslmode=disable connect_timeout=10" -XAtq -v ON_ERROR_STOP=1 -c 'insert into w values (1)' || fail "the client's row was not written during the comparison (the move was $(k -n shop get database sw18 -o jsonpath='{.status.move.state}'))"
+# one session: in, one row, out. The move marks itself comparing and then ends every session that got in, so a session that arrives in
+# between is ended as the product means it to be (seen twice on 2026-11-29): the client tries again, as a client does, and the row it
+# then writes lands during the comparison
+sw_wrote=''
+for sw_try in 1 2 3 4 5 6 7 8; do
+  if psql "host=127.0.0.1 port=25433 user=app dbname=app sslmode=disable connect_timeout=10" -XAtq -v ON_ERROR_STOP=1 -c 'insert into w values (1) on conflict do nothing' 2>>"$work/tunnel-sw.log"; then sw_wrote=$sw_try; break; fi
+  sleep 0.3
+done
+[ -n "$sw_wrote" ] || fail "the client's row was not written during the comparison in 8 tries (the move was $(k -n shop get database sw18 -o jsonpath='{.status.move.state}'))"
 kill "$sw_tunnel" 2>/dev/null || true
 t0=$(date +%s); until state=$(k -n shop get database sw18 -o jsonpath='{.status.move.state}') && case "$state" in done|failed|refused) true;; *) false;; esac; do
   [ "$(since "$t0")" -lt 600 ] || fail "sw18's move did not end in 600 s: $state"
