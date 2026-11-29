@@ -61,7 +61,7 @@ test('the cache volume is the cache and a little over: a tenth, at least 64 MiB'
   expect(cacheVolumeMi(8192)).toBe(9012)
 })
 
-test('the cache and the scratch take a quantity of bytes and nothing else', async () => {
+test('the cache, the scratch and a compute\'s memory take a quantity of bytes and nothing else', async () => {
   const { platformSpec } = await import('../src/api/v1alpha1')
   const c = platformSpec.properties!.computes!.properties!
   for (const f of ['cache', 'scratch']) {
@@ -69,4 +69,6 @@ test('the cache and the scratch take a quantity of bytes and nothing else', asyn
     for (const ok of ['1Gi', '512Mi', '0', '2G', '1.5Gi']) expect(re.test(ok), `${f} ${ok}`).toBe(true)
     for (const bad of ['1GB', '1 Gi', '512m', '-1Gi', 'lots', '']) expect(re.test(bad), `${f} ${bad}`).toBe(false)
   }
+  // a start writes the whole pod template, so a memory that is no quantity would stop every database from waking
+  for (const f of ['request', 'limit']) expect(c['memory']!.properties![f]!.pattern).toBe(c['cache']!.pattern)
 })

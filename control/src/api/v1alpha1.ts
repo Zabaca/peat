@@ -15,10 +15,13 @@ export type PgVersion = (typeof PG_VERSIONS)[number]
 
 // ---- shared shapes
 
+/** A size as a Kubernetes quantity of bytes (1Gi, 512Mi, 2G): what usage.ts's quantityBytes reads. */
+const QUANTITY = '^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$'
+
 const memory = (what: string, request: string, limit: string): Schema =>
   obj(`The memory ${what} asks for and may use.`, {
-    request: str('What the pod asks for (a Kubernetes quantity).', { default: request }),
-    limit: str('What it may use before it is killed.', { default: limit }),
+    request: str('What the pod asks for (a Kubernetes quantity).', { default: request, pattern: QUANTITY }),
+    limit: str('What it may use before it is killed.', { default: limit, pattern: QUANTITY }),
   }, { default: { request, limit } })
 const label = (description: string, def?: { key: string; value: string }): Schema =>
   obj(description, { key: str('The label key.'), value: str('The label value.') }, { required: ['key', 'value'], ...(def ? { default: def } : {}) })
@@ -57,9 +60,6 @@ const condition: Schema = obj('A condition, as Kubernetes objects report them.',
   lastTransitionTime: str('When the status last changed.', { format: 'date-time' }),
   observedGeneration: int('The generation the condition was set from.'),
 }, { required: ['type', 'status'] })
-
-/** A size as a Kubernetes quantity of bytes (1Gi, 512Mi, 2G): what usage.ts's quantityBytes reads. */
-const QUANTITY = '^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$'
 
 // ---- Platform
 
