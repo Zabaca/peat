@@ -60,12 +60,17 @@ const lit = (s: string) => `'${s.replace(/'/g, "''")}'`
 
 // ---- the temporary role on the source
 
-/** Makes the move's role on the source: superuser, a login of a few connections, valid for `minutes`; a role left by an earlier attempt is dropped first. */
-export function makeRoleSql(role: string, password: string, minutes: number, leftovers: string[] = []): string {
+/**
+ * Makes the move's role on the source: superuser, a login of a few connections, valid for `minutes`; a role left by an earlier attempt is
+ * dropped first. It takes the password's SCRAM verifier, never the password: the statement reaches the server's log and its statistics
+ * as it is written.
+ */
+export function makeRoleSql(role: string, verifier: string, minutes: number, leftovers: string[] = []): string {
   if (!role.startsWith(MOVE_ROLE_PREFIX) || !/^[a-z0-9_]+$/.test(role)) throw new Error(`not a move role: ${role}`)
+  if (!verifier.startsWith('SCRAM-SHA-256$')) throw new Error('the move role is made from a SCRAM verifier, not a password')
   return [
     ...leftovers.map((r) => `drop role if exists ${ident(r)};`),
-    `create role ${ident(role)} superuser login connection limit 4 password ${lit(password)} valid until ${lit(new Date(Date.now() + minutes * 60_000).toISOString())};`,
+    `create role ${ident(role)} superuser login connection limit 4 password ${lit(verifier)} valid until ${lit(new Date(Date.now() + minutes * 60_000).toISOString())};`,
   ].join('\n') + '\n'
 }
 /** Renews the role's validity: the copy is bounded in short spans, not one long one. */
@@ -155,8 +160,10 @@ export const SETTINGS_COPY_SQL = `select format('alter %s set %I to %s;', case w
  * One database's fingerprint, read by psql in unaligned tuples-only mode (one `\gexec` per table): the database's owner and privileges;
  * every schema's owner and privileges; the default privileges; the extensions; every column, index and constraint; every table's owner,
  * privileges, row count and an md5 of its rows (each row as text, sorted by bytes, so either side's collation does not matter); every
- * sequence's last value; every view's and materialized view's definition (a materialized view's rows too); every partitioned table;
- * every composite, enum and domain type; functions and triggers by their definitions. An object of a kind it cannot read (a foreign table)
+ * sequence's parameters and last value; every view's and materialized view's definition (a materialized view's rows too); every
+ * partitioned table; every composite, enum and domain type; functions, triggers, rules and event triggers by their definitions; row-level
+ * security (each table's two flags, each policy); column privileges; publications and subscriptions (a subscription comes over disabled,
+ * as pg_dump writes it, so whether it is enabled is not compared); large objects (number, owner and privileges; under full, content). An object of a kind it cannot read (a foreign table)
  * prints an `unsupported` line, which fails the comparison. Rows are never printed, only counts and hashes. The platform's own schemas and
  * tables are left out.
  */
@@ -167,6 +174,8 @@ export function fingerprintSql(database: string, verify: 'counts' | 'full' = 'fu
   // doubled row changes a sum, and nothing is held but two sums (no limit with the table's size, unlike a hash of every row joined).
   // counts: the row count alone. A table's own rows only (ONLY): an inheritance parent's children are counted once, as tables of their own.
   const rowsHash = verify === 'full' ? ` || '' hash='' || coalesce(sum((''x'' || substr(md5(t::text), 1, 16))::bit(64)::bigint::numeric)::text, ''-'') || ''/'' || coalesce(sum((''x'' || substr(md5(t::text), 17, 16))::bit(64)::bigint::numeric)::text, ''-'')` : ''
+  // a large object: its number, owner and privileges, and under full its content's md5 (one object read whole, so one above 1 GB fails the read)
+  const lo = `oid::text || ':' || pg_get_userbyid(lomowner) || ':' || coalesce(lomacl::text, '-')${verify === 'full' ? ` || ':' || md5(lo_get(oid))` : ''}`
   return `
 select 'database ' || datname || ' owner=' || pg_get_userbyid(datdba) || ' acl=' || coalesce((select string_agg(a::text, ',' order by a::text) from unnest(datacl) a), '-') from pg_database where datname = current_database();
 select 'schema ' || nspname || ' owner=' || pg_get_userbyid(nspowner) || ' acl=' || coalesce((select string_agg(a::text, ',' order by a::text) from unnest(nspacl) a), '-') from pg_namespace where nspname not in ${SYSTEM} and nspname !~ '^pg_' order by nspname;
@@ -181,7 +190,15 @@ select 'partitioned ' || n.nspname || '.' || c.relname || ' owner=' || pg_get_us
 select 'type ' || n.nspname || '.' || t.typname || ' kind=' || t.typtype::text || ' md5=' || md5(coalesce((select string_agg(a.attname || ':' || format_type(a.atttypid, a.atttypmod), ',' order by a.attnum) from pg_attribute a where a.attrelid = t.typrelid and a.attnum > 0), '') || coalesce((select string_agg(e.enumlabel, ',' order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid), '') || coalesce(format_type(t.typbasetype, t.typtypmod), '')) from pg_type t join pg_namespace n on n.oid = t.typnamespace left join pg_class r on r.oid = t.typrelid where n.nspname not in ${SYSTEM} and (t.typtype in ('e', 'd') or (t.typtype = 'c' and r.relkind = 'c')) order by 1;
 select 'function ' || n.nspname || '.' || p.proname || ' owner=' || pg_get_userbyid(p.proowner) || ' md5=' || md5(pg_get_functiondef(p.oid)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname not in ${SYSTEM} and p.prokind in ('f', 'p') order by 1;
 select 'trigger ' || n.nspname || '.' || c.relname || '.' || t.tgname || ' md5=' || md5(pg_get_triggerdef(t.oid)) from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace where not t.tgisinternal and n.nspname not in ${SYSTEM} order by 1;
-select 'sequence ' || schemaname || '.' || sequencename || ' last=' || coalesce(last_value::text, '-') from pg_sequences where schemaname not in ${SYSTEM} order by 1;
+select 'sequence ' || schemaname || '.' || sequencename || ' owner=' || sequenceowner || ' type=' || data_type::text || ' start=' || start_value || ' min=' || min_value || ' max=' || max_value || ' by=' || increment_by || ' cycle=' || cycle || ' cache=' || cache_size || ' last=' || coalesce(last_value::text, '-') from pg_sequences where schemaname not in ${SYSTEM} order by 1;
+select 'row-security ' || n.nspname || '.' || c.relname || ' on=' || c.relrowsecurity || ' force=' || c.relforcerowsecurity from pg_class c join pg_namespace n on n.oid = c.relnamespace where (c.relrowsecurity or c.relforcerowsecurity) and n.nspname not in ${SYSTEM} order by 1;
+select 'policy ' || schemaname || '.' || tablename || '.' || policyname || ' md5=' || md5(permissive || ':' || array_to_string(roles, ',') || ':' || cmd || ':' || coalesce(qual, '-') || ':' || coalesce(with_check, '-')) from pg_policies where schemaname not in ${SYSTEM} order by 1;
+select 'column-acl ' || n.nspname || '.' || c.relname || '.' || a.attname || ' acl=' || (select string_agg(x::text, ',' order by x::text) from unnest(a.attacl) x) from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where a.attacl is not null and not a.attisdropped and n.nspname not in ${SYSTEM} order by 1;
+select 'rule ' || schemaname || '.' || tablename || '.' || rulename || ' md5=' || md5(definition) from pg_rules where schemaname not in ${SYSTEM} order by 1;
+select 'publication ' || p.pubname || ' owner=' || pg_get_userbyid(p.pubowner) || ' all=' || p.puballtables || ' insert=' || p.pubinsert || ' update=' || p.pubupdate || ' delete=' || p.pubdelete || ' truncate=' || p.pubtruncate || ' root=' || p.pubviaroot || ' tables=' || coalesce((select string_agg(t.schemaname || '.' || t.tablename, ',' order by t.schemaname, t.tablename) from pg_publication_tables t where t.pubname = p.pubname), '-') from pg_publication p order by 1;
+select 'subscription ' || s.subname || ' owner=' || pg_get_userbyid(s.subowner) || ' publications=' || array_to_string(s.subpublications, ',') from pg_subscription s where s.subdbid = (select oid from pg_database where datname = current_database()) order by 1;
+select 'event-trigger ' || evtname || ' on=' || evtevent || ' owner=' || pg_get_userbyid(evtowner) || ' function=' || evtfoid::regproc::text || ' enabled=' || evtenabled::text || ' tags=' || coalesce(array_to_string(evttags, ','), '-') from pg_event_trigger order by 1;
+select 'large-objects ' || count(*) || ' hash=' || coalesce(sum(('x' || substr(md5(${lo}), 1, 16))::bit(64)::bigint::numeric)::text, '-') || '/' || coalesce(sum(('x' || substr(md5(${lo}), 17, 16))::bit(64)::bigint::numeric)::text, '-') from pg_largeobject_metadata;
 select format('select %L || '' owner='' || %L || '' acl='' || %L || '' rows='' || count(*)${rowsHash} from %s%I.%I t', 'table ' || n.nspname || '.' || c.relname, pg_get_userbyid(c.relowner), coalesce((select string_agg(a::text, ',' order by a::text) from unnest(c.relacl) a), '-'), case when c.relkind = 'r' then 'only ' else '' end, n.nspname, c.relname)
   from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'm') and n.nspname not in ${SYSTEM} and n.nspname !~ '^pg_'${notSkipped} order by n.nspname, c.relname \\gexec
 `

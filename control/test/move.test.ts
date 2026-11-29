@@ -58,10 +58,11 @@ describe('the globals', () => {
 
 describe('the temporary role', () => {
   test('a superuser login of four connections, valid for minutes; leftovers dropped first; only a move role', () => {
-    const sql = makeRoleSql('peat_move_ab12', 'p', 10, ['peat_move_old'])
+    const sql = makeRoleSql('peat_move_ab12', 'SCRAM-SHA-256$4096:c2FsdA==$a2V5:a2V5', 10, ['peat_move_old'])
     expect(sql).toContain('drop role if exists "peat_move_old";')
-    expect(sql).toContain(`create role "peat_move_ab12" superuser login connection limit 4 password 'p' valid until '`)
-    expect(() => makeRoleSql('lake_writer', 'p', 10)).toThrow('not a move role')
+    expect(sql).toContain(`create role "peat_move_ab12" superuser login connection limit 4 password 'SCRAM-SHA-256$4096:c2FsdA==$a2V5:a2V5' valid until '`)
+    expect(() => makeRoleSql('peat_move_ab12', 'a-plain-password', 10)).toThrow('SCRAM verifier')
+    expect(() => makeRoleSql('lake_writer', 'SCRAM-SHA-256$4096:c2FsdA==$a2V5:a2V5', 10)).toThrow('not a move role')
     expect(dropRolesSql(['peat_move_ab12'])).toContain('pg_terminate_backend')
   })
 })
@@ -224,7 +225,12 @@ describe('the comparison', () => {
     const counts = fingerprintSql('app', 'counts'), full = fingerprintSql('app', 'full')
     expect(counts).toContain("'' rows='' || count(*) from %s%I.%I t")
     expect(counts).toContain("case when c.relkind = 'r' then 'only ' else '' end")
-    expect(counts).not.toMatch(/hash=|string_agg\(t::text/)
+    expect(counts).not.toMatch(/'' hash=''|string_agg\(t::text|lo_get/)
+    // what a dump carries beside tables is compared too: a sequence's parameters, row-level security, column privileges, rules, event
+    // triggers, publications, subscriptions and large objects (their content only under full)
+    for (const kind of ['sequence', 'row-security', 'policy', 'column-acl', 'rule', 'publication', 'subscription', 'event-trigger', 'large-objects']) expect(counts).toContain(`select '${kind} '`)
+    expect(counts).toContain("' start=' || start_value")
+    expect(full).toContain("|| ':' || md5(lo_get(oid))")
     // each row's md5, its two halves summed as 64-bit numbers: nothing held but two sums (the old hash of every row joined stopped at 1 GB)
     expect(full).toContain("sum((''x'' || substr(md5(t::text), 1, 16))::bit(64)::bigint::numeric)")
     expect(full).toContain("sum((''x'' || substr(md5(t::text), 17, 16))::bit(64)::bigint::numeric)")

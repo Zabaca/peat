@@ -681,6 +681,15 @@ mvsql 'create database reports owner reporter'
 mvsql 'create table r (i int)' reports reporter-pw reporter
 mvsql 'insert into r select generate_series(1, 42)' reports reporter-pw reporter
 mvsql 'create view r_view as select i from r where i > 40' reports reporter-pw reporter
+# what a dump carries beside tables and the comparison reads on both sides: row-level security and a policy, a column's privilege, a
+# rule, a publication, a sequence's parameters and a large object
+mvsql 'alter table items enable row level security'
+mvsql 'create policy items_own on items using (id > 0)'
+mvsql 'grant select (note) on items to reporter'
+mvsql 'create rule items_note as on delete to items do also notify items_gone'
+mvsql 'create publication items_pub for table items' 2>/dev/null
+mvsql 'create sequence items_seq increment by 5 minvalue 10 start with 10 cycle'
+mvsql "select lo_from_bytea(0, 'a large object'::bytea)" >/dev/null
 # settings the dumps of the compute's own databases leave out: a database's, the platform login's, a role's in a database of its own
 mvsql 'alter database app set search_path = myapp, public'
 mvsql "alter role app set statement_timeout = '5min'"

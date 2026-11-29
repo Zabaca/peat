@@ -1450,6 +1450,14 @@ async function loop(name: string, everyMs: number, fn: () => Promise<void>) {
 const ME = process.env['POD_NAME'] ?? `control-${randomBytes(3).toString('hex')}`
 const LEASE_S = Number(process.env['LEASE_S'] ?? '10')
 let isLeader = false
+/** Thrown where a move's next step is the acting control layer's alone and this pod no longer is it. */
+class NotLeading extends Error {}
+/**
+ * A move, its switch and its way back run for minutes in the background of the pod that began them. A pod that loses the Lease meanwhile
+ * stops at its next step and touches nothing more (no clean-up, no status): the acting pod goes on from the checkpoint in status.move, and
+ * the two never work the same move at once for longer than it takes this pod to see the Lease go (the election's tick, 2 s).
+ */
+function leading(what: string): void { if (!isLeader) throw new NotLeading(`${what}: this pod is no longer the acting control layer; the acting one goes on from the checkpoint`) }
 const micro = () => new Date().toISOString().replace('Z', '000Z')
 const leaseSeen = new Map<string, { rv: string; at: number }>()
 async function acquireLease(ns: string, name: string, holder: string, durS: number): Promise<boolean> {
@@ -1703,6 +1711,7 @@ async function runMove(ns: string, name: string): Promise<void> {
   let o = await read()
   let mv: MoveStatus = o.status?.move ?? {}
   const write = async (m: Partial<MoveStatus>, more: Record<string, unknown> = {}) => {
+    leading(`move ${key}`)
     mv = { ...mv, ...m }
     await patchDbStatus(ns, name, { move: withoutPods(mv), ...more })
   }
@@ -1753,7 +1762,7 @@ async function runMove(ns: string, name: string): Promise<void> {
     role = `${MOVE_ROLE_PREFIX}${randomBytes(6).toString('hex')}`
     const password = randomBytes(32).toString('hex')
     const leftovers = lines(await localPsql(srcPod, 'postgres', MOVE_ROLES_SQL, 'list the move roles'))
-    await localPsql(srcPod, 'postgres', makeRoleSql(role, password, 10, leftovers), 'make the move role')
+    await localPsql(srcPod, 'postgres', makeRoleSql(role, scram(password), 10, leftovers), 'make the move role')
     const renew = setInterval(() => { void localPsql(srcPod, 'postgres', renewRoleSql(role, 10), 'renew the move role').catch(() => {}) }, 180_000)
     const script = (mode: string, args: string[], more = '') => inCompute(tgtPod, ['bash', MOVE_SCRIPT_PATH, mode, String(src.status.podIP), role, ...args], `${password}\n${more}`, `${mode}${args.length ? ` ${args[0]}` : ''}`)
     let seconds = 0, dropped = false
@@ -1794,6 +1803,9 @@ async function runMove(ns: string, name: string): Promise<void> {
       for (const db of dbs) sides.fingerprints[db] = await both(db, fingerprintSql(db, verify))
       const c = compareSides(sides)
       if (!c.same) throw new Error(`the copy is not the same: ${c.why}`)
+      // a replication slot is no part of a dump: the old version's logical ones are counted (while it still runs), so their loss is said
+      // in the move's message and not found out later; a failed count says nothing and stops nothing
+      const slots = Number(lines(await localPsql(srcPod, 'postgres', "select count(*) from pg_replication_slots where slot_type = 'logical';\n", 'count the logical replication slots').catch(() => ''))[0] ?? 0)
       if (!mv.rehearsal) {
         // the sessions first, then the counts: a session that ends before the look has its counts in them by then
         const again = lines(await localPsql(srcPod, 'postgres', outsideSessionsSql(role), 'look for sessions on the old version'))
@@ -1804,7 +1816,7 @@ async function runMove(ns: string, name: string): Promise<void> {
         await stopCompute(name)
         console.log(`move ${ns}/${name}: the old version stopped ${Date.now() - looked} ms after the last look at it`)
       }
-      await write({ equal: true, message: `copied in ${seconds} s and compared equal (${verify === 'full' ? 'every row' : 'every table\'s row count'}): ${c.databases} databases, ${c.roles} roles, ${c.tables} tables, ${c.rows} rows` })
+      await write({ equal: true, message: `copied in ${seconds} s and compared equal (${verify === 'full' ? 'every row' : 'every table\'s row count'}): ${c.databases} databases, ${c.roles} roles, ${c.tables} tables, ${c.rows} rows${slots ? `; ${slots} logical replication slot(s) of the old version are not carried over, make them again` : ''}` })
     } finally {
       clearInterval(renew)
       if (!dropped) await localPsql(srcPod, 'postgres', dropRolesSql([role]), 'drop the move role').catch((e) => console.log(`move ${ns}/${name}: drop ${role}: ${e}`))
@@ -1818,6 +1830,8 @@ async function runMove(ns: string, name: string): Promise<void> {
     await finishSwitch(ns, name)
   } catch (e) {
     console.log(`move ${ns}/${name}: ${e}`)
+    // the acting pod's move now: its target, its timeline and its status are not this pod's to clear
+    if (e instanceof NotLeading) return
     await cleanupMove(ns, name, mv, key).catch((e2) => console.log(`move ${ns}/${name}: clean up: ${e2}`))
     await write({ state: 'failed', message: `${moveFailure(e).slice(0, 500)}; nothing was switched (requests.retryMove asks again)` }, mv.rehearsal ? {} : doorBack())
   }
@@ -1829,6 +1843,7 @@ async function finishSwitch(ns: string, name: string): Promise<void> {
   const o = ok(await kube('GET', dbObjectPath(ns, name)), `read ${name}`).json
   const mv: MoveStatus = o.status.move
   const d = recordOf(o)!
+  leading(`move ${key}: the switch`)
   if (d.timeline !== mv.toTimeline) {
     // the source first: nothing it takes after the comparison is on the copy
     await stopCompute(name, true)
@@ -1840,6 +1855,7 @@ async function finishSwitch(ns: string, name: string): Promise<void> {
     await saveDb(oldRec, { phase: 'Ready', message: `the copy of ${name} on Postgres ${d.pg} its move left, asleep: deleted after keepOldFor` })
     ok(await kube('PATCH', dbObjectPath(ns, old), { metadata: { annotations: { [COPYING]: null } } }, 'application/merge-patch+json'), `release ${old}`)
     await apply(`/api/v1/namespaces/${DB_NS}/services`, old, nameService(old))
+    leading(`move ${key}: the switch`)
     await saveDb({ ...d, timeline: mv.toTimeline!, pg: mv.to! })
     // the next start makes the compute again on the new version's image, its spec written afresh
     await del(depPath(name))
@@ -1915,6 +1931,7 @@ async function finishMoveBack(ns: string, name: string): Promise<void> {
     const newerObj = ok(await kube('GET', dbObjectPath(ns, newer)), `read ${newer}`, [404])
     const steps = backSteps({ newerObject: newerObj.status === 200, newerRecord: (await readRecords(RECORDS)).has(newer), repointed: d.timeline === mv.oldTimeline, oldCopy: oldObj.status === 200 })
     for (const step of steps) {
+      leading(`move back ${ns}/${name}: ${step}`)
       if (step === 'stop') {
         // no session goes on on either side
         await stopCompute(name, true)
@@ -1946,6 +1963,7 @@ async function finishMoveBack(ns: string, name: string): Promise<void> {
       }
     }
   } catch (e) {
+    if (e instanceof NotLeading) return void console.log(String(e.message))
     // the door stays shut and the state going-back: the next pass goes on from where it stopped
     await patchDbStatus(ns, name, { message: `going back to Postgres ${mv.from}, not finished (goes on at the next pass): ${moveFailure(e).slice(0, 400)}` }).catch(() => {})
   }
