@@ -50,6 +50,8 @@ test('a compute is started with the local cache at the size the control layer wa
   // a start hands the Deployment the current template whole, so a database made before a setting changed gets the volume its new spec names
   const database = src('database.ts')
   expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas === 0) {")
+  // and the spec is written new only for a pod made from the new template
+  expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)\n  else await writeSpec(d)")
   expect(database).toContain("const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'")
   expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
 })

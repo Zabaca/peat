@@ -7,7 +7,7 @@ import { computeImageFor, startVerdict, within } from '../storage-spec'
 import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
 import { apply, kube, ok } from './cluster'
 import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus } from './db-records'
-import { commitLsnOf, computePodTemplate, computeSelector, depPath, livePod, replicaCatchup, writeSpec } from './compute'
+import { commitLsnOf, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, writeSpec } from './compute'
 import { bump } from './watch'
 import { isLeader, ME } from './leader'
 import { forgetAddrs, forgetClusters } from './gateway-view'
@@ -84,7 +84,10 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
   if (!opts.evenClosed && (await freshDb(d))?.closed) throw new ClosedDb(`${d.name} is closed: it is opened before anything connects`)
   // created once and left to cert-manager to renew: `apply` replaces on a conflict, and a replace of a custom resource needs its resourceVersion (found 2026-11-19, the first wake: 422), so an existing one is not touched
   await ensureCertificate(d.name)
-  await writeSpec(d)
+  // the spec is written new for a pod made from a new template (a wake from sleep, a first start); at one replica with no live pod the pod is made from the template as it
+  // stands, so the stored spec, the one that template was made for, is only kept current (as a replacement does): a cache size changed since must not meet the older volume
+  if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)
+  else await writeSpec(d)
   // a replica's wake position, read before its pod starts (its probe holds it not Ready until it has replayed that far)
   const wake = d.mode === 'replica' ? await commitLsnOf(d).catch(() => null) : null
   if (d.mode === 'replica') ok(await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`, { stringData: { 'wake-lsn': wake ?? '0/0' } }, 'application/merge-patch+json'), `write ${d.name}'s wake position`)

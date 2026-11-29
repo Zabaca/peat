@@ -42,7 +42,7 @@ export const CACHE_DIR = '/var/cache/peat'
 function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any) {
   const conf = [...BASE_CONF]
   // the local cache: its largest size is fixed at the compute's start; its size in use can be changed by a reload, up to that
-  // (the file is on the pod's `cache` volume: a pod made from a template without that volume is never handed these lines, see startCompute)
+  // (the file is on the pod's `cache` volume: startCompute writes these lines only for a pod it makes from the current template, which has the volume at this size)
   if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)
   if (PS_RESPONSE_DISCONNECT_MS) conf.push(`neon.pageserver_response_disconnect_timeout=${PS_RESPONSE_DISCONNECT_MS}`)
   if (d.mode === 'primary') conf.push(...PRIMARY_CONF)
