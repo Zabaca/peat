@@ -301,21 +301,27 @@ login. Neon has no in-place major upgrade, so a move is a copy, in the control l
   that ends at the very moment of the look, between leaving the list of sessions and its counts reaching the totals (microseconds). A
   control layer that restarts during the comparison starts the copy again; once `switching` is recorded the old compute was already
   stopped after the last look, and nothing starts it again while the door is shut.
-- A temporary superuser, `peat_move_<hex>`, is made on the old compute. The new compute reads the old one over TLS as that role,
+- A temporary superuser, `peat_move_<hex>`, is made on the old compute (from its password's SCRAM verifier: the password itself is never in a statement). The new compute reads the old one over TLS as that role,
   verified against the platform's authority:
   - every role (its password's verifier, its attributes, its memberships, its settings), then every database (each object made by
     its own owner, and its settings and its roles' settings in it);
   - and loads it all locally.
 - The copy stops at its first error. Then both sides are compared: the database list, the roles, the settings (of each database, each
-  role, and each role in a database), every database's tables, views, sequences, functions, triggers, types, indexes, constraints,
-  privileges and default privileges, and every table's row count. A database holding what the comparison cannot read (a foreign
+  role, and each role in a database), every database's tables, views, sequences (their parameters too), functions, triggers, rules,
+  event triggers, types, indexes, constraints, privileges (a column's too) and default privileges, row-level security (each table's
+  flags, each policy), publications, subscriptions, large objects (their number, owners and privileges), and every table's row count. A database holding what the comparison cannot read (a foreign
   table) fails the move, and the message names it. That is a real move's check (`moveVerify: counts`, the default). With
   `moveVerify: full` (`peat move <db> --pg 19 --verify full`) it also compares every row, as a rehearsal always does: each row's hash,
-  summed per table, so order does not matter and no table is too large for it. A row count costs a read of the table; a hash of every
+  summed per table, so order does not matter and no table is too large for it, and each large object's content (one object read
+  whole, so one above 1 GB fails the comparison and the move). A row count costs a read of the table; a hash of every
   row costs that read and a hash of each row (on a Postgres 17, 3 million rows in memory: 30 ms counted, 2.4 s hashed).
 - What a real move does not catch: a copy wrong in a way no count shows (a value changed in the copy, with the same number of rows) on a
   move made without a rehearsal or `--verify full`. The old copy and the way back remain for that. Rehearse first
   (`peat move <db> --pg 19 --rehearse`): it copies and compares every row with the door open, and switches nothing.
+- What a move does not carry over: a replication slot (the move's message counts the logical ones the old version held, to be made
+  again), and whether a subscription is enabled (it comes over disabled, as `pg_dump` writes it; enable it once its slot exists).
+- A move, its switch and its way back are the acting control layer's alone: a pod that loses the Lease while it runs one stops at its
+  next step and touches nothing more, and the acting pod goes on from the checkpoint.
 - Equal, the database's record is pointed at the new timeline and version, and the door opens. The old timeline is kept as a stopped
   database `<name>-pg<old>` for `keepOldFor` (30 days by default), then deleted, its data then held as any deleted database's.
 
