@@ -1,6 +1,6 @@
 name: Peat CI
 
-# Every change (pull requests, pushes to main): the release build and Neon's Rust tests,
+# Every change (pull requests, pushes to main) but one to prose only (the changes job): the release build and Neon's Rust tests,
 # on arm64 and on amd64, each on its own native runner.
 # Merges to main, release tags and manual runs: also Neon's Python regression suite on
 # Postgres 18 and on Postgres 19, each on both, split into shards that each fit one
@@ -45,8 +45,45 @@ env:
   REGRESS_SHARDS: '8'
 
 jobs:
+  # Whether this run changes anything the build could see. A pull request or a push to main
+  # that touches only prose (Markdown files at the root and under control/, docs/, LICENSE,
+  # NOTICE; not Markdown elsewhere, since a Rust test reads storage_controller's) skips the build and
+  # everything that needs it: the regression suites, the images and the install tests. The
+  # control job still runs, since its public-names check reads prose too. A release tag and
+  # a manual run always build. In doubt (no list of files, or 300 or more of them, where the
+  # API's list is cut short) it builds.
+  changes:
+    name: what changed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - name: List the changed files
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          code=true
+          if [[ "$EVENT" == pull_request || ( "$EVENT" == push && "$GITHUB_REF" == refs/heads/main ) ]]; then
+            if files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[].filename'); then
+              count=$(grep -c . <<<"$files" || true)
+              other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^LICENSE$|^NOTICE$)' <<<"$files" || true)
+              echo "$count files changed, $other of them not prose"
+              if (( count > 0 && count < 300 && other == 0 )); then code=false; fi
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   build:
     name: build and Rust tests (${{ matrix.arch }}, release)
+    needs: [ changes ]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
     permissions:
@@ -572,7 +609,8 @@ jobs:
   # the images this run built (the job after the images job), and the publish job needs it.
   install-test-pr:
     name: install test (pull request)
-    if: github.event_name == 'pull_request'
+    needs: [ changes ]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -609,7 +647,8 @@ jobs:
   # request.
   install-test-pr-default:
     name: install test (pull request, default records)
-    if: github.event_name == 'pull_request'
+    needs: [ changes ]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
