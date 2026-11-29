@@ -1,6 +1,6 @@
 // The Postgres gateway: the one program in front of every database that sleeps. It was written for databases that are CloudNativePG Clusters
 // (`kubeApi`, below, is that seam), and Peat's gateway pods run it unchanged over the platform's control layer (neon-api.ts, main.ts), whose
-// rows are written in the same shape. Tested by test/gateway.test.ts.
+// rows are written in the same shape. Tested by test/gateway-*.test.ts (their stand-ins: test/gateway-harness.ts).
 //
 // This file imports nothing but Node's and Bun's own modules: the names it shares with whoever writes its routes and Clusters (`Names`) and
 // its limits (`Options`) come from its caller.
