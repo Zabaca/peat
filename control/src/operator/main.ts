@@ -6,6 +6,7 @@ import { reconcile } from './reconcile'
 import { bunStoreProbe } from './prereqs'
 import { GROUP } from '../names'
 import { RELEASE_IMAGES_ENV, parseReleaseImages, type ReleaseImages } from './platform'
+import { metricsText } from './metrics'
 
 const k = inCluster()
 const NS = process.env['OPERATOR_NAMESPACE'] || k.namespace
@@ -21,6 +22,7 @@ const LEASE_S = 15
 
 let leading = false
 let passes = 0, failures = 0, lastOk = 0
+let phase = ''
 const micro = () => new Date().toISOString().replace('Z', '000Z')
 let seen: { rv: string; at: number } | undefined
 
@@ -47,7 +49,7 @@ Bun.serve({
   fetch(req) {
     const path = new URL(req.url).pathname
     if (path === '/healthz') return new Response(JSON.stringify({ ok: true, leading, lastOkAgoS: lastOk ? Math.round((Date.now() - lastOk) / 1000) : null }), { headers: { 'content-type': 'application/json' } })
-    if (path === '/metrics') return new Response(`peat_operator_leading ${leading ? 1 : 0}\npeat_operator_passes_total ${passes}\npeat_operator_pass_failures_total ${failures}\n`, { headers: { 'content-type': 'text/plain' } })
+    if (path === '/metrics') return new Response(metricsText({ leading, passes, failures, phase }), { headers: { 'content-type': 'text/plain' } })
     return new Response('not found', { status: 404 })
   },
 })
@@ -89,6 +91,7 @@ for (;;) {
       const r = await reconcile(k, { releaseImages, storeProbe: bunStoreProbe })
       passes++
       lastOk = Date.now()
+      phase = r.phase
       if (r.applied || r.pruned || r.phase !== 'Ready') console.log(`pass: ${r.platform ?? '(none)'} ${r.phase}: ${r.message}${r.pruned ? ` (${r.pruned} removed)` : ''}`)
     }
   } catch (e) {

@@ -1,0 +1,143 @@
+# Alerts for a Peat platform, for a Prometheus run by the Prometheus Operator. Each one is something a person should look at;
+# `peat status` then says what is wrong in words. Change the `release` label to the one your Prometheus picks rules by, as in
+# podmonitors.yaml. The rules alone (for a Prometheus without the operator) are everything under `spec`.
+#
+# Not covered here, because Peat's pieces do not report it: the machines' disks. Watch the disk that holds /var/lib/peat (or your
+# storage class's volumes) with your node monitoring.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: peat
+  namespace: peat
+  labels: { release: kube-prometheus-stack }
+spec:
+  groups:
+    - name: peat-platform
+      rules:
+        - alert: PeatPieceDown
+          expr: up{job=~"pageserver|safekeeper|storage-controller|peat-control|peat-gateway|peat-operator"} == 0
+          for: 3m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: {{ $labels.pod }} is not answering"
+            description: "The {{ $labels.job }} pod {{ $labels.pod }} has not answered its monitor for 3 minutes. During an upgrade one piece at a time restarts; outside one, look at the pod."
+        - alert: PeatNotMonitored
+          expr: absent(up{job="safekeeper"}) or absent(up{job="pageserver"}) or absent(up{job="peat-gateway"})
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: the monitor sees no storage piece or gateway"
+            description: "Nothing of Peat's storage or gateways has been read for 10 minutes: the pieces are gone, or the monitor lost its way in (the namespace label peat.zabaca.com/scrape=true, the PodMonitors' label)."
+        - alert: PeatUpgradeHalted
+          expr: max(peat_platform_phase{phase="Halted"}) == 1
+          for: 1m
+          labels: { severity: critical }
+          annotations:
+            summary: "Peat: an upgrade is halted and waits for a person"
+            description: "A check failed during an upgrade or a change of settings. Nothing more is changed until someone acts: `peat status` names the step and the reason; then `peat retry`, or set the earlier release back."
+        - alert: PeatPlatformFailed
+          expr: max(peat_platform_phase{phase="Failed"}) == 1
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "Peat: the Platform reads Failed"
+            description: "The operator cannot bring the platform to what its Platform object says. `kubectl get platform -o wide` gives the reason."
+        - alert: PeatOperatorNotActing
+          expr: (sum(peat_operator_leading) or vector(0)) == 0
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: no operator pod is acting"
+            description: "No operator pod holds the lease, so nothing keeps the platform as declared and no upgrade moves. The databases keep running. Look at the pods of the namespace peat-system."
+        - alert: PeatOperatorPassesFailing
+          expr: increase(peat_operator_pass_failures_total[15m]) > 5
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: the operator's passes keep failing"
+            description: "More than 5 of the operator's passes failed in 15 minutes. Its log says why (`kubectl -n peat-system logs deploy/peat-operator`)."
+    - name: peat-storage
+      rules:
+        - alert: PeatSafekeeperDown
+          expr: count(up{job="safekeeper"} == 0) >= 1
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: a safekeeper is down"
+            description: "{{ $value }} safekeeper(s) have not answered for 5 minutes. With three, writes go on while two answer, but the next loss stops them."
+        - alert: PeatWritesAtRisk
+          expr: count(up{job="safekeeper"} == 0) >= 2
+          for: 1m
+          labels: { severity: critical }
+          annotations:
+            summary: "Peat: {{ $value }} safekeepers are down"
+            description: "With three safekeepers a write needs two: databases cannot commit until one comes back. (With five, this is the last loss the platform survives.)"
+        - alert: PeatSafekeeperGone
+          expr: peat_control_sk_gone_seconds > 600
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: safekeeper {{ index $labels \"id\" }} has been gone for over 10 minutes"
+            description: "The control layer counts safekeeper {{ index $labels \"id\" }} as gone and will replace it when it can."
+        - alert: PeatSafekeeperReplacementBlocked
+          expr: peat_control_sk_replacement_blocked > 0
+          for: 10m
+          labels: { severity: critical }
+          annotations:
+            summary: "Peat: safekeeper {{ index $labels \"id\" }} cannot be replaced"
+            description: "A lost safekeeper's replacement is blocked and needs a person. The control layer's log says what it waits for."
+        - alert: PeatMachineDead
+          expr: max by (machine) (peat_control_machine_dead) == 1
+          for: 2m
+          labels: { severity: critical }
+          annotations:
+            summary: "Peat: the machine {{ $labels.machine }} is counted dead"
+            description: "The control layer cannot reach {{ $labels.machine }} and treats what ran there as lost."
+        - alert: PeatControlLayerNoLeader
+          expr: (sum(peat_control_is_leader) or vector(0)) != 1
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: the control layer has {{ $value }} acting pods, not one"
+            description: "Exactly one control layer pod should act. With none, databases are not made, woken computes are not replaced and lost pieces are not mended."
+        - alert: PeatDatabasesNotAttached
+          expr: max(peat_control_attached_tenants_missing) > 0
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: {{ $value }} databases are attached to no pageserver"
+            description: "The storage controller has had databases that no pageserver serves for 15 minutes. They cannot be read until one does."
+        - alert: PeatStorageControllerStuck
+          expr: max(storage_controller_stuck_reconciles) > 0
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: the storage controller has {{ $value }} stuck changes"
+            description: "A change of where a database is served has not finished for 15 minutes."
+        - alert: PeatBucketErrors
+          expr: sum by (job) (rate(remote_storage_s3_request_seconds_count{result="err"}[10m])) / sum by (job) (rate(remote_storage_s3_request_seconds_count[10m])) > 0.05
+          for: 15m
+          labels: { severity: critical }
+          annotations:
+            summary: "Peat: the {{ $labels.job }}s' requests to the bucket are failing"
+            description: "Over 5% of the {{ $labels.job }}s' requests to the object store failed for 15 minutes. Until uploads work, new data lives only on the machines' disks: check the store, its key and the way to it."
+        - alert: PeatLogNotReachingBucket
+          expr: max by (pod) (safekeeper_commit_lsn - safekeeper_backup_lsn) > 1e9
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: {{ $labels.pod }} holds over 1 GB of write-ahead log not yet in the bucket"
+            description: "A database's log on {{ $labels.pod }} has been more than 1 GB ahead of its copy in the bucket for 30 minutes."
+    - name: peat-databases
+      rules:
+        - alert: PeatWakesFailing
+          expr: sum by (database) (increase(pg_gateway_wakes_total{result="timed_out"}[15m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: {{ $labels.database }} did not wake in time"
+            description: "A connection to the sleeping database {{ $labels.database }} waited for it to wake and gave up. `peat show` says what it is waiting for; no free memory on the machines for its compute is the usual cause."
+        - alert: PeatWakesSlow
+          expr: histogram_quantile(0.95, sum by (le) (rate(pg_gateway_wake_seconds_bucket[30m]))) > 30
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: waking a database takes over 30 seconds"
+            description: "19 in 20 wakes should take a few seconds; for 30 minutes the slowest 1 in 20 has taken over 30. Clients' first connections are timing out or close to it."

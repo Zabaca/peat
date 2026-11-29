@@ -11,9 +11,10 @@ How to install Peat and use it. The same pages are on the website at [peat.zabac
 7. [A newer Postgres version](postgres-versions.md)
 8. [Upgrading](upgrading.md)
 9. [When something is wrong](troubleshooting.md)
-10. [Removing Peat](removing.md)
-11. [The peat command](command.md)
-12. [Every setting](settings.md)
+10. [Monitoring](monitoring.md)
+11. [Removing Peat](removing.md)
+12. [The peat command](command.md)
+13. [Every setting](settings.md)
 
 The order of this list is the order of the website's sidebar. `settings.md` is written by `bun control/src/api/reference.ts` from the
 object kinds; edit the descriptions there, not the page. The full reference, for people working on Peat itself, is
