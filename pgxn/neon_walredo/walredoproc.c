@@ -508,8 +508,14 @@ CreateFakeSharedMemoryAndSemaphores(void)
 
 	size = CalculateShmemSize();
 
-	/* Dummy implementation of PGSharedMemoryCreate() */
-	hdr = (PGShmemHeader *) malloc(size);
+	/*
+	 * Dummy implementation of PGSharedMemoryCreate(). Aligned as a real segment is (mmap gives a page): Postgres 19
+	 * aligns every shared allocation to PG_CACHE_LINE_SIZE from the segment's base and asserts the address is aligned,
+	 * which malloc's 16 bytes do not give (TRAP: failed Assert("newSpace == (void *) TYPEALIGN(alignment, newSpace)"),
+	 * shmem.c, in every WAL redo on 19)
+	 */
+	if (posix_memalign((void **) &hdr, BLCKSZ, size) != 0)
+		hdr = NULL;
 	if (!hdr)
 		ereport(FATAL,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
