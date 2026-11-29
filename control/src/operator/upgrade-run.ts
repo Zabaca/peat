@@ -49,12 +49,13 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
   const keeperId = /^safekeeper-w(\d+)$/.exec(step)?.[1]
 
   // a pageserver whose template changed again after its restart (settings set back while its check after waits or is halted): its pod is
-  // of an older template, and only a restart makes it again (the StatefulSet is OnDelete), so the step goes back to its restart
+  // of an older template, and only a restart makes it again (the StatefulSet is OnDelete), so the step goes back to its drain (it was
+  // filled again after its first restart, so it holds shards) and restarts from there
   if (phase === 'postcheck' && pageserverId) {
     const [sts, pod] = await Promise.all([k.request('GET', `/apis/apps/v1/namespaces/${ns}/statefulsets/${step}`), k.request('GET', `/api/v1/namespaces/${ns}/pods/${step}-0`)])
     const revision = sts.json?.status?.updateRevision
     const settled = sts.status === 200 && (sts.json.status?.observedGeneration ?? 0) >= (sts.json.metadata?.generation ?? 0)
-    if (settled && pod.status === 200 && (imageOf(pod.json) !== imageOf(sts.json) || Boolean(revision && pod.json.metadata?.labels?.['controller-revision-hash'] && pod.json.metadata.labels['controller-revision-hash'] !== revision))) return { state: { ...u, phase: 'restarting', since: at }, message: `${step}: its template changed again, its pod is restarted on it` }
+    if (settled && pod.status === 200 && (imageOf(pod.json) !== imageOf(sts.json) || Boolean(revision && pod.json.metadata?.labels?.['controller-revision-hash'] && pod.json.metadata.labels['controller-revision-hash'] !== revision))) return { state: { ...u, phase: count > 1 ? 'draining' : 'restarting', since: at }, message: `${step}: its template changed again, its pod is restarted on it${count > 1 ? ', drained first' : ''}` }
   }
   if (phase === 'precheck' || phase === 'postcheck') {
     // the step's own piece is left out of the check before it: on the way back it is the broken piece the way back mends (so it can never

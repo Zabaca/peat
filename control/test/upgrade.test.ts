@@ -668,11 +668,32 @@ describe('a change of settings, the release kept', () => {
     for (let i = 0; i < 20; i++) await pass()
     expect(statusOf().phase).toBe('Halted')
     unsettled = []
+    calls.length = 0
     respec('release-a', { requests: { retry: 'again-2' } })
     await untilReady()
+    // each pageserver that had changed goes back in a step of its own, drained before its pod is deleted
+    expect(calls).toEqual(['drain 1', 'fill 1', 'drain 2', 'fill 2'])
     expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('1536Mi')
     expect(limit('statefulsets', 'peat', 'pageserver-w1')).toBe('1536Mi')
     for (const n of ['pageserver-w1', 'pageserver-w2']) expect(k.get('v1', 'pods', 'peat', `${n}-0`).metadata.labels['controller-revision-hash']).toBe(k.get('apps/v1', 'statefulsets', 'peat', n).status.updateRevision)
+  })
+  test('a pageserver\'s settings changed again while its step waits after its restart: it is drained again before its pod is deleted', async () => {
+    respec('release-a', more)
+    for (let i = 0; i < 40 && !(statusOf().upgrade?.step === 'pageserver-w1' && statusOf().upgrade?.phase === 'postcheck'); i++) await pass()
+    expect(calls).toEqual(['drain 1', 'fill 1'])
+    respec('release-a', { ...more, pageservers: { memory: { request: '768Mi', limit: '3Gi' } } })
+    unsettled = ['a shard is not settled']
+    await pass()
+    unsettled = []
+    const pod = k.get('v1', 'pods', 'peat', 'pageserver-w1-0').metadata.uid
+    await pass()
+    // back at its drain, its pod still there
+    expect(statusOf().upgrade).toMatchObject({ step: 'pageserver-w1', phase: 'draining' })
+    expect(k.get('v1', 'pods', 'peat', 'pageserver-w1-0').metadata.uid).toBe(pod)
+    await untilReady()
+    expect(calls.slice(0, 4)).toEqual(['drain 1', 'fill 1', 'drain 1', 'fill 1'])
+    expect(limit('statefulsets', 'peat', 'pageserver-w1')).toBe('3Gi')
+    expect(k.get('v1', 'pods', 'peat', 'pageserver-w1-0').metadata.uid).not.toBe(pod)
   })
   test('a first install changes its pieces freely: nothing is held before the platform has been Ready', async () => {
     k = new FakeKube()
