@@ -103,10 +103,12 @@ const platform = (release: string, more: Record<string, unknown> = {}) => ({ api
 const statusOf = () => k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status
 /** A change to the Platform's spec, as kubectl apply makes one: the status stays. */
 const respec = (release: string, more: Record<string, unknown> = {}) => { const o = k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat'); o.spec = platform(release, more).spec; o.metadata.generation = (o.metadata.generation ?? 1) + 1 }
+/** A workload played as not ready (a piece that keeps crashing), for the tests that set it. */
+let down: (o: any) => boolean = () => false
 const revisionOf = (s: any) => `${s.metadata.name}-${Bun.hash(JSON.stringify(s.spec.template)).toString(36)}`
 const ready = () => {
   // the cluster's controllers, played here: every workload rolled out on its template, every pod made again from its template
-  for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas ?? 1, updatedReplicas: o.spec.replicas ?? 1, replicas: o.spec.replicas ?? 1, observedGeneration: o.metadata.generation ?? 1 }
+  for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: down(o) ? 0 : o.spec.replicas ?? 1, updatedReplicas: o.spec.replicas ?? 1, replicas: o.spec.replicas ?? 1, observedGeneration: o.metadata.generation ?? 1 }
   // a pageserver's StatefulSet names its template's revision, and a pod carries the revision it was made from (never made again unless deleted)
   for (const s of k.all('statefulsets')) if (s.metadata.name.startsWith('pageserver-')) s.status.updateRevision = revisionOf(s)
   for (const s of k.all('statefulsets')) if (!k.get('v1', 'pods', 'peat', `${s.metadata.name}-0`)) k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `${s.metadata.name}-0`, namespace: 'peat', labels: { 'controller-revision-hash': revisionOf(s) } }, spec: { containers: [{ image: s.spec.template.spec.containers[0].image }] }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })
@@ -121,6 +123,7 @@ beforeEach(async () => {
   clock = new Date('2026-12-01T12:00:00Z')
   unsettled = []
   calls.length = 0
+  down = () => false
   scheduling.clear()
   k.put(platform('release-a'))
   await pass()
@@ -645,6 +648,31 @@ describe('a change of settings, the release kept', () => {
     expect(image('statefulsets', 'peat', 'pageserver-w1')).toBe('ghcr.io/zabaca/peat/storage:release-b')
     expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('2Gi')
     expect(limit('deployments', 'peat', 'peat-control')).toBe('300Mi')
+  })
+  test('a change that mends a broken piece is applied: the piece it changes is left out of the check before its own step', async () => {
+    // the first pageserver keeps dying for want of memory, until its limit is raised
+    down = (o) => o.metadata.name === 'pageserver-w1' && o.spec.template.spec.containers[0].resources.limits.memory === '1536Mi'
+    await pass()
+    await pass()
+    expect(statusOf().phase).toBe('Installing')
+    respec('release-a', { pageservers: { memory: { request: '768Mi', limit: '2Gi' } } })
+    await untilReady()
+    expect(statusOf().phase).toBe('Ready')
+    expect(limit('statefulsets', 'peat', 'pageserver-w1')).toBe('2Gi')
+    expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('2Gi')
+  })
+  test('settings set back while a step is halted after its restart: a retry restarts the pod on the template set back', async () => {
+    respec('release-a', more)
+    for (let i = 0; i < 40 && statusOf().upgrade?.step !== 'pageserver-w2'; i++) await pass()
+    unsettled = ['a shard is not settled']
+    for (let i = 0; i < 20; i++) await pass()
+    expect(statusOf().phase).toBe('Halted')
+    unsettled = []
+    respec('release-a', { requests: { retry: 'again-2' } })
+    await untilReady()
+    expect(limit('statefulsets', 'peat', 'pageserver-w2')).toBe('1536Mi')
+    expect(limit('statefulsets', 'peat', 'pageserver-w1')).toBe('1536Mi')
+    for (const n of ['pageserver-w1', 'pageserver-w2']) expect(k.get('v1', 'pods', 'peat', `${n}-0`).metadata.labels['controller-revision-hash']).toBe(k.get('apps/v1', 'statefulsets', 'peat', n).status.updateRevision)
   })
   test('a first install changes its pieces freely: nothing is held before the platform has been Ready', async () => {
     k = new FakeKube()

@@ -444,6 +444,8 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     if (!status.firstReadyAt) return false
     const now2 = await k.request('GET', pathOf(m))
     if (now2.status !== 200) return false
+    // an object the operator did not make is refused by the apply, whatever its template: never a piece to move
+    if (!(await owned.ours(key(m), now2.json))) return false
     const would = await serverApplyPreview(k, m, FIELD_MANAGER)
     // a preview the API server refuses decides nothing: the apply itself says why
     return would.status === 200 && canon(would.json?.spec?.template) !== canon(now2.json?.spec?.template)

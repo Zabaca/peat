@@ -6,7 +6,7 @@ import { ok, type Kube } from '../kube'
 import type { Resolved } from './platform'
 import type { Storage } from './storage'
 import { RELEASE_ANNOTATION } from './render'
-import { nextPhase, overdue, pageserverOf, type Phase, type UpgradeState } from './upgrade'
+import { nextPhase, overdue, pageserverOf, settingsOf, type Phase, type UpgradeState } from './upgrade'
 
 export interface StepWork { state: UpgradeState; message: string }
 
@@ -48,11 +48,20 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
   const ownNode = new RegExp(`\\bnode ${pageserverId}\\b`)
   const keeperId = /^safekeeper-w(\d+)$/.exec(step)?.[1]
 
+  // a pageserver whose template changed again after its restart (settings set back while its check after waits or is halted): its pod is
+  // of an older template, and only a restart makes it again (the StatefulSet is OnDelete), so the step goes back to its restart
+  if (phase === 'postcheck' && pageserverId) {
+    const [sts, pod] = await Promise.all([k.request('GET', `/apis/apps/v1/namespaces/${ns}/statefulsets/${step}`), k.request('GET', `/api/v1/namespaces/${ns}/pods/${step}-0`)])
+    const revision = sts.json?.status?.updateRevision
+    const settled = sts.status === 200 && (sts.json.status?.observedGeneration ?? 0) >= (sts.json.metadata?.generation ?? 0)
+    if (settled && pod.status === 200 && (imageOf(pod.json) !== imageOf(sts.json) || Boolean(revision && pod.json.metadata?.labels?.['controller-revision-hash'] && pod.json.metadata.labels['controller-revision-hash'] !== revision))) return { state: { ...u, phase: 'restarting', since: at }, message: `${step}: its template changed again, its pod is restarted on it` }
+  }
   if (phase === 'precheck' || phase === 'postcheck') {
     // the step's own piece is left out of the check before it: on the way back it is the broken piece the way back mends (so it can never
     // be ready first), and its node may still read Draining or PauseForRestart from an earlier attempt at this step
     const own = (name: string) => piecesOf(step).includes(name)
-    const back = phase === 'precheck' && u.direction === 'back'
+    // a change of settings is checked as the way back is: the piece it changes may be the broken one the change mends (its memory raised)
+    const back = phase === 'precheck' && (u.direction === 'back' || settingsOf(u))
     // the storage readings that are the step's own piece's, left out on the way back: at the controller's step every reading (they all go
     // through the controller, which may be the broken piece); at a pageserver's, its node's; at a keeper's, its own answer (the others
     // must still answer: a write needs two of three)
@@ -94,7 +103,7 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
       const n = await storage.node(pageserverId)
       // an offline pageserver has nothing attached to drain (the controller moved its shards when it went): on the way back the broken one
       // is restarted at once (WarmingUp is not offline: it may serve shards)
-      if (n && n.availability === 'Offline' && u.direction === 'back') return advance(`pageserver ${pageserverId} is offline: nothing to drain`)
+      if (n && n.availability === 'Offline' && (u.direction === 'back' || settingsOf(u))) return advance(`pageserver ${pageserverId} is offline: nothing to drain`)
       const d = await storage.drained(pageserverId)
       if (d.done) return advance(`pageserver ${pageserverId} drained`)
       // asked again whenever the node reads Active: a drain the controller ended (its own restart) is started again; so is one a person
@@ -122,6 +131,8 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
     // the pod is deleted only once its StatefulSet's template carries the new image: a pod made again from an older template comes back on
     // the old image (a template someone else changed back)
     const sts = await k.request('GET', `/apis/apps/v1/namespaces/${ns}/statefulsets/${step}`)
+    // the StatefulSet's status is read only once its controller has seen the template applied: its updateRevision is the new one's then
+    if (sts.status === 200 && (sts.json.status?.observedGeneration ?? 0) < (sts.json.metadata?.generation ?? 0)) return wait('its StatefulSet has not taken the new template in yet')
     if (sts.status !== 200 || imageOf(sts.json) !== target.storage) return wait(`its StatefulSet's template does not carry ${target.storage}${sts.status === 200 ? ` (it has ${imageOf(sts.json)})` : ''}`)
     const podPath = `/api/v1/namespaces/${ns}/pods/${step}-0`
     const pod = await k.request('GET', podPath)
