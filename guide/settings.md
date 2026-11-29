@@ -121,7 +121,7 @@ One Peat platform: its storage, its control layer, its gateways and how its data
   - **`memory`** (group): The memory a compute asks for and may use.
     - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `512Mi`.
     - **`limit`** (text): What it may use before it is killed. Default: `1Gi`.
-  - **`scratch`** (text): The size of a compute's scratch directory (temporary files, sorts). Default: `2Gi`.
+  - **`scratch`** (text): The size of a compute's scratch directory (temporary files, sorts). A Kubernetes quantity. Default: `2Gi`.
   - **`cache`** (text): The size of a compute's local cache: pages it has read from storage, kept in a file on its machine's disk (a volume of its own, beside the scratch directory) so that reading them again does not go back to a pageserver; the machine's memory holds as much of the file as the compute's memory limit leaves room for. A Kubernetes quantity in whole MiB; 0 turns it off. A change reaches a database at its next start. Default: `1Gi`.
 - **`databases`** (group): How databases are kept.
   - **`deleteHold`** (text): How long a deleted database's data stays in the store before it is removed: a duration (7d, 36h), or never. Default: `7d`.

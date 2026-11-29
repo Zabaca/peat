@@ -48,7 +48,10 @@ test('a compute is started with the local cache at the size the control layer wa
   expect(compute).toContain("{ name: 'pgdata', emptyDir: { sizeLimit: PGDATA_LIMIT } }")
   expect(src('config.ts')).toContain("quantityBytes(process.env['COMPUTE_CACHE'] || '0')")
   // a start hands the Deployment the current template whole, so a database made before a setting changed gets the volume its new spec names
-  expect(src('database.ts')).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, opts.moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
+  const database = src('database.ts')
+  expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas === 0) {")
+  expect(database).toContain("const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'")
+  expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
 })
 
 test('the cache volume is the cache and a little over: a tenth, at least 64 MiB', async () => {
@@ -56,4 +59,14 @@ test('the cache volume is the cache and a little over: a tenth, at least 64 MiB'
   expect(cacheVolumeMi(1024)).toBe(1127)
   expect(cacheVolumeMi(256)).toBe(320)
   expect(cacheVolumeMi(8192)).toBe(9012)
+})
+
+test('the cache and the scratch take a quantity of bytes and nothing else', async () => {
+  const { platformSpec } = await import('../src/api/v1alpha1')
+  const c = platformSpec.properties!.computes!.properties!
+  for (const f of ['cache', 'scratch']) {
+    const re = new RegExp(c[f]!.pattern!)
+    for (const ok of ['1Gi', '512Mi', '0', '2G', '1.5Gi']) expect(re.test(ok), `${f} ${ok}`).toBe(true)
+    for (const bad of ['1GB', '1 Gi', '512m', '-1Gi', 'lots', '']) expect(re.test(bad), `${f} ${bad}`).toBe(false)
+  }
 })

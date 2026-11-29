@@ -53,6 +53,7 @@ export const PGDATA_LIMIT = process.env['PGDATA_LIMIT'] ?? '2Gi'
 // default when the setting is absent, leaves it off, as Neon's own default does. Measured 2026-11-29 on a one-machine trial: a full read of a
 // 513 MB table took 2.2 to 3.0 s with it off and 0.2 s with it on (the first read after a start fills it).
 export const COMPUTE_CACHE_MB = Math.floor((quantityBytes(process.env['COMPUTE_CACHE'] || '0') ?? 0) / 2 ** 20)
+if (process.env['COMPUTE_CACHE'] && quantityBytes(process.env['COMPUTE_CACHE']) === undefined) console.log(`COMPUTE_CACHE: ${JSON.stringify(process.env['COMPUTE_CACHE'])} is not a size (1Gi, 512Mi): computes start without the local cache`)
 // A woken replica is Ready once it has replayed its primary's write-ahead log up to the safekeepers' commit position at the wake (so its first
 // read sees every write acknowledged before it), or, if it cannot within this many seconds of Postgres starting, anyway, said in its status
 export const REPLICA_CATCHUP_S = Number(process.env['REPLICA_CATCHUP_S'] ?? '20')
