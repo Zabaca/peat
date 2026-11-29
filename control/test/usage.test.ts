@@ -36,10 +36,24 @@ test('a compute being replaced counts once, and one without a limit counts its r
   expect(usageLines([pod('orders', undefined)])[1]).toBe(`peat_database_compute_memory_bytes{database="orders"} ${256 * 2 ** 20}`)
 })
 
-test('a compute is started with the local cache at the size the control layer was given, and without it at 0', async () => {
+test('a compute is started with the local cache at the size the control layer was given, on a volume of its own, and without either at 0', async () => {
   const { readFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const src = (f: string) => readFileSync(join(import.meta.dir, '../src/control', f), 'utf8')
-  expect(src('compute.ts')).toContain('if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${COMPUTE_CACHE_MB}MB`)')
+  const compute = src('compute.ts')
+  expect(compute).toContain("if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)")
+  // the file's volume and its mount are there exactly when the lines are, and the scratch directory keeps its own limit
+  expect(compute).toContain("...(COMPUTE_CACHE_MB > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : [])")
+  expect(compute).toContain("...(COMPUTE_CACHE_MB > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(COMPUTE_CACHE_MB)}Mi` } }] : [])")
+  expect(compute).toContain("{ name: 'pgdata', emptyDir: { sizeLimit: PGDATA_LIMIT } }")
   expect(src('config.ts')).toContain("quantityBytes(process.env['COMPUTE_CACHE'] || '0')")
+  // a start hands the Deployment the current template whole, so a database made before a setting changed gets the volume its new spec names
+  expect(src('database.ts')).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, opts.moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
+})
+
+test('the cache volume is the cache and a little over: a tenth, at least 64 MiB', async () => {
+  const { cacheVolumeMi } = await import('../src/usage')
+  expect(cacheVolumeMi(1024)).toBe(1127)
+  expect(cacheVolumeMi(256)).toBe(320)
+  expect(cacheVolumeMi(8192)).toBe(9012)
 })

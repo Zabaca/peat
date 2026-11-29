@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs'
 import { randomBytes, X509Certificate } from 'node:crypto'
 import { newLeaf } from '../operator/keys'
 import { type Db, dbObjectPath } from '../records'
-import { computeImageFor, startVerdict, within } from '../storage-spec'
-import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
+import { startVerdict, within } from '../storage-spec'
+import { CA_DIR, CERT_ISSUER, CNS, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
 import { apply, kube, ok } from './cluster'
 import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus } from './db-records'
 import { commitLsnOf, computePodTemplate, computeSelector, depPath, livePod, replicaCatchup, writeSpec } from './compute'
@@ -87,11 +87,11 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
   // a replica's wake position, read before its pod starts (its probe holds it not Ready until it has replayed that far)
   const wake = d.mode === 'replica' ? await commitLsnOf(d).catch(() => null) : null
   if (d.mode === 'replica') ok(await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`, { stringData: { 'wake-lsn': wake ?? '0/0' } }, 'application/merge-patch+json'), `write ${d.name}'s wake position`)
-  // a compute takes the platform's current image for its version at its next start (an upgrade changes the image; an awake compute keeps its own until it sleeps, or the restart hours)
+  // a compute takes the platform's current pod template at its next start: its image for its version (an upgrade changes the image; an awake compute keeps its own until it
+  // sleeps, or the restart hours), and with it its volumes and sizes, so that the spec just written (the local cache's file on the `cache` volume) is read by a pod that has what it names.
+  // No pod of it is running here (an awake one returned above), so a changed template replaces nothing.
   if (dep.status === 200) {
-    const image = computeImageFor(d.pg, COMPUTE_IMAGES)
-    const stale = dep.json.spec?.template?.spec?.containers?.[0]?.image !== image
-    ok(await kube('PATCH', depPath(d.name), stale ? [{ op: 'replace', path: '/spec/template/spec/containers/0/image', value: image }, { op: 'replace', path: '/spec/replicas', value: 1 }] : [{ op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
+    ok(await kube('PATCH', depPath(d.name), [{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, opts.moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
   }
   else {
     ok(await kube('POST', `/apis/apps/v1/namespaces/${CNS}/deployments`, {

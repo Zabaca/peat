@@ -128,7 +128,7 @@ describe('volumes', () => {
   })
   test('a compute\'s scratch is capped: the setting reaches the control layer', () => {
     const env = Object.fromEntries((podOf(named(all, 'Deployment', 'peat-control')).containers[0].env as any[]).filter((e) => 'value' in e).map((e) => [e.name, e.value]))
-    expect(env['PGDATA_LIMIT']).toBe('3Gi')
+    expect(env['PGDATA_LIMIT']).toBe('2Gi')
     expect(env['COMPUTE_CACHE']).toBe('1Gi')
   })
 })

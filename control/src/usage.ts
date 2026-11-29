@@ -32,3 +32,6 @@ export function usageLines(pods: any[]): string[] {
     ...names.map((n) => `peat_database_compute_memory_bytes{database="${label(n)}"} ${awake.get(n)}`),
   ]
 }
+
+/** The size in MiB of the volume that holds a local cache of `mb` MiB: the cache and a little over (a tenth, at least 64 MiB), so the file's own bookkeeping never fills it. */
+export const cacheVolumeMi = (mb: number): number => mb + Math.max(64, Math.ceil(mb / 10))

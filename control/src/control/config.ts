@@ -49,7 +49,7 @@ export const PORT_BASE = 15010
 export const COMPUTE_MEMORY_REQUEST = process.env['COMPUTE_MEMORY_REQUEST'] ?? '512Mi'
 export const COMPUTE_MEMORY_LIMIT = process.env['COMPUTE_MEMORY_LIMIT'] ?? '1Gi'
 export const PGDATA_LIMIT = process.env['PGDATA_LIMIT'] ?? '2Gi'
-// The compute's local cache (Neon's local file cache: a file in the scratch directory holding pages read from storage), in whole MiB; 0, the
+// The compute's local cache (Neon's local file cache: a file, on a volume of its own, holding pages read from storage), in whole MiB; 0, the
 // default when the setting is absent, leaves it off, as Neon's own default does. Measured 2026-11-29 on a one-machine trial: a full read of a
 // 513 MB table took 2.2 to 3.0 s with it off and 0.2 s with it on (the first read after a start fills it).
 export const COMPUTE_CACHE_MB = Math.floor((quantityBytes(process.env['COMPUTE_CACHE'] || '0') ?? 0) / 2 ** 20)
