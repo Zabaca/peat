@@ -265,6 +265,9 @@ pub(crate) struct CopyState {
     pub(crate) behind_since: Mutex<Option<Instant>>,
     /// The copy and its marks have been read (not so only under `--records-start-without-copy`).
     pub(crate) read: std::sync::atomic::AtomicBool,
+    /// This controller leads and has done what its start's checks found to do: from here on a
+    /// late read of the copy (`--records-start-without-copy`) does its own findings itself.
+    pub(crate) led: std::sync::atomic::AtomicBool,
 }
 
 impl CopyState {
@@ -274,6 +277,7 @@ impl CopyState {
             last: Mutex::new(None),
             behind_since: Mutex::new(None),
             read: std::sync::atomic::AtomicBool::new(false),
+            led: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

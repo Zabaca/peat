@@ -1067,6 +1067,14 @@ async fn a_restore_raises_every_generation_and_refuses_what_it_must() {
     assert_eq!(o, Outcome::Done);
     assert_eq!(report.shards_raised, 5);
     assert_eq!(report.left_out, vec![format!("Tenant/{other}")]);
+    assert!(
+        report
+            .went_back
+            .as_deref()
+            .is_some_and(|w| w.contains("a test")),
+        "the restore says what a controller found gone back: {:?}",
+        report.went_back
+    );
     let after = c.p.read_all_records().await.unwrap();
     let g = |r: &Records, t: &str| {
         r.tenants[t]
@@ -1092,6 +1100,53 @@ async fn a_restore_raises_every_generation_and_refuses_what_it_must() {
             .await
             .unwrap()
             .contains_key(&format!("Tenant/{other}"))
+    );
+
+    // A tenant the store holds split further than the copy: refused until it is left out, and
+    // left out it is not written at all (its record is from before the split)
+    let mut split_scan = Scan {
+        scanned_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+        ..scan.clone()
+    };
+    split_scan.shards.insert(format!("{TENANT_B}-0004"), 9);
+    let (o, _) = restore(&stores, Store::Kubernetes, &split_scan, &accept, &stopped)
+        .await
+        .unwrap();
+    assert!(
+        matches!(o, Outcome::Refused(ref r) if r.contains("split to 4 shards")),
+        "{o:?}"
+    );
+    let without_split = RestoreOptions {
+        leave_out: BTreeSet::from([format!("Tenant/{other}"), format!("Tenant/{TENANT_B}")]),
+        ..accept.clone()
+    };
+    let (o, report) = restore(
+        &stores,
+        Store::Kubernetes,
+        &split_scan,
+        &without_split,
+        &stopped,
+    )
+    .await
+    .unwrap();
+    assert_eq!(o, Outcome::Done);
+    assert!(
+        report
+            .left_out
+            .iter()
+            .any(|k| k.starts_with(&format!("Tenant/{TENANT_B} (split"))),
+        "{:?}",
+        report.left_out
+    );
+    let after = c.p.read_all_records().await.unwrap();
+    assert!(after.tenants.contains_key(TENANT));
+    assert!(
+        !after.tenants.contains_key(TENANT_B),
+        "a tenant left out for a later split is not written from before the split"
+    );
+    assert!(
+        !after.timelines.values().any(|t| t.tenant_id == TENANT_B),
+        "nor its timelines"
     );
 
     // The controller starts on what the restore made
