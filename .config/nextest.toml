@@ -1,11 +1,2 @@
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 3 }
-
-# The safekeeper's simulation test links Postgres's walproposer (built against Postgres 18
-# here; Neon builds it against 17) and runs it over random schedules, a new set of seeds each
-# run. One run of main died with SIGSEGV in it (run 46196643157, amd64, the seed after
-# 15021809303780882072 or that one), not seen again. It is retried, so a pass after a crash
-# shows as flaky in the summary and does not fail the run; three crashes in a row still do.
-[[profile.default.overrides]]
-filter = 'package(safekeeper) & binary(random_test) & test(test_random_schedules)'
-retries = 2

@@ -63,6 +63,14 @@ Found by Peat's replica test before publishing and published as a known defect; 
 
 **Tested:** `test_unlogged_init_fork_on_replica` covers an unlogged sequence, an unlogged table's `serial` column and a hash index on an unlogged table, each followed by a replica restart and one more such change replayed after it. On an arm64 Linux machine, release build: before the fix its three cases failed on 18.7 with the error above and passed on 17.8; after it they pass on both. The replica, standby and pg_regress test files (`test_unlogged`, `test_hot_standby`, `test_physical_replication`, `test_physical_and_logical_replicaiton`, `test_replica_promotes`, `test_replica_start`, `test_gin_redo`, `test_pg_regress`: 50 tests) pass on 18.7 and 17.8 with the fix. *Not tested:* identity columns and the other `ALTER SEQUENCE` forms (they reach the same redo). A replica promoted after replaying such a change was tested since: it is a limit Neon already had (next section).
 
+## A defect in Neon's walproposer, fixed: a donor kept from a failed vote count
+
+Found by the safekeeper's random schedules, which died with SIGSEGV about once in 200 runs of 500 schedules on Linux (four times in 800 runs; pull request 80 has the seeds).
+
+**The cause** (`pgxn/neon/walproposer.c`, `VotesCollected`): each count of votes reset the donor's last log term and start position but kept the donor itself. A count that fell short of a quorum could leave a donor that then disconnected, which frees its vote response. If the next count reached a quorum with voters whose logs were all empty, none of them replaced it, and the elected proposer copied its term history from the freed (null) response. In a compute that is a crash of the walproposer right after election; it needs a safekeeper with a log to vote and drop out while a quorum of empty ones remains, which a simulated fault schedule reaches and a healthy timeline does not.
+
+**The fix:** the donor is chosen again on every count, and a closed connection's term history is emptied, not only freed. Each of the four seeds crashed every time before it and passes with it. Neon's `main` has the same code as of 2026-11-29.
+
 ## A known limit, as in Neon: a promoted replica cannot read an unlogged table it replayed
 
 Found by `test_unlogged_serial_on_promoted_replica` (Peat's, pull request 3); **not fixed, and not Peat's**: it fails the same way on Postgres 17.8 and 18.7 from the same build, whether the replica is promoted with `pg_promote()` or by Neon's own `compute_ctl` (`/promote`).
