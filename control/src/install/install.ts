@@ -70,6 +70,8 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
         // pods: read, and deleted (an upgrade restarts a pageserver by deleting its pod); the operator makes none. patch on nodes: the control layer's grant, held so it can be given
         { apiGroups: [''], resources: ['pods'], verbs: ['get', 'list', 'watch', 'delete'] },
         { apiGroups: [''], resources: ['nodes'], verbs: ['get', 'list', 'watch', 'patch'] },
+        // a node's stats, as its kubelet gives them: the control layer's grant (it reads what an autoscaled compute holds), held so it can be given
+        { apiGroups: [''], resources: ['nodes/stats'], verbs: ['get'] },
         { apiGroups: ['apps'], resources: ['deployments', 'statefulsets'], verbs: ALL },
         { apiGroups: ['batch'], resources: ['jobs'], verbs: ALL },
         { apiGroups: ['networking.k8s.io'], resources: ['networkpolicies'], verbs: ALL },

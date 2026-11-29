@@ -204,7 +204,7 @@ describe('the control layer\'s account', () => {
   test('the two cluster-wide grants: Nodes, get, list and patch, never create or delete (the node guard holds the patch to the platform\'s machines); and the Database objects, the databases\' records, with their status', () => {
     const crs = all.filter((m) => m.kind === 'ClusterRole')
     expect(crs.map((m) => m.metadata.name)).toEqual([`${CONTROL_ACCOUNT}-nodes`, `${CONTROL_ACCOUNT}-databases`])
-    expect(crs[0]!.rules).toEqual([{ apiGroups: [''], resources: ['nodes'], verbs: ['get', 'list', 'patch'] }])
+    expect(crs[0]!.rules).toEqual([{ apiGroups: [''], resources: ['nodes'], verbs: ['get', 'list', 'patch'] }, { apiGroups: [''], resources: ['nodes/stats'], verbs: ['get'] }])
     expect(crs[1]!.rules).toEqual([
       { apiGroups: ['peat.zabaca.com'], resources: ['databases'], verbs: ['get', 'list', 'watch', 'create', 'patch', 'update', 'delete'] },
       { apiGroups: ['peat.zabaca.com'], resources: ['databases/status'], verbs: ['get', 'patch', 'update'] },

@@ -227,6 +227,10 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
   replicaOf: str("A database this one is a read replica of: a second compute on its parent's data, read only.", { pattern: DATABASE_NAME }),
   idleAfter: duration("How long with no session before it sleeps; default the platform's (computes.idleAfter). A duration (30m), taken in whole minutes, at least one; a change applies to an awake database too."),
   memory: obj('The memory of its compute; default the platform\'s, each part where none is named. A change reaches an awake database without a restart where the cluster can resize a running pod (Kubernetes 1.33 or newer; status.resize says when it cannot yet), and a sleeping one at its next start.', { request: str('What it asks for.', { pattern: QUANTITY }), limit: str('What it may use.', { pattern: QUANTITY }) }),
+  autoscale: obj('Its size left to its use: the platform sets the memory its compute may use between these two, growing it at once when it holds most of its limit and shrinking it after some quiet minutes, without a restart (Kubernetes 1.33 or newer; elsewhere it runs at min). It starts at min. With this, memory.limit is not read; memory.request is, lowered to min where it is more.', {
+    min: str('The least it may use, and what it starts with.', { pattern: QUANTITY }),
+    max: str('The most it may use.', { pattern: QUANTITY }),
+  }, { required: ['min', 'max'] }),
   closed: bool('True: every connection is refused and it stays asleep until this is false again.', { default: false }),
   keepOldFor: duration('After a move to a newer Postgres version, how long the old copy is kept, stopped, as the way back. A duration (30d).', { default: '30d' }),
   moveVerify: str("How a real move checks its copy before it switches: counts (the default: the same databases, roles, settings and objects, and every table's row count) or full (every row compared as well, as a rehearsal always does).", { enum: ['counts', 'full'] }),
@@ -258,6 +262,7 @@ export const databaseStatus: Schema = obj('The database as it is.', {
   awake: bool('Whether a compute runs now: false once a stopped compute has ended.'),
   memory: obj('The memory its compute asks for and may use now, while it is awake (a change of spec.memory or of the platform\'s reaches a running compute without a restart, on a cluster that can resize a running pod: Kubernetes 1.33 or newer).', { request: str('What it asks for.'), limit: str('What it may use.') }),
   sizedAt: int('The generation of this object its running compute\'s size was last judged at: memory and resize are about the spec of that generation.'),
+  scaled: str('With spec.autoscale: the last change the platform made to its size by itself, or why it could not (its machine had no room to grow it).'),
   resize: str('Why its compute does not have the size asked for yet: waiting for room on its machine, not fitting it, or a cluster that cannot resize a running pod (the size is then taken at its next start).'),
   stopping: str('While a stop is under way: when it began (no gateway is handed its compute meanwhile; a connection wakes a fresh one once it has ended).', { format: 'date-time' }),
   stoppingBy: str('The stop that marked it: only that stop takes the mark back (another that meets the mark joins it).'),

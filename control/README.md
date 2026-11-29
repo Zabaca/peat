@@ -420,7 +420,7 @@ with its SHA256SUMS, to each `release-*` tag), working through the user's own Ku
 permissions decide who may do what; a token, a client certificate or an exec credential plugin, and a KUBECONFIG of several files, as
 kubectl reads them), each change read back until the control layer has answered it:
 `peat list`, `peat show <db>`, `peat make <db> [--pg 18|19]`, `peat branch <from> <db>`, `peat restore <from> <db> --at <time>`,
-`peat replica <of> <db>`, `peat stop <db>`, `peat resize <db> --memory <size> [--request <size>]`, `peat close <db>`, `peat open <db>`, `peat delete <db> --yes`, `peat url <db>`,
+`peat replica <of> <db>`, `peat stop <db>`, `peat resize <db> --memory <size> [--request <size>]` (or `--min <size> --max <size>`, its size left to its use), `peat close <db>`, `peat open <db>`, `peat delete <db> --yes`, `peat url <db>`,
 `peat ca [<db>]`, and for the platform `peat status` and `peat retry [<platform>]`. A database is looked up in the kubeconfig context's
 namespace, or `-n`'s; `-A` looks in every namespace and refuses a name more than one holds. A delete and a close name the context and
 server they act on.

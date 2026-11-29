@@ -20,6 +20,25 @@ export const kube = async (method: string, path: string, body?: unknown, content
   // an API group the cluster does not have (cert-manager's, when none is installed) answers 404 in plain text
   return { status: r.status, json: text ? safeJson(text) : {} }
 }
+/**
+ * What a machine's kubelet says its pods hold: `GET /stats/summary` on the kubelet's own port, as this pod's account (the right
+ * `nodes/stats`). The kubelet's certificate is its own, signed by no authority this pod knows, so it is not checked; the call goes only
+ * to the address the Node object gives, on the port the network rule allows. Kept 4 s: every autoscaled compute of a machine reads one.
+ */
+const summaries = new Map<string, { at: number; got: Promise<any> }>()
+export const kubeletSummary = (address: string): Promise<any> => {
+  const had = summaries.get(address)
+  if (had && Date.now() - had.at < 4000) return had.got
+  const got = (async () => {
+    const token = readFileSync(`${SA}/token`, 'utf8').trim()
+    const r = await fetch(`https://${address.includes(':') ? `[${address}]` : address}:10250/stats/summary?only_cpu_and_memory=true`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000), tls: { rejectUnauthorized: false } } as RequestInit)
+    if (r.status !== 200) throw new Error(`the kubelet at ${address}: ${r.status} ${(await r.text()).slice(0, 120)}`)
+    return r.json()
+  })()
+  summaries.set(address, { at: Date.now(), got })
+  got.catch(() => { if (summaries.get(address)?.got === got) summaries.delete(address) })
+  return got
+}
 export const ok = (r: { status: number; json: any }, what: string, also: number[] = []) => {
   if (r.status >= 300 && !also.includes(r.status)) throw new Error(`${what}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}`)
   return r

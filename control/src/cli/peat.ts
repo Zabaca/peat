@@ -11,6 +11,7 @@
 //   peat replica <of> <db>                                 a read replica of <of>
 //   peat stop <db>                                         put it to sleep now (the next connection wakes it)
 //   peat resize <db> --memory <size> [--request <size>]    the memory its compute may use (and asks for): a running compute takes it without a restart
+//   peat resize <db> --min <size> --max <size>             its size left to its use, between the two (it grows under load and shrinks when quiet)
 //   peat close <db> | peat open <db>                       refuse every connection until it is opened
 //   peat move <db> --pg <version> [--rehearse | --verify counts|full]  move it to a newer Postgres version under its own name, address and login (a rehearsal copies and compares every row, and switches nothing; --verify full has the move compare every row too)
 //   peat move <db> --retry | --back                        try a failed move again; go back to the last move's version while its old copy is kept
@@ -57,7 +58,7 @@ export function parsePg(v: string | undefined): 18 | 19 {
  */
 export function parseArgs(argv: string[]): { words: string[]; opts: Record<string, string | true> } {
   const words: string[] = [], opts: Record<string, string | true> = {}
-  const takes = new Set(['n', 'namespace', 'kubeconfig', 'context', 'timeout', 'pg', 'at', 'verify', 'memory', 'request'])
+  const takes = new Set(['n', 'namespace', 'kubeconfig', 'context', 'timeout', 'pg', 'at', 'verify', 'memory', 'request', 'min', 'max'])
   const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'help', 'h'])
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
@@ -198,8 +199,17 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
           return v
         }
         const limit = size(opts['memory'], '--memory'), request = size(opts['request'], '--request')
-        if (!limit && !request) throw new Refused('peat resize <db> --memory <size> [--request <size>]')
-        const changed = await patch(o, { spec: { memory: { ...(limit ? { limit } : {}), ...(request ? { request } : {}) } } })
+        const min = size(opts['min'], '--min'), max = size(opts['max'], '--max')
+        if (min || max) {
+          // its size left to its use: both bounds, and no fixed limit beside them
+          if (!min || !max || limit) throw new Refused('peat resize <db> --min <size> --max <size> [--request <size>] leaves its size to its use; --memory sets a fixed one')
+          await patch(o, { spec: { autoscale: { min, max }, ...(request ? { memory: { request } } : {}) } })
+          out.line(`${o.metadata.namespace}/${o.metadata.name}: its size follows its use, between ${min} and ${max}${o.status?.awake === true ? '' : '; it starts at the least when it next wakes'}`)
+          return 0
+        }
+        if (!limit && !request) throw new Refused('peat resize <db> --memory <size> [--request <size>], or --min <size> --max <size>')
+        // a fixed size ends a size left to its use
+        const changed = await patch(o, { spec: { memory: { ...(limit ? { limit } : {}), ...(request ? { request } : {}) }, ...(limit ? { autoscale: null } : {}) } })
         const generation = Number(changed?.metadata?.generation ?? 0)
         const id = `${o.metadata.namespace}/${o.metadata.name}`
         if (o.status?.awake !== true) { out.line(`${id}: asleep; it takes the new size when it next starts`); return 0 }
@@ -331,7 +341,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
 const HELP = [
   'peat: a platform\'s databases, through your own Kubernetes login',
   '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>',
-  '  peat replica <of> <db>', '  peat stop <db>', '  peat resize <db> --memory <size> [--request <size>]', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
+  '  peat replica <of> <db>', '  peat stop <db>', '  peat resize <db> --memory <size> [--request <size>] | --min <size> --max <size>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
   'options: -n/--namespace (default: the kubeconfig context\'s), -A (look a database up in every namespace), --kubeconfig, --context, --no-wait, --timeout <seconds>',
 ]
 

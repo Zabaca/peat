@@ -1,3 +1,4 @@
+import { autoscaleOf, growNow, mi, scaleStep, watcherScript } from '../src/usage'
 import { desiredMemory, liveResize, resizeMissing, resizeNote, resizePatch } from '../src/usage'
 import { expect, test } from 'bun:test'
 import { quantityBytes, usageLines } from '../src/usage'
@@ -54,7 +55,7 @@ test('a compute is started with the local cache at the size the control layer wa
   // and the spec is written new only for a pod made from the new template
   expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)\n  else await writeSpec(d)")
   expect(database).toContain("const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'")
-  expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget, await memoryFor(d)) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
+  expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget, size.memory, size.autoscaled) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
 })
 
 test('the cache volume is the cache and a little over: a tenth, at least 64 MiB', async () => {
@@ -128,4 +129,64 @@ test("a size that is no whole number of bytes is read as the API server writes i
   expect(resizePatch(running('512Mi', '1181116006400m'), { request: '512Mi', limit: '1.1Gi' })).toBeNull()
   expect(desiredMemory({ limit: '0' }, platform)).toEqual(platform)
   expect(resizeNote(running('256Mi', '256Mi', { conditions: [{ type: 'PodResizeInProgress', status: 'True', reason: 'Error', message: 'attempting to set pod memory limit below current usage' }] }))).toBe('its new size could not be applied: attempting to set pod memory limit below current usage')
+})
+
+// ---- a size left to a database's use
+const Gi = 2 ** 30, Mi = 2 ** 20
+const bounds = { min: 512 * Mi, max: 4 * Gi }
+const QUIET = 5 * 60_000
+
+test('a compute that holds 85% of its limit grows at once by half again, at least 256 MiB, never past its most', () => {
+  expect(scaleStep({ limit: 1 * Gi, working: 900 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(1536 * Mi)
+  expect(scaleStep({ limit: 512 * Mi, working: 500 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(768 * Mi)
+  expect(scaleStep({ limit: 3584 * Mi, working: 3500 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(4 * Gi)
+  expect(scaleStep({ limit: 4 * Gi, working: 4000 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(4 * Gi)
+  expect(scaleStep({ limit: 1 * Gi, working: 800 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(1 * Gi)
+})
+
+test('it does not grow into a machine that has no room, and says so', () => {
+  const r = scaleStep({ limit: 1 * Gi, working: 1000 * Mi, machineFree: 300 * Mi, now: 0 }, bounds, {}, QUIET)
+  expect(r.limit).toBe(1 * Gi)
+  expect(r.why).toBe('its machine has no room to grow it')
+  expect(scaleStep({ limit: 1 * Gi, working: 1000 * Mi, machineFree: 2 * Gi, now: 0 }, bounds, {}, QUIET).limit).toBe(1536 * Mi)
+})
+
+test('it shrinks only after the quiet time in a row, to twice what it holds, never below its least; a busy moment starts the wait again', () => {
+  const quiet = { limit: 2 * Gi, working: 300 * Mi }
+  const first = scaleStep({ ...quiet, now: 1000 }, bounds, {}, QUIET)
+  expect(first).toEqual({ limit: 2 * Gi, state: { quietSince: 1000 }, why: '' })
+  expect(scaleStep({ ...quiet, now: 1000 + QUIET - 1 }, bounds, first.state, QUIET).limit).toBe(2 * Gi)
+  expect(scaleStep({ ...quiet, now: 1000 + QUIET }, bounds, first.state, QUIET).limit).toBe(640 * Mi)
+  expect(scaleStep({ limit: 2 * Gi, working: 100 * Mi, now: 1000 + QUIET }, bounds, first.state, QUIET).limit).toBe(512 * Mi)
+  expect(scaleStep({ limit: 2 * Gi, working: 1 * Gi, now: 2000 }, bounds, first.state, QUIET).state).toEqual({})
+  expect(scaleStep({ limit: 512 * Mi, working: 10 * Mi, now: 1000 + QUIET }, bounds, first.state, QUIET).limit).toBe(512 * Mi)
+})
+
+test('a limit outside its bounds is brought inside; bounds that are no bounds leave a fixed size', () => {
+  expect(scaleStep({ limit: 256 * Mi, working: 10 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(512 * Mi)
+  expect(scaleStep({ limit: 8 * Gi, working: 1 * Gi, now: 0 }, bounds, {}, QUIET).limit).toBe(4 * Gi)
+  expect(scaleStep({ limit: 8 * Gi, working: 7 * Gi, now: 0 }, bounds, {}, QUIET).limit).toBe(8 * Gi)
+  expect(autoscaleOf({ autoscale: { min: '512Mi', max: '4Gi' } })).toEqual(bounds)
+  expect(autoscaleOf({ autoscale: { min: '4Gi', max: '1Gi' } })).toBeUndefined()
+  expect(autoscaleOf({ autoscale: { min: '1Gi' } })).toBeUndefined()
+  expect(autoscaleOf({})).toBeUndefined()
+  expect(mi(1536 * Mi)).toBe('1536Mi')
+})
+
+test('a compute that asks for room gets enough that what it holds is half of it, at least half again, never past its most', () => {
+  expect(growNow({ limit: 512 * Mi, held: 400 * Mi }, bounds).limit).toBe(832 * Mi)
+  expect(growNow({ limit: 512 * Mi, held: 380 * Mi }, bounds).limit).toBe(768 * Mi)
+  expect(growNow({ limit: 2 * Gi, held: 1900 * Mi }, bounds).limit).toBe(3840 * Mi)
+  expect(growNow({ limit: 3 * Gi, held: 2800 * Mi }, bounds).limit).toBe(4 * Gi)
+  expect(growNow({ limit: 4 * Gi, held: 3900 * Mi }, bounds)).toEqual({ limit: 4 * Gi, why: 'it is at its most' })
+  expect(growNow({ limit: 512 * Mi, held: 400 * Mi, machineFree: 100 * Mi }, bounds)).toEqual({ limit: 512 * Mi, why: 'its machine has no room to grow it' })
+})
+
+test("the watcher reads its own cgroup, asks only past three quarters of its limit, and names itself by the pod's own settings", () => {
+  const w = watcherScript('peat-control.peat.svc')
+  expect(w).toContain('[ $(( (cur - inact) * 4 )) -gt $(( max * 3 )) ]')
+  expect(w).toContain('exec 3<>/dev/tcp/peat-control.peat.svc/8080')
+  expect(w).toContain('POST /compute/grow?name=%s&pod=%s&held=%s&limit=%s')
+  expect(w).toContain('"$COMPUTE_NAME" "$POD_NAME"')
+  expect(w).not.toContain("'")
 })

@@ -166,6 +166,9 @@ A database on the platform. Its name is the object's name (1 to 31 lowercase let
 - **`memory`** (group): The memory of its compute; default the platform's, each part where none is named. A change reaches an awake database without a restart where the cluster can resize a running pod (Kubernetes 1.33 or newer; status.resize says when it cannot yet), and a sleeping one at its next start.
   - **`request`** (text): What it asks for.
   - **`limit`** (text): What it may use.
+- **`autoscale`** (group): Its size left to its use: the platform sets the memory its compute may use between these two, growing it at once when it holds most of its limit and shrinking it after some quiet minutes, without a restart (Kubernetes 1.33 or newer; elsewhere it runs at min). It starts at min. With this, memory.limit is not read; memory.request is, lowered to min where it is more.
+  - **`min`** (text, required): The least it may use, and what it starts with.
+  - **`max`** (text, required): The most it may use.
 - **`closed`** (true or false): True: every connection is refused and it stays asleep until this is false again. Default: `false`.
 - **`keepOldFor`** (text): After a move to a newer Postgres version, how long the old copy is kept, stopped, as the way back. A duration (30d). Default: `30d`.
 - **`moveVerify`** (`counts` or `full`): How a real move checks its copy before it switches: counts (the default: the same databases, roles, settings and objects, and every table's row count) or full (every row compared as well, as a rehearsal always does).

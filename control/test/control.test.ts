@@ -304,15 +304,20 @@ describe('who may call which route', () => {
     expect(control).toContain('server.requestIP(req)')
   })
 
-  test('a caller in no class fails closed (only /healthz and /metrics), a compute is held to the one route it asks, and only the pod\'s own loopback is not narrowed', () => {
+  test('a caller in no class fails closed (only /healthz and /metrics), a compute is held to the two routes it asks about itself, and only the pod\'s own loopback is not narrowed', () => {
     const routes = callerRoutes()
     const allowed = (cls: string, method: string, path: string) => routes[cls]!.some(([m, re]) => m === method && re.test(path))
     const handler = control.slice(control.indexOf('async fetch(req, server)'))
     const served = [...handler.matchAll(/path === '(\/[^']+)'/g)].map((m) => m[1]!).concat([...handler.matchAll(/path\.startsWith\('(\/[^']+)'\)/g)].map((m) => m[1]! + 'x'))
     expect(served.length).toBeGreaterThan(20)
-    for (const p of served.filter((p) => p !== '/compute/current')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('compute', method, p), `a compute may not ${method} ${p}`).toBe(false)
+    // a compute asks two things, each about itself: whether it is still its database's compute, and (its size left to its use) for room
+    for (const p of served.filter((p) => p !== '/compute/current' && p !== '/compute/grow')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('compute', method, p), `a compute may not ${method} ${p}`).toBe(false)
     expect(allowed('compute', 'GET', '/compute/current')).toBe(true)
     expect(allowed('compute', 'POST', '/compute/current')).toBe(false)
+    expect(allowed('compute', 'POST', '/compute/grow')).toBe(true)
+    expect(allowed('compute', 'GET', '/compute/grow')).toBe(false)
+    // and the ask is answered only to the pod it names: its address is that pod's
+    expect(control).toContain("if (!callerIp || pod.json.status?.podIP !== callerIp.replace(/^::ffff:/, '')) return { status: 403, body: { grown: false, why: 'a compute asks for itself only' } }")
     for (const p of served.filter((p) => p !== '/healthz' && p !== '/metrics')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('unknown', method, p), `an unknown caller may not ${method} ${p}`).toBe(false)
     expect(allowed('unknown', 'GET', '/healthz')).toBe(true)
     expect(allowed('unknown', 'GET', '/metrics')).toBe(true)

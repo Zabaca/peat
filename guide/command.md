@@ -25,6 +25,7 @@ chmod +x peat && sudo mv peat /usr/local/bin/
 | `peat replica <of> <db>` | A read replica. |
 | `peat stop <db>` | Put it to sleep now. The next connection wakes it. |
 | `peat resize <db> --memory <size>` | Change the memory its compute may use, without a restart. `--request` sets what it is guaranteed. See [Resizing](resizing.md). |
+| `peat resize <db> --min <size> --max <size>` | Leave its size to its use, between the two. |
 | `peat close <db>`, `peat open <db>` | Refuse every connection, and take them again. |
 | `peat move <db> --pg 19` | Move it to a newer Postgres version. `--rehearse`, `--verify full`, `--retry`, `--back`. |
 | `peat delete <db> --yes` | Delete it. |
