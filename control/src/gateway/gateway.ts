@@ -1693,6 +1693,8 @@ export function createGateway(opts: Options) {
     tick,
     handle,
     metrics,
+    /** The databases with a session open through this gateway now. */
+    open: (): Database[] => [...series].filter(([, s]) => s.sessions > 0).map(([database]) => database),
     /** The ports it listens on, sorted. */
     ports: () => [...routes.keys()].sort((a, b) => a - b),
     start() {
