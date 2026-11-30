@@ -149,17 +149,17 @@ The steps (a trial on one machine: `examples/trial.yaml` in place of `examples/p
 ```sh
 # 1. The install file: the operator and Peat's two object kinds (Platform and Database). Each release on
 #    https://github.com/Zabaca/peat/releases carries its own, peat.yaml:
-kubectl apply --server-side -f https://github.com/Zabaca/peat/releases/download/release-2026-11-29.2/peat.yaml
+kubectl apply --server-side -f https://github.com/Zabaca/peat/releases/download/release-2026-11-29.3/peat.yaml
 #    (To install a commit of main whose images are published instead, make the file from a checkout, Bun needed:
 #     bun src/install/install.ts --image ghcr.io/zabaca/peat/control:<commit> | kubectl apply --server-side -f - )
-git clone --depth 1 --branch release-2026-11-29.2 https://github.com/Zabaca/peat && cd peat/control   # for examples/ and the peat command
+git clone --depth 1 --branch release-2026-11-29.3 https://github.com/Zabaca/peat && cd peat/control   # for examples/ and the peat command
 
 # 2. The machines, the store's key, the platform.
 kubectl label node <node-1> <node-2> <node-3> peat.zabaca.com/machine=true
 #    Make the bucket first, then put its key in a Secret (the namespace `peat` is made by the install file), both BEFORE the
 #    Platform is applied.
 kubectl -n peat create secret generic peat-store --from-literal=AWS_ACCESS_KEY_ID=<key> --from-literal=AWS_SECRET_ACCESS_KEY=<secret>
-cp examples/platform.yaml my-platform.yaml   # set release (release-2026-11-29.2), objectStore, gateways.domain
+cp examples/platform.yaml my-platform.yaml   # set release (release-2026-11-29.3), objectStore, gateways.domain
 kubectl apply -f my-platform.yaml
 kubectl get platform peat -w                  # Installing, then Ready
 kubectl get platform peat -o jsonpath='{.status.message}'   # why, when it is not Ready; .status.pieces lists each piece
