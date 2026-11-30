@@ -71,6 +71,7 @@ export const GITHUB_OWNERS: Record<string, string> = {
   library: "Docker Hub's official images (docker.io/library/postgres, busybox)",
   bitnamilegacy: 'The MinIO image the install test runs as its store',
   'nextest-rs': 'cargo-nextest, the Rust test runner CI installs',
+  mozilla: 'sccache, the compiler cache CI installs',
   rhysd: 'actionlint, the workflow linter CI runs',
 }
 

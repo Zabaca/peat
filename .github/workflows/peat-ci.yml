@@ -94,6 +94,14 @@ jobs:
       fail-fast: false
       matrix:
         arch: [ arm64, amd64 ]
+    # rustc runs through sccache in this job only (install-deps.sh installs it here): the
+    # workspace's own crates, which rust-cache below does not keep, are then compiled once
+    # for each content and read back afterwards. See "The compiler's cache" below.
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /home/runner/.cache/sccache
+      SCCACHE_CACHE_SIZE: 3G
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -124,6 +132,29 @@ jobs:
 
       - name: Install build dependencies
         run: .github/peat/install-deps.sh
+
+      # The compiler's cache. rust-cache keeps the dependencies' build and leaves out the
+      # workspace's own crates (about a hundred, 16 of this job's 30 minutes on 2026-11-29),
+      # because cargo judges them by file times, which every checkout makes new. sccache
+      # judges by content: a crate whose sources, flags and compiler are what they were is
+      # read back, not compiled. Its cache is a directory, restored on every run and, like
+      # the two caches around it, written only from pushes to main, so nothing a pull
+      # request compiles is ever restored elsewhere and so never reaches a published image.
+      # Keyed by the Rust sources themselves: a change that touches none of them (the
+      # control folder's, the guide's) finds the last main build's cache whole and writes
+      # no new one; one that does starts from the nearest older cache and, on main, saves
+      # its own. Bounded at 3 GB a architecture; the repository's caches share 10 GB, and
+      # the oldest go first.
+      - name: The compiler cache's key
+        id: sccache
+        run: echo "sources=${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', '**/Cargo.toml', '**/*.rs', '**/*.proto') }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: sccache-cache
+        with:
+          path: /home/runner/.cache/sccache
+          key: sccache-${{ matrix.arch }}-${{ steps.sccache.outputs.sources }}
+          restore-keys: sccache-${{ matrix.arch }}-
 
       # Peat builds and tests Postgres 18 (the maintainer's decision of 2026-11-18) and, since the port, 19. The
       # walproposer library the safekeeper's simulation tests link is built against 18
@@ -236,6 +267,18 @@ jobs:
       - name: Build the images' programs (default features)
         if: github.event_name != 'pull_request'
         run: mold -run cargo build --locked --release --bin storage_broker --bin storage_controller --bin storcon_records --bin safekeeper --bin pageserver --bin compute_ctl
+
+      # What the compiler's cache did for this run, and its save: from a push to main only,
+      # and only when this run's sources had no cache of their own yet.
+      - name: The compiler cache's use
+        if: always()
+        run: sccache --show-stats || true
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sccache-cache.outputs.cache-hit != 'true'
+        with:
+          path: /home/runner/.cache/sccache
+          key: sccache-${{ matrix.arch }}-${{ steps.sccache.outputs.sources }}
 
       - name: Pack the images' build context
         if: github.event_name != 'pull_request'
