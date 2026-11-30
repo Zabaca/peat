@@ -172,8 +172,8 @@ if run_promote t8 r1; then die "a release tag that holds other images was overwr
 grep -q "not overwriting" "$work/out.txt" || die "refused, but not for its reason"
 [ "$(index_digest storage r1)" = "$r1s" ] || die "a refused release changed an index"
 pass "a release tag that holds other images: refused, unchanged"
-if run_promote t6 r2; then die "a release was made from a commit without all four images"; fi   # t6 has compute-pg19 and control only
-grep -q "cannot be read" "$work/out.txt" || die "a missing source failed, but not for its reason"
-! published compute-pg19 r2 && ! published control r2 || die "a release without all four images left something under its tag"
+if run_promote t5 r2; then die "a release was made from a commit without all four images"; fi   # t5 has storage and compute-pg18 only
+grep -q "compute-pg19:t5 cannot be read" "$work/out.txt" || die "a missing source failed, but not for its reason"
+! published storage r2 && ! published compute-pg18 r2 || die "a release without all four images left something under its tag"
 pass "a source without all four images: refused, nothing under the release's tag"
 echo "all cases passed"

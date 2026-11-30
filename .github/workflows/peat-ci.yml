@@ -55,9 +55,10 @@ jobs:
   # short) it builds.
   # A release tag builds too, unless its images are already published: a commit of main gets
   # its images under its own hash only after every suite and the install test passed on them,
-  # so when the tagged commit, or one of the ten before it that differs from it only in what
-  # no image and no suite reads (prose, the guide, the examples, which is what the commit that
-  # names a release changes), has all four, the release is made from those (the promote job)
+  # so when the tagged commit, or one of the nine listed before it that differs from it only in
+  # what no image and no suite reads (prose, the guide, the examples, which is what the commit
+  # that names a release changes; not LICENSE or NOTICE, which the images hold), has all four,
+  # the release is made from those (the promote job)
   # and nothing is built or run a second time. The control job still runs on the tag.
   changes:
     name: what changed
@@ -87,7 +88,7 @@ jobs:
         run: |
           code=true
           if [[ "$EVENT" == pull_request || ( "$EVENT" == push && "$GITHUB_REF" == refs/heads/main ) ]]; then
-            if files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[].filename'); then
+            if files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[] | .filename, (.previous_filename // empty)'); then
               count=$(grep -c . <<<"$files" || true)
               other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^LICENSE$|^NOTICE$|^guide/|^control/examples/)' <<<"$files" || true)
               echo "$count files changed, $other of them not prose"
@@ -99,14 +100,15 @@ jobs:
             registry=$(echo "ghcr.io/$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
             for c in $(gh api "repos/$GITHUB_REPOSITORY/commits?sha=$GITHUB_SHA&per_page=10" --jq '.[].sha' || true); do
               if [[ "$c" != "$GITHUB_SHA" ]]; then
-                files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$c...$GITHUB_SHA" --jq '.files[].filename') || continue
+                files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$c...$GITHUB_SHA" --jq '.files[] | .filename, (.previous_filename // empty)') || continue
                 count=$(grep -c . <<<"$files" || true)
-                other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^LICENSE$|^NOTICE$|^guide/|^control/examples/)' <<<"$files" || true)
-                if (( count == 0 || count >= 300 || other > 0 )); then continue; fi
+                # not LICENSE or NOTICE, which the storage and compute images hold
+                other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^guide/|^control/examples/)' <<<"$files" || true)
+                if (( count >= 300 || ( count > 0 && other > 0 ) )); then continue; fi
               fi
               whole=true
               for name in storage compute-pg18 compute-pg19 control; do
-                docker buildx imagetools inspect --raw "$registry/$name:$c" > /dev/null 2>&1 || { whole=false; break; }
+                docker buildx imagetools inspect --raw "$registry/$name:$c" > /dev/null 2> "$RUNNER_TEMP/inspect.err" || { whole=false; echo "$c: no $name image ($(head -1 "$RUNNER_TEMP/inspect.err"))"; break; }
               done
               if [[ $whole == true ]]; then source=$c; code=false; break; fi
             done
