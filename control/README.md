@@ -195,6 +195,12 @@ map is of another release). A tag and its digest are one image: a platform alrea
 restarts) and goes to digests at its next upgrade, and an upgrade by tags under way when the install file lands goes on, never back.
 The usual order, the new release's install file first and then its `release` in the Platform, makes one upgrade, to the digests.
 
+A release is made from images main already published, when it can be: a commit of main gets its images under its own hash only after
+the regression suites and the install test passed on them, so a `release-*` tag whose commit has them, or differs from one of the nine
+commits listed before it that has them only in prose, the guide and `control/examples` (what the commit that names a release changes), gets
+those same images under the release's tag (`.github/peat/promote-images.sh`), with its own image map and install file, in a few minutes.
+Otherwise the tag builds and runs everything itself, about an hour. So: let main's run for the last code change finish, then tag.
+
 1. Apply the install file: `kubectl apply --server-side -f peat.yaml` with a release's own, or make one:
    `bun src/install/install.ts --image ghcr.io/zabaca/peat/control:<tag> | kubectl apply --server-side -f -` (add `--images images.json`
    to make it from an image map; `--image` may then be left out).
