@@ -73,11 +73,12 @@ startFront({
     return port
   },
 })
-const track = async () => {
-  const text = await (await gateway.handle(new Request('http://self/metrics'))).text()
-  for (const m of text.matchAll(/^pg_gateway_sessions_open\{database="([^"]+)"\} (\d+)/gm)) if (Number(m[2]) > 0) lastOpen.set(m[1]!, Date.now())
-}
-setInterval(() => void track().catch(() => {}), 1000)
+// Read from the gateway's own count once a second, not from its metrics page: that page is tens of kilobytes, and one made every second was rubbish the runtime let pile up
+// until a gateway reached its memory limit and was killed (about 2 MB a minute from each start, to the limit in an hour and a half).
+setInterval(() => { for (const database of gateway.open()) lastOpen.set(database, Date.now()) }, 1000)
+// The runtime does not know the pod's memory limit and collects by its own measure, which can come after the limit: a full collection every half minute keeps what is
+// thrown away (the looks at the databases, the pages a monitor reads) from adding up between its own.
+setInterval(() => Bun.gc(true), 30_000).unref()
 Bun.serve({
   hostname: '0.0.0.0',
   port: s.metricsPort,

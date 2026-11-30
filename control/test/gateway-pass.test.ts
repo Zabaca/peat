@@ -61,11 +61,13 @@ describe('an awake database: the bytes pass both ways, untouched', () => {
     await a.hears(1)
     await b.hears(1)
     expect(sample(gateway, 'pg_gateway_sessions_open')).toBe(2)
+    expect(gateway.open()).toHaveLength(1)
     expect(sample(gateway, 'pg_gateway_connections_total')).toBe(2)
     a.destroy()
     b.destroy()
     await sleep(100)
     expect(sample(gateway, 'pg_gateway_sessions_open')).toBe(0)
+    expect(gateway.open()).toEqual([])
     expect(sample(gateway, 'pg_gateway_connections_total')).toBe(2)
   })
 
