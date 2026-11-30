@@ -45,7 +45,7 @@
 // backup at once (the operator works the next run out from the schedule's last check, which a suspended schedule does not move). A branch has no schedules.
 //
 // Three things for real data. A sleep the API server refuses because the Cluster changed since it was read is counted
-// (`pg_gateway_sleeps_refused_total`) beside its log line and decided again at the next look. An awake database is put to sleep only at a look at which its Cluster reports a ready instance.
+// (`pg_gateway_sleeps_refused_total`), logged once while its reason stands, and decided again at the next look. An awake database is put to sleep only at a look at which its Cluster reports a ready instance.
 // And when a wake begins, the caller that made it is named: its first message is read for the login and the database if it is a plain startup message (`readStartup`; a caller that asks for
 // encryption first reads as `encrypted`, since what follows is inside the handshake), and the login is the label of `pg_gateway_wake_callers_total` and a word of the wake's log line. Only
 // a well-formed role name is a label, at most `MAX_LOGINS` per database, then `other`; nothing else of the message is logged or kept.
@@ -493,6 +493,8 @@ interface Watch {
    * settled, and no row is taken from a look while it is. One change at a time per database.
    */
   changing?: Promise<void>
+  /** Why the API server last refused a sleep of this database (a 409), until a change of the gateway's is made: the refusal is logged once per reason, not at every look. */
+  refusedFor?: string
   /** When the gateway last changed (or began to change) this database's Cluster: a row listed before it is older than what the gateway has done, and is not taken in. */
   changedAt: number
   /** When the gateway's own fence landed: a light wake begun soon after it waits to see the server stopped before it takes a yes. */
@@ -1256,7 +1258,10 @@ export function createGateway(opts: Options) {
       (error: Error) => {
         if (/^409\b/.test(error.message)) {
           if (sleepFor) seriesOf(database).refused[sleepFor] += 1
-          log(`pg-gateway: ${database} changed since it was read: not put to sleep now, decided again at the next look`)
+          // said once while the reason stands: a database the other gateway is serving is refused at every look for as long as it is in use (about 700 lines an hour for one database)
+          const why = error.message.replace(/^409\s*/, '')
+          if (w.refusedFor !== why) log(`pg-gateway: ${database} not put to sleep now (${why || 'refused'}), decided again at the next look; said once while the reason stands, pg_gateway_sleeps_refused_total counts each`)
+          w.refusedFor = why
         } else apiError(`putting ${database} to sleep`, error)
         return false
       },
@@ -1266,7 +1271,7 @@ export function createGateway(opts: Options) {
     const ok = await done
     w.changedAt = now()
     if (w.changing === settled) w.changing = undefined
-    if (ok) after()
+    if (ok) { w.refusedFor = undefined; after() }
     else if (w.state === to) w.state = previous
     return ok
   }

@@ -24,7 +24,7 @@ const allowSleep = async (name: string): Promise<string | null> => {
     try {
       const act = (await (await fetch(`http://${p.ip}:${s.metricsPort}/activity`, { signal: AbortSignal.timeout(2000) })).json()) as Record<string, number>
       const since = act[`${s.controlNamespace}/${name}`]
-      if (since !== undefined && since < s.idleMs) return `gateway ${p.name} had a session ${Math.round(since / 1000)} s ago`
+      if (since !== undefined && since < s.idleMs) return `gateway ${p.name} had a session within the idle time` // the same words at every look: the refusal is logged once while its reason stands
     } catch { return `gateway ${p.name} cannot be asked` }
   }
   return null
