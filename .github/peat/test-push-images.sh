@@ -6,7 +6,8 @@
 # under the tag); a push that fails for the second image (neither image under the tag),
 # then the rerun that completes; an existing tag that is not an index (refused); storage's
 # index made and compute's not, then the rerun that finishes compute; the digests the publish job keeps and the image map and install
-# file image-map.sh makes from them (each image by its index digest, read back), a rerun's map the same, a digest missing or doubled refused.
+# file image-map.sh makes from them (each image by its index digest, read back), a rerun's map the same, a digest missing or doubled refused; and promote-images.sh, a release made from images
+# already published (the same images under the release's tag, a rerun, a tag that holds others, a source that is not whole).
 # Needs docker with buildx, curl, jq and bun. Usage: test-push-images.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -147,4 +148,32 @@ grep -q "no single digest for control" "$work/out.txt" || die "a missing digest 
 if "$here/image-map.sh" "$reg" t7 "$work/two.txt" "$work/bad" > "$work/out.txt" 2>&1; then die "image-map.sh made a map from two storage digests"; fi
 grep -q "no single digest for storage" "$work/out.txt" || die "two digests failed, but not for their reason"
 pass "a digest missing, or two for one image: no map"
+# A release from published images (promote-images.sh): t7's four images under a release's tag, the same two images in each index; again,
+# left alone; a release tag that holds other images, refused and unchanged; a source that is not there, refused with nothing made.
+run_promote() { "$here/promote-images.sh" "$reg" "$1" "$2" > "$work/out.txt" 2>&1; }
+arch_digests() { docker buildx imagetools inspect --raw "$reg/$1:$2" | jq -r '[.manifests[] | "\(.platform.architecture) \(.digest)"] | sort | join(" ")'; }
+pd=$work/promoted.txt
+PEAT_DIGESTS=$pd run_promote t7 r1 || die "a release from t7's images"
+for n in storage compute-pg18 compute-pg19 control; do
+  [ "$(arch_digests "$n" r1)" = "$(arch_digests "$n" t7)" ] || die "$n:r1 does not hold t7's two images"
+  [ "$(awk -v n="$n" '$1 == n { print $2 }' "$pd")" = "$(index_digest "$n" r1)" ] || die "the digests file's $n is not the index under r1: $(cat "$pd")"
+done
+"$here/image-map.sh" "$reg" r1 "$pd" "$work/promoted" > "$work/out.txt" 2>&1 || die "image-map.sh for the release from published images"
+[ "$(jq -r .control "$work/promoted/images.json")" = "$reg/control:r1@$(index_digest control r1)" ] || die "the promoted release's map does not name control by its index digest"
+pass "a release from published images: the same two images under the release's tag, and its map"
+r1s=$(index_digest storage r1)
+run_promote t7 r1 || die "the same release again"
+grep -q "storage:r1 is already published" "$work/out.txt" || die "the rerun did not say it left the tag"
+[ "$(index_digest storage r1)" = "$r1s" ] || die "the rerun changed an index"
+pass "the same release again: left alone"
+build_images eight
+run_push t8 && PEAT_IMAGE_NAMES=compute-pg19 run_push t8 && PEAT_IMAGE_NAMES=control run_push t8 || die "publish of t8"
+if run_promote t8 r1; then die "a release tag that holds other images was overwritten"; fi
+grep -q "not overwriting" "$work/out.txt" || die "refused, but not for its reason"
+[ "$(index_digest storage r1)" = "$r1s" ] || die "a refused release changed an index"
+pass "a release tag that holds other images: refused, unchanged"
+if run_promote t6 r2; then die "a release was made from a commit without all four images"; fi   # t6 has compute-pg19 and control only
+grep -q "cannot be read" "$work/out.txt" || die "a missing source failed, but not for its reason"
+! published compute-pg19 r2 && ! published control r2 || die "a release without all four images left something under its tag"
+pass "a source without all four images: refused, nothing under the release's tag"
 echo "all cases passed"

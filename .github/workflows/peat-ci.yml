@@ -47,20 +47,36 @@ env:
 jobs:
   # Whether this run changes anything the build could see. A pull request or a push to main
   # that touches only prose (Markdown files at the root and under control/, docs/, LICENSE,
-  # NOTICE; not Markdown elsewhere, since a Rust test reads storage_controller's) skips the build and
+  # NOTICE, the guide, and control/examples, which no image holds and only the control job's
+  # tests read; not Markdown elsewhere, since a Rust test reads storage_controller's) skips the build and
   # everything that needs it: the regression suites, the images and the install tests. The
-  # control job still runs, since its public-names check reads prose too. A release tag and
-  # a manual run always build. In doubt (no list of files, or 300 or more of them, where the
-  # API's list is cut short) it builds.
+  # control job still runs, since its public-names check reads prose too. A manual run always
+  # builds. In doubt (no list of files, or 300 or more of them, where the API's list is cut
+  # short) it builds.
+  # A release tag builds too, unless its images are already published: a commit of main gets
+  # its images under its own hash only after every suite and the install test passed on them,
+  # so when the tagged commit, or one of the ten before it that differs from it only in what
+  # no image and no suite reads (prose, the guide, the examples, which is what the commit that
+  # names a release changes), has all four, the release is made from those (the promote job)
+  # and nothing is built or run a second time. The control job still runs on the tag.
   changes:
     name: what changed
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+      packages: read
     outputs:
       code: ${{ steps.files.outputs.code }}
+      source: ${{ steps.files.outputs.source }}
     steps:
+      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/release-')
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: List the changed files
         id: files
         env:
@@ -73,12 +89,31 @@ jobs:
           if [[ "$EVENT" == pull_request || ( "$EVENT" == push && "$GITHUB_REF" == refs/heads/main ) ]]; then
             if files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[].filename'); then
               count=$(grep -c . <<<"$files" || true)
-              other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^LICENSE$|^NOTICE$)' <<<"$files" || true)
+              other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^LICENSE$|^NOTICE$|^guide/|^control/examples/)' <<<"$files" || true)
               echo "$count files changed, $other of them not prose"
               if (( count > 0 && count < 300 && other == 0 )); then code=false; fi
             fi
           fi
+          source=
+          if [[ "$EVENT" == push && "$GITHUB_REF" == refs/tags/release-* ]]; then
+            registry=$(echo "ghcr.io/$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+            for c in $(gh api "repos/$GITHUB_REPOSITORY/commits?sha=$GITHUB_SHA&per_page=10" --jq '.[].sha' || true); do
+              if [[ "$c" != "$GITHUB_SHA" ]]; then
+                files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$c...$GITHUB_SHA" --jq '.files[].filename') || continue
+                count=$(grep -c . <<<"$files" || true)
+                other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^LICENSE$|^NOTICE$|^guide/|^control/examples/)' <<<"$files" || true)
+                if (( count == 0 || count >= 300 || other > 0 )); then continue; fi
+              fi
+              whole=true
+              for name in storage compute-pg18 compute-pg19 control; do
+                docker buildx imagetools inspect --raw "$registry/$name:$c" > /dev/null 2>&1 || { whole=false; break; }
+              done
+              if [[ $whole == true ]]; then source=$c; code=false; break; fi
+            done
+            if [[ -n "$source" ]]; then echo "the release is made from the published images of $source"; else echo "no commit with published images matches this tag: building"; fi
+          fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
 
   build:
     name: build and Rust tests (${{ matrix.arch }}, release)
@@ -615,14 +650,71 @@ jobs:
           path: ${{ runner.temp }}/peat-command
           retention-days: 7
 
+  # A release whose images are already published (the changes job's source): those images are put under the release's tag by
+  # .github/peat/promote-images.sh, each index the same two images, and the image map and install file are made from them as the
+  # publish job makes them. Runs in place of the build, the suites and the publish job, never beside them, and waits for the
+  # control job and the publish script's own test.
+  promote-images:
+    name: publish the release from the images of main
+    needs: [ changes, control, test-push-images ]
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/release-') &&
+      needs.changes.outputs.source != '' && vars.PUBLISH_IMAGES == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # A release tag on a commit main never took would publish an unreviewed tree.
+      - name: The commit is on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_SHA is not on main; not publishing"; exit 1; }
+
+      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+
+      - name: The source's images under the release's tag, the image map and the install file
+        env:
+          REPO: ghcr.io/${{ github.repository }}
+          SOURCE: ${{ needs.changes.outputs.source }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          lowercase_repo=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
+          export PEAT_DIGESTS="$RUNNER_TEMP/digests.txt"
+          .github/peat/promote-images.sh "$lowercase_repo" "$SOURCE" "$TAG"
+          .github/peat/image-map.sh "$lowercase_repo" "$TAG" "$RUNNER_TEMP/digests.txt" "$RUNNER_TEMP/peat-install"
+          { echo "### The image map"; echo; echo '```json'; cat "$RUNNER_TEMP/peat-install/images.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: peat-install
+          path: ${{ runner.temp }}/peat-install
+          if-no-files-found: error
+
   # A release tag gets the peat command's four files and their SHA256SUMS on its GitHub release (made if there is none). The only
   # job with write access to the repository's contents, and only on a pushed release-* tag (which only admins create) after the
   # images are published: so after every check the publish waits for, and after its check that the commit is on main. (No such tag
   # exists yet.)
   command-release:
     name: the peat command on the release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/release-')
-    needs: [ control, publish-images ]
+    if: >-
+      always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/release-') &&
+      needs.control.result == 'success' &&
+      (needs.publish-images.result == 'success' || needs.promote-images.result == 'success')
+    needs: [ control, publish-images, promote-images ]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
