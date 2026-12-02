@@ -195,6 +195,11 @@ map is of another release). A tag and its digest are one image: a platform alrea
 restarts) and goes to digests at its next upgrade, and an upgrade by tags under way when the install file lands goes on, never back.
 The usual order, the new release's install file first and then its `release` in the Platform, makes one upgrade, to the digests.
 
+An unreleased build of main has the same files without a release: every merge that publishes images keeps its `peat-install` (`peat.yaml`,
+`images.json`) and `peat-command` (the command, `SHA256SUMS`) artifacts, made by the same jobs as a release's, and `control/examples/edge.sh
+[<commit> | latest]` downloads them (it needs `gh`, signed in as any GitHub account); the install file is kept 90 days, the command 30.
+Releases are made weekly; use an edge build to test before one ([the guide](../guide/upgrading.md#trying-a-build-before-its-release)).
+
 A release is made from images main already published, when it can be: a commit of main gets its images under its own hash only after
 the regression suites and the install test passed on them, so a `release-*` tag whose commit has them, or differs from one of the nine
 commits listed before it that has them only in prose, the guide and `control/examples` (what the commit that names a release changes), gets

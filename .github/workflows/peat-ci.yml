@@ -633,8 +633,8 @@ jobs:
       - name: Tests (the public-names check among them)
         run: bun test
 
-      # The peat command as one file per platform (Bun compiles the program with its runtime), kept with the run and attached to a
-      # release tag (command-release, below). Not on pull requests: each target downloads a runtime of its own; the install test
+      # The peat command as one file per platform (Bun compiles the program with its runtime), kept with the run (30 days; control/examples/edge.sh
+      # downloads it for an unreleased build of main) and attached to a release tag (command-release, below). Not on pull requests: each target downloads a runtime of its own; the install test
       # compiles the command for its own runner and drives that file, on pull requests too.
       - name: The peat command, one file per platform
         if: github.event_name != 'pull_request'
@@ -650,7 +650,7 @@ jobs:
         with:
           name: peat-command
           path: ${{ runner.temp }}/peat-command
-          retention-days: 7
+          retention-days: 30
 
   # A release whose images are already published (the changes job's source): those images are put under the release's tag by
   # .github/peat/promote-images.sh, each index the same two images, and the image map and install file are made from them as the
