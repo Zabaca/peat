@@ -15,11 +15,14 @@
 set -euo pipefail
 repo=Zabaca/peat
 want=${1:-latest}
+if [ "$want" != latest ]; then
+  [[ $want =~ ^[0-9a-f]{7,40}$ ]] || { echo "a commit is 'latest' or at least 7 hex characters of its hash, not '$want'" >&2; exit 1; }
+fi
 out_arg=${2:-}
 command -v gh >/dev/null || { echo "edge.sh needs the GitHub CLI (gh), signed in: https://cli.github.com" >&2; exit 1; }
 
 # the runs of main's merges, newest first: "<run id> <full commit hash>", only those that finished green
-runs=$(gh run list -R "$repo" -w peat-ci.yml -b main -e push -s success -L 60 --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"')
+runs=$(gh run list -R "$repo" -w peat-ci.yml -b main -e push -s success -L 200 --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"')
 
 have_files() { # <run id>: does it hold both artifacts, unexpired?
   local names
@@ -38,9 +41,11 @@ while read -r id head; do
     exit 1
   fi
 done <<<"$runs"
-[ -n "$run" ] || { echo "no run of main among the last 60 successful ones holds an edge build for '$want'" >&2; exit 1; }
+[ -n "$run" ] || { echo "no run of main among the last 200 successful ones holds an edge build for '$want'" >&2; exit 1; }
 
 dir=${out_arg:-./peat-edge/$sha}
+# a folder used before holds an earlier build: clear what this script writes, so a stale peat-command can never be mistaken for the new one
+rm -rf "$dir/peat-command" "$dir/.download" "$dir/peat" "$dir/peat.yaml" "$dir/images.json"
 mkdir -p "$dir"
 gh run download "$run" -R "$repo" -n peat-install -n peat-command -D "$dir/.download"
 mv "$dir/.download/peat-install/"* "$dir/"
