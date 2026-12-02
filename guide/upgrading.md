@@ -14,6 +14,22 @@ peat status        # or: kubectl get platform peat -w
 
 If you keep `platform.yaml` in git, change `release` there and apply the file instead of patching.
 
+## Trying a build before its release
+
+Releases are made weekly (a release notifies everyone watching the repository, so they are not made to try a build). To install or
+upgrade to what is on `main` now, or any commit of it whose images are published, use its edge build: the same install file, image map
+and `peat` command a release carries, with no release made. You need a clone of the repository and the GitHub CLI (`gh`), signed in as
+any GitHub account:
+
+```sh
+control/examples/edge.sh              # the newest merge to main that published images (or: edge.sh <commit>)
+kubectl apply --server-side -f peat-edge/<commit>/peat.yaml
+kubectl patch platform peat --type merge -p '{"spec":{"release":"<commit>"}}'
+```
+
+The script prints the commit and the two commands. An edge build is not a release: it has no notes, and it is every merge, so expect it
+to move. The files are kept by the CI run of the merge (the install file for 90 days, the command for 30); the images stay.
+
 ## What happens
 
 The pieces move in a fixed order: the storage controller, each pageserver, each safekeeper, the gateways, the control layer. Before a
