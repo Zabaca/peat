@@ -323,6 +323,18 @@ export interface Placement { nodeSelector: Record<string, string>; tolerations: 
 export function placementFor(node: string, o: { keeperMachines: readonly string[]; platform: Placement; keeper: Placement }): Placement {
   return o.keeperMachines.includes(node) ? o.keeper : o.platform
 }
+/**
+ * Whether a pod template no longer carries the placement `want`: its nodeSelector (the pin to one machine aside) or its tolerations
+ * differ. A changed machine label or taint (the Platform's `machines`) is what makes one differ: the template made before it keeps the
+ * old one, and a pod made again from it cannot be placed on the machines. Read as the API server gives a template back: a toleration's
+ * empty value is left out, an operator left out is Equal, and the order of the tolerations is no difference.
+ */
+export function placementDiffers(spec: { nodeSelector?: Record<string, string>; tolerations?: object[] } | undefined, want: Placement): boolean {
+  const selector = (s: Record<string, string> | undefined) => JSON.stringify(Object.entries(s ?? {}).filter(([k]) => k !== 'kubernetes.io/hostname').sort(([a], [b]) => (a < b ? -1 : 1)))
+  const toleration = (t: any) => JSON.stringify([t.key ?? '', t.operator || 'Equal', t.value ?? '', t.effect ?? '', t.tolerationSeconds ?? null])
+  const tolerations = (ts: object[] | undefined) => JSON.stringify((ts ?? []).map(toleration).sort())
+  return selector(spec?.nodeSelector) !== selector(want.nodeSelector) || tolerations(spec?.tolerations) !== tolerations(want.tolerations)
+}
 /** A listed safekeeper with the machine its pod is on (null when it has no pod). */
 export interface MemberAt { id: number; scheduling_policy: string; machine: string | null; answers: boolean }
 /**

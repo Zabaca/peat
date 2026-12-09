@@ -111,7 +111,7 @@ const ready = () => {
   for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: down(o) ? 0 : o.spec.replicas ?? 1, updatedReplicas: o.spec.replicas ?? 1, replicas: o.spec.replicas ?? 1, observedGeneration: o.metadata.generation ?? 1 }
   // a pageserver's StatefulSet names its template's revision, and a pod carries the revision it was made from (never made again unless deleted)
   for (const s of k.all('statefulsets')) if (s.metadata.name.startsWith('pageserver-')) s.status.updateRevision = revisionOf(s)
-  for (const s of k.all('statefulsets')) if (!k.get('v1', 'pods', 'peat', `${s.metadata.name}-0`)) k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `${s.metadata.name}-0`, namespace: 'peat', labels: { 'controller-revision-hash': revisionOf(s) } }, spec: { containers: [{ image: s.spec.template.spec.containers[0].image }] }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })
+  for (const s of k.all('statefulsets')) if (!k.get('v1', 'pods', 'peat', `${s.metadata.name}-0`)) k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `${s.metadata.name}-0`, namespace: 'peat', labels: { 'controller-revision-hash': revisionOf(s) } }, spec: { nodeName: s.spec.template.spec.nodeSelector?.['kubernetes.io/hostname'], containers: [{ image: s.spec.template.spec.containers[0].image }] }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })
 }
 const pass = async () => { const r = await reconcile(k, { storage: () => storage, now: () => clock }); ready(); clock = new Date(clock.getTime() + 10_000); return r }
 const image = (kind: string, ns: string, name: string) => k.get('apps/v1', kind, ns, name).spec.template.spec.containers[0].image as string
@@ -127,7 +127,7 @@ beforeEach(async () => {
   scheduling.clear()
   k.put(platform('release-a'))
   await pass()
-  for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${i + 1}`, namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, template: { spec: { nodeSelector: { 'kubernetes.io/hostname': m }, containers: [{ image: 'ghcr.io/zabaca/peat/storage:release-a' }] } } } })
+  for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${i + 1}`, namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, template: { spec: { nodeSelector: { ...LABEL, 'kubernetes.io/hostname': m }, containers: [{ image: 'ghcr.io/zabaca/peat/storage:release-a' }] } } } })
   ready()
   await pass()
   expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-a' })
@@ -706,5 +706,91 @@ describe('a change of settings, the release kept', () => {
     expect(statusOf().upgrade).toBeUndefined()
     expect(limit('statefulsets', 'peat', 'pageserver-w1')).toBe('2Gi')
     expect(limit('deployments', 'peat', 'peat-control')).toBe('300Mi')
+  })
+})
+
+describe('a taint given to the machines, the release kept', () => {
+  const taint = { key: 'example.com/dedicated', value: 'peat', effect: 'NoSchedule' }
+  const tolerated = { key: 'example.com/dedicated', operator: 'Equal', value: 'peat', effect: 'NoSchedule' }
+  const keeper = (id: number) => k.get('apps/v1', 'statefulsets', 'peat', `safekeeper-w${id}`).spec.template.spec
+  const tolerates = (spec: any) => (spec.tolerations ?? []).some((t: any) => t.key === taint.key)
+
+  test('reaches the safekeepers the control layer made before it, each in its own step, one at a time, and nothing else of them', async () => {
+    const before = [1, 2, 3].map((i) => keeper(i))
+    respec('release-a', { machines: { taint } })
+    const order: string[] = []
+    const seen: string[] = []
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) {
+      await pass()
+      const u = statusOf().upgrade
+      if (u?.step && order.at(-1) !== u.step) order.push(u.step)
+      // while one safekeeper is in its step, the others keep the template they had: a write still needs two of three
+      if (u?.step?.startsWith('safekeeper-w')) seen.push(`${u.step} ${[1, 2, 3].map((i) => tolerates(keeper(i))).join(' ')}`)
+    }
+    expect(order).toEqual(['controller', 'pageserver-w1', 'pageserver-w2', 'safekeeper-w1', 'safekeeper-w2', 'safekeeper-w3', 'gateways', 'control'])
+    expect(seen.filter((x) => x.startsWith('safekeeper-w2')).every((x) => x.endsWith('true false false') || x.endsWith('true true false'))).toBe(true)
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-a' })
+    for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) {
+      expect(keeper(i + 1).tolerations).toEqual([tolerated])
+      expect(keeper(i + 1).nodeSelector).toEqual({ ...LABEL, 'kubernetes.io/hostname': m })
+      expect({ ...keeper(i + 1), tolerations: undefined }).toEqual({ ...before[i], tolerations: undefined })
+    }
+    // the platform's own pieces took it too, and the next pass has nothing left to change
+    expect(k.get('apps/v1', 'deployments', 'peat', 'peat-control').spec.template.spec.tolerations).toContainEqual(tolerated)
+    await pass()
+    expect(statusOf().phase).toBe('Ready')
+    expect(statusOf().upgrade.complete).toBe(true)
+  })
+  test('a safekeeper read back from the API server (an empty value left out) is not moved again', async () => {
+    respec('release-a', { machines: { taint: { key: 'example.com/dedicated', effect: 'NoExecute' } } })
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) {
+      await pass()
+      // the API server leaves an empty value out of what it gives back (the operator's own pieces are compared through its dry run)
+      for (const s of k.all('statefulsets').filter((x) => x.metadata.labels?.['peat-sk'])) for (const t of s.spec.template.spec.tolerations ?? []) if (t.value === '') delete t.value
+    }
+    expect(keeper(1).tolerations).toEqual([{ key: 'example.com/dedicated', operator: 'Equal', effect: 'NoExecute' }])
+    const steps = statusOf().upgrade.steps
+    await pass()
+    await pass()
+    expect(statusOf()).toMatchObject({ phase: 'Ready', upgrade: { steps, complete: true } })
+  })
+  test('a safekeeper\'s step is not done before its StatefulSet has seen the new template (its status until then is the old one\'s)', async () => {
+    respec('release-a', { machines: { taint } })
+    for (let i = 0; i < 80 && !(statusOf().upgrade?.step === 'safekeeper-w1' && statusOf().upgrade?.phase === 'waiting'); i++) await pass()
+    const s = k.get('apps/v1', 'statefulsets', 'peat', 'safekeeper-w1')
+    s.status = { ...s.status, observedGeneration: s.metadata.generation - 1 }
+    await reconcile(k, { storage: () => storage, now: () => clock })
+    expect(statusOf().upgrade).toMatchObject({ step: 'safekeeper-w1', phase: 'waiting' })
+    for (let i = 0; i < 10 && !statusOf().upgrade.moved.includes('safekeeper-w1'); i++) await pass()
+    expect(statusOf().upgrade.moved).toContain('safekeeper-w1')
+  })
+  test('a safekeeper already Pending where it is no longer tolerated is mended at once and its pod made again; the others wait for their steps', async () => {
+    // its pod was made again after the machines were tainted, and could not be placed: it is down, and a StatefulSet does not replace it
+    down = (o) => o.metadata.name === 'safekeeper-w2' && !tolerates(o.spec.template.spec)
+    const pending = k.get('v1', 'pods', 'peat', 'safekeeper-w2-0')
+    delete pending.spec.nodeName
+    pending.status = { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable' }] }
+    ready()
+    respec('release-a', { machines: { taint } })
+    await reconcile(k, { storage: () => storage, now: () => clock })
+    expect([1, 2, 3].map((i) => tolerates(keeper(i)))).toEqual([false, true, false])
+    expect(k.get('v1', 'pods', 'peat', 'safekeeper-w2-0')).toBeUndefined()
+    const order: string[] = []
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) {
+      await pass()
+      const u = statusOf().upgrade
+      if (u?.step && order.at(-1) !== u.step) order.push(u.step)
+    }
+    expect(order).toEqual(['controller', 'pageserver-w1', 'pageserver-w2', 'safekeeper-w1', 'safekeeper-w3', 'gateways', 'control'])
+    expect([1, 2, 3].map((i) => tolerates(keeper(i)))).toEqual([true, true, true])
+    expect(statusOf().phase).toBe('Ready')
+  })
+  test('a platform that has never been Ready gives it to its safekeepers at once', async () => {
+    const status = k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status
+    delete status.firstReadyAt
+    respec('release-a', { machines: { taint } })
+    await reconcile(k, { storage: () => storage, now: () => clock })
+    expect(statusOf().upgrade).toBeUndefined()
+    expect([1, 2, 3].map((i) => keeper(i).tolerations)).toEqual([[tolerated], [tolerated], [tolerated]])
   })
 })

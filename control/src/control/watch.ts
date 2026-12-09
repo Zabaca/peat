@@ -4,7 +4,7 @@ import { type Db, knownDb, readRecords } from '../records'
 import { CNS, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE } from './config'
 import { kube, ok, pageserverHost, scoped, storcon } from './cluster'
 import { dbObjects, getDb, listDbs, RECORDS } from './db-records'
-import { adminToken, DEAD_AFTER, DEAD_TAINT, LIVE_NODE_UNREACHABLE_AFTER, podReady, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
+import { adminToken, computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, podReady, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
 import { tlsSecret } from './database'
 import { isLeader, reapHaPods } from './leader'
 import { moveTargets } from './move-run'
@@ -66,11 +66,21 @@ export async function probeNodes() {
 }
 
 export const podFails = new Map<string, number>() // pod uid -> consecutive failed probes of its Postgres port
+async function placeCompute(name: string) {
+  const dep = await kube('GET', depPath(name))
+  const ops = dep.status === 200 ? computePlacementOps(dep.json) : []
+  if (!ops.length) return
+  ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json'), `place compute-${name}`)
+  console.log(`reconcile: compute-${name} given the machines' placement of now (its template had an older one)`)
+}
 export async function replaceCompute(p: any, d: Db | null, reason: string) {
   const name = p.metadata.labels?.compute as string
   console.log(`reconcile: replacing compute pod ${p.metadata.name} of ${name} on ${p.spec?.nodeName ?? '?'}: ${reason}`)
   bump('compute_replacements_total')
   if (d) await refreshSpec(d).catch((e) => console.log(`refresh spec ${name}: ${e}`))
+  // a Deployment made before the machines' label or taint changed would make the next pod where it cannot be placed (stuck, replaced, again): where it may run is brought current
+  // first. Only that: its other parts wait for a wake from sleep (startCompute), and a pod being replaced is no extra restart
+  if (d) await placeCompute(name).catch((e) => console.log(`place compute-${name}: ${e}`))
   await kube('DELETE', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 0 })
   podFails.delete(p.metadata.uid)
 }

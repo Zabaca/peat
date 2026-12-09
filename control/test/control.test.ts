@@ -25,6 +25,7 @@ import {
   otherReplacementOpen,
   parseSeedGroup,
   pgVersionOf,
+  placementDiffers,
   placementFor,
   placementVerdict,
   reopenDecision,
@@ -733,6 +734,42 @@ describe('the safekeeper\'s pod', () => {
     expect(pod.containers[0].volumeMounts[0]).toEqual({ name: 'volume', mountPath: '/vol' })
     expect(script).toContain('d=/vol/sk-$id')
     expect(pod.nodeSelector).toEqual({ [LABEL.key]: LABEL.value, 'kubernetes.io/hostname': 'machine-3' })
+  })
+})
+
+describe('a changed machine label or taint reaches what was made before it', () => {
+  const taint = { key: 'example.com/dedicated', value: 'peat', effect: 'NoSchedule' as const }
+  test('a template made before the machines were tainted no longer carries where it may run; the pin to its machine, the order of its tolerations and the API server\'s way of writing them are no difference', () => {
+    const before = placement(DEFAULT_NAMES)
+    const now = placement({ ...DEFAULT_NAMES, machineTaint: taint })
+    const made = safekeeperStatefulSet({ ...baseOptions, placement: before }).spec.template.spec
+    expect(placementDiffers(made, now)).toBe(true)
+    expect(placementDiffers(made, before)).toBe(false)
+    expect(placementDiffers(safekeeperStatefulSet({ ...baseOptions, placement: now }).spec.template.spec, now)).toBe(false)
+    expect(placementDiffers(made, placement({ ...DEFAULT_NAMES, machineLabel: { key: 'example.com/pool', value: 'db' } }))).toBe(true)
+    // as the API server gives a template back: a toleration's empty value left out, an operator left out read as Equal
+    const bare = placement({ ...DEFAULT_NAMES, machineTaint: { key: 'example.com/dedicated', value: '', effect: 'NoExecute' } })
+    expect(placementDiffers({ nodeSelector: bare.nodeSelector, tolerations: [{ key: 'example.com/dedicated', operator: 'Equal', effect: 'NoExecute' }] }, bare)).toBe(false)
+    expect(placementDiffers({ nodeSelector: bare.nodeSelector, tolerations: [{ key: 'example.com/dedicated', effect: 'NoExecute' }] }, bare)).toBe(false)
+    expect(placementDiffers({ nodeSelector: bare.nodeSelector, tolerations: [{ key: 'example.com/dedicated', operator: 'Exists', effect: 'NoExecute' }] }, bare)).toBe(true)
+    const two = { nodeSelector: {}, tolerations: [{ key: 'a.example/x', operator: 'Exists' }, { key: 'b.example/y', operator: 'Exists' }] }
+    expect(placementDiffers({ ...two, tolerations: [...two.tolerations].reverse() }, two)).toBe(false)
+  })
+  test('a compute\'s Deployment is given the placement of now whenever its pod is made again: before a replacement deletes the pod, and at a start at one replica; nothing else of its template', () => {
+    const replace = control.slice(control.indexOf('async function replaceCompute'), control.indexOf('async function reconcileComputes'))
+    expect(replace).toContain('if (d) await placeCompute(name)')
+    expect(replace.indexOf('await placeCompute(name)')).toBeLessThan(replace.indexOf("kube('DELETE'"))
+    const place = control.slice(control.indexOf('async function placeCompute'), control.indexOf('async function replaceCompute'))
+    expect(place).toContain("ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json')")
+    expect(place).toContain('computePlacementOps(dep.json)')
+    const ops = control.slice(control.indexOf('const computePlacementOps'), control.indexOf("/** A compute's pod."))
+    expect(ops).toContain('placementDiffers(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)')
+    expect(ops.match(/path: '[^']+'/g)).toEqual(["path: '/spec/template/spec/nodeSelector'", "path: '/spec/template/spec/tolerations'"])
+    const start = control.slice(control.indexOf('async function startCompute'), control.indexOf('async function startPlaced'))
+    expect(start).toContain('...computePlacementOps(dep.json), { op: \'replace\', path: \'/spec/replicas\', value: 1 }')
+    // the template a compute is made from and the placement it is brought to are one
+    expect(control).toContain('nodeSelector: COMPUTE_PLACEMENT.nodeSelector,')
+    expect(control).toContain('tolerations: COMPUTE_PLACEMENT.tolerations,')
   })
 })
 

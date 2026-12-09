@@ -2,7 +2,7 @@
 import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as edSign } from 'node:crypto'
 import { type Db } from '../records'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
-import { computeImageFor } from '../storage-spec'
+import { computeImageFor, placementDiffers } from '../storage-spec'
 import { CNS, COMPUTE_CACHE_MB, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S } from './config'
 import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, patchDbStatus } from './db-records'
@@ -186,6 +186,27 @@ export async function replicaCatchup(d: Db, lsn: string | null): Promise<void> {
   }
 }
 
+/**
+ * Where a compute may run: only the platform's machines (the nodeSelector and the toleration of the platform's taint; admission rule 10
+ * refuses a compute without the selector), and off a dead machine in 5 s: Kubernetes adds a 300 s toleration of an unreachable or
+ * not-ready machine to every pod, which would keep a compute on a dead machine for five minutes before it is replaced.
+ */
+export const COMPUTE_PLACEMENT = {
+  nodeSelector: PLACEMENT.nodeSelector,
+  tolerations: [
+    ...PLACEMENT.tolerations,
+    { key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
+    { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
+  ],
+}
+/**
+ * The patch that gives a compute's Deployment the placement of now, none when it has it. A Deployment made before the machines' label or
+ * taint changed keeps the old placement, and a pod it makes again cannot be placed; it is brought current whenever its pod is made again.
+ */
+export const computePlacementOps = (dep: any): object[] => placementDiffers(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)
+  ? [{ op: 'add', path: '/spec/template/spec/nodeSelector', value: COMPUTE_PLACEMENT.nodeSelector }, { op: 'add', path: '/spec/template/spec/tolerations', value: COMPUTE_PLACEMENT.tolerations }]
+  : []
+
 /** A compute's pod. A move's target (`moveTarget`) carries the label its network rule selects and mounts the move's script at /move. */
 export const computePodTemplate = (d: Db, moveTarget = false, memory: Memory = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }, watch = false) => {
   const labels = { app: 'peat-compute', compute: d.name, tenant: d.tenant, ...(moveTarget ? { [MOVE_TARGET_LABEL]: 'target' } : {}) }
@@ -193,17 +214,11 @@ export const computePodTemplate = (d: Db, moveTarget = false, memory: Memory = {
     metadata: { labels },
     spec: {
       restartPolicy: 'Always', terminationGracePeriodSeconds: 10, enableServiceLinks: false,
-      // a compute runs a tenant's SQL: it gets no service account token, and only the platform's machines (the nodeSelector and the toleration of the platform's taint; admission rule 10 refuses a compute without the
-      // selector)
+      // a compute runs a tenant's SQL: it gets no service account token, and only the platform's machines (COMPUTE_PLACEMENT)
       automountServiceAccountToken: false,
       securityContext: { fsGroup: 1000 }, // the postgres user's group: the key file is root-owned with group read, as Postgres allows
-      nodeSelector: PLACEMENT.nodeSelector,
-      // Kubernetes adds a 300 s toleration of an unreachable or not-ready machine to every pod, which would keep a compute on a dead machine for five minutes before it is replaced
-      tolerations: [
-        ...PLACEMENT.tolerations,
-        { key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
-        { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
-      ],
+      nodeSelector: COMPUTE_PLACEMENT.nodeSelector,
+      tolerations: COMPUTE_PLACEMENT.tolerations,
       containers: [{
         name: 'compute', image: computeImageFor(d.pg, COMPUTE_IMAGES),
         // compute_ctl is run by a small shell. When compute_ctl exits on its own (a crash, or a fence by a newer compute) the shell asks the control layer whether this pod is still the current compute of its database

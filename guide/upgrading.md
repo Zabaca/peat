@@ -80,3 +80,6 @@ A halted upgrade never resumes by itself.
 
 Changing a setting that restarts a piece (its memory, where it may run) goes the same careful way: one piece at a time, checked before
 and after, outside quiet hours. The status reads `Upgrading` with "a change of settings". Settings that restart nothing apply at once.
+A new machine label or taint (`machines`) reaches the safekeepers too, each in its own step, and each database's compute the next time
+its pod is made (a wake, or a replacement). Taint the machines once the Platform reads `Ready` again, so that no piece is made again where
+it is not yet tolerated.

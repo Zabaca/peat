@@ -46,7 +46,10 @@ settings together, in its step. There is no way back of its own: the pieces stil
 set back end it there (a piece already changed goes back in a step of its own), and a release set meanwhile ends it at the next step
 boundary and starts the upgrade, which carries what is left. A halt waits for `peat retry`. What does not restart a piece (a count of
 gateways, a Service, a network rule, a ConfigMap) is applied at once, as before; so is everything on a platform that has never been Ready.
-A safekeeper's own settings are the control layer's to apply, not part of this.
+A safekeeper's own settings are the control layer's to apply, not part of this; where it may run is the Platform's (the `machines` label and
+taint, or the keeper's in `safekeepers.outside`), and a change to it reaches each safekeeper in its own step, as for the other pieces
+(one whose pod could not be placed serves nothing, and takes it at once, its pod made again). A compute takes it whenever its pod is
+made again: at a wake from sleep, or when the control layer replaces its pod.
 
 ## Deleting a Platform
 
