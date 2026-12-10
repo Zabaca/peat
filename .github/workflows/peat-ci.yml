@@ -368,7 +368,7 @@ jobs:
 
       - name: Install the test suite's dependencies
         run: |
-          sudo apt-get update -q
+          .github/peat/apt-update.sh
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
             libreadline8 libicu74 libseccomp2 libpq5 zstd lsof
           python -m pip install --quiet --require-hashes --no-deps -r .github/peat/poetry-requirements.txt
@@ -464,7 +464,7 @@ jobs:
 
       - name: Install the test suite's dependencies
         run: |
-          sudo apt-get update -q
+          .github/peat/apt-update.sh
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
             libreadline8 libicu74 libseccomp2 libpq5 zstd lsof
           python -m pip install --quiet --require-hashes --no-deps -r .github/peat/poetry-requirements.txt
@@ -548,7 +548,7 @@ jobs:
 
       - name: Install the test suite's dependencies
         run: |
-          sudo apt-get update -q
+          .github/peat/apt-update.sh
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
             libreadline8 libicu74 libseccomp2 libpq5 zstd lsof
           python -m pip install --quiet --require-hashes --no-deps -r .github/peat/poetry-requirements.txt

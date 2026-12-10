@@ -2,7 +2,7 @@
 # CI (GitHub-hosted ubuntu-24.04 runners): the packages Neon's build and test suite need,
 # cargo-nextest and sccache at fixed versions, and the Rust toolchain rust-toolchain.toml names.
 set -euo pipefail
-sudo apt-get update -q
+"$(dirname "$0")/apt-update.sh"
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
   build-essential libtool libreadline-dev zlib1g-dev flex bison libseccomp-dev \
   libssl-dev clang pkg-config libpq-dev cmake postgresql-client protobuf-compiler \
