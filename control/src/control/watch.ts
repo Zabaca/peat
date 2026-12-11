@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): what is watched: computes that are lost, certificates renewed, storage nodes warming up.
-import { certInfo, certNeedsReload, tcpUp } from '../storage-spec'
+import { certInfo, certNeedsReload, givePlacement, replaceAtOnce, replaceInOrder, tcpUp } from '../storage-spec'
 import { type Db, knownDb, readRecords } from '../records'
 import { CNS, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE } from './config'
 import { kube, ok, pageserverHost, scoped, storcon } from './cluster'
@@ -66,23 +66,36 @@ export async function probeNodes() {
 }
 
 export const podFails = new Map<string, number>() // pod uid -> consecutive failed probes of its Postgres port
-async function placeCompute(name: string) {
-  const dep = await kube('GET', depPath(name))
-  const ops = dep.status === 200 ? computePlacementOps(dep.json) : []
-  if (!ops.length) return
-  ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json'), `place compute-${name}`)
-  console.log(`reconcile: compute-${name} given the machines' placement of now (its template had an older one)`)
+/** Gives a compute's Deployment the placement of now (the one a replacement's caller has read, or it reads it); whether it is current. A refused patch throws. */
+async function placeCompute(name: string, read?: any): Promise<boolean> {
+  const dep = read ?? await kube('GET', depPath(name)).then((r) => (r.status === 200 ? r.json : null))
+  return givePlacement(dep, computePlacementOps, async (ops) => {
+    ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json'), `place compute-${name}`)
+    console.log(`reconcile: compute-${name} given the machines' placement of now (its template had an older one)`)
+  })
 }
-export async function replaceCompute(p: any, d: Db | null, reason: string) {
+export const placementRefused = new Set<string>() // pod uid -> its Deployment could not be given the machines' placement: the at-once replacement does not try that pod again
+/**
+ * Whether the pod was deleted. `refused` is the Deployment of a pod the scheduler refused for its Deployment's old placement (reconcileComputes): its pod is then deleted only once the Deployment is current, and
+ * else kept for the ordinary checks (replaceAtOnce).
+ */
+export async function replaceCompute(p: any, d: Db | null, reason: string, refused?: any): Promise<boolean> {
   const name = p.metadata.labels?.compute as string
   console.log(`reconcile: replacing compute pod ${p.metadata.name} of ${name} on ${p.spec?.nodeName ?? '?'}: ${reason}`)
-  bump('compute_replacements_total')
-  if (d) await refreshSpec(d).catch((e) => console.log(`refresh spec ${name}: ${e}`))
   // a Deployment made before the machines' label or taint changed would make the next pod where it cannot be placed (stuck, replaced, again): where it may run is brought current
   // first. Only that: its other parts wait for a wake from sleep (startCompute), and a pod being replaced is no extra restart
-  if (d) await placeCompute(name).catch((e) => console.log(`place compute-${name}: ${e}`))
-  await kube('DELETE', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 0 })
-  podFails.delete(p.metadata.uid)
+  const deleted = await replaceInOrder({
+    name, log: (l) => console.log(l), placementRequired: refused !== undefined,
+    refresh: async () => { if (d) await refreshSpec(d) },
+    place: async () => (d ? await placeCompute(name, refused) : true),
+    remove: async () => {
+      bump('compute_replacements_total')
+      await kube('DELETE', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 0 })
+      podFails.delete(p.metadata.uid)
+    },
+  })
+  if (!deleted) console.log(`reconcile: compute pod ${p.metadata.name} of ${name} kept: its Deployment could not be given the machines' placement, so a pod made again would be refused as this one is; this is not tried again for this pod, and the stuck check replaces it once it is older than ${STUCK_S} s`)
+  return deleted
 }
 export async function reconcileComputes() {
   if (!isLeader) return
@@ -107,6 +120,9 @@ export async function reconcileComputes() {
       const phase = p.status?.phase
       if (phase === 'Failed' || phase === 'Succeeded' || phase === 'Unknown' || p.status?.reason === 'Evicted' || p.status?.reason === 'NodeLost') return await replaceCompute(p, d, `unknown: phase ${phase} ${p.status?.reason ?? ''}`)
       const node = nodeStates.get(p.spec?.nodeName)
+      // at once, not after STUCK_S: the scheduler says it cannot place the pod, and the Deployment it came from has an older placement than the machines now have. A pod it could not help (the Deployment refused
+      // the patch) goes on to the checks below, the stuck one among them, and is not tried again
+      if (await replaceAtOnce(p, placementRefused, async () => { const dep = await kube('GET', depPath(name)); return dep.status === 200 ? dep.json : null }, computePlacementOps, (older) => replaceCompute(p, d, "unschedulable: its Deployment's placement is older than the machines' now", older)) === 'deleted') return
       if (!podReady(p) && age > STUCK_S) return await replaceCompute(p, d, `stuck: not Ready ${Math.round(age)} s after it was made`)
       if (age <= START_GRACE_S || !p.status?.podIP) return
       const up = await tcpUp(p.status.podIP, 5432, 1500)
@@ -117,6 +133,7 @@ export async function reconcileComputes() {
     } catch (e) { console.log(`reconcile ${p.metadata.name}: ${e}`) }
   }))
   for (const uid of podFails.keys()) if (!live.has(uid)) podFails.delete(uid)
+  for (const uid of placementRefused) if (!live.has(uid)) placementRefused.delete(uid)
 }
 // ---- a running compute's certificate: Postgres reads ssl_cert_file only at start or on a reload, and nothing else asks it to (storage-spec.ts, `certNeedsReload`). Every five minutes the acting layer looks at each awake
 // compute's `tls-<name>` Secret; one that changed after its pod started (cert-manager renewed it) and has had five minutes to reach the pod's mounted file gets its stored spec posted to compute_ctl's /configure, which

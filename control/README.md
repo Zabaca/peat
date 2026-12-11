@@ -49,7 +49,13 @@ gateways, a Service, a network rule, a ConfigMap) is applied at once, as before;
 A safekeeper's own settings are the control layer's to apply, not part of this; where it may run is the Platform's (the `machines` label and
 taint, or the keeper's in `safekeepers.outside`), and a change to it reaches each safekeeper in its own step, as for the other pieces
 (one whose pod could not be placed serves nothing, and takes it at once, its pod made again). A compute takes it whenever its pod is
-made again: at a wake from sleep, or when the control layer replaces its pod.
+made again: at a wake from sleep, or when the control layer replaces its pod; a pod the scheduler says it cannot place, of a compute that
+has the old placement, is replaced at once, not after the 120 s a stuck pod waits (the default; `STUCK_S` sets it). If its Deployment cannot
+be given the placement, the pod is kept and the at-once replacement is not tried again for it, so it waits for the stuck check as before: a refused patch costs one
+attempt per pod, not one every few seconds. So a taint of effect `NoSchedule`
+disturbs nothing running, and one of effect `NoExecute` restarts every awake database once, when the machines are tainted: each is away
+from the eviction until its new pod is ready, which takes the control layer's next look and a compute's start (longer where the machine
+must pull the compute image).
 
 ## Deleting a Platform
 

@@ -589,6 +589,56 @@ export function placementVerdict(pod: any | null | undefined): PlacementVerdict 
 }
 
 /**
+ * The Deployment of a compute's pod when the pod is refused where that Deployment has an older placement than the machines now have, else null: the scheduler says it cannot place the pod, and `placementOps` (the patch
+ * that gives the Deployment the placement of now) is not empty for it. A machine taint that evicts (NoExecute) makes this of every awake compute at once, and each pod made again from the old template would be
+ * unplaceable for as long as the control layer waits before it replaces a stuck pod; replaced now, with the Deployment brought current first (`replaceInOrder`), it is made again where it can run. Only that case: a pod
+ * refused by a Deployment that has the placement of now (no room on the machines) is not, and is not replaced over and over. The Deployment is read only for a pod the scheduler has refused, since the loop that asks
+ * runs over every compute every few seconds.
+ */
+export async function deploymentWithOldPlacement(pod: any, readDeployment: () => Promise<any | null>, placementOps: (deployment: any) => object[]): Promise<any | null> {
+  if (placementVerdict(pod).kind !== 'refused') return null
+  const deployment = await readDeployment()
+  return deployment && placementOps(deployment).length > 0 ? deployment : null
+}
+
+/** Gives a Deployment the placement of now (`patch` with `placementOps`, none when it has it). Whether it is current: false when there is no Deployment to read; a refused patch throws. */
+export async function givePlacement(deployment: any | null, placementOps: (deployment: any) => object[], patch: (ops: object[]) => Promise<void>): Promise<boolean> {
+  if (!deployment) return false
+  const ops = placementOps(deployment)
+  if (ops.length) await patch(ops)
+  return true
+}
+
+/**
+ * A compute pod's replacement, in its order: the spec it will read refreshed, its Deployment given the placement of now (so the pod made next can be placed), the pod deleted. A step that fails is logged and the next is
+ * done, as it always was, except where `placementRequired` (the at-once replacement of a pod refused for its Deployment's placement): then a Deployment that could not be brought current ends it with the pod kept, since
+ * the pod made next would be refused as this one is. Whether the pod was deleted; `replaceAtOnce` says what a kept pod then waits for.
+ */
+export async function replaceInOrder(a: { name: string; log: (line: string) => void; placementRequired: boolean; refresh: () => Promise<void>; place: () => Promise<boolean>; remove: () => Promise<void> }): Promise<boolean> {
+  await a.refresh().catch((e) => a.log(`refresh spec ${a.name}: ${e}`))
+  const placed = await a.place().catch((e) => { a.log(`place compute-${a.name}: ${e}`); return false })
+  if (!placed && a.placementRequired) return false
+  await a.remove()
+  return true
+}
+
+/**
+ * The at-once replacement of one compute pod (reconcileComputes calls it at every look at every pod, ahead of the ordinary checks). `deleted`: the pod was refused for its Deployment's old placement and was replaced; that is its end.
+ * `kept`: it was refused so, but the Deployment could not be brought current (`replace` says it deleted nothing); the pod's uid is put in `refusedUids`. `not this case`: anything else, with nothing read for a pod that is
+ * not refused, and for a pod in `refusedUids` nothing read or patched again. A kept pod is left to the ordinary checks, so the stuck one replaces it once it is older than STUCK_S, as it did before the at-once path
+ * existed (and deletes whatever the patch does); a refused patch costs one attempt per pod, not one per look. `refusedUids` is the caller's to forget the uids of pods that are gone.
+ */
+export async function replaceAtOnce(pod: any, refusedUids: Set<string>, readDeployment: () => Promise<any | null>, placementOps: (deployment: any) => object[], replace: (deployment: any) => Promise<boolean>): Promise<'deleted' | 'kept' | 'not this case'> {
+  const uid = String(pod?.metadata?.uid ?? '')
+  if (refusedUids.has(uid)) return 'not this case'
+  const deployment = await deploymentWithOldPlacement(pod, readDeployment, placementOps)
+  if (!deployment) return 'not this case'
+  if (await replace(deployment)) return 'deleted'
+  refusedUids.add(uid)
+  return 'kept'
+}
+
+/**
  * One look of a start at its compute (control.ts `startPlaced`). `placed` once the pod has a machine; `refused` only when this pod was Unschedulable at `refuseAfter` looks in a row (this one included) AND the look has
  * ended AND no compute pod anywhere is on its way out (a stopping compute frees its memory in seconds, and a wake the gateway would have held for its 120 s would have been placed); otherwise `waiting`, and the caller
  * goes on as before. `refusedLooks` is the count to carry to the next look: it resets whenever the pod is not Unschedulable.

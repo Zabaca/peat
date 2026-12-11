@@ -80,6 +80,14 @@ A halted upgrade never resumes by itself.
 
 Changing a setting that restarts a piece (its memory, where it may run) goes the same careful way: one piece at a time, checked before
 and after, outside quiet hours. The status reads `Upgrading` with "a change of settings". Settings that restart nothing apply at once.
-A new machine label or taint (`machines`) reaches the safekeepers too, each in its own step, and each database's compute the next time
-its pod is made (a wake, or a replacement). Taint the machines once the Platform reads `Ready` again, so that no piece is made again where
-it is not yet tolerated.
+A new machine label or taint (`machines`) reaches the safekeepers too, each in its own step. A database's compute takes it when its pod is
+next made (a wake from sleep, or a replacement), so what the taint does to the databases depends on its effect:
+
+- **`NoSchedule`:** nothing running is disturbed. Each database takes the new placement when its pod is next made.
+- **`NoExecute`:** every awake database is restarted when the machines are tainted, all at once: the taint evicts its pod, and the pod
+  made in its place cannot be placed until the control layer gives the database the new placement. Each is away from the eviction until
+  its new pod is ready: the control layer's next look (a few seconds), then a compute's start (seconds on a machine that already holds
+  the compute image, longer where it must pull it). A client reconnects. Databases that are asleep are not touched. Taint at a time of
+  little traffic.
+
+Taint the machines once the Platform reads `Ready` again, so that no piece is made again where it is not yet tolerated.
