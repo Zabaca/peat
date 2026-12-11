@@ -111,6 +111,8 @@ const ready = () => {
   for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: down(o) ? 0 : o.spec.replicas ?? 1, updatedReplicas: o.spec.replicas ?? 1, replicas: o.spec.replicas ?? 1, observedGeneration: o.metadata.generation ?? 1 }
   // a pageserver's StatefulSet names its template's revision, and a pod carries the revision it was made from (never made again unless deleted)
   for (const s of k.all('statefulsets')) if (s.metadata.name.startsWith('pageserver-')) s.status.updateRevision = revisionOf(s)
+  // a safekeeper's too, as a StatefulSet's controller writes it once it has seen the template (current and update agree: its step waits on neither)
+  for (const s of k.all('statefulsets')) if (s.metadata.name.startsWith('safekeeper-')) s.status.updateRevision = s.status.currentRevision = revisionOf(s)
   for (const s of k.all('statefulsets')) if (!k.get('v1', 'pods', 'peat', `${s.metadata.name}-0`)) k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `${s.metadata.name}-0`, namespace: 'peat', labels: { 'controller-revision-hash': revisionOf(s) } }, spec: { nodeName: s.spec.template.spec.nodeSelector?.['kubernetes.io/hostname'], containers: [{ image: s.spec.template.spec.containers[0].image }] }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })
 }
 const pass = async () => { const r = await reconcile(k, { storage: () => storage, now: () => clock }); ready(); clock = new Date(clock.getTime() + 10_000); return r }
@@ -764,7 +766,7 @@ describe('a taint given to the machines, the release kept', () => {
     for (let i = 0; i < 10 && !statusOf().upgrade.moved.includes('safekeeper-w1'); i++) await pass()
     expect(statusOf().upgrade.moved).toContain('safekeeper-w1')
   })
-  test('a safekeeper already Pending where it is no longer tolerated is mended at once and its pod made again; the others wait for their steps', async () => {
+  test('a safekeeper already Pending where it is no longer tolerated is given the placement at once and its pod is deleted on the next pass, once its StatefulSet shows the new revision; the others wait for their steps', async () => {
     // its pod was made again after the machines were tainted, and could not be placed: it is down, and a StatefulSet does not replace it
     down = (o) => o.metadata.name === 'safekeeper-w2' && !tolerates(o.spec.template.spec)
     const pending = k.get('v1', 'pods', 'peat', 'safekeeper-w2-0')
@@ -774,6 +776,10 @@ describe('a taint given to the machines, the release kept', () => {
     respec('release-a', { machines: { taint } })
     await reconcile(k, { storage: () => storage, now: () => clock })
     expect([1, 2, 3].map((i) => tolerates(keeper(i)))).toEqual([false, true, false])
+    // its StatefulSet does not yet say the pod is of an older template (its controller has not seen the new one): the pod goes on a later pass, not never
+    expect(k.get('v1', 'pods', 'peat', 'safekeeper-w2-0')).toBeDefined()
+    ready()
+    await reconcile(k, { storage: () => storage, now: () => clock })
     expect(k.get('v1', 'pods', 'peat', 'safekeeper-w2-0')).toBeUndefined()
     const order: string[] = []
     for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) {
@@ -784,6 +790,73 @@ describe('a taint given to the machines, the release kept', () => {
     expect(order).toEqual(['controller', 'pageserver-w1', 'pageserver-w2', 'safekeeper-w1', 'safekeeper-w3', 'gateways', 'control'])
     expect([1, 2, 3].map((i) => tolerates(keeper(i)))).toEqual([true, true, true])
     expect(statusOf().phase).toBe('Ready')
+  })
+  // a pod its StatefulSet made and the scheduler could not place; the pod of a StatefulSet that is not ready is not replaced by it
+  const pod = (name: string) => k.get('v1', 'pods', 'peat', `${name}-0`)
+  const strand = (name: string) => {
+    delete pod(name).spec.nodeName
+    pod(name).status = { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable' }] }
+  }
+  /** The state an operator that stopped after its patch and before its delete finds: w2 tolerates the taint, its pod is Pending on the revision before. */
+  const patchedNotDeleted = () => {
+    down = (o) => o.metadata.name === 'safekeeper-w2' && !pod('safekeeper-w2').spec.nodeName
+    const sts = k.get('apps/v1', 'statefulsets', 'peat', 'safekeeper-w2')
+    sts.spec.template.spec.tolerations = [tolerated]
+    sts.metadata.generation++
+    strand('safekeeper-w2')
+    ready()
+    respec('release-a', { machines: { taint } })
+  }
+  const again = () => reconcile(k, { storage: () => storage, now: () => clock })
+  test('a pod left Pending on an older template by an operator that stopped between its patch and its delete is deleted on the next pass, though the template is already current', async () => {
+    patchedNotDeleted()
+    expect([1, 2, 3].map((i) => tolerates(keeper(i)))).toEqual([false, true, false])
+    await again()
+    expect(pod('safekeeper-w2')).toBeUndefined()
+  })
+  test('a delete that fails is tried again on the next pass, though the patch before it no longer shows', async () => {
+    down = (o) => o.metadata.name === 'safekeeper-w2' && !tolerates(o.spec.template.spec)
+    strand('safekeeper-w2')
+    ready()
+    respec('release-a', { machines: { taint } })
+    k.forcedOnce.set('DELETE /api/v1/namespaces/peat/pods/safekeeper-w2-0', { status: 500, json: { message: 'the API server is busy' } })
+    await again() // its patch lands; its StatefulSet has not yet said the pod is of an older template
+    ready()
+    await expect(again()).rejects.toThrow('safekeeper-w2')
+    expect(pod('safekeeper-w2')).toBeDefined()
+    await again()
+    expect(pod('safekeeper-w2')).toBeUndefined()
+  })
+  for (const code of [404, 409]) {
+    test(`a delete answered ${code} (the pod is already gone, or already another by its uid) is no error`, async () => {
+      patchedNotDeleted()
+      k.forcedOnce.set('DELETE /api/v1/namespaces/peat/pods/safekeeper-w2-0', { status: code, json: { message: 'gone or another' } })
+      await again()
+      // the delete was sent, and its answer was not an error
+      expect(k.calls.filter((c) => c === 'DELETE /api/v1/namespaces/peat/pods/safekeeper-w2-0')).toHaveLength(1)
+    })
+  }
+  test('a pod already terminating is left alone: it is on its way out, and deleting it again changes nothing', async () => {
+    patchedNotDeleted()
+    pod('safekeeper-w2').metadata.deletionTimestamp = '2027-01-01T00:00:00Z'
+    await again()
+    expect(pod('safekeeper-w2')).toBeDefined()
+    expect(k.calls.filter((c) => c.startsWith('DELETE') && c.includes('/pods/safekeeper'))).toEqual([])
+  })
+  test('a pod that has a machine is never deleted, whatever its template: it may be serving, or starting', async () => {
+    patchedNotDeleted()
+    pod('safekeeper-w2').spec.nodeName = 'machine-2'
+    pod('safekeeper-w2').status = { phase: 'Running', conditions: [{ type: 'Ready', status: 'False' }] }
+    await again()
+    await again()
+    expect(pod('safekeeper-w2')).toBeDefined()
+    expect(k.calls.filter((c) => c.startsWith('DELETE') && c.includes('/pods/safekeeper'))).toEqual([])
+  })
+  test('a Pending pod of the StatefulSet\'s current template is left alone: deleting it would only make it again, unplaced as before', async () => {
+    patchedNotDeleted()
+    pod('safekeeper-w2').metadata.labels['controller-revision-hash'] = k.get('apps/v1', 'statefulsets', 'peat', 'safekeeper-w2').status.updateRevision
+    await again()
+    expect(pod('safekeeper-w2')).toBeDefined()
   })
   test('a platform that has never been Ready gives it to its safekeepers at once', async () => {
     const status = k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status
