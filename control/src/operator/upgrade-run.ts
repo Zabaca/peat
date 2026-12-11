@@ -6,7 +6,7 @@ import { ok, type Kube } from '../kube'
 import type { Resolved } from './platform'
 import type { Storage } from './storage'
 import { RELEASE_ANNOTATION, safekeeperPlacement } from './render'
-import { placementDiffers } from '../storage-spec'
+import { placementDiffers, placementPatch } from '../storage-spec'
 import { nextPhase, overdue, pageserverOf, settingsOf, type Phase, type UpgradeState } from './upgrade'
 
 export interface StepWork { state: UpgradeState; message: string }
@@ -28,17 +28,9 @@ export const podReady = (p: any) => !!p?.status?.conditions?.some((c: any) => c.
 /** The machine a safekeeper's StatefulSet is pinned to. */
 const pinnedTo = (sts: any): string => String(sts?.spec?.template?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? '')
 /** Whether a safekeeper's StatefulSet no longer carries where the Platform says it may run (a changed machine label or taint): its step changes it. */
-export const safekeeperMoved = (r: Resolved, sts: any): boolean => placementDiffers(sts?.spec?.template?.spec, safekeeperPlacement(r, pinnedTo(sts)))
+export const safekeeperMisplaced = (r: Resolved, sts: any): boolean => placementDiffers(sts?.spec?.template?.spec, safekeeperPlacement(r, pinnedTo(sts)))
 /** The patch that gives a safekeeper's StatefulSet the placement the Platform says, its machine pin kept; none when it has it. */
-export function safekeeperPlacementOps(r: Resolved, sts: any): object[] {
-  if (!safekeeperMoved(r, sts)) return []
-  const node = pinnedTo(sts)
-  const want = safekeeperPlacement(r, node)
-  return [
-    { op: 'add', path: '/spec/template/spec/nodeSelector', value: { ...want.nodeSelector, ...(node ? { 'kubernetes.io/hostname': node } : {}) } },
-    { op: 'add', path: '/spec/template/spec/tolerations', value: want.tolerations },
-  ]
-}
+export const safekeeperPlacementOps = (r: Resolved, sts: any): object[] => placementPatch(sts?.spec?.template?.spec, safekeeperPlacement(r, pinnedTo(sts)), pinnedTo(sts) || undefined)
 
 /**
  * What a safekeeper's own machine lacks of the placement its step is about to give it, said for a person; null when the machine carries

@@ -2,7 +2,7 @@
 import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as edSign } from 'node:crypto'
 import { type Db } from '../records'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
-import { computeImageFor, placementDiffers } from '../storage-spec'
+import { computeImageFor, placementPatch } from '../storage-spec'
 import { CNS, COMPUTE_CACHE_MB, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S } from './config'
 import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, patchDbStatus } from './db-records'
@@ -204,9 +204,7 @@ export const COMPUTE_PLACEMENT = {
  * The patch that gives a compute's Deployment the placement of now, none when it has it. A Deployment made before the machines' label or
  * taint changed keeps the old placement, and a pod it makes again cannot be placed; it is brought current whenever its pod is made again.
  */
-export const computePlacementOps = (dep: any): object[] => placementDiffers(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)
-  ? [{ op: 'add', path: '/spec/template/spec/nodeSelector', value: COMPUTE_PLACEMENT.nodeSelector }, { op: 'add', path: '/spec/template/spec/tolerations', value: COMPUTE_PLACEMENT.tolerations }]
-  : []
+export const computePlacementOps = (dep: any): object[] => placementPatch(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)
 
 /** A compute's pod. A move's target (`moveTarget`) carries the label its network rule selects and mounts the move's script at /move. */
 export const computePodTemplate = (d: Db, moveTarget = false, memory: Memory = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }, watch = false) => {

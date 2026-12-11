@@ -29,6 +29,7 @@ import {
   pgVersionOf,
   placementDiffers,
   placementFor,
+  placementPatch,
   placementVerdict,
   givePlacement,
   reopenDecision,
@@ -760,6 +761,17 @@ describe('a changed machine label or taint reaches what was made before it', () 
     const two = { nodeSelector: {}, tolerations: [{ key: 'a.example/x', operator: 'Exists' }, { key: 'b.example/y', operator: 'Exists' }] }
     expect(placementDiffers({ ...two, tolerations: [...two.tolerations].reverse() }, two)).toBe(false)
   })
+  test('the patch that gives a template the placement: the selector and the tolerations replaced whole, the machine pin kept when named, nothing when it has it', () => {
+    const now = placement({ ...DEFAULT_NAMES, machineTaint: taint })
+    const made = safekeeperStatefulSet({ ...baseOptions, placement: placement(DEFAULT_NAMES) }).spec.template.spec
+    expect(placementPatch(made, now, 'machine-2')).toEqual([
+      { op: 'add', path: '/spec/template/spec/nodeSelector', value: { ...now.nodeSelector, 'kubernetes.io/hostname': 'machine-2' } },
+      { op: 'add', path: '/spec/template/spec/tolerations', value: now.tolerations },
+    ])
+    expect(placementPatch(made, now)[0]).toMatchObject({ value: now.nodeSelector })
+    expect(placementPatch(made, placement(DEFAULT_NAMES), 'machine-2')).toEqual([])
+    expect(placementPatch(undefined, now, 'machine-2')).toHaveLength(2)
+  })
   test('a compute\'s Deployment is given the placement of now whenever its pod is made again: before a replacement deletes the pod, and at a start at one replica; nothing else of its template', () => {
     const replace = control.slice(control.indexOf('async function replaceCompute'), control.indexOf('async function reconcileComputes'))
     // the order (the spec, the placement, the delete) and what a refused patch does are replaceInOrder's, tried below; here, that it is the way a pod is replaced
@@ -774,8 +786,7 @@ describe('a changed machine label or taint reaches what was made before it', () 
     // and only when the pod is the Deployment's sole pod, read when the Deployment has an older placement (soleDeploymentPod, tried below)
     expect(place).toContain('soleDeploymentPod(replacing, await podsOf(name))')
     const ops = control.slice(control.indexOf('const computePlacementOps'), control.indexOf("/** A compute's pod."))
-    expect(ops).toContain('placementDiffers(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)')
-    expect(ops.match(/path: '[^']+'/g)).toEqual(["path: '/spec/template/spec/nodeSelector'", "path: '/spec/template/spec/tolerations'"])
+    expect(ops).toContain('placementPatch(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)')
     const start = control.slice(control.indexOf('async function startCompute'), control.indexOf('async function startPlaced'))
     expect(start).toContain('...computePlacementOps(dep.json), { op: \'replace\', path: \'/spec/replicas\', value: 1 }')
     // the template a compute is made from and the placement it is brought to are one

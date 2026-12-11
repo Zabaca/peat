@@ -38,37 +38,35 @@ No step starts inside `upgrades.quietHours`: an upgrade under way waits at the n
 next start, or, awake, inside `upgrades.restartHours`, one at a time. The state is in `status.upgrade`, so a restarted operator goes on.
 
 **A change of settings goes the same way.** A piece's pod is only ever changed in that piece's own step (but for a safekeeper that serves
-nothing, below). Once the platform has been Ready,
-a change that would restart a piece with the release kept (its memory, where it may run, what a newer operator renders for it) is not
-applied at once: the pieces it changes take it one at a time, in the order above, each checked before and after, a pageserver drained
-first and its pod made again, and no step starts inside `upgrades.quietHours`. The status reads `Upgrading` with "a change of settings",
-and `status.upgrade` has the one release at both ends. An upgrade carries such a change too: each piece takes its new image and its new
-settings together, in its step. There is no way back of its own: the pieces still to change are read again between steps, so settings
-set back end it there (a piece already changed goes back in a step of its own), and a release set meanwhile ends it at the next step
-boundary and starts the upgrade, which carries what is left. A halt waits for `peat retry`. What does not restart a piece (a count of
-gateways, a Service, a network rule, a ConfigMap) is applied at once, as before; so is everything on a platform that has never been Ready.
-A safekeeper's own settings are the control layer's to apply, not part of this; where it may run is the Platform's (the `machines` label and
-taint, or the keeper's in `safekeepers.outside`), and a change to it reaches each safekeeper in its own step, as for the other pieces
-(one whose pod could not be placed serves nothing, and takes it at once, its pod made again; so does one whose pod is not Ready on a first
-install, which serves nothing yet). A safekeeper whose pod is Ready is never given it outside its own step, whatever the status says. On a
-platform that serves but has never read Ready (a piece of it not ready since its install) there is no step, as a change of settings
-starts only once a platform has been Ready: a safekeeper that is running keeps the placement it has until the platform reads Ready, and
-then takes it in its own step; a release upgrade carries it in each safekeeper's step; and one whose pod is made again and cannot be
-placed is mended at once. A Platform restored without its status over a running platform reads as a first install: its Ready safekeepers
-are left for their steps, and the pieces the operator renders itself are applied at once (a first install's rule).
-Its step first reads the machine the safekeeper is pinned to: one that lacks a label the new placement selects (a keeper
-machine removed from `safekeepers.outside`, or a changed label not yet put on the machine) would leave the pod Pending with its member
-down, so the step restarts nothing and waits, naming the machine and the label, and halts at `upgrades.checkTimeout` like any wait; label
-the machine (taints are not read), then `peat retry`. A compute takes it whenever its pod is
-made again: at a wake from sleep, or when the control layer replaces its pod, which brings its Deployment current only if that pod is
-the Deployment's sole pod (an ended or terminating leftover, or a pod no Deployment owns, is only deleted: the pod its Deployment has
-already made would be restarted a second time by the patch); a pod the scheduler says it cannot place, of a compute that
-has the old placement, is replaced at once, not after the 120 s a stuck pod waits (the default; `STUCK_S` sets it). If its Deployment cannot
-be given the placement, the pod is kept and the at-once replacement is not tried again for it, so it waits for the stuck check as before: a refused patch costs one
-attempt per pod, not one every few seconds. So a taint of effect `NoSchedule`
-disturbs nothing running, and one of effect `NoExecute` restarts every awake database once, when the machines are tainted: each is away
-from the eviction until its new pod is ready, which takes the control layer's next look and a compute's start (longer where the machine
-must pull the compute image).
+nothing, below). Once the platform has been Ready, a change that would restart a piece with the release kept (its memory, where it may run,
+what a newer operator renders for it) is not applied at once: the pieces it changes take it one at a time, in the order above, each checked
+before and after, a pageserver drained first and its pod made again, and no step starts inside `upgrades.quietHours`. The status reads
+`Upgrading` with "a change of settings", and `status.upgrade` has the one release at both ends. An upgrade carries such a change too: each
+piece takes its new image and its new settings together, in its step. There is no way back of its own: the pieces still to change are read
+again between steps, so settings set back end it there (a piece already changed goes back in a step of its own), and a release set meanwhile
+ends it at the next step boundary and starts the upgrade, which carries what is left. A halt waits for `peat retry`. What does not restart a
+piece (a count of gateways, a Service, a network rule, a ConfigMap) is applied at once, as before; so is everything on a platform that has
+never been Ready. A safekeeper's own settings are the control layer's to apply, not part of this; where it may run is the Platform's (the
+`machines` label and taint, or the keeper's in `safekeepers.outside`), and a change to it reaches each safekeeper in its own step, as for
+the other pieces (one whose pod could not be placed serves nothing, and takes it at once, its pod made again; so does one whose pod is not
+Ready on a first install, which serves nothing yet). A safekeeper whose pod is Ready is never given it outside its own step, whatever the
+status says. On a platform that serves but has never read Ready (a piece of it not ready since its install) there is no step, as a change of
+settings starts only once a platform has been Ready: a safekeeper that is running keeps the placement it has until the platform reads Ready,
+and then takes it in its own step; a release upgrade carries it in each safekeeper's step; and one whose pod is made again and cannot be
+placed is mended at once. A Platform restored without its status over a running platform reads as a first install: its Ready safekeepers are
+left for their steps, and the pieces the operator renders itself are applied at once (a first install's rule). Its step first reads the
+machine the safekeeper is pinned to: one that lacks a label the new placement selects (a keeper machine removed from `safekeepers.outside`,
+or a changed label not yet put on the machine) would leave the pod Pending with its member down, so the step restarts nothing and waits,
+naming the machine and the label, and halts at `upgrades.checkTimeout` like any wait; label the machine (taints are not read), then
+`peat retry`. A compute takes it whenever its pod is made again: at a wake from sleep, or when the control layer replaces its pod, which
+brings its Deployment current only if that pod is the Deployment's sole pod (an ended or terminating leftover, or a pod no Deployment owns,
+is only deleted: the pod its Deployment has already made would be restarted a second time by the patch); a pod the scheduler says it cannot
+place, of a compute that has the old placement, is replaced at once, not after the 120 s a stuck pod waits (the default; `STUCK_S` sets it).
+If its Deployment cannot be given the placement (the patch is refused, or another pod of it is one its Deployment runs), the pod is kept and
+the at-once replacement is not tried again for it, so it waits for the stuck check as before: a refused patch costs one attempt per pod, not
+one every few seconds. So a taint of effect `NoSchedule` disturbs nothing running, and one of effect `NoExecute` restarts every awake
+database once, when the machines are tainted: each is away from the eviction until its new pod is ready, which takes the control layer's
+next look and a compute's start (longer where the machine must pull the compute image).
 
 ## Deleting a Platform
 

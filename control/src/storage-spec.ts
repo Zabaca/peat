@@ -335,6 +335,18 @@ export function placementDiffers(spec: { nodeSelector?: Record<string, string>; 
   const tolerations = (ts: object[] | undefined) => JSON.stringify((ts ?? []).map(toleration).sort())
   return selector(spec?.nodeSelector) !== selector(want.nodeSelector) || tolerations(spec?.tolerations) !== tolerations(want.tolerations)
 }
+/**
+ * The patch that gives a pod template the placement `want`, none when it has it (`placementDiffers`): its nodeSelector and its tolerations
+ * replaced whole, the pin to one machine kept when `pin` names it. One for the safekeepers' StatefulSets (the operator's) and the computes'
+ * Deployments (the control layer's), which are patched the same way.
+ */
+export function placementPatch(spec: { nodeSelector?: Record<string, string>; tolerations?: object[] } | undefined, want: Placement, pin?: string): object[] {
+  if (!placementDiffers(spec, want)) return []
+  return [
+    { op: 'add', path: '/spec/template/spec/nodeSelector', value: { ...want.nodeSelector, ...(pin ? { 'kubernetes.io/hostname': pin } : {}) } },
+    { op: 'add', path: '/spec/template/spec/tolerations', value: want.tolerations },
+  ]
+}
 /** A listed safekeeper with the machine its pod is on (null when it has no pod). */
 export interface MemberAt { id: number; scheduling_policy: string; machine: string | null; answers: boolean }
 /**
