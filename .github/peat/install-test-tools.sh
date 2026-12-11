@@ -10,6 +10,6 @@ esac
 curl -fsSLo /tmp/kind "https://github.com/kubernetes-sigs/kind/releases/download/$version/kind-linux-$arch"
 echo "$sum  /tmp/kind" | sha256sum -c -
 sudo install -m 0755 /tmp/kind /usr/local/bin/kind
-sudo apt-get update -q
+"$(dirname "$0")/apt-update.sh"
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends postgresql-client
 kind version; psql --version; kubectl version --client
