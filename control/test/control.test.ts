@@ -23,11 +23,13 @@ import {
   neverWritten,
   nodeDrainState,
   nodeFillState,
+  soleDeploymentPod,
   otherReplacementOpen,
   parseSeedGroup,
   pgVersionOf,
   placementDiffers,
   placementFor,
+  placementPatch,
   placementVerdict,
   givePlacement,
   reopenDecision,
@@ -759,18 +761,32 @@ describe('a changed machine label or taint reaches what was made before it', () 
     const two = { nodeSelector: {}, tolerations: [{ key: 'a.example/x', operator: 'Exists' }, { key: 'b.example/y', operator: 'Exists' }] }
     expect(placementDiffers({ ...two, tolerations: [...two.tolerations].reverse() }, two)).toBe(false)
   })
+  test('the patch that gives a template the placement: the selector and the tolerations replaced whole, the machine pin kept when named, nothing when it has it', () => {
+    const now = placement({ ...DEFAULT_NAMES, machineTaint: taint })
+    const made = safekeeperStatefulSet({ ...baseOptions, placement: placement(DEFAULT_NAMES) }).spec.template.spec
+    expect(placementPatch(made, now, 'machine-2')).toEqual([
+      { op: 'add', path: '/spec/template/spec/nodeSelector', value: { ...now.nodeSelector, 'kubernetes.io/hostname': 'machine-2' } },
+      { op: 'add', path: '/spec/template/spec/tolerations', value: now.tolerations },
+    ])
+    expect(placementPatch(made, now)[0]).toMatchObject({ value: now.nodeSelector })
+    expect(placementPatch(made, placement(DEFAULT_NAMES), 'machine-2')).toEqual([])
+    expect(placementPatch(undefined, now, 'machine-2')).toHaveLength(2)
+  })
   test('a compute\'s Deployment is given the placement of now whenever its pod is made again: before a replacement deletes the pod, and at a start at one replica; nothing else of its template', () => {
     const replace = control.slice(control.indexOf('async function replaceCompute'), control.indexOf('async function reconcileComputes'))
     // the order (the spec, the placement, the delete) and what a refused patch does are replaceInOrder's, tried below; here, that it is the way a pod is replaced
-    expect(replace).toContain('place: async () => (d ? await placeCompute(name, refused) : true)')
+    expect(replace).toContain('place: async () => (d ? await placeCompute(name, p, refused) : true)')
     expect(replace).toContain('placementRequired: refused !== undefined')
     expect(replace.indexOf('replaceInOrder(')).toBeLessThan(replace.indexOf("kube('DELETE'"))
+    // the first line says what is tried: at the at-once path the pod is kept when its Deployment cannot be given the placement, and a log that said "replacing" would not have been true
+    expect(replace).toContain("${refused !== undefined ? 'trying to replace' : 'replacing'} compute pod ${p.metadata.name}")
     const place = control.slice(control.indexOf('async function placeCompute'), control.indexOf('async function replaceCompute'))
     expect(place).toContain("ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json')")
     expect(place).toContain('givePlacement(dep, computePlacementOps')
+    // and only when the pod is the Deployment's sole pod, read when the Deployment has an older placement (soleDeploymentPod, tried below)
+    expect(place).toContain('soleDeploymentPod(replacing, await podsOf(name))')
     const ops = control.slice(control.indexOf('const computePlacementOps'), control.indexOf("/** A compute's pod."))
-    expect(ops).toContain('placementDiffers(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)')
-    expect(ops.match(/path: '[^']+'/g)).toEqual(["path: '/spec/template/spec/nodeSelector'", "path: '/spec/template/spec/tolerations'"])
+    expect(ops).toContain('placementPatch(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)')
     const start = control.slice(control.indexOf('async function startCompute'), control.indexOf('async function startPlaced'))
     expect(start).toContain('...computePlacementOps(dep.json), { op: \'replace\', path: \'/spec/replicas\', value: 1 }')
     // the template a compute is made from and the placement it is brought to are one
@@ -831,6 +847,54 @@ describe('a changed machine label or taint reaches what was made before it', () 
       expect(await replacement(async () => {}, true, dep(now))).toEqual({ deleted: true, did: ['refresh', 'delete'] })
       expect((await replacement(async () => {}, true, null)).deleted).toBe(false)
       expect((await replacement(async () => {}, false, null)).deleted).toBe(true)
+    })
+    describe('a replacement brings its Deployment\'s placement current only when the pod it replaces is the Deployment\'s sole pod: a patch of the template rolls the pod the ReplicaSet has made, and a serving database would restart a second time', () => {
+      const owned = [{ kind: 'ReplicaSet', name: 'compute-orders-5d9' }]
+      const pod = (uid: string, more: Record<string, unknown> = {}, status: Record<string, unknown> = { phase: 'Running' }) => ({ metadata: { uid, name: uid, ownerReferences: owned, ...more }, status })
+      const stuck = pod('old')
+      // what a caller of replaceCompute does, with the pods the compute has (watch.ts placeCompute): the Deployment given its placement unless the pod is not its only live one, then the pod deleted
+      const replaced = async (replacing: any, pods: any[], placementRequired = false) => {
+        const did: string[] = []
+        const deleted = await replaceInOrder({
+          name: 'orders', log: (l) => did.push(`log ${l}`), placementRequired,
+          refresh: async () => {},
+          place: () => givePlacement(dep(before), ops, async () => { did.push('patch') }, async () => soleDeploymentPod(replacing, pods)),
+          remove: async () => { did.push('delete') },
+        })
+        return { deleted, did }
+      }
+      test('a pod that is the sole pod: the Deployment is given its placement, then the pod is deleted (the pod made next can be placed)', async () => {
+        expect(soleDeploymentPod(stuck, [stuck])).toBe(true)
+        expect(await replaced(stuck, [stuck])).toEqual({ deleted: true, did: ['patch', 'delete'] })
+      })
+      test('a pod made after the ended one (the Deployment\'s own, usually already serving): the leftover is deleted and the Deployment is left alone', async () => {
+        const evicted = pod('evicted', {}, { phase: 'Failed', reason: 'Evicted' })
+        const made = pod('made', {}, { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] })
+        for (const ended of [evicted, pod('f', {}, { phase: 'Failed' }), pod('s', {}, { phase: 'Succeeded' }), pod('lost', {}, { phase: 'Unknown', reason: 'NodeLost' })]) {
+          expect(soleDeploymentPod(ended, [ended, made])).toBe(false)
+          expect(await replaced(ended, [ended, made])).toEqual({ deleted: true, did: ['delete'] })
+        }
+      })
+      test('a pod already terminating (on a machine that is dead), an ownerless pod and a pod beside another pod the Deployment runs are deleted, and the Deployment is left alone', async () => {
+        const made = pod('made')
+        const terminating = pod('t', { deletionTimestamp: '2027-01-01T00:00:00Z' })
+        const ownerless = pod('o', { ownerReferences: undefined })
+        const sibling = pod('s2')
+        for (const [replacing, pods] of [[terminating, [terminating, made]], [ownerless, [ownerless, made]], [stuck, [stuck, sibling]], [terminating, [terminating]], [ownerless, [ownerless]]] as [any, any[]][]) {
+          expect(soleDeploymentPod(replacing, pods)).toBe(false)
+          expect(await replaced(replacing, pods)).toEqual({ deleted: true, did: ['delete'] })
+        }
+      })
+      test('the ended, terminating or ownerless ones beside it do not count: a pod is the sole pod when every other pod of its compute is one of them', () => {
+        const others = [pod('a', {}, { phase: 'Failed', reason: 'Evicted' }), pod('b', { deletionTimestamp: '2027-01-01T00:00:00Z' }), pod('c', { ownerReferences: [] })]
+        expect(soleDeploymentPod(stuck, [stuck, ...others])).toBe(true)
+        expect(soleDeploymentPod(stuck, [...others])).toBe(true) // the list holds a pod by its uid, listed or not
+      })
+      test('at once (placementRequired: the pod is refused for its Deployment\'s old placement) beside another pod the Deployment runs: nothing is patched, and the pod is kept, as when the patch is refused', async () => {
+        const refused = pod('refused', {}, { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable' }] })
+        expect(await replaced(refused, [refused, pod('serving')], true)).toEqual({ deleted: false, did: [] })
+        expect(await replaced(refused, [refused], true)).toEqual({ deleted: true, did: ['patch', 'delete'] })
+      })
     })
     // the at-once replacement of one pod as the program drives it (watch.ts reconcileComputes): the Deployment read, the placement given, the pod deleted, and a pod whose Deployment refused the patch remembered by uid
     const atOnce = (refusedUids: Set<string>, count: { reads: number; patches: number; deletes: number }, patch: () => Promise<void>, pod: any = { ...unschedulable, metadata: { name: 'p', uid: 'u1' } }, d: any = dep(before)) =>

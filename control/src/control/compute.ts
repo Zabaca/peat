@@ -2,7 +2,7 @@
 import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as edSign } from 'node:crypto'
 import { type Db } from '../records'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
-import { computeImageFor, placementDiffers } from '../storage-spec'
+import { computeImageFor, placementPatch } from '../storage-spec'
 import { CNS, COMPUTE_CACHE_MB, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S } from './config'
 import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, patchDbStatus } from './db-records'
@@ -106,10 +106,11 @@ export const PROBE_EVERY_MS = Number(process.env['PROBE_EVERY_MS'] ?? '2000')
 export const DEAD_AFTER = Number(process.env['DEAD_AFTER'] ?? '3') // consecutive failed probes before a machine or a pod counts as down
 export const LIVE_NODE_UNREACHABLE_AFTER = Number(process.env['LIVE_NODE_UNREACHABLE_AFTER'] ?? '8') // a pod that answers no probe on a machine that does answer: replaced after this many probes
 export const DEAD_TAINT = NAMES.deadTaint.key
+/** Every pod of a database's compute, whatever its state. */
+export const podsOf = async (name: string): Promise<any[]> => ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods').json.items as any[]
 /** The newest compute pod of a database that is not on its way out, or null. */
 export async function livePod(name: string): Promise<any | null> {
-  const r = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods')
-  const pods = (r.json.items as any[]).filter((p) => !p.metadata.deletionTimestamp).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
+  const pods = (await podsOf(name)).filter((p) => !p.metadata.deletionTimestamp).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
   return pods[0] ?? null
 }
 export const podReady = (p: any): boolean => !!p?.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')
@@ -203,9 +204,7 @@ export const COMPUTE_PLACEMENT = {
  * The patch that gives a compute's Deployment the placement of now, none when it has it. A Deployment made before the machines' label or
  * taint changed keeps the old placement, and a pod it makes again cannot be placed; it is brought current whenever its pod is made again.
  */
-export const computePlacementOps = (dep: any): object[] => placementDiffers(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)
-  ? [{ op: 'add', path: '/spec/template/spec/nodeSelector', value: COMPUTE_PLACEMENT.nodeSelector }, { op: 'add', path: '/spec/template/spec/tolerations', value: COMPUTE_PLACEMENT.tolerations }]
-  : []
+export const computePlacementOps = (dep: any): object[] => placementPatch(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)
 
 /** A compute's pod. A move's target (`moveTarget`) carries the label its network rule selects and mounts the move's script at /move. */
 export const computePodTemplate = (d: Db, moveTarget = false, memory: Memory = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }, watch = false) => {

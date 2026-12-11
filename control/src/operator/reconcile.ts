@@ -14,7 +14,7 @@ import { issuerProblems, podReasons, secretProblems, storeProblems, type StorePr
 import { choosePlacements, imagesOf, resolve, specOf, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved } from './platform'
 import { storageOf, type Storage } from './storage'
 import { UNRECORDED, decide, identicalImages, imagesFor, pageserverOf, sameImages, settingsOf, stepApplies, stepsOf, type UpgradeState } from './upgrade'
-import { piecesOf, runStep, safekeeperMoved, safekeeperPlacementOps } from './upgrade-run'
+import { piecesOf, podReady, runStep, safekeeperMisplaced, safekeeperPlacementOps } from './upgrade-run'
 import { differences } from './differences'
 import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
 import { moveExecPods, moveExecRole } from '../move'
@@ -429,17 +429,26 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const sks = await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`)
   const skNames = sks.status === 200 ? (sks.json.items as any[]).map((x) => String(x.metadata.name)) : []
   // a safekeeper is the control layer's StatefulSet, made once from the placement of its day: one made before the machines' label or taint
-  // changed keeps the old one, and its pod made again could not be placed. Its step gives it the new one (below). It is given at once on a
-  // platform that has never been Ready, as every change is, and to a safekeeper whose pod is not placed (Pending where it is no longer
-  // tolerated, or not made yet): it serves nothing, so nothing is lost, and its step would wait behind the check before every step, which
-  // it fails
-  const skMoved: any[] = []
+  // changed keeps the old one, and its pod made again could not be placed. A safekeeper whose pod is not placed (Pending where it is no
+  // longer tolerated, or not made yet) serves nothing, so it is given the new one at once, as the step that would give it would wait behind
+  // the check before every step, which it fails. So is one whose pod is not Ready on a first install (nothing serves yet). A safekeeper
+  // whose pod is Ready is serving, and a patch restarts it: it is given the new placement only in its own step, one at a time, never here,
+  // whatever the status says (a Platform restored without its status reads as a first install over a platform that serves). On a platform
+  // that has been Ready its step is a change of settings (`skToPlace`, below); on one that never was, serving all the same, there is no
+  // step (a change of settings starts only once a platform has been Ready, as for every piece), so it keeps the one it has until the
+  // platform reads Ready and its step comes, a release upgrade reaches it, or its pod is made again and cannot be placed
+  const skToPlace: any[] = []
   for (const x of sks.status === 200 ? (sks.json.items as any[]) : []) {
     const podPath = `/api/v1/namespaces/${r.names.namespace}/pods/${x.metadata.name}-0`
     const pod = await k.request('GET', podPath)
-    const unplaced = pod.status === 404 || (pod.status === 200 && !pod.json.spec?.nodeName)
-    if (safekeeperMoved(r, x)) {
-      if (status.firstReadyAt && !unplaced) { skMoved.push(x); continue }
+    // a pod that could not be read (the API server busy: the answer is an error, not a throw) decides nothing: it is neither unplaced nor
+    // known to be serving, so the safekeeper is left for the next pass. Were it given a step, the step's own checks would hold it, but a
+    // safekeeper that is in fact unplaced is mended at once, not queued behind them; a change of settings between steps that loses its last
+    // piece for a pass ends and starts again on the next
+    if (pod.status !== 200 && pod.status !== 404) continue
+    const unplaced = pod.status === 404 || !pod.json.spec?.nodeName
+    if (safekeeperMisplaced(r, x)) {
+      if (!unplaced && !(firstInstall && !podReady(pod.json))) { if (status.firstReadyAt) skToPlace.push(x); continue }
       ok(await k.request('PATCH', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets/${x.metadata.name}`, safekeeperPlacementOps(r, x), 'application/json-patch+json'), `place ${x.metadata.name}`)
     }
     // A StatefulSet does not make again a pod of its old template that never became ready, so such a pod is deleted, decided from the pod
@@ -451,11 +460,13 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     const podRevision = pod.json?.metadata?.labels?.['controller-revision-hash']
     if (pod.status === 200 && unplaced && !pod.json.metadata?.deletionTimestamp && settled && revision && podRevision && podRevision !== revision) {
       // the uid keeps it to this very pod; one already gone (404) or already another (409) is what was wanted
-      ok(await k.request('DELETE', podPath, { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid: String(pod.json.metadata.uid) } }), `delete the unplaced pod of ${x.metadata.name}`, [404, 409])
+      const gone = ok(await k.request('DELETE', podPath, { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid: String(pod.json.metadata.uid) } }), `delete the unplaced pod of ${x.metadata.name}`, [404, 409])
+      if (gone.status < 300) console.log(`safekeeper ${x.metadata.name}: its pod ${x.metadata.name}-0 has no machine and is of an older template than its StatefulSet's: deleted, to be made again from the current one`)
     }
   }
-  // a piece's pod template is only ever changed in that piece's own step: the step of a workload the operator renders, and whether an
-  // apply would change its template (the API server's dry run against the live one, so defaults and a field no longer set both count)
+  // a piece's pod template is changed only in that piece's own step (but for a safekeeper that serves nothing, above, and everything of a
+  // first install): the step of a workload the operator renders, and whether an apply would change its template (the API server's dry run
+  // against the live one, so defaults and a field no longer set both count)
   const stepOfWorkload = (m: Manifest): string | undefined => {
     const [ns, name] = [m.metadata.namespace, m.metadata.name]
     if (m.kind === 'Deployment' && ns === r.names.namespace && (name === 'storage-controller' || name === 'storage-broker')) return 'controller'
@@ -482,7 +493,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   if (!under || settingsOf(under)) {
     const base = under?.toImages ?? running?.images ?? r.images
     for (const m of render(r, keys, () => base)) { const s = stepOfWorkload(m); if (s && !changed.includes(s) && (await templateChanges(m))) changed.push(s) }
-    if (status.firstReadyAt) for (const x of skMoved) changed.push(String(x.metadata.name))
+    for (const x of skToPlace) changed.push(String(x.metadata.name))
   }
   const decision = decide({ release: spec.release, images: r.images, running, state: status.upgrade as UpgradeState | undefined, steps: stepsOf(r.placements.pageservers.map((x) => x.id), skNames), changed, retry: spec.requests?.retry, quietHours: spec.upgrades.quietHours, now })
   // an upgrade (none under way: one finished keeps complete) does not start from pieces it cannot start from
