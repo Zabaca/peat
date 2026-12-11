@@ -14,6 +14,7 @@ import { replacementOpen } from './safekeepers'
 import { isLeader } from './leader'
 import { attachedPageserverApi, createDb, deleteDb, makeBranch, makeReplica, notDeleting, Refused, usedPorts } from './calls'
 import { cleanupMove, deleteOldCopies, MOVE_STATES_DONE, movesRunning, runMove, runMoveBack, stopsRunning, WOKEN_AFTER_STOP } from './move-run'
+import { repointsRunning, runRepoint } from './repoint-run'
 
 // ---- the Database objects: made, closed, opened, stopped and deleted as they ask (databaseAction, databases.ts, decides)
 const finalize = (o: any) => kube('PATCH', dbObjectPath(o.metadata.namespace, o.metadata.name), { metadata: { finalizers: [...(o.metadata.finalizers ?? []), FINALIZER] } }, 'application/merge-patch+json')
@@ -33,7 +34,7 @@ export async function reconcileDatabases() {
   await deleteOldCopies(all).catch((e) => console.log(`move: delete old copies: ${e}`))
   for (const o of all) {
     const key = `${o.metadata.namespace}/${o.metadata.name}`
-    if (working.has(key) || movesRunning.has(key) || stopsRunning.has(key)) continue
+    if (working.has(key) || movesRunning.has(key) || stopsRunning.has(key) || repointsRunning.has(key)) continue
     const ns = o.metadata.namespace, name = o.metadata.name
     // a record the status holds and the platform's ConfigMaps lost is written again from the status
     const s = recordOf(o)
@@ -68,9 +69,21 @@ export async function reconcileDatabases() {
       stopsRunning.set(key, run)
       continue
     }
+    if (act.do === 'reset' || act.do === 'restore') {
+      const request = act.do === 'reset' ? { kind: 'reset' as const, request: act.request, source: act.source } : { kind: 'restore' as const, request: act.request, source: act.source, at: act.at }
+      const run = runRepoint(ns, name, request).catch((e) => console.log(`repoint ${key}: ${e}`)).finally(() => repointsRunning.delete(key))
+      repointsRunning.add(key)
+      continue
+    }
     working.add(key)
     try {
       if (act.do === 'finalize') ok(await finalize(o), `finalize ${key}`)
+      else if (act.do === 'refuseRequest') await patchDbStatus(ns, name, {
+        phase: o.spec?.closed ? 'Closed' : 'Ready',
+        message: `${act.kind} refused: ${act.why}`,
+        answered: { ...(o.status?.answered ?? {}), [act.kind]: act.request },
+        repoint: { kind: act.kind, request: act.request, state: 'refused', message: act.why },
+      })
       else if (act.do === 'refuse') { if (o.status?.message !== act.why) await patchDbStatus(ns, name, s ? { message: act.why } : { phase: 'Failed', message: act.why }) }
       else if (act.do === 'wait') { if (o.status?.message !== act.why) await patchDbStatus(ns, name, { ...(s ? {} : { phase: 'Creating' }), message: act.why }) }
       else if (act.do === 'rebuild') {

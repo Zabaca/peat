@@ -239,6 +239,12 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
     rehearseMove: str('Copy and compare to a newer version without shutting the door or switching, to learn how long the move would take: the version, then @ and anything (19@2026-12-01T12:00:00Z; a new value asks again).'),
     retryMove: str('Try a failed move again (a new value asks again).'),
     moveBack: str('Go back to the version the last move came from, while its old copy is kept: refused when the database was written since the move (a new value asks again).'),
+    reset: str('Reset a child to its parent\'s current head, retaining the database name, address, port and login.'),
+    restore: obj('Restore this database from a point in its own history, retaining its connection identity.', {
+      id: str('The operation id.'),
+      source: str('The source database. The first version supports self-restore only.', { pattern: DATABASE_NAME }),
+      at: str('The RFC 3339 timestamp or LSN (X/Y) to restore to.'),
+    }, { required: ['id', 'source', 'at'] }),
   }),
 }, rules(
   ['!has(self.at) || has(self.parent)', 'at is the moment of a parent: name the parent'],
@@ -251,7 +257,7 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
 
 export const databaseStatus: Schema = obj('The database as it is.', {
   observedGeneration: int('The generation of the spec this status is about.'),
-  phase: str('Creating, Ready (awake or asleep), Closed, Moving, Deleting or Failed.', { enum: ['Creating', 'Ready', 'Closed', 'Moving', 'Deleting', 'Failed'] }),
+  phase: str('Creating, Ready (awake or asleep), Closed, Resetting, Restoring, Moving, Deleting or Failed.', { enum: ['Creating', 'Ready', 'Closed', 'Resetting', 'Restoring', 'Moving', 'Deleting', 'Failed'] }),
   message: str('What a person reads first.'),
   host: str('The name a client connects to: <name>.<domain> when the platform has a domain (from outside the cluster), else the name inside the cluster.'),
   serviceHost: str('The name inside the cluster.'),
@@ -269,7 +275,18 @@ export const databaseStatus: Schema = obj('The database as it is.', {
   tenant: str("The storage's tenant id."),
   timeline: str("The storage's timeline id."),
   createdAt: str('When it was made.', { format: 'date-time' }),
-  answered: obj('The requests answered, by the value that was asked.', { stop: str('The stop request answered.'), rehearseMove: str('The rehearsal answered.'), retryMove: str('The retry answered.'), moveBack: str('The way back answered.') }),
+  answered: obj('The requests answered, by the value that was asked.', { stop: str('The stop request answered.'), rehearseMove: str('The rehearsal answered.'), retryMove: str('The retry answered.'), moveBack: str('The way back answered.'), reset: str('The reset request answered.'), restore: str('The restore request id answered.') }),
+  repoint: obj('An in-place reset or restore, under way or the last completed attempt.', {
+    kind: str('The operation kind.', { enum: ['reset', 'restore'] }),
+    request: str('The operation id.'),
+    state: str('preparing, switching, done, refused or recoverable-failure.'),
+    source: str('The source database.'),
+    at: str('The requested restore point, for a restore.'),
+    fromTimeline: str('The timeline replaced.'),
+    toTimeline: str('The replacement timeline.'),
+    lsn: str('The resolved restore LSN, when a point was resolved.'),
+    message: str('What happened.'),
+  }),
   move: obj('The move to a newer Postgres version under way, or the last one (or the last rehearsal).', {
     from: int('The version it moved from.'), to: int('The version it moved to.'),
     rehearsal: bool('Whether this was a rehearsal.'), state: str('preparing, copying, comparing, switching, then done; or failed or refused; a way back: going-back, then back.'),
@@ -332,7 +349,7 @@ export interface DatabaseSpec {
   closed: boolean
   keepOldFor: string
   moveVerify?: 'counts' | 'full'
-  requests?: { stop?: string; rehearseMove?: string }
+  requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: { id: string; source: string; at: string } }
 }
 export interface ObjectMeta { name: string; namespace?: string; uid?: string; generation?: number; resourceVersion?: string; labels?: Record<string, string>; annotations?: Record<string, string>; finalizers?: string[]; deletionTimestamp?: string; creationTimestamp?: string }
 export interface Platform { apiVersion: typeof API_VERSION; kind: 'Platform'; metadata: ObjectMeta; spec: PlatformSpec; status?: Record<string, unknown> }

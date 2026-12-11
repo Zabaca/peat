@@ -22,6 +22,8 @@ chmod +x peat && sudo mv peat /usr/local/bin/
 | `peat make <db> [--pg 18\|19]` | A new, empty database. |
 | `peat branch <from> <db>` | A copy-on-write branch of `<from>`, as it is now. |
 | `peat restore <from> <db> --at <time>` | A new database as `<from>` was at a moment. |
+| `peat restore <db> --in-place --at <time>` | Restore an existing database to a point in its own history, keeping its connection identity. |
+| `peat reset <db> --parent` | Overwrite an existing child branch with its parent's current state, keeping its connection identity. |
 | `peat replica <of> <db>` | A read replica. |
 | `peat stop <db>` | Put it to sleep now. The next connection wakes it. |
 | `peat resize <db> --memory <size>` | Change the memory its compute may use, without a restart. `--request` sets what it is guaranteed. See [Resizing](resizing.md). |

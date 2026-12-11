@@ -68,6 +68,23 @@ describe('keeping them', () => {
     expect(await peat('stop', 'orders')).toBe(0)
     expect(k.get(DB, 'databases', 'shop', 'orders').spec.requests.stop).toBe('2026-12-01T12:00:00.000Z')
   })
+  test('reset and in-place restore are one-off requests that retain the existing restore-copy command', async () => {
+    made('orders', 'shop')
+    made('orders-dev', 'shop')
+    const answer = (kind: 'reset' | 'restore') => setTimeout(() => {
+      const o = k.get(DB, 'databases', 'shop', 'orders-dev')
+      o.status.answered = { [kind]: kind === 'reset' ? o.spec.requests.reset : o.spec.requests.restore.id }
+      o.status.repoint = { kind, state: 'done', source: kind === 'reset' ? 'orders' : 'orders-dev' }
+    }, 20)
+    answer('reset')
+    expect(await peat('reset', 'orders-dev', '--parent')).toBe(0)
+    expect(k.get(DB, 'databases', 'shop', 'orders-dev').spec.requests.reset).toBe('2026-12-01T12:00:00.000Z')
+    answer('restore')
+    expect(await peat('restore', 'orders-dev', '--in-place', '--at', '16/b374d848')).toBe(0)
+    expect(k.get(DB, 'databases', 'shop', 'orders-dev').spec.requests.restore).toEqual({ id: '2026-12-01T12:00:00.000Z', source: 'orders-dev', at: '16/B374D848' })
+    expect(await peat('restore', 'orders', 'orders-old', '--at', '2026-12-01T09:30:00Z', '--no-wait')).toBe(0)
+    expect(k.get(DB, 'databases', 'shop', 'orders-old').spec).toEqual({ parent: 'orders', at: '2026-12-01T09:30:00.000Z' })
+  })
   test('close and open change the spec and wait for the phase', async () => {
     made('orders')
     setTimeout(() => { k.get(DB, 'databases', 'shop', 'orders').status.phase = 'Closed' }, 20)

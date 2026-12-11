@@ -21,8 +21,8 @@ export const DB_NAME = /^[a-z][a-z0-9-]{0,30}$/
 
 export interface DbObject {
   metadata: { name: string; namespace: string; creationTimestamp?: string; deletionTimestamp?: string; finalizers?: string[]; annotations?: Record<string, string> }
-  spec?: { pgVersion?: number; parent?: string; at?: string; replicaOf?: string; closed?: boolean; requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string } }
-  status?: { tenant?: string; timeline?: string; pgVersion?: number; phase?: string; message?: string; awake?: boolean; answered?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string }; move?: MoveStatus }
+  spec?: { pgVersion?: number; parent?: string; at?: string; replicaOf?: string; closed?: boolean; requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: { id: string; source: string; at: string } } }
+  status?: { tenant?: string; timeline?: string; pgVersion?: number; phase?: string; message?: string; awake?: boolean; answered?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: string }; repoint?: { kind?: 'reset' | 'restore'; request?: string; state?: string }; move?: MoveStatus }
 }
 
 export type Action =
@@ -31,6 +31,9 @@ export type Action =
   | { do: 'rebuild' }
   | { do: 'move' }
   | { do: 'moveBack'; request: string }
+  | { do: 'reset'; request: string; source: string }
+  | { do: 'restore'; request: string; source: string; at: string }
+  | { do: 'refuseRequest'; request: string; kind: 'reset' | 'restore'; why: string }
   | { do: 'delete'; holdData: boolean }
   | { do: 'close' }
   | { do: 'open' }
@@ -97,9 +100,31 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
     if (o.spec?.parent) return { do: 'make', kind: 'branch', from: o.spec.parent, ...(o.spec.at ? { at: o.spec.at } : {}) }
     return { do: 'make', kind: 'root', ...(o.spec?.pgVersion ? { pg: o.spec.pgVersion } : {}) }
   }
+  const reset = o.spec?.requests?.reset
+  const restore = o.spec?.requests?.restore
+  const pending = o.status?.repoint
+  if (pending?.state && !['done', 'refused'].includes(pending.state) && pending.request) {
+    if (pending.kind === 'reset' && reset === pending.request && o.spec?.parent && reset !== o.status?.answered?.reset) return { do: 'reset', request: reset, source: o.spec.parent }
+    if (pending.kind === 'restore' && restore?.id === pending.request && restore.id !== o.status?.answered?.restore) return { do: 'restore', request: restore.id, source: restore.source, at: restore.at }
+  }
   // a move under way runs to its end first (it shuts and opens the door itself)
   const mv = moveAction(o, PG_VERSIONS)
   if (mv.do === 'resume') return { do: 'move' }
+  if (reset && restore && reset !== o.status?.answered?.reset && restore.id !== o.status?.answered?.restore) return { do: 'refuseRequest', request: reset, kind: 'reset', why: 'a reset and a restore cannot be requested at once' }
+  const descendants = others.filter((x) => (x.spec?.parent === name || x.spec?.replicaOf === name) && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp)
+  if (reset && reset !== o.status?.answered?.reset) {
+    if (!o.spec?.parent) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name} has no parent; only a child database can be reset` }
+    if (descendants.length) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name} has descendants (${descendants.map((x) => x.metadata.name).join(', ')}): delete them before the reset` }
+    if (mv.do !== 'none') return { do: 'refuseRequest', request: reset, kind: 'reset', why: 'a Postgres version move is in progress; try the reset after it finishes' }
+    return { do: 'reset', request: reset, source: o.spec.parent }
+  }
+  if (restore && restore.id !== o.status?.answered?.restore) {
+    if (restore.source !== name) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: 'in-place restore currently supports only the database\'s own history' }
+    if (o.spec?.replicaOf) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${name} is a replica; restore its primary instead` }
+    if (descendants.length) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${name} has descendants (${descendants.map((x) => x.metadata.name).join(', ')}): delete them before the restore` }
+    if (mv.do !== 'none') return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: 'a Postgres version move is in progress; try the restore after it finishes' }
+    return { do: 'restore', request: restore.id, source: restore.source, at: restore.at }
+  }
   if (o.spec?.closed && (o.status?.phase !== 'Closed' || o.status?.awake)) return { do: 'close' }
   if (!o.spec?.closed && o.status?.phase === 'Closed') return { do: 'open' }
   const stop = o.spec?.requests?.stop
