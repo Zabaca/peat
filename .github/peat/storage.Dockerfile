@@ -13,7 +13,9 @@ LABEL org.opencontainers.image.source="https://github.com/Zabaca/peat" \
       org.opencontainers.image.description="Peat's storage broker, storage controller, safekeeper and pageserver, with Postgres 18 and 19 for the pageserver. A fork of Neon's code; not affiliated with or endorsed by Neon or Databricks." \
       org.opencontainers.image.licenses="Apache-2.0 AND PostgreSQL" \
       org.opencontainers.image.revision="${REVISION}"
-RUN apt-get update \
+# apt-get update is tried again when it fails: Ubuntu's mirrors serve index files of the
+# wrong size while they sync, which is over in minutes (.github/peat/apt-update.sh, for a build).
+RUN n=0; until apt-get update; do n=$((n+1)); [ "$n" -lt 6 ] || exit 1; sleep 30; done \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl libcurl4t64 libicu74 libldap2 libgssapi-krb5-2 liblz4-1 \
       libreadline8t64 libseccomp2 libssl3t64 libxml2 libzstd1 zlib1g \

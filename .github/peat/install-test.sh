@@ -956,6 +956,13 @@ done
 # then writes lands during the comparison
 sw_wrote=''
 for sw_try in 1 2 3 4 5 6 7 8; do
+  # the ended session can take the tunnel with it (kubectl's port-forward exits when a connection it carries is reset, seen 2026-12-11:
+  # every later try was then refused at the port), so a tunnel that has gone is opened again before the try
+  if ! kill -0 "$sw_tunnel" 2>/dev/null; then
+    k -n peat-compute port-forward "pod/$sw_pod" 25433:5432 >>"$work/tunnel-sw.log" 2>&1 &
+    pids+=($!); sw_tunnel=$!
+    tunnel_up 25433
+  fi
   if psql "host=127.0.0.1 port=25433 user=app dbname=app sslmode=disable connect_timeout=10" -XAtq -v ON_ERROR_STOP=1 -c 'insert into w values (1) on conflict do nothing' 2>>"$work/tunnel-sw.log"; then sw_wrote=$sw_try; break; fi
   sleep 0.3
 done

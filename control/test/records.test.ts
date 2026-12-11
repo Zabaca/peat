@@ -328,7 +328,8 @@ describe('the copy of records into Database objects', () => {
     // the newer orders goes (its hold over and purged), the old one comes back, then its branch
     k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('|databases|orders') && x.includes('|other|'))!)
     await hold(deps, newer, new Date(0))
-    expect(await purgeHeld(deps, [])).toEqual(['orders'])
+    // purged as of a day inside the other two's hold: read by the clock, this purged them too from 2026-12-08
+    expect(await purgeHeld(deps, [], new Date('2026-12-05T00:00:00Z'))).toEqual(['orders'])
     expect((await copyRecords(deps, { dry: false, held: ['orders'] })).restored).toEqual([`orders@${hex('2')}`])
     const back = await copyRecords(deps, { dry: false, held: ['orders-b'] })
     expect(back.restored).toEqual([`orders-b@${hex('3')}`])
