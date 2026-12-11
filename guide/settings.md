@@ -177,3 +177,8 @@ A database on the platform. Its name is the object's name (1 to 31 lowercase let
   - **`rehearseMove`** (text): Copy and compare to a newer version without shutting the door or switching, to learn how long the move would take: the version, then @ and anything (19@2026-12-01T12:00:00Z; a new value asks again).
   - **`retryMove`** (text): Try a failed move again (a new value asks again).
   - **`moveBack`** (text): Go back to the version the last move came from, while its old copy is kept: refused when the database was written since the move (a new value asks again).
+  - **`reset`** (text): Reset a child to its parent's current head, retaining the database name, address, port and login.
+  - **`restore`** (group): Restore this database from a point in its own history, retaining its connection identity.
+    - **`id`** (text, required): The operation id.
+    - **`source`** (text, required): The source database. The first version supports self-restore only.
+    - **`at`** (text, required): The RFC 3339 timestamp or LSN (X/Y) to restore to.

@@ -48,6 +48,16 @@ export async function makeBranch(from: string, name: string, at: string | undefi
   const root = parent.root ? parent.name : parent.parent
   const ids = await beginMaking(RECORDS, name, namespace, { tenant: parent.tenant, timeline: hex32() }, { root: false, mode: 'primary', parent: root, from })
   if ('taken' in ids) throw new Error(`the name ${name} is being made in ${ids.taken}`)
+  const { timeline } = ids
+  const point = await createBranchTimeline(parent, timeline, at)
+  const port = await claimPort(RECORDS, name, timeline, PORT_BASE, await usedPorts())
+  await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
+  return { db: { name, namespace, tenant: parent.tenant, timeline, parent: root, from, root: false, mode: 'primary', port, created: new Date().toISOString(), pg: parent.pg, closed: false }, ...point }
+}
+
+/** Creates a timeline from `parent`, resolving a requested timestamp or LSN first. */
+export async function createBranchTimeline(parent: Db, timeline: string, at?: string): Promise<{ lsn: string | null; kind?: string }> {
+  if (at && !/^[0-9A-F]+\/[0-9A-F]+$/i.test(at) && !Number.isFinite(Date.parse(at))) throw new Refused(`restore point ${JSON.stringify(at)} is neither a time nor a log position`)
   let lsn: string | null = null
   let kind: string | undefined
   // a database recovered under its own name (recoverDatabase) starts its timeline at the recovery point: a moment before it is on the old timeline the recovery kept (the pageserver refuses a branch below a timeline's branch point)
@@ -59,22 +69,25 @@ export async function makeBranch(from: string, name: string, at: string | undefi
       // Neon's own answer to "what was the log position at this moment": the pageserver's get_lsn_by_timestamp
       for (;;) {
         const r = await fetch(`${await attachedPageserverApi(parent.tenant)}/v1/tenant/${parent.tenant}/timeline/${ancestor}/get_lsn_by_timestamp?timestamp=${encodeURIComponent(at)}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(30_000) })
-        if (!r.ok) throw new Error(`get_lsn_by_timestamp: ${r.status} ${await r.text()}`)
+        if (!r.ok) {
+          const why = `get_lsn_by_timestamp: ${r.status} ${await r.text()}`
+          if (r.status >= 400 && r.status < 500) throw new Refused(why)
+          throw new Error(why)
+        }
         const j = (await r.json()) as any
         kind = j.kind
         const older = olderTimelineFor(recoveries, ancestor, j.kind)
         if (older) { ancestor = older; continue }
-        if (j.kind !== 'present') throw new Error(`no commit at ${at}: ${JSON.stringify(j)}`)
+        if (j.kind !== 'present') throw new Refused(`no commit at ${at}: ${JSON.stringify(j)}`)
         lsn = j.lsn
         break
       }
     }
   }
-  const timeline = ids.timeline
-  ok(await storcon('POST', `/v1/tenant/${parent.tenant}/timeline`, { new_timeline_id: timeline, ancestor_timeline_id: ancestor, ...(lsn ? { ancestor_start_lsn: lsn } : {}), pg_version: parent.pg }), 'create branch timeline', [409])
-  const port = await claimPort(RECORDS, name, timeline, PORT_BASE, await usedPorts())
-  await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
-  return { db: { name, namespace, tenant: parent.tenant, timeline, parent: root, from, root: false, mode: 'primary', port, created: new Date().toISOString(), pg: parent.pg, closed: false }, lsn, kind }
+  const created = await storcon('POST', `/v1/tenant/${parent.tenant}/timeline`, { new_timeline_id: timeline, ancestor_timeline_id: ancestor, ...(lsn ? { ancestor_start_lsn: lsn } : {}), pg_version: parent.pg })
+  if (created.status >= 400 && created.status < 500 && created.status !== 409) throw new Refused(`the restore point is unavailable: ${created.status} ${JSON.stringify(created.json).slice(0, 300)}`)
+  ok(created, 'create branch timeline', [409])
+  return { lsn, ...(kind ? { kind } : {}) }
 }
 
 export async function makeReplica(from: string, name: string, namespace: string): Promise<Db> {
@@ -93,7 +106,7 @@ export async function makeReplica(from: string, name: string, namespace: string)
 // A deleted database's compute and names go at once; its data in the store stays for the Platform's hold (DELETE_HOLD: `7d` by default,
 // `never` keeps it), recorded in a ConfigMap `held-<name>-<timeline>` in the platform namespace, and is removed by purgeHeld (records.ts)
 // when the hold is over. A drill's database is removed at once, once its record is gone. The port claim and the login go with the data.
-const DELETE_HOLD = process.env['DELETE_HOLD'] || '7d'
+export const DELETE_HOLD = process.env['DELETE_HOLD'] || '7d'
 export async function deleteDb(d: Db, holdData: boolean): Promise<void> {
   const name = d.name
   await stopCompute(name, true)

@@ -8,6 +8,8 @@
 //   peat make <db> [--pg 18|19]                            a new empty database (the platform's default version when none is named)
 //   peat branch <from> <db>                                a copy-on-write branch of <from> as it is now
 //   peat restore <from> <db> --at <time | log position>    <from> as it was at a moment, as a new database (<from> is untouched)
+//   peat restore <db> --in-place --at <time | log position> restore the existing database from its own history
+//   peat reset <db> --parent                               overwrite a child with its parent's current state
 //   peat replica <of> <db>                                 a read replica of <of>
 //   peat stop <db>                                         put it to sleep now (the next connection wakes it)
 //   peat resize <db> --memory <size> [--request <size>]    the memory its compute may use (and asks for): a running compute takes it without a restart
@@ -59,7 +61,7 @@ export function parsePg(v: string | undefined): 18 | 19 {
 export function parseArgs(argv: string[]): { words: string[]; opts: Record<string, string | true> } {
   const words: string[] = [], opts: Record<string, string | true> = {}
   const takes = new Set(['n', 'namespace', 'kubeconfig', 'context', 'timeout', 'pg', 'at', 'verify', 'memory', 'request', 'min', 'max'])
-  const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'help', 'h'])
+  const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'in-place', 'parent', 'help', 'h'])
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
     // -n<value> run together, as kubectl takes it
@@ -132,7 +134,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
   try { parsed = parseArgs(argv) } catch (e) { out.line(String((e as Error).message)); return 2 }
   const { words, opts } = parsed
   const [verb, a, b] = words
-  const usage = () => { out.line('usage: peat <list|show|make|branch|restore|replica|stop|close|open|move|delete|url|ca|status|retry> ... (peat help)'); return 2 }
+  const usage = () => { out.line('usage: peat <list|show|make|branch|restore|reset|replica|stop|close|open|move|delete|url|ca|status|retry> ... (peat help)'); return 2 }
   if (verb === 'help' || opts['help'] || opts['h']) { for (const l of HELP) out.line(l); return 0 }
   if (!verb) return usage()
   const timeoutS = Number(opts['timeout'] ?? 180)
@@ -176,9 +178,32 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         return await make(checkName(b), verb === 'branch' ? { parent: a } : { replicaOf: a }, parent.metadata.namespace, verb === 'branch' ? `making a branch of ${a}` : `making a replica of ${a}`)
       }
       case 'restore': {
+        if (opts['in-place']) {
+          if (b) throw new Refused('peat restore <db> --in-place --at <time | log position>')
+          const target = await find(checkName(a))
+          const at = parseAt(typeof opts['at'] === 'string' ? opts['at'] : undefined, (deps.now ?? Date.now)())
+          const request = new Date((deps.now ?? Date.now)()).toISOString()
+          await patch(target, { spec: { requests: { restore: { id: request, source: target.metadata.name, at } } } })
+          if (!wait) { out.line(`${target.metadata.namespace}/${target.metadata.name}${where}: restore asked; peat show ${a} follows it`); return 0 }
+          const x = await waitFor(k, target.metadata.namespace, target.metadata.name, (y) => y.status?.answered?.restore === request, { ...w, timeoutS: Math.max(w.timeoutS, 1800), what: 'restored' })
+          const result = x.status?.repoint ?? {}
+          out.line(`${target.metadata.namespace}/${target.metadata.name}${where}: ${result.state === 'done' ? `restored to ${at}` : `restore refused: ${result.message ?? x.status?.message ?? ''}`}`)
+          return result.state === 'done' ? 0 : 1
+        }
         const parent = await find(checkName(a, 'the parent'))
         const at = parseAt(typeof opts['at'] === 'string' ? opts['at'] : undefined, (deps.now ?? Date.now)())
         return await make(checkName(b), { parent: a, at }, parent.metadata.namespace, `making ${a} as it was at ${at}, as a new database`)
+      }
+      case 'reset': {
+        if (!opts['parent']) throw new Refused('peat reset <db> --parent resets a child to its parent\'s current state')
+        const target = await find(checkName(a))
+        const request = new Date((deps.now ?? Date.now)()).toISOString()
+        await patch(target, { spec: { requests: { reset: request } } })
+        if (!wait) { out.line(`${target.metadata.namespace}/${target.metadata.name}${where}: reset asked; peat show ${a} follows it`); return 0 }
+        const x = await waitFor(k, target.metadata.namespace, target.metadata.name, (y) => y.status?.answered?.reset === request, { ...w, timeoutS: Math.max(w.timeoutS, 1800), what: 'reset' })
+        const result = x.status?.repoint ?? {}
+        out.line(`${target.metadata.namespace}/${target.metadata.name}${where}: ${result.state === 'done' ? `reset from its parent ${result.source}` : `reset refused: ${result.message ?? x.status?.message ?? ''}`}`)
+        return result.state === 'done' ? 0 : 1
       }
       case 'stop': {
         const o = await find(checkName(a))
@@ -341,7 +366,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
 /** `peat help`: the commands and options, as the header of this file gives them. */
 const HELP = [
   'peat: a platform\'s databases, through your own Kubernetes login',
-  '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>',
+  '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>', '  peat restore <db> --in-place --at <time | log position>', '  peat reset <db> --parent',
   '  peat replica <of> <db>', '  peat stop <db>', '  peat resize <db> --memory <size> [--request <size>] | --min <size> --max <size>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
   'options: -n/--namespace (default: the kubeconfig context\'s), -A (look a database up in every namespace), --kubeconfig, --context, --no-wait, --timeout <seconds>',
 ]

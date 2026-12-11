@@ -111,6 +111,11 @@ branches to be deleted first, and the name can be used again at once. The contro
 (an install whose records are the control layer's older ConfigMaps, or a cluster whose objects were lost) and compares the two
 (`?dry=1` compares only); `?held=<name>` first brings a deleted database back from its held data while the hold lasts.
 
+`spec.requests.reset` resets a child to its parent's current head, while `spec.requests.restore` restores an existing database from
+its own history to a timestamp or LSN. Both use a durable replacement-timeline mark, leave the old timeline active until the new one
+exists, preserve the Database name, route, port and login, and retain the old timeline under the platform's delete policy. Descendants,
+replicas (for restore) and root databases (for reset) are refused. The first in-place restore version is self-history-only.
+
 ### Read replicas
 
 A replica (`spec.replicaOf: <primary>`, or `peat replica <primary> <name>`, or `POST /replica`) is a second compute on its primary's
@@ -451,6 +456,7 @@ with its SHA256SUMS, to each `release-*` tag), working through the user's own Ku
 permissions decide who may do what; a token, a client certificate or an exec credential plugin, and a KUBECONFIG of several files, as
 kubectl reads them), each change read back until the control layer has answered it:
 `peat list`, `peat show <db>`, `peat make <db> [--pg 18|19]`, `peat branch <from> <db>`, `peat restore <from> <db> --at <time>`,
+`peat restore <db> --in-place --at <time>`, `peat reset <db> --parent`,
 `peat replica <of> <db>`, `peat stop <db>`, `peat resize <db> --memory <size> [--request <size>]` (or `--min <size> --max <size>`, its size left to its use), `peat close <db>`, `peat open <db>`, `peat delete <db> --yes`, `peat url <db>`,
 `peat ca [<db>]`, and for the platform `peat status` and `peat retry [<platform>]`. A database is looked up in the kubeconfig context's
 namespace, or `-n`'s; `-A` looks in every namespace and refuses a name more than one holds. A delete and a close name the context and
