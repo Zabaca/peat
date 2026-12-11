@@ -731,8 +731,18 @@ describe('a taint given to the machines, the release kept', () => {
       // while one safekeeper is in its step, the others keep the template they had: a write still needs two of three
       if (u?.step?.startsWith('safekeeper-w')) seen.push(`${u.step} ${[1, 2, 3].map((i) => tolerates(keeper(i))).join(' ')}`)
     }
+    // at every pass of each safekeeper's step, those before it have the new placement, those after it the old one, and it is the only one in between
+    for (const n of [1, 2, 3]) {
+      const own = seen.filter((x) => x.startsWith(`safekeeper-w${n} `))
+      expect(own.length, `safekeeper-w${n} was in its step`).toBeGreaterThan(0)
+      for (const x of own) {
+        const flags = x.split(' ').slice(1).map((f) => f === 'true')
+        expect(flags.slice(0, n - 1).every(Boolean), x).toBe(true)
+        expect(flags.slice(n).some(Boolean), x).toBe(false)
+      }
+      expect(own.some((x) => x.split(' ')[n] === 'true'), `safekeeper-w${n} took it in its step`).toBe(true)
+    }
     expect(order).toEqual(['controller', 'pageserver-w1', 'pageserver-w2', 'safekeeper-w1', 'safekeeper-w2', 'safekeeper-w3', 'gateways', 'control'])
-    expect(seen.filter((x) => x.startsWith('safekeeper-w2')).every((x) => x.endsWith('true false false') || x.endsWith('true true false'))).toBe(true)
     expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-a' })
     for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) {
       expect(keeper(i + 1).tolerations).toEqual([tolerated])
@@ -792,6 +802,47 @@ describe('a taint given to the machines, the release kept', () => {
     expect(order).toEqual(['controller', 'pageserver-w1', 'pageserver-w2', 'safekeeper-w1', 'safekeeper-w3', 'gateways', 'control'])
     expect([1, 2, 3].map((i) => tolerates(keeper(i)))).toEqual([true, true, true])
     expect(statusOf().phase).toBe('Ready')
+  })
+  test('a safekeeper whose pod is not there at all (the StatefulSet has made none: a 404) is as unplaced as one that is Pending: given the placement at once, and no pod is deleted', async () => {
+    down = (o) => o.metadata.name === 'safekeeper-w2' && !tolerates(o.spec.template.spec)
+    k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('|pods|safekeeper-w2-0'))!)
+    respec('release-a', { machines: { taint } })
+    await reconcile(k, { storage: () => storage, now: () => clock })
+    expect([1, 2, 3].map((i) => tolerates(keeper(i)))).toEqual([false, true, false])
+    expect(k.calls.filter((c) => c.startsWith('DELETE') && c.includes('/pods/safekeeper'))).toEqual([])
+    // the others wait for their steps
+    const order: string[] = []
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) {
+      await pass()
+      const u = statusOf().upgrade
+      if (u?.step && order.at(-1) !== u.step) order.push(u.step)
+    }
+    expect(order).toEqual(['controller', 'pageserver-w1', 'pageserver-w2', 'safekeeper-w1', 'safekeeper-w3', 'gateways', 'control'])
+    expect([1, 2, 3].map((i) => tolerates(keeper(i)))).toEqual([true, true, true])
+  })
+  test('a release upgrade\'s safekeeper step carries the new placement with the new image, in the same step, one at a time', async () => {
+    respec('release-b', { machines: { taint } })
+    const seen: string[] = []
+    for (let i = 0; i < 100 && (i === 0 || statusOf().phase !== 'Ready'); i++) {
+      await pass()
+      const step = statusOf().upgrade?.step
+      if (step?.startsWith('safekeeper-w')) seen.push(`${step} ${[1, 2, 3].map((n) => `${tolerates(keeper(n))}/${keeper(n).containers[0].image.endsWith('release-b')}`).join(' ')}`)
+    }
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-b' })
+    for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) {
+      expect(keeper(i + 1).tolerations).toEqual([tolerated])
+      expect(keeper(i + 1).nodeSelector).toEqual({ ...LABEL, 'kubernetes.io/hostname': m })
+      expect(keeper(i + 1).containers[0].image).toBe('ghcr.io/zabaca/peat/storage:release-b')
+    }
+    // a safekeeper takes the image and the placement together (never one without the other), and the ones after it have neither yet
+    for (const n of [1, 2, 3]) {
+      for (const x of seen.filter((y) => y.startsWith(`safekeeper-w${n} `))) {
+        const flags = x.split(' ').slice(1)
+        expect(flags[n - 1] === 'true/true' || flags[n - 1] === 'false/false', x).toBe(true)
+        for (const after of flags.slice(n)) expect(after, x).toBe('false/false')
+      }
+    }
+    expect(seen.some((x) => x.startsWith('safekeeper-w3 ') && x.split(' ')[3] === 'true/true')).toBe(true)
   })
   // a pod its StatefulSet made and the scheduler could not place; the pod of a StatefulSet that is not ready is not replaced by it
   const pod = (name: string) => k.get('v1', 'pods', 'peat', `${name}-0`)
