@@ -89,7 +89,7 @@ export const placementRefused = new Set<string>() // pod uid -> its Deployment c
  */
 export async function replaceCompute(p: any, d: Db | null, reason: string, refused?: any): Promise<boolean> {
   const name = p.metadata.labels?.compute as string
-  console.log(`reconcile: replacing compute pod ${p.metadata.name} of ${name} on ${p.spec?.nodeName ?? '?'}: ${reason}`)
+  console.log(`reconcile: ${refused !== undefined ? 'trying to replace' : 'replacing'} compute pod ${p.metadata.name} of ${name} on ${p.spec?.nodeName ?? '?'}: ${reason}`)
   // a Deployment made before the machines' label or taint changed would make the next pod where it cannot be placed (stuck, replaced, again): where it may run is brought current
   // first, when the pod is the Deployment's sole pod (placeCompute); then the patch is no extra restart, the pod going anyway. Only that:
   // its other parts wait for a wake from sleep (startCompute)

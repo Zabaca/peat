@@ -816,6 +816,24 @@ describe('a taint given to the machines, the release kept', () => {
     await again()
     expect(pod('safekeeper-w2')).toBeUndefined()
   })
+  test('the pass says when it deletes a stranded safekeeper pod: which, and why (nothing else of it is otherwise seen in the log)', async () => {
+    patchedNotDeleted()
+    const lines: string[] = []
+    const log = console.log
+    console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')) }
+    try { await again() } finally { console.log = log }
+    const said = lines.filter((l) => l.includes('safekeeper-w2'))
+    expect(said).toHaveLength(1)
+    expect(said[0]).toContain('safekeeper-w2-0')
+    expect(said[0]).toContain('no machine')
+    expect(said[0]).toContain('older template')
+    expect(pod('safekeeper-w2')).toBeUndefined()
+    // a pass that deletes nothing says nothing of it
+    lines.length = 0
+    console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')) }
+    try { await again() } finally { console.log = log }
+    expect(lines.filter((l) => l.includes('safekeeper-w2'))).toEqual([])
+  })
   test('a delete that fails is tried again on the next pass, though the patch before it no longer shows', async () => {
     down = (o) => o.metadata.name === 'safekeeper-w2' && !tolerates(o.spec.template.spec)
     strand('safekeeper-w2')
@@ -833,7 +851,12 @@ describe('a taint given to the machines, the release kept', () => {
     test(`a delete answered ${code} (the pod is already gone, or already another by its uid) is no error`, async () => {
       patchedNotDeleted()
       k.forcedOnce.set('DELETE /api/v1/namespaces/peat/pods/safekeeper-w2-0', { status: code, json: { message: 'gone or another' } })
-      await again()
+      const lines: string[] = []
+      const log = console.log
+      console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')) }
+      try { await again() } finally { console.log = log }
+      // nothing was deleted by this pass: it does not say it did
+      expect(lines.filter((l) => l.includes('safekeeper-w2'))).toEqual([])
       // the delete was sent, and its answer was not an error
       expect(k.calls.filter((c) => c === 'DELETE /api/v1/namespaces/peat/pods/safekeeper-w2-0')).toHaveLength(1)
     })

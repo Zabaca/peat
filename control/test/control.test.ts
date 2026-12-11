@@ -766,6 +766,8 @@ describe('a changed machine label or taint reaches what was made before it', () 
     expect(replace).toContain('place: async () => (d ? await placeCompute(name, p, refused) : true)')
     expect(replace).toContain('placementRequired: refused !== undefined')
     expect(replace.indexOf('replaceInOrder(')).toBeLessThan(replace.indexOf("kube('DELETE'"))
+    // the first line says what is tried: at the at-once path the pod is kept when its Deployment cannot be given the placement, and a log that said "replacing" would not have been true
+    expect(replace).toContain("${refused !== undefined ? 'trying to replace' : 'replacing'} compute pod ${p.metadata.name}")
     const place = control.slice(control.indexOf('async function placeCompute'), control.indexOf('async function replaceCompute'))
     expect(place).toContain("ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json')")
     expect(place).toContain('givePlacement(dep, computePlacementOps')

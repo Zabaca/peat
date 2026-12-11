@@ -460,7 +460,8 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     const podRevision = pod.json?.metadata?.labels?.['controller-revision-hash']
     if (pod.status === 200 && unplaced && !pod.json.metadata?.deletionTimestamp && settled && revision && podRevision && podRevision !== revision) {
       // the uid keeps it to this very pod; one already gone (404) or already another (409) is what was wanted
-      ok(await k.request('DELETE', podPath, { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid: String(pod.json.metadata.uid) } }), `delete the unplaced pod of ${x.metadata.name}`, [404, 409])
+      const gone = ok(await k.request('DELETE', podPath, { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid: String(pod.json.metadata.uid) } }), `delete the unplaced pod of ${x.metadata.name}`, [404, 409])
+      if (gone.status < 300) console.log(`safekeeper ${x.metadata.name}: its pod ${x.metadata.name}-0 has no machine and is of an older template than its StatefulSet's: deleted, to be made again from the current one`)
     }
   }
   // a piece's pod template is only ever changed in that piece's own step: the step of a workload the operator renders, and whether an
