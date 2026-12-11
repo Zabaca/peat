@@ -80,8 +80,11 @@ A halted upgrade never resumes by itself.
 
 Changing a setting that restarts a piece (its memory, where it may run) goes the same careful way: one piece at a time, checked before
 and after, outside quiet hours. The status reads `Upgrading` with "a change of settings". Settings that restart nothing apply at once.
-A new machine label or taint (`machines`) reaches the safekeepers too, each in its own step. A database's compute takes it when its pod is
-next made (a wake from sleep, or a replacement), so what the taint does to the databases depends on its effect:
+A new machine label or taint (`machines`) reaches the safekeepers too, each in its own step, and a release upgrade carries it in each
+safekeeper's step. On a platform that has never read `Ready` there are no steps, so there it goes like this: a safekeeper whose pod cannot
+be placed, or is not ready on a first install, is given the new placement at once; one whose pod is ready keeps the placement it has until
+the platform reads `Ready`, and then takes it in its own step. A database's compute takes it when its pod is next made (a wake from sleep,
+or a replacement), so what the taint does to the databases depends on its effect:
 
 - **`NoSchedule`:** nothing running is disturbed. Each database takes the new placement when its pod is next made.
 - **`NoExecute`:** every awake database is restarted when the machines are tainted, all at once: the taint evicts its pod, and the pod
@@ -90,4 +93,6 @@ next made (a wake from sleep, or a replacement), so what the taint does to the d
   the compute image, longer where it must pull it). A client reconnects. Databases that are asleep are not touched. Taint at a time of
   little traffic.
 
-Taint the machines once the Platform reads `Ready` again, so that no piece is made again where it is not yet tolerated.
+Taint the machines once the Platform reads `Ready` again, so that no piece is made again where it is not yet tolerated. On a platform
+that serves but has never read `Ready`, a `NoExecute` taint evicts all its safekeepers together, and each is mended at once as its new pod
+cannot be placed, so writes stop for that time.

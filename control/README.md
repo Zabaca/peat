@@ -37,7 +37,8 @@ restarts one a person cancelled, until `upgrades.checkTimeout` halts it.
 No step starts inside `upgrades.quietHours`: an upgrade under way waits at the next step boundary. A compute takes the new image at its
 next start, or, awake, inside `upgrades.restartHours`, one at a time. The state is in `status.upgrade`, so a restarted operator goes on.
 
-**A change of settings goes the same way.** A piece's pod is only ever changed in that piece's own step. Once the platform has been Ready,
+**A change of settings goes the same way.** A piece's pod is only ever changed in that piece's own step (but for a safekeeper that serves
+nothing, below). Once the platform has been Ready,
 a change that would restart a piece with the release kept (its memory, where it may run, what a newer operator renders for it) is not
 applied at once: the pieces it changes take it one at a time, in the order above, each checked before and after, a pageserver drained
 first and its pod made again, and no step starts inside `upgrades.quietHours`. The status reads `Upgrading` with "a change of settings",
@@ -48,7 +49,14 @@ boundary and starts the upgrade, which carries what is left. A halt waits for `p
 gateways, a Service, a network rule, a ConfigMap) is applied at once, as before; so is everything on a platform that has never been Ready.
 A safekeeper's own settings are the control layer's to apply, not part of this; where it may run is the Platform's (the `machines` label and
 taint, or the keeper's in `safekeepers.outside`), and a change to it reaches each safekeeper in its own step, as for the other pieces
-(one whose pod could not be placed serves nothing, and takes it at once, its pod made again). A compute takes it whenever its pod is
+(one whose pod could not be placed serves nothing, and takes it at once, its pod made again; so does one whose pod is not Ready on a first
+install, which serves nothing yet). A safekeeper whose pod is Ready is never given it outside its own step, whatever the status says. On a
+platform that serves but has never read Ready (a piece of it not ready since its install) there is no step, as a change of settings
+starts only once a platform has been Ready: a safekeeper that is running keeps the placement it has until the platform reads Ready, and
+then takes it in its own step; a release upgrade carries it in each safekeeper's step; and one whose pod is made again and cannot be
+placed is mended at once. A Platform restored without its status over a running platform reads as a first install: its Ready safekeepers
+are left for their steps, and the pieces the operator renders itself are applied at once (a first install's rule).
+A compute takes it whenever its pod is
 made again: at a wake from sleep, or when the control layer replaces its pod; a pod the scheduler says it cannot place, of a compute that
 has the old placement, is replaced at once, not after the 120 s a stuck pod waits (the default; `STUCK_S` sets it). If its Deployment cannot
 be given the placement, the pod is kept and the at-once replacement is not tried again for it, so it waits for the stuck check as before: a refused patch costs one
