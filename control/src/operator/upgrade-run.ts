@@ -5,7 +5,8 @@ import { durationMs } from '../api/schema'
 import { ok, type Kube } from '../kube'
 import type { Resolved } from './platform'
 import type { Storage } from './storage'
-import { RELEASE_ANNOTATION } from './render'
+import { RELEASE_ANNOTATION, safekeeperPlacement } from './render'
+import { placementDiffers } from '../storage-spec'
 import { nextPhase, overdue, pageserverOf, settingsOf, type Phase, type UpgradeState } from './upgrade'
 
 export interface StepWork { state: UpgradeState; message: string }
@@ -20,8 +21,24 @@ export function piecesOf(step: string): string[] {
 
 const imageOf = (o: any): string => String(o?.spec?.template?.spec?.containers?.[0]?.image ?? o?.spec?.containers?.[0]?.image ?? '')
 const deploymentDone = (o: any, image: string) => o && imageOf(o) === image && (o.status?.observedGeneration ?? 0) >= (o.metadata?.generation ?? 0) && (o.status?.updatedReplicas ?? 0) >= (o.spec?.replicas ?? 1) && (o.status?.readyReplicas ?? 0) >= (o.spec?.replicas ?? 1) && (o.status?.replicas ?? 0) <= (o.spec?.replicas ?? 1)
-const statefulSetDone = (o: any, image: string) => o && imageOf(o) === image && (o.status?.readyReplicas ?? 0) >= (o.spec?.replicas ?? 1) && (!o.status?.updateRevision || o.status.updateRevision === o.status.currentRevision)
+// its controller has seen the template applied (until then its status is the old template's, and reads done), and every pod is of it and ready
+const statefulSetDone = (o: any, image: string) => o && imageOf(o) === image && (o.status?.observedGeneration ?? 0) >= (o.metadata?.generation ?? 0) && (o.status?.updatedReplicas ?? 0) >= (o.spec?.replicas ?? 1) && (o.status?.readyReplicas ?? 0) >= (o.spec?.replicas ?? 1) && (!o.status?.updateRevision || o.status.updateRevision === o.status.currentRevision)
 const podReady = (p: any) => !!p?.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')
+
+/** The machine a safekeeper's StatefulSet is pinned to. */
+const pinnedTo = (sts: any): string => String(sts?.spec?.template?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? '')
+/** Whether a safekeeper's StatefulSet no longer carries where the Platform says it may run (a changed machine label or taint): its step changes it. */
+export const safekeeperMoved = (r: Resolved, sts: any): boolean => placementDiffers(sts?.spec?.template?.spec, safekeeperPlacement(r, pinnedTo(sts)))
+/** The patch that gives a safekeeper's StatefulSet the placement the Platform says, its machine pin kept; none when it has it. */
+export function safekeeperPlacementOps(r: Resolved, sts: any): object[] {
+  if (!safekeeperMoved(r, sts)) return []
+  const node = pinnedTo(sts)
+  const want = safekeeperPlacement(r, node)
+  return [
+    { op: 'add', path: '/spec/template/spec/nodeSelector', value: { ...want.nodeSelector, ...(node ? { 'kubernetes.io/hostname': node } : {}) } },
+    { op: 'add', path: '/spec/template/spec/tolerations', value: want.tolerations },
+  ]
+}
 
 export async function runStep(k: Kube, r: Resolved, storage: Storage, u: UpgradeState, now: Date, notReady: string[]): Promise<StepWork> {
   const step = u.step!
@@ -118,9 +135,11 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
     if (step.startsWith('safekeeper-w')) {
       const path = `/apis/apps/v1/namespaces/${ns}/statefulsets/${step}`
       const live = ok(await k.request('GET', path), `read ${step}`).json
+      // and where it may run: a changed machine label or taint reaches a safekeeper here, in its own step, as any other piece's settings do
       const ops = [
         ...((live.spec.template.spec.containers ?? []) as any[]).map((_: unknown, i: number) => ({ op: 'replace', path: `/spec/template/spec/containers/${i}/image`, value: target.storage })),
         ...((live.spec.template.spec.initContainers ?? []) as any[]).map((_: unknown, i: number) => ({ op: 'replace', path: `/spec/template/spec/initContainers/${i}/image`, value: target.storage })),
+        ...safekeeperPlacementOps(r, live),
       ]
       ok(await k.request('PATCH', path, ops, 'application/json-patch+json'), `move ${step}`)
       // its release stamp too, so the status reads the release it now runs

@@ -15,7 +15,7 @@
 // would otherwise take the pieces with it). Each object carries the operator's own two labels and nothing of the Platform's.
 import { durationMs } from '../api/schema'
 import { GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
-import { SAFEKEEPER_RESOURCES, hostDir } from '../storage-spec'
+import { SAFEKEEPER_RESOURCES, hostDir, placementFor, type Placement } from '../storage-spec'
 import { MOVE_SCRIPT, moveExecRole, MOVE_SCRIPT_CONFIG_MAP, MOVE_SCRIPT_PATH, MOVE_TARGET_LABEL } from '../move'
 import type { Resolved } from './platform'
 import { TOKENS, type Holder } from './keys'
@@ -89,6 +89,15 @@ function platformPod(names: Names, extra: Record<string, any> = {}, apiAccess = 
   return { automountServiceAccountToken: apiAccess, enableServiceLinks: false, ...extra, nodeSelector: { ...p.nodeSelector, ...(extra.nodeSelector ?? {}) }, tolerations: [...p.tolerations, ...(extra.tolerations ?? [])] }
 }
 const pinTo = (node: string) => ({ 'kubernetes.io/hostname': node })
+/**
+ * Where the safekeeper on `node` may run, as the control layer makes it from the environment this operator gives it (`placementFor`):
+ * the keeper's label and tolerations on a keeper machine, the platform's label and taint everywhere else. The machine pin is not part of it.
+ */
+export function safekeeperPlacement(r: Resolved, node: string): Placement {
+  const outside = r.spec.safekeepers.outside
+  const keeper = { nodeSelector: outside ? { [outside.label.key]: outside.label.value } : {}, tolerations: outside?.tolerations ?? [] }
+  return placementFor(node, { keeperMachines: outside?.machines ?? [], platform: placement(r.names), keeper })
+}
 /** Kubernetes adds a 300 s toleration of an unreachable or not-ready machine to every pod: a pod of ours on a dead machine leaves it after 5. */
 const LEAVE_A_DEAD_MACHINE = [
   { key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },

@@ -11,6 +11,7 @@ import {
   certNeedsReload,
   closeDecision,
   computeImageFor,
+  deploymentWithOldPlacement,
   decommissionDecision,
   formatSeedGroup,
   isPullTimelineFailure,
@@ -25,9 +26,13 @@ import {
   otherReplacementOpen,
   parseSeedGroup,
   pgVersionOf,
+  placementDiffers,
   placementFor,
   placementVerdict,
+  givePlacement,
   reopenDecision,
+  replaceAtOnce,
+  replaceInOrder,
   replaceDecision,
   replacementMachines,
   replacementPool,
@@ -733,6 +738,147 @@ describe('the safekeeper\'s pod', () => {
     expect(pod.containers[0].volumeMounts[0]).toEqual({ name: 'volume', mountPath: '/vol' })
     expect(script).toContain('d=/vol/sk-$id')
     expect(pod.nodeSelector).toEqual({ [LABEL.key]: LABEL.value, 'kubernetes.io/hostname': 'machine-3' })
+  })
+})
+
+describe('a changed machine label or taint reaches what was made before it', () => {
+  const taint = { key: 'example.com/dedicated', value: 'peat', effect: 'NoSchedule' as const }
+  test('a template made before the machines were tainted no longer carries where it may run; the pin to its machine, the order of its tolerations and the API server\'s way of writing them are no difference', () => {
+    const before = placement(DEFAULT_NAMES)
+    const now = placement({ ...DEFAULT_NAMES, machineTaint: taint })
+    const made = safekeeperStatefulSet({ ...baseOptions, placement: before }).spec.template.spec
+    expect(placementDiffers(made, now)).toBe(true)
+    expect(placementDiffers(made, before)).toBe(false)
+    expect(placementDiffers(safekeeperStatefulSet({ ...baseOptions, placement: now }).spec.template.spec, now)).toBe(false)
+    expect(placementDiffers(made, placement({ ...DEFAULT_NAMES, machineLabel: { key: 'example.com/pool', value: 'db' } }))).toBe(true)
+    // as the API server gives a template back: a toleration's empty value left out, an operator left out read as Equal
+    const bare = placement({ ...DEFAULT_NAMES, machineTaint: { key: 'example.com/dedicated', value: '', effect: 'NoExecute' } })
+    expect(placementDiffers({ nodeSelector: bare.nodeSelector, tolerations: [{ key: 'example.com/dedicated', operator: 'Equal', effect: 'NoExecute' }] }, bare)).toBe(false)
+    expect(placementDiffers({ nodeSelector: bare.nodeSelector, tolerations: [{ key: 'example.com/dedicated', effect: 'NoExecute' }] }, bare)).toBe(false)
+    expect(placementDiffers({ nodeSelector: bare.nodeSelector, tolerations: [{ key: 'example.com/dedicated', operator: 'Exists', effect: 'NoExecute' }] }, bare)).toBe(true)
+    const two = { nodeSelector: {}, tolerations: [{ key: 'a.example/x', operator: 'Exists' }, { key: 'b.example/y', operator: 'Exists' }] }
+    expect(placementDiffers({ ...two, tolerations: [...two.tolerations].reverse() }, two)).toBe(false)
+  })
+  test('a compute\'s Deployment is given the placement of now whenever its pod is made again: before a replacement deletes the pod, and at a start at one replica; nothing else of its template', () => {
+    const replace = control.slice(control.indexOf('async function replaceCompute'), control.indexOf('async function reconcileComputes'))
+    // the order (the spec, the placement, the delete) and what a refused patch does are replaceInOrder's, tried below; here, that it is the way a pod is replaced
+    expect(replace).toContain('place: async () => (d ? await placeCompute(name, refused) : true)')
+    expect(replace).toContain('placementRequired: refused !== undefined')
+    expect(replace.indexOf('replaceInOrder(')).toBeLessThan(replace.indexOf("kube('DELETE'"))
+    const place = control.slice(control.indexOf('async function placeCompute'), control.indexOf('async function replaceCompute'))
+    expect(place).toContain("ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json')")
+    expect(place).toContain('givePlacement(dep, computePlacementOps')
+    const ops = control.slice(control.indexOf('const computePlacementOps'), control.indexOf("/** A compute's pod."))
+    expect(ops).toContain('placementDiffers(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)')
+    expect(ops.match(/path: '[^']+'/g)).toEqual(["path: '/spec/template/spec/nodeSelector'", "path: '/spec/template/spec/tolerations'"])
+    const start = control.slice(control.indexOf('async function startCompute'), control.indexOf('async function startPlaced'))
+    expect(start).toContain('...computePlacementOps(dep.json), { op: \'replace\', path: \'/spec/replicas\', value: 1 }')
+    // the template a compute is made from and the placement it is brought to are one
+    expect(control).toContain('nodeSelector: COMPUTE_PLACEMENT.nodeSelector,')
+    expect(control).toContain('tolerations: COMPUTE_PLACEMENT.tolerations,')
+  })
+  describe('an awake compute the scheduler cannot place is replaced at once when its Deployment has an older placement (a NoExecute taint evicts every awake compute, and each makes a pod from the old template)', () => {
+    const now = placement({ ...DEFAULT_NAMES, machineTaint: taint })
+    const before = placement(DEFAULT_NAMES)
+    const dep = (p: typeof now) => ({ spec: { template: { spec: { nodeSelector: p.nodeSelector, tolerations: p.tolerations } } } })
+    // the decision the program makes of a Deployment is `computePlacementOps`: placementDiffers against the placement of now
+    const ops = (d: any): object[] => (placementDiffers(d?.spec?.template?.spec, now) ? [{}] : [])
+    const unschedulable = { metadata: { name: 'p' }, status: { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable', message: '0/3 nodes are available: 3 node(s) had untolerated taint' }] } }
+    const judge = async (pod: any, d: any) => { let reads = 0; const found = await deploymentWithOldPlacement(pod, async () => { reads++; return d }, ops); return { verdict: found !== null, reads, found } }
+    test('an unschedulable pod of a Deployment made before the taint is refused for its placement, and its Deployment is read once', async () => {
+      expect(await judge(unschedulable, dep(before))).toEqual({ verdict: true, reads: 1, found: dep(before) })
+    })
+    test('an unschedulable pod of a Deployment that has the placement of now waits as before: no room on the machines is no reason to replace it every few seconds', async () => {
+      expect(await judge(unschedulable, dep(now))).toMatchObject({ verdict: false, reads: 1 })
+    })
+    test('a Deployment that cannot be read (gone, or an error) decides nothing', async () => {
+      expect(await judge(unschedulable, null)).toMatchObject({ verdict: false, reads: 1 })
+    })
+    test('no Deployment is read for a pod that is placed, not yet looked at by the scheduler, ready or on its way out: the loop runs every few seconds over every compute', async () => {
+      const placed = { metadata: {}, spec: { nodeName: 'machine-1' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } }
+      const young = { metadata: {}, status: { phase: 'Pending', conditions: [] } }
+      const other = { metadata: {}, status: { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'SchedulerError' }] } }
+      const leaving = { ...unschedulable, metadata: { name: 'p', deletionTimestamp: '2027-01-01T00:00:00Z' } }
+      for (const pod of [placed, young, other, leaving]) expect(await judge(pod, dep(before))).toMatchObject({ verdict: false, reads: 0 })
+    })
+    // the replacement as the program does it (watch.ts replaceCompute): the spec refreshed, the Deployment given the placement of now, the pod deleted
+    const replacement = async (patch: (ops: object[]) => Promise<void>, placementRequired: boolean, deployment: any = dep(before)) => {
+      const did: string[] = []
+      const deleted = await replaceInOrder({
+        name: 'orders', log: (l) => did.push(`log ${l}`), placementRequired,
+        refresh: async () => { did.push('refresh') },
+        place: () => givePlacement(deployment, ops, async (o) => { did.push('patch'); await patch(o) }),
+        remove: async () => { did.push('delete') },
+      })
+      return { deleted, did }
+    }
+    test('a replacement refreshes the spec, gives the Deployment its placement, then deletes the pod', async () => {
+      expect(await replacement(async () => {}, true)).toEqual({ deleted: true, did: ['refresh', 'patch', 'delete'] })
+    })
+    test('when the Deployment cannot be patched (an admission rule refuses it) the pod is NOT deleted on the at-once path: it waits STUCK_S as before, so the remade pod is not deleted every look', async () => {
+      const refused = async () => { throw new Error('admission webhook denied the request') }
+      const r = await replacement(refused, true)
+      expect(r.deleted).toBe(false)
+      expect(r.did).toEqual(['refresh', 'patch', expect.stringContaining('admission webhook denied')])
+      expect(r.did).not.toContain('delete')
+    })
+    test('every other replacement (a dead machine, no owner, a failed hook) still deletes the pod when the patch is refused: its behaviour is as before', async () => {
+      const r = await replacement(async () => { throw new Error('refused') }, false)
+      expect(r.deleted).toBe(true)
+      expect(r.did).toEqual(['refresh', 'patch', expect.stringContaining('refused'), 'delete'])
+    })
+    test('a Deployment already of the placement of now needs no patch and is current; one that cannot be read is not known to be', async () => {
+      expect(await replacement(async () => {}, true, dep(now))).toEqual({ deleted: true, did: ['refresh', 'delete'] })
+      expect((await replacement(async () => {}, true, null)).deleted).toBe(false)
+      expect((await replacement(async () => {}, false, null)).deleted).toBe(true)
+    })
+    // the at-once replacement of one pod as the program drives it (watch.ts reconcileComputes): the Deployment read, the placement given, the pod deleted, and a pod whose Deployment refused the patch remembered by uid
+    const atOnce = (refusedUids: Set<string>, count: { reads: number; patches: number; deletes: number }, patch: () => Promise<void>, pod: any = { ...unschedulable, metadata: { name: 'p', uid: 'u1' } }, d: any = dep(before)) =>
+      replaceAtOnce(pod, refusedUids, async () => { count.reads++; return d }, ops, async (deployment) => replaceInOrder({
+        name: 'orders', log: () => {}, placementRequired: true,
+        refresh: async () => {},
+        place: () => givePlacement(deployment, ops, async () => { count.patches++; await patch() }),
+        remove: async () => { count.deletes++ },
+      }))
+    test('a refused patch keeps the pod, once: the second look at the same pod neither reads nor patches the Deployment again, and leaves the pod to the ordinary checks (the stuck one)', async () => {
+      const remembered = new Set<string>()
+      const count = { reads: 0, patches: 0, deletes: 0 }
+      const refused = async () => { throw new Error('admission webhook denied the request') }
+      expect(await atOnce(remembered, count, refused)).toBe('kept')
+      expect(count).toEqual({ reads: 1, patches: 1, deletes: 0 })
+      for (let look = 0; look < 5; look++) expect(await atOnce(remembered, count, refused)).toBe('not this case')
+      expect(count).toEqual({ reads: 1, patches: 1, deletes: 0 })
+      // another pod of the same database is tried: the memory is of a pod, not of a database
+      expect(await atOnce(remembered, count, refused, { ...unschedulable, metadata: { name: 'q', uid: 'u2' } })).toBe('kept')
+      expect(count).toEqual({ reads: 2, patches: 2, deletes: 0 })
+    })
+    test('a patch that is accepted deletes the pod and remembers nothing', async () => {
+      const remembered = new Set<string>()
+      const count = { reads: 0, patches: 0, deletes: 0 }
+      expect(await atOnce(remembered, count, async () => {})).toBe('deleted')
+      expect(count).toEqual({ reads: 1, patches: 1, deletes: 1 })
+      expect(remembered.size).toBe(0)
+    })
+    test('a pod that is not refused for its Deployment\'s placement is not this case, and nothing is read or remembered for it', async () => {
+      const remembered = new Set<string>()
+      const count = { reads: 0, patches: 0, deletes: 0 }
+      expect(await atOnce(remembered, count, async () => {}, { metadata: { uid: 'u3' }, spec: { nodeName: 'machine-1' }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })).toBe('not this case')
+      expect(await atOnce(remembered, count, async () => {}, undefined, dep(now))).toBe('not this case')
+      expect(count).toEqual({ reads: 1, patches: 0, deletes: 0 })
+      expect(remembered.size).toBe(0)
+    })
+    test('reconcileComputes asks it before the wait for STUCK_S, ends the look only for a pod it deleted, and forgets what it remembered of pods that are gone', () => {
+      const loop = control.slice(control.indexOf('async function reconcileComputes'), control.indexOf('// ---- a running compute\'s certificate'))
+      const asked = loop.indexOf('replaceAtOnce(p, placementRefused, ')
+      expect(asked).toBeGreaterThan(0)
+      expect(asked).toBeLessThan(loop.indexOf('age > STUCK_S'))
+      // only a pod it deleted ends the look: one it kept goes on to the ordinary checks below, the stuck one among them
+      expect(loop).toContain("=== 'deleted') return")
+      expect(loop).not.toContain('return await replaceAtOnce')
+      // what it remembers goes with the pod, as podFails does
+      expect(loop).toContain('for (const uid of placementRefused) if (!live.has(uid)) placementRefused.delete(uid)')
+      expect(loop).toContain('computePlacementOps, (older) => replaceCompute(p, d, "unschedulable')
+    })
   })
 })
 

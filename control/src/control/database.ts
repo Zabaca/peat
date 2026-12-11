@@ -7,7 +7,7 @@ import { computeImageFor, startVerdict, within } from '../storage-spec'
 import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
 import { apply, kube, ok } from './cluster'
 import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus } from './db-records'
-import { commitLsnOf, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, writeSpec } from './compute'
+import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, writeSpec } from './compute'
 import { bump } from './watch'
 import { isLeader, ME } from './leader'
 import { forgetAddrs, forgetClusters } from './gateway-view'
@@ -113,10 +113,11 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
     ok(await kube('PATCH', depPath(d.name), [{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget, size.memory, size.autoscaled) }, { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
   }
   else if (dep.status === 200) {
-    // at one replica with no live pod (a pod being replaced): as before, only the image is brought current; the template's other parts wait for a wake from sleep
+    // at one replica with no live pod (a pod being replaced): as before, only the image is brought current, and where it may run (a changed machine label or taint: the pod
+    // made again could not be placed otherwise); the template's other parts wait for a wake from sleep
     const image = computeImageFor(d.pg, COMPUTE_IMAGES)
     const stale = dep.json.spec?.template?.spec?.containers?.[0]?.image !== image
-    ok(await kube('PATCH', depPath(d.name), stale ? [{ op: 'replace', path: '/spec/template/spec/containers/0/image', value: image }, { op: 'replace', path: '/spec/replicas', value: 1 }] : [{ op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
+    ok(await kube('PATCH', depPath(d.name), [...(stale ? [{ op: 'replace', path: '/spec/template/spec/containers/0/image', value: image }] : []), ...computePlacementOps(dep.json), { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
   }
   else {
     ok(await kube('POST', `/apis/apps/v1/namespaces/${CNS}/deployments`, {
