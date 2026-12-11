@@ -266,6 +266,8 @@ describe('the review\'s faults, each played', () => {
     expect(r.phase).toBe('Upgrading')
   })
   test('with safekeepers outside, the keeper-prep Job is made again on the new image (a Job\'s template cannot change)', async () => {
+    // the keeper machine carries the keeper's label, as a keeper machine does: a safekeeper's step does not restart its member onto one its machine lacks
+    k.get('v1', 'nodes', null, 'machine-3').metadata.labels = { ...LABEL, 'peat.zabaca.com/keeper': 'true' }
     respec('release-a', { safekeepers: { outside: { machines: ['machine-3'] } } })
     await pass()
     const before = k.get('batch/v1', 'jobs', 'peat', 'keeper-prep')
@@ -963,5 +965,84 @@ describe('a taint given to the machines, the release kept', () => {
       expect([1, 2, 3].map((i) => tolerates(keeper(i)))).toEqual([false, true, false])
       expect(patchedSafekeepers()).toEqual(['PATCH /apis/apps/v1/namespaces/peat/statefulsets/safekeeper-w2'])
     })
+  })
+})
+
+describe('a safekeeper\'s step does not restart a serving member onto a placement its own machine cannot satisfy', () => {
+  // a keeper machine: outside the platform's, carrying the keeper's label and not the machines' label, holding safekeeper-w3
+  const KEEPER_LABEL = { 'example.com/keeper': 'true' }
+  const outside = { machines: ['outside-1'], label: { key: 'example.com/keeper', value: 'true' } }
+  const sts = (name: string) => k.get('apps/v1', 'statefulsets', 'peat', name)
+  const podOf = (name: string) => k.get('v1', 'pods', 'peat', `${name}-0`)
+  const reached = (step: string, phase: string) => statusOf().upgrade?.step === step && statusOf().upgrade?.phase === phase
+  /** safekeeper-w3 on the keeper machine as the control layer made it, the Platform naming that machine, the platform settled on it. */
+  const keeperHoldsW3 = async () => {
+    k.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'outside-1', labels: KEEPER_LABEL } })
+    const s = sts('safekeeper-w3')
+    s.spec.template.spec.nodeSelector = { ...KEEPER_LABEL, 'kubernetes.io/hostname': 'outside-1' }
+    s.metadata.generation++
+    k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('|pods|safekeeper-w3-0'))!)
+    ready()
+    respec('release-a', { safekeepers: { outside } })
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf().phase).toBe('Ready')
+    expect(podOf('safekeeper-w3').spec.nodeName).toBe('outside-1')
+  }
+  /** The machine removed from the Platform's keeper machines while it holds the member: the member's new placement is the platform's, which the machine does not carry. */
+  const removeTheKeeper = async () => {
+    respec('release-a')
+    for (let i = 0; i < 80 && !reached('safekeeper-w3', 'applying'); i++) await pass()
+    expect(reached('safekeeper-w3', 'applying')).toBe(true)
+  }
+  test('a keeper machine removed from the Platform while it holds a member: the step waits, naming the machine and the label it lacks, and patches and restarts nothing', async () => {
+    await keeperHoldsW3()
+    const before = JSON.stringify(sts('safekeeper-w3').spec)
+    const uid = podOf('safekeeper-w3').metadata.uid
+    await removeTheKeeper()
+    for (let i = 0; i < 3; i++) await pass()
+    expect(statusOf().upgrade).toMatchObject({ step: 'safekeeper-w3', phase: 'applying' })
+    expect(statusOf().upgrade.halted).toBeUndefined()
+    expect(statusOf().message).toContain('outside-1')
+    expect(statusOf().message).toContain('peat.zabaca.com/machine=true')
+    expect(JSON.stringify(sts('safekeeper-w3').spec)).toBe(before)
+    expect(podOf('safekeeper-w3').metadata.uid).toBe(uid)
+    expect(k.calls.filter((c) => c.startsWith('DELETE') && c.includes('/pods/safekeeper-w3'))).toEqual([])
+    // the two others went before it, in their own steps, one at a time
+    expect(statusOf().upgrade.moved).not.toContain('safekeeper-w3')
+  })
+  test('it waits the way every other wait does: bounded by checkTimeout, then halted with the machine and the label named; a retry after the machine is labelled goes on', async () => {
+    await keeperHoldsW3()
+    await removeTheKeeper()
+    // checkTimeout is 1m and a pass is 10 s
+    for (let i = 0; i < 12; i++) await pass()
+    expect(statusOf().phase).toBe('Halted')
+    expect(statusOf().upgrade.halted).toMatchObject({ step: 'safekeeper-w3' })
+    expect(statusOf().upgrade.halted.reason).toContain('outside-1')
+    expect(statusOf().upgrade.halted.reason).toContain('peat.zabaca.com/machine=true')
+    expect(sts('safekeeper-w3').spec.template.spec.nodeSelector).toEqual({ ...KEEPER_LABEL, 'kubernetes.io/hostname': 'outside-1' })
+    // the machine is labelled as the platform's, and the retry is asked
+    k.get('v1', 'nodes', null, 'outside-1').metadata.labels = { ...KEEPER_LABEL, ...LABEL }
+    respec('release-a', { requests: { retry: 'one' } })
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf().phase).toBe('Ready')
+    expect(sts('safekeeper-w3').spec.template.spec.nodeSelector).toEqual({ ...LABEL, 'kubernetes.io/hostname': 'outside-1' })
+  })
+  test('a machine that already carries the label the new placement asks for is not waited for: the step goes on, and the member is moved in its step', async () => {
+    await keeperHoldsW3()
+    k.get('v1', 'nodes', null, 'outside-1').metadata.labels = { ...KEEPER_LABEL, ...LABEL }
+    respec('release-a')
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf().phase).toBe('Ready')
+    expect(sts('safekeeper-w3').spec.template.spec.nodeSelector).toEqual({ ...LABEL, 'kubernetes.io/hostname': 'outside-1' })
+  })
+  test('a machine that cannot be read waits too (and halts at checkTimeout), as one that lacks the label does', async () => {
+    await keeperHoldsW3()
+    await removeTheKeeper()
+    k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('|nodes|outside-1'))!)
+    await pass()
+    expect(statusOf().message).toContain('outside-1')
+    for (let i = 0; i < 12; i++) await pass()
+    expect(statusOf().phase).toBe('Halted')
+    expect(sts('safekeeper-w3').spec.template.spec.nodeSelector).toEqual({ ...KEEPER_LABEL, 'kubernetes.io/hostname': 'outside-1' })
   })
 })

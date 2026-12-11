@@ -93,6 +93,11 @@ or a replacement), so what the taint does to the databases depends on its effect
   the compute image, longer where it must pull it). A client reconnects. Databases that are asleep are not touched. Taint at a time of
   little traffic.
 
+A safekeeper is restarted onto its new placement only if the machine it is pinned to carries the labels that placement selects (a keeper
+machine removed from `safekeepers.outside` carries only the keeper's label, not the platform's): otherwise its step waits, with a message
+naming the machine and the label, and halts at `upgrades.checkTimeout` with the safekeeper still running. Label the machine and run
+`peat retry`.
+
 Taint the machines once the Platform reads `Ready` again, so that no piece is made again where it is not yet tolerated. On a platform
 that serves but has never read `Ready`, a `NoExecute` taint evicts all its safekeepers together, and each is mended at once as its new pod
 cannot be placed, so writes stop for that time.

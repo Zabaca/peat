@@ -56,7 +56,10 @@ starts only once a platform has been Ready: a safekeeper that is running keeps t
 then takes it in its own step; a release upgrade carries it in each safekeeper's step; and one whose pod is made again and cannot be
 placed is mended at once. A Platform restored without its status over a running platform reads as a first install: its Ready safekeepers
 are left for their steps, and the pieces the operator renders itself are applied at once (a first install's rule).
-A compute takes it whenever its pod is
+Its step first reads the machine the safekeeper is pinned to: one that lacks a label the new placement selects (a keeper
+machine removed from `safekeepers.outside`, or a changed label not yet put on the machine) would leave the pod Pending with its member
+down, so the step restarts nothing and waits, naming the machine and the label, and halts at `upgrades.checkTimeout` like any wait; label
+the machine (taints are not read), then `peat retry`. A compute takes it whenever its pod is
 made again: at a wake from sleep, or when the control layer replaces its pod; a pod the scheduler says it cannot place, of a compute that
 has the old placement, is replaced at once, not after the 120 s a stuck pod waits (the default; `STUCK_S` sets it). If its Deployment cannot
 be given the placement, the pod is kept and the at-once replacement is not tried again for it, so it waits for the stuck check as before: a refused patch costs one

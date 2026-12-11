@@ -40,6 +40,22 @@ export function safekeeperPlacementOps(r: Resolved, sts: any): object[] {
   ]
 }
 
+/**
+ * What a safekeeper's own machine lacks of the placement its step is about to give it, said for a person; null when the machine carries
+ * every label the new nodeSelector asks for (taints are the Platform's to tolerate, and are not read). The pod is pinned to that machine,
+ * so a pod made again from a template whose selector the machine does not satisfy is Pending, and the member that was serving is down.
+ */
+async function machineLacks(k: Kube, r: Resolved, sts: any): Promise<string | null> {
+  const node = pinnedTo(sts)
+  if (!node) return null
+  const m = await k.request('GET', `/api/v1/nodes/${node}`)
+  if (m.status === 404) return `its machine ${node} is not in the cluster, so its pod would not be restarted onto the new placement`
+  if (m.status !== 200) return `its machine ${node} could not be read (${m.status})`
+  const labels = (m.json?.metadata?.labels ?? {}) as Record<string, string>
+  const lacking = Object.entries(safekeeperPlacement(r, node).nodeSelector).filter(([key, value]) => labels[key] !== value).map(([key, value]) => `${key}=${value}`)
+  return lacking.length ? `its machine ${node} does not carry ${lacking.join(', ')}, which its new placement selects: its pod is not restarted until the machine does (label it, or set the placement back)` : null
+}
+
 export async function runStep(k: Kube, r: Resolved, storage: Storage, u: UpgradeState, now: Date, notReady: string[]): Promise<StepWork> {
   const step = u.step!
   const phase = u.phase!
@@ -135,11 +151,18 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
     if (step.startsWith('safekeeper-w')) {
       const path = `/apis/apps/v1/namespaces/${ns}/statefulsets/${step}`
       const live = ok(await k.request('GET', path), `read ${step}`).json
+      // a placement its machine cannot satisfy is not given: it would restart a serving member onto a template its pod cannot be placed
+      // from, down until a person labels the machine. The step waits, bounded like every wait (the image waits with it: one patch, one restart)
+      const placement = safekeeperPlacementOps(r, live)
+      if (placement.length) {
+        const lacks = await machineLacks(k, r, live)
+        if (lacks) return wait(lacks)
+      }
       // and where it may run: a changed machine label or taint reaches a safekeeper here, in its own step, as any other piece's settings do
       const ops = [
         ...((live.spec.template.spec.containers ?? []) as any[]).map((_: unknown, i: number) => ({ op: 'replace', path: `/spec/template/spec/containers/${i}/image`, value: target.storage })),
         ...((live.spec.template.spec.initContainers ?? []) as any[]).map((_: unknown, i: number) => ({ op: 'replace', path: `/spec/template/spec/initContainers/${i}/image`, value: target.storage })),
-        ...safekeeperPlacementOps(r, live),
+        ...placement,
       ]
       ok(await k.request('PATCH', path, ops, 'application/json-patch+json'), `move ${step}`)
       // its release stamp too, so the status reads the release it now runs
