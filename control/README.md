@@ -60,7 +60,9 @@ Its step first reads the machine the safekeeper is pinned to: one that lacks a l
 machine removed from `safekeepers.outside`, or a changed label not yet put on the machine) would leave the pod Pending with its member
 down, so the step restarts nothing and waits, naming the machine and the label, and halts at `upgrades.checkTimeout` like any wait; label
 the machine (taints are not read), then `peat retry`. A compute takes it whenever its pod is
-made again: at a wake from sleep, or when the control layer replaces its pod; a pod the scheduler says it cannot place, of a compute that
+made again: at a wake from sleep, or when the control layer replaces its pod, which brings its Deployment current only if that pod is
+the Deployment's sole pod (an ended or terminating leftover, or a pod no Deployment owns, is only deleted: the pod its Deployment has
+already made would be restarted a second time by the patch); a pod the scheduler says it cannot place, of a compute that
 has the old placement, is replaced at once, not after the 120 s a stuck pod waits (the default; `STUCK_S` sets it). If its Deployment cannot
 be given the placement, the pod is kept and the at-once replacement is not tried again for it, so it waits for the stuck check as before: a refused patch costs one
 attempt per pod, not one every few seconds. So a taint of effect `NoSchedule`

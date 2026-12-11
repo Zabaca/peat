@@ -1,10 +1,10 @@
 // Part of the control layer's program (src/control.ts says what the program is): what is watched: computes that are lost, certificates renewed, storage nodes warming up.
-import { certInfo, certNeedsReload, givePlacement, replaceAtOnce, replaceInOrder, tcpUp } from '../storage-spec'
+import { certInfo, certNeedsReload, givePlacement, soleDeploymentPod, replaceAtOnce, replaceInOrder, tcpUp } from '../storage-spec'
 import { type Db, knownDb, readRecords } from '../records'
 import { CNS, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE } from './config'
 import { kube, ok, pageserverHost, scoped, storcon } from './cluster'
 import { dbObjects, getDb, listDbs, RECORDS } from './db-records'
-import { adminToken, computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, podReady, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
+import { adminToken, computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, podReady, podsOf, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
 import { tlsSecret } from './database'
 import { isLeader, reapHaPods } from './leader'
 import { moveTargets } from './move-run'
@@ -66,12 +66,20 @@ export async function probeNodes() {
 }
 
 export const podFails = new Map<string, number>() // pod uid -> consecutive failed probes of its Postgres port
-/** Gives a compute's Deployment the placement of now (the one a replacement's caller has read, or it reads it); whether it is current. A refused patch throws. */
-async function placeCompute(name: string, read?: any): Promise<boolean> {
+/**
+ * Gives a compute's Deployment the placement of now (the one a replacement's caller has read, or it reads it); whether it is current. A
+ * refused patch throws. Only for a pod that is the Deployment's sole pod (soleDeploymentPod): a patch of the template rolls the pod its
+ * ReplicaSet has made, and a pod that is an ended leftover, terminating or ownerless is replaced while that one usually serves already.
+ */
+async function placeCompute(name: string, replacing: any, read?: any): Promise<boolean> {
   const dep = read ?? await kube('GET', depPath(name)).then((r) => (r.status === 200 ? r.json : null))
   return givePlacement(dep, computePlacementOps, async (ops) => {
     ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json'), `place compute-${name}`)
     console.log(`reconcile: compute-${name} given the machines' placement of now (its template had an older one)`)
+  }, async () => {
+    if (soleDeploymentPod(replacing, await podsOf(name))) return true
+    console.log(`reconcile: compute-${name} not given the machines' placement of now: ${replacing.metadata.name} is not its sole pod, and a patch would roll the pod that serves`)
+    return false
   })
 }
 export const placementRefused = new Set<string>() // pod uid -> its Deployment could not be given the machines' placement: the at-once replacement does not try that pod again
@@ -83,18 +91,19 @@ export async function replaceCompute(p: any, d: Db | null, reason: string, refus
   const name = p.metadata.labels?.compute as string
   console.log(`reconcile: replacing compute pod ${p.metadata.name} of ${name} on ${p.spec?.nodeName ?? '?'}: ${reason}`)
   // a Deployment made before the machines' label or taint changed would make the next pod where it cannot be placed (stuck, replaced, again): where it may run is brought current
-  // first. Only that: its other parts wait for a wake from sleep (startCompute), and a pod being replaced is no extra restart
+  // first, when the pod is the Deployment's sole pod (placeCompute); then the patch is no extra restart, the pod going anyway. Only that:
+  // its other parts wait for a wake from sleep (startCompute)
   const deleted = await replaceInOrder({
     name, log: (l) => console.log(l), placementRequired: refused !== undefined,
     refresh: async () => { if (d) await refreshSpec(d) },
-    place: async () => (d ? await placeCompute(name, refused) : true),
+    place: async () => (d ? await placeCompute(name, p, refused) : true),
     remove: async () => {
       bump('compute_replacements_total')
       await kube('DELETE', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 0 })
       podFails.delete(p.metadata.uid)
     },
   })
-  if (!deleted) console.log(`reconcile: compute pod ${p.metadata.name} of ${name} kept: its Deployment could not be given the machines' placement, so a pod made again would be refused as this one is; this is not tried again for this pod, and the stuck check replaces it once it is older than ${STUCK_S} s`)
+  if (!deleted) console.log(`reconcile: compute pod ${p.metadata.name} of ${name} kept: its Deployment was not given the machines' placement (the patch was refused, or another pod of it is one its Deployment runs), so a pod made again would be refused as this one is; this is not tried again for this pod, and the stuck check replaces it once it is older than ${STUCK_S} s`)
   return deleted
 }
 export async function reconcileComputes() {

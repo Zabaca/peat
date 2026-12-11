@@ -106,10 +106,11 @@ export const PROBE_EVERY_MS = Number(process.env['PROBE_EVERY_MS'] ?? '2000')
 export const DEAD_AFTER = Number(process.env['DEAD_AFTER'] ?? '3') // consecutive failed probes before a machine or a pod counts as down
 export const LIVE_NODE_UNREACHABLE_AFTER = Number(process.env['LIVE_NODE_UNREACHABLE_AFTER'] ?? '8') // a pod that answers no probe on a machine that does answer: replaced after this many probes
 export const DEAD_TAINT = NAMES.deadTaint.key
+/** Every pod of a database's compute, whatever its state. */
+export const podsOf = async (name: string): Promise<any[]> => ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods').json.items as any[]
 /** The newest compute pod of a database that is not on its way out, or null. */
 export async function livePod(name: string): Promise<any | null> {
-  const r = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods')
-  const pods = (r.json.items as any[]).filter((p) => !p.metadata.deletionTimestamp).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
+  const pods = (await podsOf(name)).filter((p) => !p.metadata.deletionTimestamp).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
   return pods[0] ?? null
 }
 export const podReady = (p: any): boolean => !!p?.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')

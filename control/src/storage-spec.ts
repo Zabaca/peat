@@ -601,11 +601,31 @@ export async function deploymentWithOldPlacement(pod: any, readDeployment: () =>
   return deployment && placementOps(deployment).length > 0 ? deployment : null
 }
 
-/** Gives a Deployment the placement of now (`patch` with `placementOps`, none when it has it). Whether it is current: false when there is no Deployment to read; a refused patch throws. */
-export async function givePlacement(deployment: any | null, placementOps: (deployment: any) => object[], patch: (ops: object[]) => Promise<void>): Promise<boolean> {
+/**
+ * Whether a compute pod's replacement may bring its Deployment's placement current: the pod is the Deployment's sole pod, the one it is
+ * running. A pod counts as one the Deployment runs when it is owned (its ReplicaSet made it), not on its way out, and not ended (phase
+ * Failed, Succeeded or Unknown, reason Evicted or lost); `podsOfCompute` is every pod of that compute, the pod itself listed or not. (This
+ * is not `livePod`'s sense, the newest pod not terminating.) Patching a Deployment's template rolls the pod its ReplicaSet has now, so when
+ * the pod being replaced is an ended leftover, one terminating on a dead machine, or a bare pod, the ReplicaSet has usually already made the
+ * pod that serves, and a patch would restart a database that is serving a second time; the pod is only deleted then, and its Deployment is
+ * left to the path that owns it (the at-once replacement or the stuck one brings it current if its own pod cannot be placed).
+ */
+export function soleDeploymentPod(pod: any, podsOfCompute: any[]): boolean {
+  const runs = (p: any) => !p?.metadata?.deletionTimestamp && Boolean(p?.metadata?.ownerReferences?.length) && !['Failed', 'Succeeded', 'Unknown'].includes(p?.status?.phase) && !['Evicted', 'NodeLost'].includes(p?.status?.reason)
+  return runs(pod) && !podsOfCompute.some((p) => p?.metadata?.uid !== pod?.metadata?.uid && runs(p))
+}
+
+/**
+ * Gives a Deployment the placement of now (`patch` with `placementOps`, none when it has it). Whether it is current: false when there is no
+ * Deployment to read, or when it has an older placement and `mayPatch` says no (asked only then: it reads the compute's pods); a refused
+ * patch throws.
+ */
+export async function givePlacement(deployment: any | null, placementOps: (deployment: any) => object[], patch: (ops: object[]) => Promise<void>, mayPatch: () => Promise<boolean> = async () => true): Promise<boolean> {
   if (!deployment) return false
   const ops = placementOps(deployment)
-  if (ops.length) await patch(ops)
+  if (ops.length === 0) return true
+  if (!(await mayPatch())) return false
+  await patch(ops)
   return true
 }
 
