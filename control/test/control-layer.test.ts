@@ -7,6 +7,8 @@ import { API_VERSION } from '../src/api/v1alpha1'
 import { resolve, specOf } from '../src/operator/platform'
 import { controlEnv, safekeeperPlacement } from '../src/operator/render'
 import { placementDiffers } from '../src/storage-spec'
+import { newCa, newLeaf } from '../src/operator/keys'
+import { CACHE_FOLLOWS_MARK } from '../src/usage'
 import { FakeKube } from './fake-kube'
 
 // The control layer's own modules, loaded as the program loads them: from the environment the operator hands its Deployment (`controlEnv`),
@@ -153,5 +155,275 @@ describe('reconcileComputes over a Deployment whose placement is older than the 
     const calls = patched().length
     await look()
     expect(patched()).toHaveLength(calls)
+  })
+})
+
+// ---- a running compute's cache follows its memory, driven over the same API server in memory
+// What is stood in for besides `kube`: the network. The storage controller, a safekeeper and the compute's own compute_ctl answer from `answer` below, so that what the loop posts to a compute's /configure is read from the call.
+
+describe('reconcileSizes: a running compute\'s local cache follows the memory its pod has', () => {
+  let sizes: typeof import('../src/control/databases-run')
+  const POD_IP = '192.0.2.7'
+  const posted: { url: string; body: any }[] = []
+  let configureAnswer = 200
+  /** Replaces the compute_ctl answer for a test that needs one held, busy or ordered (called with the call's number, 1 for the first). */
+  let configureHandler: ((n: number, body: any) => Promise<Response> | Response) | null = null
+  const tenant = 'a'.repeat(32), timeline = 'b'.repeat(32)
+  const conf = (max: number, now: number) => `ssl=on\nshared_buffers=128MB\n${CACHE_FOLLOWS_MARK}\nneon.max_file_cache_size=${max}MB\nneon.file_cache_size_limit=${now}MB\nneon.file_cache_path='/var/cache/peat/file.cache'\n`
+  const spec = (c: string) => ({ spec: { skip_pg_catalog_updates: false, cluster: { postgresql_conf: c, roles: [] }, pageserver_connstring: 'postgresql://no_user@old:6400' }, compute_ctl_config: { jwks: { keys: [] } } })
+  const storedConf = () => {
+    const s = api.get('v1', 'secrets', cns, 'compute-orders')
+    return JSON.parse(Buffer.from(s.data['config.json'], 'base64').toString()).spec.cluster.postgresql_conf as string
+  }
+  const storedCfg = () => JSON.parse(Buffer.from(api.get('v1', 'secrets', cns, 'compute-orders').data['config.json'], 'base64').toString())
+  let uids = 0 // a pod of each test is another pod: what the loop remembers of a pod it remembers by its uid
+  const podOf = (limit: string, over: Record<string, any> = {}) => api.put({
+    apiVersion: 'v1', kind: 'Pod',
+    metadata: { name: 'compute-orders-x', namespace: cns, labels: { app: 'peat-compute', compute: 'orders' }, uid: `pod-uid-${++uids}` },
+    spec: { nodeName: 'machine-1', containers: [{ name: 'compute', resources: { requests: { memory: '512Mi' }, limits: { memory: limit } } }] },
+    status: { phase: 'Running', podIP: POD_IP, conditions: [{ type: 'Ready', status: 'True' }], containerStatuses: [{ name: 'compute', resources: { requests: { memory: '512Mi' }, limits: { memory: over['applied'] ?? limit } } }] },
+  })
+  /** One pass of the size loop, and the follow it starts in the background, waited for. */
+  const pass = async () => {
+    const lines: string[] = []
+    const log = console.log
+    console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')) }
+    try {
+      await sizes.reconcileSizes()
+      for (let i = 0; i < 100 && !lines.some((l) => /cache (followed|could not follow)/.test(l)) && !(posted.length && configureAnswer === 200 && api.calls.some((c) => c.startsWith('PATCH') && c.includes('/secrets/compute-orders'))); i++) await new Promise((res) => setTimeout(res, 10))
+      await new Promise((res) => setTimeout(res, 30))
+    } finally { console.log = log }
+    return lines
+  }
+  beforeAll(async () => { sizes = await import('../src/control/databases-run') })
+  beforeEach(async () => {
+    api = new FakeKube()
+    posted.length = 0; configureAnswer = 200; configureHandler = null
+    ;(await import('../src/control/db-records')).forgetDbs() // what an earlier test's API server held is not this one's
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'peat-db' }, status: { tenant, timeline, pgVersion: 19, createdAt: new Date(Date.now() - 3_600_000).toISOString(), record: { mode: 'primary', root: true, port: 15010 } } })
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(spec(conf(8192, 1024)))).toString('base64') } })
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url)
+      if (u.includes(':3080/configure')) {
+        const body = JSON.parse(String(init?.body)); posted.push({ url: u, body })
+        return configureHandler ? configureHandler(posted.length, body) : new Response(configureAnswer === 200 ? '{}' : 'no', { status: configureAnswer })
+      }
+      if (u.includes(`/control/v1/tenant/${tenant}`)) return new Response(JSON.stringify({ shards: [{ node_attached: 1 }] }))
+      if (u.includes(`/v1/tenant/${tenant}/timeline/${timeline}`) && u.includes('safekeeper-w1-0')) return new Response(JSON.stringify({ mconf: { members: [{ host: 'sk-1', pg_port: 5454 }], generation: 1 } }))
+      return Promise.reject(new Error(`no network in this test: ${u}`))
+    }) as unknown as typeof fetch
+    const log = console.log
+    console.log = () => {}
+    try { await leader.leaderTick() } finally { console.log = log }
+    expect(leader.isLeader).toBe(true)
+  })
+
+  // first in this block on purpose: the loop remembers for good that a cluster cannot resize a pod once it has been told so, and this one is about the pass before that
+  test('an autoscaled compute whose memory was not read this pass still has its cache followed', async () => {
+    const o = api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders')
+    api.put({ ...o, spec: { autoscale: { min: '1Gi', max: '4Gi' } } })
+    podOf('4Gi')
+    await pass() // the node's kubelet cannot be reached in this test: no reading, the size is left as it is, and the cache is not
+    expect(storedConf()).toBe(conf(8192, 4096))
+  })
+
+  test('a compute whose memory grew gets a larger cache by one reload: its stored spec posted to compute_ctl with only the size line changed, then kept, and nothing replaced', async () => {
+    podOf('4Gi')
+    const lines = await pass()
+    expect(posted).toHaveLength(1)
+    expect(posted[0]!.url).toBe(`http://${POD_IP}:3080/configure`)
+    expect(posted[0]!.body.spec.cluster.postgresql_conf).toBe(conf(8192, 4096))
+    // the post only reloads the settings (no roles applied again, no catalog step); the stored spec does not carry that flag
+    expect(posted[0]!.body.spec.skip_pg_catalog_updates).toBe(true)
+    expect(storedCfg().spec.skip_pg_catalog_updates).toBe(false)
+    // the stored spec says what the compute has now
+    expect(storedConf()).toBe(conf(8192, 4096))
+    expect(lines.some((l) => l.includes('its cache followed its memory: 1024 MB to 4096 MB'))).toBe(true)
+    // the pod serves on: nothing was deleted or restarted
+    expect(api.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
+    expect(api.get('v1', 'pods', cns, 'compute-orders-x')).toBeDefined()
+  })
+
+  test('a compute whose cache has what its memory gives is not touched, and a pass after a reload does not post again', async () => {
+    podOf('1Gi')
+    await pass()
+    expect(posted).toEqual([])
+    // the same pod resized to 4 GiB: one reload; the next pass finds the stored spec as it should be
+    api.put({ ...api.get('v1', 'pods', cns, 'compute-orders-x'), spec: { nodeName: 'machine-1', containers: [{ name: 'compute', resources: { requests: { memory: '512Mi' }, limits: { memory: '4Gi' } } }] }, status: { ...api.get('v1', 'pods', cns, 'compute-orders-x').status, containerStatuses: [{ name: 'compute', resources: { requests: { memory: '512Mi' }, limits: { memory: '4Gi' } } }] } })
+    await pass()
+    expect(posted).toHaveLength(1)
+    await pass()
+    expect(posted).toHaveLength(1)
+  })
+
+  test('a compute given less memory gets a smaller cache, never below nothing and never past the largest it started with', async () => {
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(spec(conf(2048, 2048)))).toString('base64') } })
+    podOf('1Gi', { applied: '1Gi' })
+    await pass()
+    expect(storedConf()).toBe(conf(2048, 1024))
+  })
+  test('a memory beyond the largest cache the compute started with stops at the largest', async () => {
+    podOf('16Gi')
+    await pass()
+    expect(storedConf()).toBe(conf(8192, 8192))
+  })
+
+  test('the memory the kubelet has applied counts, not the one asked for: a resize not applied yet changes nothing', async () => {
+    podOf('4Gi', { applied: '1Gi' })
+    await pass()
+    expect(posted).toEqual([])
+    expect(storedConf()).toBe(conf(8192, 1024))
+  })
+
+  test('a compute not Ready is left alone', async () => {
+    const p = podOf('4Gi')
+    api.put({ ...p, status: { ...p.status, conditions: [{ type: 'Ready', status: 'False' }] } })
+    await pass()
+    expect(posted).toEqual([])
+  })
+
+  test('compute_ctl refuses: the stored spec is not changed, the failure is said, the compute is not replaced, and the same size is not asked again within a minute', async () => {
+    configureAnswer = 500
+    podOf('4Gi')
+    const lines = await pass()
+    expect(posted).toHaveLength(1)
+    expect(storedConf()).toBe(conf(8192, 1024))
+    expect(lines.some((l) => l.includes('its cache could not follow its memory to 4096 MB') && l.includes('500'))).toBe(true)
+    expect(api.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
+    await pass()
+    expect(posted).toHaveLength(1)
+  })
+
+  test('a compute started with no cache, or by the release before (no mark), has nothing to follow, at any memory', async () => {
+    const older = (cache: number) => `ssl=on\nshared_buffers=128MB\nneon.max_file_cache_size=${cache}MB\nneon.file_cache_size_limit=${cache}MB\nneon.file_cache_path='/var/cache/peat/file.cache'\n`
+    for (const [stored, limit] of [['ssl=on\nshared_buffers=128MB\n', '4Gi'], [older(1024), '4Gi'], [older(1024), '512Mi'], [older(1024), '256Mi']] as const) {
+      api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(spec(stored))).toString('base64') } })
+      podOf(limit)
+      await pass()
+      expect(posted, `${limit}`).toEqual([])
+      expect(storedConf(), `${limit}`).toBe(stored)
+    }
+  })
+
+  test('the stored spec is written back only in its size line, on the spec as it is when the reload is done: a pageserver the hook stored meanwhile is not undone', async () => {
+    configureHandler = async () => {
+      // while compute_ctl is applying the size, another change lands in the stored spec (by a replica of the control layer that does not share this one's lock)
+      const cfg = storedCfg(); cfg.spec.pageserver_connstring = 'postgresql://no_user@newer:6400'
+      api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(cfg)).toString('base64') } })
+      return new Response('{}')
+    }
+    podOf('4Gi')
+    await pass()
+    expect(posted).toHaveLength(1)
+    expect(storedConf()).toBe(conf(8192, 4096))
+    expect(storedCfg().spec.pageserver_connstring).toBe('postgresql://no_user@newer:6400')
+  })
+
+  test('a stored spec that cannot be written after compute_ctl took the size is not reported as reloaded', async () => {
+    podOf('4Gi')
+    const request = api.request.bind(api)
+    api.request = (m: string, path: string, body?: unknown, ct?: string) => (m === 'PATCH' && path.includes('/secrets/compute-orders') ? Promise.resolve({ status: 500, json: { message: 'etcd is away' } }) : request(m, path, body, ct)) as any
+    const lines = await pass()
+    expect(posted).toHaveLength(1)
+    expect(lines.some((l) => l.includes('its cache followed its memory'))).toBe(false)
+    expect(lines.some((l) => l.includes('its cache could not follow its memory to 4096 MB') && l.includes('could not be written'))).toBe(true)
+  })
+
+
+  test('a hook and the cache follow on one compute run one after the other: the hook is not met by a busy compute_ctl and does not replace the compute, and the spec ends with both changes', async () => {
+    const hooks = await import('../src/control/hooks')
+    let release: () => void = () => {}
+    const held = new Promise<void>((res) => { release = res })
+    configureHandler = async (n) => { if (n === 1) await held; return new Response('{}') }
+    const pod = podOf('4Gi')
+    api.put({ ...pod, metadata: { ...pod.metadata, labels: { ...pod.metadata.labels, tenant } } })
+    const log = console.log; console.log = () => {}
+    try {
+      const follow = sizes.reconcileSizes()
+      for (let i = 0; i < 200 && posted.length < 1; i++) await new Promise((res) => setTimeout(res, 10))
+      expect(posted).toHaveLength(1) // the follow's post is in flight, held
+      const hook = hooks.repoint(tenant, 2)
+      await new Promise((res) => setTimeout(res, 150))
+      expect(posted).toHaveLength(1) // the hook waits for the lock: it has not called compute_ctl
+      release()
+      await follow
+      const r = await hook
+      for (let i = 0; i < 100 && !(storedConf() === conf(8192, 4096)); i++) await new Promise((res) => setTimeout(res, 10))
+      expect(r.repointed).toEqual(['orders'])
+      expect(r.restarted).toEqual([])
+    } finally { console.log = log }
+    expect(posted).toHaveLength(2)
+    expect(posted[1]!.body.spec.pageserver_connstring).toContain('pageserver-w2-0')
+    expect(posted[1]!.body.spec.cluster.postgresql_conf).toBe(conf(8192, 4096))
+    expect(storedConf()).toBe(conf(8192, 4096))
+    expect(storedCfg().spec.pageserver_connstring).toContain('pageserver-w2-0')
+    expect(api.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
+  })
+
+  test('a hook that meets a busy compute_ctl (412) asks again before it replaces the compute', async () => {
+    const hooks = await import('../src/control/hooks')
+    configureHandler = async (n) => (n === 1 ? new Response('busy', { status: 412 }) : new Response('{}'))
+    const pod = podOf('1Gi')
+    api.put({ ...pod, metadata: { ...pod.metadata, labels: { ...pod.metadata.labels, tenant } } })
+    const log = console.log; console.log = () => {}
+    let r: Awaited<ReturnType<typeof hooks.repoint>>
+    try { r = await hooks.repoint(tenant, 2) } finally { console.log = log }
+    expect(posted).toHaveLength(2)
+    expect(r.repointed).toEqual(['orders'])
+    expect(r.restarted).toEqual([])
+    expect(api.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
+  })
+})
+
+// ---- a start writes the compute's spec: its buffer and the cache it starts with
+describe('startCompute: the stored spec a new compute is started from', () => {
+  let platformNs = ''
+  beforeAll(async () => { platformNs = (await import('../src/control/config')).NS })
+  const tenant = 'c'.repeat(32), timeline = 'd'.repeat(32)
+  const stored = (name: string) => JSON.parse(Buffer.from(api.get('v1', 'secrets', cns, `compute-${name}`).data['config.json'], 'base64').toString()).spec.cluster.postgresql_conf as string
+  const database = (name: string, annotations: Record<string, string>, memory?: { limit: string }) => {
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'peat-db', annotations }, ...(memory ? { spec: { memory } } : {}), status: { tenant, timeline, pgVersion: 19, createdAt: new Date(Date.now() - 3_600_000).toISOString(), record: { mode: 'primary', root: true, port: 15011 } } })
+    // its certificate is there and not about to expire, so that the start does not sign one (that needs the platform's authority mounted)
+    const leaf = newLeaf(newCa(), [`${name}.peat-db.svc`])
+    api.put({ apiVersion: 'v1', kind: 'Secret', type: 'kubernetes.io/tls', metadata: { name: `tls-${name}`, namespace: cns }, data: { 'tls.crt': Buffer.from(leaf.certPem).toString('base64'), 'tls.key': Buffer.from(leaf.keyPem).toString('base64') } })
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${name}-login`, namespace: platformNs }, data: { password: Buffer.from('s3cret').toString('base64') } })
+  }
+  const start = async (name: string) => {
+    const { getDb } = await import('../src/control/db-records')
+    const { startCompute } = await import('../src/control/database')
+    const d = await getDb(name)
+    expect(d, name).not.toBeNull()
+    const log = console.log; console.log = () => {}
+    try { await startCompute(d!) } finally { console.log = log }
+  }
+  beforeEach(async () => {
+    api = new FakeKube()
+    ;(await import('../src/control/db-records')).forgetDbs()
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const u = String(url)
+      if (u.includes(`/control/v1/tenant/${tenant}`)) return new Response(JSON.stringify({ shards: [{ node_attached: 1 }] }))
+      if (u.includes(`/v1/tenant/${tenant}/timeline/${timeline}`) && u.includes('safekeeper-w1-0')) return new Response(JSON.stringify({ mconf: { members: [{ host: 'sk-1', pg_port: 5454 }], generation: 1 } }))
+      return Promise.reject(new Error(`no network in this test: ${u}`))
+    }) as unknown as typeof fetch
+  })
+
+  test('a database is started with the platform\'s 128MB buffer and a cache in use as large as its memory; a drill\'s database with the buffer it names; neither marks a compute that is no drill\'s', async () => {
+    const { CACHE_FOLLOWS_MARK: mark } = await import('../src/usage')
+    database('orders', { 'peat.zabaca.com/drill-shared-buffers': '1024MB' }, { limit: '2Gi' }) // the annotation is no drill's: it is not honoured
+    database('drill-buffers', { 'peat.zabaca.com/drill': 'true', 'peat.zabaca.com/drill-shared-buffers': '1024MB' }, { limit: '4Gi' })
+    database('plain', {}, undefined)
+    for (const n of ['orders', 'drill-buffers', 'plain']) await start(n)
+    const orders = stored('orders'), drill = stored('drill-buffers'), plain = stored('plain')
+    expect(orders).toContain('shared_buffers=128MB\n')
+    expect(orders).not.toContain('shared_buffers=1024MB')
+    expect(drill).toContain('shared_buffers=1024MB\n')
+    expect(drill).not.toContain('shared_buffers=128MB')
+    // the cache: the platform's maximum, the size in use the memory the database asks for (the platform's own memory when it asks for none)
+    expect(orders).toContain(`${mark}\n`)
+    expect(orders).toMatch(/neon\.max_file_cache_size=\d+MB\nneon\.file_cache_size_limit=2048MB\n/)
+    expect(drill).toMatch(/neon\.max_file_cache_size=\d+MB\nneon\.file_cache_size_limit=4096MB\n/)
+    expect(plain).toMatch(/neon\.file_cache_size_limit=\d+MB\n/)
+    // and the Deployment each was made with has that memory
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders').spec.template.spec.containers[0].resources.limits.memory).toBe('2Gi')
   })
 })

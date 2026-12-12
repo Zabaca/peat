@@ -25,7 +25,8 @@
 // of every drill is checked by this file's own rules without a cluster.
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fromEnv, placement, type Names, type Toleration } from '../names'
+import { fromEnv, GROUP, placement, type Names, type Toleration } from '../names'
+import { DRILL_SHARED_BUFFERS } from '../databases'
 import { describeWindow, meets, parseWindows, type Window } from '../quiet-hours'
 
 export class Refusal extends Error {
@@ -525,6 +526,27 @@ export class Guard {
     const r = await this.x.run(['kubectl', '-n', this.ns, 'exec', 'deploy/peat-control', '--', 'bun', '-e', this.storageScript('pageserverapi', url, 'PUT', { tenant_id: tenant, checkpoint_timeout: `${seconds}s` })], { timeoutMs: 90_000 })
     const j = r.code === 0 ? JSON.parse(r.out.trim().split('\n').pop() || '{}') : null
     if (!j || !(j.status >= 200 && j.status < 300)) throw new Error(`tenant config: ${r.out.trim().slice(0, 200)} ${r.err.trim().slice(0, 200)}`)
+  }
+
+  /**
+   * A drill database's memory limit and its buffer, written on its Database object (a merge patch of `spec.memory.limit` and the buffer annotation the control layer honours on a drill's database alone). The memory is
+   * given to the compute where it runs; the buffer is taken at its next start. Only a database named drill*, a limit in whole Mi or Gi and a buffer of 256 to 16384 MB; the object goes when the database is deleted.
+   */
+  async setDrillDatabase(db: string, o: { memoryLimit?: string; sharedBuffers?: string }): Promise<void> {
+    if (!/^drill[a-z0-9-]{0,26}$/.test(db)) throw new Refusal(`only a drill database's object: ${JSON.stringify(db)}`)
+    if (o.memoryLimit !== undefined && !/^[1-9][0-9]{0,4}(Mi|Gi)$/.test(o.memoryLimit)) throw new Refusal(`a memory limit in whole Mi or Gi: ${JSON.stringify(o.memoryLimit)}`)
+    const mb = o.sharedBuffers === undefined ? undefined : /^([0-9]{3,5})MB$/.exec(o.sharedBuffers)
+    if (o.sharedBuffers !== undefined && (!mb || Number(mb[1]) < 256 || Number(mb[1]) > 16384)) throw new Refusal(`a buffer of 256MB to 16384MB: ${JSON.stringify(o.sharedBuffers)}`)
+    const patch = {
+      ...(o.sharedBuffers !== undefined ? { metadata: { annotations: { [DRILL_SHARED_BUFFERS]: o.sharedBuffers } } } : {}),
+      ...(o.memoryLimit !== undefined ? { spec: { memory: { limit: o.memoryLimit } } } : {}),
+    }
+    const argv = ['kubectl', '-n', this.names.dbNamespace, 'patch', `databases.${GROUP}`, db, '--type=merge', '-p', JSON.stringify(patch)]
+    this.actions.push({ what: `set ${db}: ${o.memoryLimit ? `memory ${o.memoryLimit} ` : ''}${o.sharedBuffers ? `buffer ${o.sharedBuffers}` : ''}`.trim(), argv })
+    this.log(`SET DATABASE ${db} ${JSON.stringify(o)}`)
+    if (this.dry) return
+    const r = await this.x.run(argv)
+    if (r.code !== 0) throw new Error(`patch ${db}: ${r.err.trim().slice(0, 300)}`)
   }
 
   // ---- the undo log

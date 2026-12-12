@@ -4,10 +4,11 @@
 // is an index-only scan the compute keeps in memory and never asks the pageserver), "the store unreachable" is a NetworkPolicy taken off
 // the storage pods' egress (the store itself is never touched), a machine cut is the installer's own command (as a power cut does) and is
 // started again by the guard's undo log, and a lost safekeeper is replaced by the control layer's own automation (`/sk-replace`).
-import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, ackedRowsResult, analyzeReader, analyzeWriter, type Ctx } from './lib'
+import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, median, pgbenchTps, settled, type Ctx } from './lib'
 import { RESTORED_CLUSTER } from './guard'
 
-export interface Opts { want?: 'with-gateway' | 'without-gateway'; gb?: number }
+/** `memMb` and `buffers` are the buffers drill's: the database's memory in MB (4096) and the buffer sizes in MB it is measured at (128, a quarter and a half of the memory; the first is the one the others are compared with). */
+export interface Opts { want?: 'with-gateway' | 'without-gateway'; gb?: number; memMb?: number; buffers?: number[] }
 export interface DrillSpec {
   name: string
   group: 'setup' | 'pod' | 'machine' | 'store' | 'wipe' | 'restore' | 'alert' | 'uplink'
@@ -233,6 +234,130 @@ const sleepDrills: DrillSpec[] = [
       c.record('rows in the table, doubled', `${rows.length}; ${[...counts.values()].filter((v) => v > 1).length}`)
       c.note(`the old compute's log: ${(await c.g.kread(['-n', c.g.names.computeNamespace, 'logs', old.name, '--tail=400'])).split('\n').filter((l) => /WP\]|walproposer|term|FATAL|terminat/.test(l)).slice(-6).join(' | ').slice(0, 600)}`)
       await c.stopClients(); await c.g.killPod(c.g.names.computeNamespace, old.name)
+    },
+  },
+]
+
+// ---- the local cache following a compute's memory, and what a larger buffer buys
+
+const settingOf = async (c: Ctx, db: string, name: string): Promise<string> => (await c.sql(db, `select setting from pg_settings where name = '${name}'`)).trim()
+/** The cache a compute holds now, from Postgres itself: its largest and its size in use (MB), and when its Postgres started (a restart changes it). */
+async function cacheOf(c: Ctx, db: string): Promise<{ max: number; use: number; started: string }> {
+  return { max: Number(await settingOf(c, db, 'neon.max_file_cache_size')), use: Number(await settingOf(c, db, 'neon.file_cache_size_limit')), started: (await c.sql(db, 'select pg_postmaster_start_time()')).trim() }
+}
+/** Waits, up to `seconds`, for the cache in use to be `mb`; the seconds it took, or null. */
+async function waitCacheUse(c: Ctx, db: string, mb: number, seconds: number): Promise<number | null> {
+  const t0 = c.g.now()
+  while (c.g.now() - t0 < seconds * 1000) {
+    if ((await cacheOf(c, db).catch(() => null))?.use === mb) return Math.round((c.g.now() - t0) / 100) / 10
+    await c.sleep(3)
+  }
+  return null
+}
+/** The compute stopped and started again by the control layer's own calls: the next start writes its settings anew (the buffer a drill's database names, the cache from its memory). */
+async function restartCompute(c: Ctx, db: string): Promise<void> {
+  const sel = `app=peat-compute,compute=${db}`
+  await c.g.control('POST', `/db/${db}/stop`)
+  for (let i = 0; i < 60 && (await awakeComputes(c, db)) > 0; i++) await c.sleep(2)
+  await c.g.control('POST', `/db/${db}/start`)
+  if (!(await c.waitReady(c.g.names.computeNamespace, sel, 180))) throw new Error(`${db}: its compute was not Ready 180 s after a start`)
+}
+let benchRuns = 0
+/** One pgbench run from a client pod through the front door (16 sessions, prepared statements): the pod is made, read until it prints its tps line, and taken away. `args` picks the load (-S, or a mix of builtin scripts). */
+async function pgbench(c: Ctx, node: string, db: string, args: string, seconds: number): Promise<number | null> {
+  const pod = `drill-bench-${++benchRuns}`
+  await c.startClientPod(pod, node, db, `pgbench -n -M prepared -c 16 -j 4 ${args} -T ${seconds} 2>&1`)
+  const t0 = c.g.now()
+  let tps: number | null = null, log = ''
+  while (tps === null && c.g.now() - t0 < (seconds + 180) * 1000) { await c.sleep(5); log = await c.clientLog(pod).catch(() => ''); tps = pgbenchTps(log) }
+  if (tps === null) c.note(`${pod} (${args}): no tps line after ${seconds + 180} s; its log ended: ${log.trim().split('\n').slice(-3).join(' | ').slice(0, 300)}`)
+  await c.g.deleteObject(c.g.names.computeNamespace, 'Pod', pod)
+  return tps
+}
+
+const cacheDrills: DrillSpec[] = [
+  {
+    name: 'cache-follow', group: 'pod', title: 'a database given more memory while it runs: its local cache in use follows by a reload, with no restart and no session ended; then given less', minutes: 8, clear: false, machineCut: false,
+    async run(c) {
+      const D = 'drill-cache', ns = c.g.names.computeNamespace
+      await c.createDb(D); await c.waitReady(ns, `app=peat-compute,compute=${D}`, 180)
+      const start = await cacheOf(c, D)
+      c.record('cache at the start: largest, in use (MB)', `${start.max}; ${start.use}`, start.max > start.use ? 'the largest is the platform\'s maximum, the size in use is the memory' : 'THE LARGEST IS NOT ABOVE THE SIZE IN USE: nothing for the cache to grow into (the Platform\'s computes.cache)')
+      // a session open across both changes: it must still be there at the end
+      const node = clientMachine(await gather(c, D))
+      c.sqlClientOn(node)
+      await c.startClientPod('drill-session', node, D, `psql -qAtX -c "select 'session survived', pg_sleep(100)"`, { PGCONNECT_TIMEOUT: '60' })
+      const grown = Math.min(start.max, start.use * 2)
+      await c.g.setDrillDatabase(D, { memoryLimit: `${start.use * 2}Mi` })
+      const up = await waitCacheUse(c, D, grown, 90)
+      const mid = await cacheOf(c, D).catch(() => null)
+      c.record(`memory doubled to ${start.use * 2} MiB: cache in use after a reload (MB), seconds`, `${mid?.use ?? 'unread'}; ${up ?? 'NOT within 90 s'}`, `Postgres ${mid && mid.started === start.started ? 'was not restarted' : 'WAS RESTARTED OR NOT READ'}`)
+      await c.g.setDrillDatabase(D, { memoryLimit: `${start.use}Mi` })
+      const down = await waitCacheUse(c, D, start.use, 120)
+      const end = await cacheOf(c, D).catch(() => null)
+      c.record(`memory back to ${start.use} MiB: cache in use (MB), seconds`, `${end?.use ?? 'unread'}; ${down ?? 'NOT within 120 s'}`, down === null ? 'the pod\'s memory may not have been lowered (a cluster before Kubernetes 1.35 may refuse); see the Database\'s status.resize' : `Postgres ${end && end.started === start.started ? 'was not restarted' : 'WAS RESTARTED OR NOT READ'}`)
+      let session = ''
+      for (let i = 0; i < 40 && !session.trim(); i++) { session = await c.clientLog('drill-session').catch(() => ''); if (!session.trim()) await c.sleep(5) }
+      c.record('a session open through both changes', /session survived/.test(session) ? 'survived' : 'ENDED OR NOT FINISHED', session.trim().slice(0, 160))
+      await c.stopClients(); await c.g.control('DELETE', `/db/${D}`)
+    },
+  },
+  {
+    name: 'buffers', group: 'pod', title: 'what a larger buffer buys: one database of 4 GiB with about 3 GiB of often-read data (pgbench), the same read-heavy and mixed loads at 128MB of buffer and at a quarter and a half of its memory, its cache already following its memory', minutes: 75, clear: false, machineCut: false,
+    async run(c, o) {
+      const D = 'drill-buffers', ns = c.g.names.computeNamespace, MEM_MB = o.memMb ?? 4096, CLIENTS = 16
+      const gb = o.gb ?? 3, scale = Math.round(gb * 64) // a scale of pgbench is about 15 MB of accounts and their index
+      // a buffer and a cache fill while the load runs: the warm-up is rounds of one load until two in a row are within 5% of each other (at least three, at most ten), then the runs that are measured
+      const ROUND_S = 60, MAX_ROUNDS = 10, RUN_S = 60, READ_RUNS = 5, MIX_RUNS = 3
+      await c.createDb(D); await c.waitReady(ns, `app=peat-compute,compute=${D}`, 180)
+      await c.setCheckpoint(D, 30)
+      const node = clientMachine(await gather(c, D))
+      c.sqlClientOn(node)
+      // the cache first follows the memory the database is given while it runs: this is the cache the buffers are measured with
+      const start = await cacheOf(c, D)
+      await c.g.setDrillDatabase(D, { memoryLimit: `${MEM_MB}Mi` })
+      const followed = await waitCacheUse(c, D, Math.min(start.max, MEM_MB), 120)
+      c.record('the cache follows the memory the database is given (largest MB; in use before, after; seconds)', `${start.max}; ${start.use}; ${Math.min(start.max, MEM_MB)}; ${followed ?? 'NOT within 120 s'}`, followed === null ? 'NOT FOLLOWED: the restarts below start with it anyway' : '')
+      // the data: pgbench's accounts, made on the server
+      const init = `drill-bench-init`
+      await c.startClientPod(init, node, D, `pgbench -i -s ${scale} -I dtGvp 2>&1`)
+      let done = false
+      for (let t = 0; t < 360 && !done; t++) { await c.sleep(5); done = /done in /.test(await c.clientLog(init).catch(() => '')) }
+      c.note(`pgbench -i -s ${scale}: ${done ? 'done' : 'NOT FINISHED in 30 minutes'}; log: ${(await c.clientLog(init).catch(() => '')).trim().split('\n').slice(-2).join(' | ').slice(0, 240)}`)
+      await c.g.deleteObject(ns, 'Pod', init)
+      for (let k = 0; k < 120 && !(await c.flushed(D).catch(() => false)); k++) await c.sleep(5) // (a pageserver that restarts under the load is waited for)
+      c.record('the data (pgbench scale; database size)', `${scale}; ${(await c.sql(D, "select pg_size_pretty(pg_database_size('app')), pg_database_size('app')")).trim()}`, `asked for about ${gb} GiB of often-read data`)
+      // the same loads at each buffer, the compute started anew for each so that it takes the buffer, the cache in use already the memory
+      const sizes = o.buffers ?? [128, MEM_MB / 4, MEM_MB / 2]
+      const medians: { read: number | null; mixed: number | null }[] = []
+      for (const mb of sizes) {
+        // 128MB is the platform's own: the database carries no buffer of its own for it
+        if (mb !== 128) await c.g.setDrillDatabase(D, { sharedBuffers: `${mb}MB` })
+        await restartCompute(c, D)
+        const now = await cacheOf(c, D), buffers = (await settingOf(c, D, 'shared_buffers')).trim()
+        c.record(`${mb}MB: shared_buffers in blocks of 8 kB; cache largest, in use (MB)`, `${buffers}; ${now.max}; ${now.use}`, `asked ${mb}MB (${mb * 128} blocks)`)
+        const rounds: number[] = []
+        while (rounds.length < MAX_ROUNDS && !settled(rounds)) { const t = await pgbench(c, node, D, '-S', ROUND_S); if (t === null) break; rounds.push(t) }
+        const hit0 = (await c.sql(D, "select blks_hit, blks_read from pg_stat_database where datname = 'app'")).trim().split('|').map(Number)
+        const reads: number[] = []
+        for (let i = 0; i < READ_RUNS; i++) { const t = await pgbench(c, node, D, '-S', RUN_S); if (t !== null) reads.push(t) }
+        const hit1 = (await c.sql(D, "select blks_hit, blks_read from pg_stat_database where datname = 'app'")).trim().split('|').map(Number)
+        const dh = (hit1[0] ?? 0) - (hit0[0] ?? 0), dr = (hit1[1] ?? 0) - (hit0[1] ?? 0)
+        const mixes: number[] = []
+        for (let i = 0; i < MIX_RUNS; i++) { const t = await pgbench(c, node, D, '-b select-only@9 -b tpcb-like@1', RUN_S); if (t !== null) mixes.push(t) }
+        const read = median(reads), mixed = median(mixes)
+        medians.push({ read, mixed })
+        c.record(`${mb}MB: read-heavy (select-only, ${CLIENTS} sessions) tps: warm-up rounds of ${ROUND_S} s until settled; ${READ_RUNS} runs of ${RUN_S} s; median`, `${rounds.map((t) => Math.round(t)).join(', ') || 'none'}${settled(rounds) ? '' : ' (NOT SETTLED)'}; ${reads.map((t) => Math.round(t)).join(', ') || 'none'}; ${read === null ? 'none' : Math.round(read)}`, `buffer hits ${dh + dr > 0 ? Math.round((dh / (dh + dr)) * 1000) / 10 : 'unread'}% of the blocks read in the measured runs`)
+        c.record(`${mb}MB: mixed (9 select-only to 1 tpcb-like) tps: ${MIX_RUNS} runs of ${RUN_S} s; median`, `${mixes.map((t) => Math.round(t)).join(', ') || 'none'}; ${mixed === null ? 'none' : Math.round(mixed)}`)
+      }
+      const base = medians[0]!.read, names = sizes.map((mb) => `${mb}MB`).join(', ')
+      const gains = (pick: (m: { read: number | null; mixed: number | null }) => number | null) => sizes.slice(1).map((mb, i) => `${mb}MB ${gainPercent(pick(medians[0]!), pick(medians[i + 1]!)) ?? 'n/a'}%`).join(', ')
+      c.record(`read-heavy median tps by buffer (${names})`, medians.map((m) => m.read ?? 'none').join('; '), `gain over ${sizes[0]}MB: ${gains((m) => m.read)}`)
+      c.record(`mixed median tps by buffer (${names})`, medians.map((m) => m.mixed ?? 'none').join('; '), `gain over ${sizes[0]}MB: ${gains((m) => m.mixed)}`)
+      // the bar is about a quarter of the memory: judged only when the sizes include it, against the first
+      const quarter = sizes.indexOf(MEM_MB / 4)
+      c.record(`the bar: a buffer of a quarter of the memory (${MEM_MB / 4}MB) gives at least 20% more read-heavy transactions per second than ${sizes[0]}MB`, quarter > 0 ? barVerdict(base, medians[quarter]!.read) : 'NOT JUDGED: the sizes asked for do not include a quarter of the memory', 'this platform and this machine only: the live platform decides')
+      await c.stopClients(); await c.g.control('DELETE', `/db/${D}`)
     },
   },
 ]
@@ -714,5 +839,5 @@ const setup: DrillSpec = {
   },
 }
 
-export const DRILLS: DrillSpec[] = [setup, ...podDrills, ...sleepDrills, ...machineDrills, ...storeDrills, ...wipeDrills, ...restoreDrills, ...alertDrills, ...uplinkDrills]
+export const DRILLS: DrillSpec[] = [setup, ...podDrills, ...sleepDrills, ...cacheDrills, ...machineDrills, ...storeDrills, ...wipeDrills, ...restoreDrills, ...alertDrills, ...uplinkDrills]
 export const byName = (n: string) => DRILLS.find((d) => d.name === n)
