@@ -6,7 +6,7 @@ import { DEFAULT_NAMES } from '../src/names'
 import { DRILLS } from '../src/drills/drills'
 import { FAKE_MACHINES, FakeClock, FakeCtx, PlanExec, fakeSettings } from '../src/drills/fake'
 import { CLEAR_MINUTES, DEFAULT_VOLUMES, Guard, PEAT_ALERTS, RESTORED_CLUSTER, Refusal, SILENCE_MINUTES, assertMachine, assertNamespace, assertNoPending, assertReplayable, drillSettings, egressReachesStore, machineCommand, namespacesOf, parseMachineCommand, peatAlertNames, pendingPath, quietConflict, readPending, silenceMatchers, volumeTarget, type DrillSettings, type Exec, type Replay, type Result, type Shape } from '../src/drills/guard'
-import { DB, READER_EXPECT, READER_SQL, FILLER_BYTES, FILLER_ROWS, ackedRowsResult, analyzeReader, analyzeWriter, diffSnapshots, sqlClientAction, type Snapshot } from '../src/drills/lib'
+import { DB, READER_EXPECT, READER_SQL, FILLER_BYTES, FILLER_ROWS, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, diffSnapshots, gainPercent, median, pgbenchTps, sqlClientAction, type Snapshot } from '../src/drills/lib'
 import { plan } from '../src/drills/run'
 
 /**
@@ -357,6 +357,19 @@ describe('the silence', () => {
     for (const [db, n] of [['tenant-one', 30], ['par200', 30], ['drill-x', 5], ['drill-x', 300], ['drill-x', 30.5]] as const) await expect(g.setTenantCheckpoint(db, n)).rejects.toBeInstanceOf(Refusal)
     expect(read('drills.ts')).toContain('await c.setCheckpoint(D, 30)')
     expect(read('drills.ts')).toContain('await c.setCheckpoint(DB, 30)')
+  })
+  test('a drill database\'s memory and buffer are one merge patch of its own object, and only a drill database\'s, in whole Mi or Gi and 256 to 16384 MB', async () => {
+    const x = new PlanExec(); const g = guard(x, true)
+    await g.setDrillDatabase('drill-buffers', { memoryLimit: '4096Mi', sharedBuffers: '1024MB' })
+    const set = g.actions.find((a) => a.what.startsWith('set drill-buffers'))!
+    expect(set.argv).toEqual(['kubectl', '-n', DEFAULT_NAMES.dbNamespace, 'patch', 'databases.peat.zabaca.com', 'drill-buffers', '--type=merge', '-p', JSON.stringify({ metadata: { annotations: { 'peat.zabaca.com/drill-shared-buffers': '1024MB' } }, spec: { memory: { limit: '4096Mi' } } })])
+    // a dry run sends nothing
+    expect(x.argvs.some((a) => a.includes('patch'))).toBe(false)
+    for (const [db, o] of [['orders', { memoryLimit: '4Gi' }], ['tenant-one', { sharedBuffers: '1024MB' }], ['drill-x', { memoryLimit: '4GB' }], ['drill-x', { memoryLimit: '0Gi' }], ['drill-x', { memoryLimit: '4Gi; x' }], ['drill-x', { sharedBuffers: '128MB' }], ['drill-x', { sharedBuffers: '16385MB' }], ['drill-x', { sharedBuffers: '1GB' }]] as const) await expect(g.setDrillDatabase(db, o), `${db} ${JSON.stringify(o)}`).rejects.toBeInstanceOf(Refusal)
+    // for real, the one command goes to the Database object in the databases' namespace and a failure says so
+    const rec = new Recorder(() => ({ code: 1, out: '', err: 'denied' }))
+    await expect(guard(rec).setDrillDatabase('drill-x', { memoryLimit: '2Gi' })).rejects.toThrow(/patch drill-x: denied/)
+    expect(rec.argvs).toHaveLength(1)
   })
   test('the alerts the drills test are the platform\'s own, the six stuck states are covered once each, and only the critical one is let through', () => {
     // the two alerts of the safekeepers' replacement rest on their rule tests, not on a drill
@@ -775,5 +788,39 @@ describe('the clients and the analysis', () => {
     const dns = { ns: 'kube-system', name: 'coredns-1', uid: 'ffff6666', node: 'main', restarts: 0, job: false }
     const d = diffSnapshots(snap([runner, own, dns]), snap([{ ...runner, restarts: 2 }, { ...own, restarts: 3 }, { ...dns, restarts: 1 }]), { platform: NAMESPACES })
     expect(d.flagged).toEqual(['ci-runners/runner-1: restarts 0 to 2'])
+  })
+})
+
+describe('the numbers the buffer measurement reads', () => {
+  test('pgbench\'s transactions per second are read from its closing line, and a run that did not finish has none', () => {
+    const log = 'pgbench (19devel)\ntransaction type: <builtin: select only>\nnumber of transactions actually processed: 91234\nlatency average = 0.700 ms\ninitial connection time = 31.2 ms\ntps = 22834.567890 (without initial connection time)\n'
+    expect(pgbenchTps(log)).toBe(22834.56789)
+    expect(pgbenchTps('progress: 5.0 s, 20000.0 tps, lat 0.8 ms\n')).toBeNull()
+    expect(pgbenchTps('')).toBeNull()
+    expect(pgbenchTps('tps = 12 (including connections establishing)')).toBeNull()
+  })
+  test('the median is the middle one, the mean of the two in the middle for an even count, and nothing for none', () => {
+    expect(median([30, 10, 20])).toBe(20)
+    expect(median([40, 10, 30, 20])).toBe(25)
+    expect(median([7])).toBe(7)
+    expect(median([])).toBeNull()
+  })
+  test('the gain is in per cent to one decimal, and the bar is met at 20% and not below it', () => {
+    expect(gainPercent(1000, 1250)).toBe(25)
+    expect(gainPercent(1000, 1234)).toBe(23.4)
+    expect(gainPercent(1000, 900)).toBe(-10)
+    expect(gainPercent(null, 1250)).toBeNull()
+    expect(gainPercent(0, 1250)).toBeNull()
+    expect(gainPercent(1000, null)).toBeNull()
+    expect(barVerdict(1000, 1200)).toMatch(/^MET: 20% more/)
+    expect(barVerdict(1000, 1199)).toMatch(/^NOT MET: 19.9% more/)
+    expect(barVerdict(1000, null)).toMatch(/^NOT JUDGED/)
+    expect(barVerdict(null, 1300)).toMatch(/^NOT JUDGED/)
+  })
+  test('the measurement compares 128MB with a quarter and a half of 4 GiB, after the cache has followed the memory, and never gives a drill\'s buffer to another database', () => {
+    const text = read('drills.ts')
+    expect(text).toContain("const sizes = [128, MEM_MB / 4, MEM_MB / 2]")
+    expect(text.indexOf('waitCacheUse(c, D, Math.min(start.max, MEM_MB), 120)')).toBeLessThan(text.indexOf('const sizes = [128'))
+    expect(text).toContain("const D = 'drill-buffers'")
   })
 })

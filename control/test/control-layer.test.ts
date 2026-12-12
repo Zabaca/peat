@@ -155,3 +155,131 @@ describe('reconcileComputes over a Deployment whose placement is older than the 
     expect(patched()).toHaveLength(calls)
   })
 })
+
+// ---- a running compute's cache follows its memory, driven over the same API server in memory
+// What is stood in for besides `kube`: the network. The storage controller, a safekeeper and the compute's own compute_ctl answer from `answer` below, so that what the loop posts to a compute's /configure is read from the call.
+
+describe('reconcileSizes: a running compute\'s local cache follows the memory its pod has', () => {
+  let sizes: typeof import('../src/control/databases-run')
+  const POD_IP = '10.244.1.7'
+  const posted: { url: string; body: any }[] = []
+  let configureAnswer = 200
+  const tenant = 'a'.repeat(32), timeline = 'b'.repeat(32)
+  const conf = (max: number, now: number) => `ssl=on\nshared_buffers=128MB\nneon.max_file_cache_size=${max}MB\nneon.file_cache_size_limit=${now}MB\nneon.file_cache_path='/var/cache/peat/file.cache'\n`
+  const spec = (c: string) => ({ spec: { cluster: { postgresql_conf: c, roles: [] }, pageserver_connstring: 'postgresql://no_user@old:6400' }, compute_ctl_config: { jwks: { keys: [] } } })
+  const storedConf = () => {
+    const s = api.get('v1', 'secrets', cns, 'compute-orders')
+    return JSON.parse(Buffer.from(s.data['config.json'], 'base64').toString()).spec.cluster.postgresql_conf as string
+  }
+  let uids = 0 // a pod of each test is another pod: what the loop remembers of a pod it remembers by its uid
+  const podOf = (limit: string, over: Record<string, any> = {}) => api.put({
+    apiVersion: 'v1', kind: 'Pod',
+    metadata: { name: 'compute-orders-x', namespace: cns, labels: { app: 'peat-compute', compute: 'orders' }, uid: `pod-uid-${++uids}` },
+    spec: { nodeName: 'machine-1', containers: [{ name: 'compute', resources: { requests: { memory: '512Mi' }, limits: { memory: limit } } }] },
+    status: { phase: 'Running', podIP: POD_IP, conditions: [{ type: 'Ready', status: 'True' }], containerStatuses: [{ name: 'compute', resources: { requests: { memory: '512Mi' }, limits: { memory: over['applied'] ?? limit } } }] },
+  })
+  /** One pass of the size loop, and the follow it starts in the background, waited for. */
+  const pass = async () => {
+    const lines: string[] = []
+    const log = console.log
+    console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')) }
+    try {
+      await sizes.reconcileSizes()
+      for (let i = 0; i < 100 && !lines.some((l) => /cache (followed|could not follow)/.test(l)) && !(posted.length && configureAnswer === 200 && api.calls.some((c) => c.startsWith('PATCH') && c.includes('/secrets/compute-orders'))); i++) await new Promise((res) => setTimeout(res, 10))
+      await new Promise((res) => setTimeout(res, 30))
+    } finally { console.log = log }
+    return lines
+  }
+  beforeAll(async () => { sizes = await import('../src/control/databases-run') })
+  beforeEach(async () => {
+    api = new FakeKube()
+    posted.length = 0; configureAnswer = 200
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'peat-db' }, status: { tenant, timeline, pgVersion: 19, createdAt: new Date(Date.now() - 3_600_000).toISOString(), record: { mode: 'primary', root: true, port: 15010 } } })
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(spec(conf(8192, 1024)))).toString('base64') } })
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url)
+      if (u.includes(':3080/configure')) { posted.push({ url: u, body: JSON.parse(String(init?.body)) }); return new Response(configureAnswer === 200 ? '{}' : 'no', { status: configureAnswer }) }
+      if (u.includes(`/control/v1/tenant/${tenant}`)) return new Response(JSON.stringify({ shards: [{ node_attached: 1 }] }))
+      if (u.includes(`/v1/tenant/${tenant}/timeline/${timeline}`) && u.includes('safekeeper-w1-0')) return new Response(JSON.stringify({ mconf: { members: [{ host: 'sk-1', pg_port: 5454 }], generation: 1 } }))
+      return Promise.reject(new Error(`no network in this test: ${u}`))
+    }) as unknown as typeof fetch
+    const log = console.log
+    console.log = () => {}
+    try { await leader.leaderTick() } finally { console.log = log }
+    expect(leader.isLeader).toBe(true)
+  })
+
+  test('a compute whose memory grew gets a larger cache by one reload: its stored spec posted to compute_ctl with only the size line changed, then kept, and nothing replaced', async () => {
+    podOf('4Gi')
+    const lines = await pass()
+    expect(posted).toHaveLength(1)
+    expect(posted[0]!.url).toBe(`http://${POD_IP}:3080/configure`)
+    expect(posted[0]!.body.spec.cluster.postgresql_conf).toBe(conf(8192, 4096))
+    // the stored spec says what the compute has now
+    expect(storedConf()).toBe(conf(8192, 4096))
+    expect(lines.some((l) => l.includes('its cache followed its memory: 1024 MB to 4096 MB'))).toBe(true)
+    // the pod serves on: nothing was deleted or restarted
+    expect(api.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
+    expect(api.get('v1', 'pods', cns, 'compute-orders-x')).toBeDefined()
+  })
+
+  test('a compute whose cache has what its memory gives is not touched, and a pass after a reload does not post again', async () => {
+    podOf('1Gi')
+    await pass()
+    expect(posted).toEqual([])
+    // the same pod resized to 4 GiB: one reload; the next pass finds the stored spec as it should be
+    api.put({ ...api.get('v1', 'pods', cns, 'compute-orders-x'), spec: { nodeName: 'machine-1', containers: [{ name: 'compute', resources: { requests: { memory: '512Mi' }, limits: { memory: '4Gi' } } }] }, status: { ...api.get('v1', 'pods', cns, 'compute-orders-x').status, containerStatuses: [{ name: 'compute', resources: { requests: { memory: '512Mi' }, limits: { memory: '4Gi' } } }] } })
+    await pass()
+    expect(posted).toHaveLength(1)
+    await pass()
+    expect(posted).toHaveLength(1)
+  })
+
+  test('a compute given less memory gets a smaller cache, never below nothing and never past the largest it started with', async () => {
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(spec(conf(2048, 2048)))).toString('base64') } })
+    podOf('1Gi', { applied: '1Gi' })
+    await pass()
+    expect(storedConf()).toBe(conf(2048, 1024))
+  })
+  test('a memory beyond the largest cache the compute started with stops at the largest', async () => {
+    podOf('16Gi')
+    await pass()
+    expect(storedConf()).toBe(conf(8192, 8192))
+  })
+
+  test('the memory the kubelet has applied counts, not the one asked for: a resize not applied yet changes nothing', async () => {
+    podOf('4Gi', { applied: '1Gi' })
+    await pass()
+    expect(posted).toEqual([])
+    expect(storedConf()).toBe(conf(8192, 1024))
+  })
+
+  test('a compute not Ready is left alone', async () => {
+    const p = podOf('4Gi')
+    api.put({ ...p, status: { ...p.status, conditions: [{ type: 'Ready', status: 'False' }] } })
+    await pass()
+    expect(posted).toEqual([])
+  })
+
+  test('compute_ctl refuses: the stored spec is not changed, the failure is said, the compute is not replaced, and the same size is not asked again within a minute', async () => {
+    configureAnswer = 500
+    podOf('4Gi')
+    const lines = await pass()
+    expect(posted).toHaveLength(1)
+    expect(storedConf()).toBe(conf(8192, 1024))
+    expect(lines.some((l) => l.includes('its cache could not follow its memory to 4096 MB') && l.includes('500'))).toBe(true)
+    expect(api.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
+    await pass()
+    expect(posted).toHaveLength(1)
+  })
+
+  test('a compute started with no cache, or by a release whose largest cache was its size in use, has nothing to follow', async () => {
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(spec('ssl=on\nshared_buffers=128MB\n'))).toString('base64') } })
+    podOf('4Gi')
+    await pass()
+    expect(posted).toEqual([])
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(spec(conf(1024, 1024)))).toString('base64') } })
+    await pass()
+    expect(posted).toEqual([])
+  })
+})

@@ -7,7 +7,7 @@ import { type MemberProbe, ownMemberProbe, recoverDecision, recoverStep, type Re
 import { CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE } from './config'
 import { apply, hex32, kube, kubeletSummary, ok, scoped, storcon } from './cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
-import { depPath, livePod, podReady } from './compute'
+import { depPath, followCacheToMemory, livePod, podReady } from './compute'
 import { nameService, startCompute, stopCompute, stopThroughDoor } from './database'
 import { bump } from './watch'
 import { replacementOpen } from './safekeepers'
@@ -282,6 +282,12 @@ export async function reconcileSizes() {
         else { console.log(`database: ${ns}/${name}: its running compute resized to ${asked}`); note = 'its new size is being applied' }
       }
       if (patch && resizeUnsupported) note = RESIZE_UNSUPPORTED
+      // its cache follows the memory it has (the kubelet's word, not the ask): a reload, in the background, so a compute that is slow to answer holds up no other
+      void followCacheToMemory(p).then((r) => {
+        if (!r) return
+        if (r.did === 'reloaded') { bump('cache_resizes_total'); console.log(`database: ${ns}/${name}: its cache followed its memory: ${r.from} MB to ${r.to} MB in use, by a reload`) }
+        else { bump('cache_resize_failures_total'); console.log(`database: ${ns}/${name}: its cache could not follow its memory to ${r.to} MB (${r.why}): tried again within a minute`) }
+      }, (e) => console.log(`database: ${ns}/${name}: its cache and its memory: ${e}`))
       // what the pod has now (the kubelet's own word where it gives one), and why it is not what was asked
       const has = (p.status?.containerStatuses ?? []).find((c: any) => c.name === 'compute')?.resources ?? p.spec.containers?.[0]?.resources ?? {}
       const memory = { request: String(has.requests?.memory ?? ''), limit: String(has.limits?.memory ?? '') }

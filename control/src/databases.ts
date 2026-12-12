@@ -17,6 +17,10 @@ export const COPYING = `${GROUP}/copying`
 export const DELETE_AFTER = `${GROUP}/delete-after`
 /** On a drill's Database: the control layer gives it a name beginning `drill`, and deletes its data at once (no hold). */
 export const DRILL = `${GROUP}/drill`
+/** On a drill's Database: the buffer its compute starts with (`1024MB`), for the drill that measures what a larger buffer buys. A database that is not a drill's is never given one (`sharedBuffersOf`). */
+export const DRILL_SHARED_BUFFERS = `${GROUP}/drill-shared-buffers`
+/** The buffer every compute starts with (Postgres's `shared_buffers`, read only at start). */
+export const DEFAULT_SHARED_BUFFERS = '128MB'
 export const DB_NAME = /^[a-z][a-z0-9-]{0,30}$/
 
 export interface DbObject {
@@ -44,6 +48,13 @@ const older = (a: DbObject, b: DbObject) => String(a.metadata.creationTimestamp 
 
 /** A drill's database: the platform's drills alone make one (the annotation and a name beginning `drill`, which a person's call is refused). */
 export const isDrill = (o: DbObject) => o.metadata.annotations?.[DRILL] === 'true' && o.metadata.name.startsWith('drill')
+
+/** The buffer a database's compute starts with: the platform's 128MB, or, on a drill's database alone, the size its annotation names (256MB to 16384MB, whole MB); anything else is the platform's. */
+export function sharedBuffersOf(o: Pick<DbObject, 'metadata'> | undefined): string {
+  const v = o?.metadata?.annotations?.[DRILL_SHARED_BUFFERS]
+  const mb = /^([0-9]{3,5})MB$/.exec(String(v ?? ''))
+  return o && isDrill(o as DbObject) && mb && Number(mb[1]) >= 256 && Number(mb[1]) <= 16384 ? String(v) : DEFAULT_SHARED_BUFFERS
+}
 
 /**
  * The next thing to do about `o`, given every Database (`all`), the records the platform namespace keeps (`records`: by name, the namespace

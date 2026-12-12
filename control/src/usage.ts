@@ -36,6 +36,36 @@ export function usageLines(pods: any[]): string[] {
 /** The size in MiB of the volume that holds a local cache of `mb` MiB: the cache and a little over (a tenth, at least 64 MiB), so the file's own bookkeeping never fills it. */
 export const cacheVolumeMi = (mb: number): number => mb + Math.max(64, Math.ceil(mb / 10))
 
+// ---- the local cache follows a compute's memory
+// A compute starts with the cache's largest size (`neon.max_file_cache_size`, read by Postgres only at start) at the platform's maximum (`computes.cache`, which also sizes the cache's volume) and the size in use
+// (`neon.file_cache_size_limit`, changed by a reload) at the memory it has: a compute given more memory, in place or by autoscale, gets a larger cache in use by a reload, with no restart. The cache is a file on disk
+// and the machine's page cache holds as much of it as the memory leaves room for, so the size in use is the memory itself; the file is never larger than the volume made for it.
+/** The cache size in use, in MiB, for a compute with `limitBytes` of memory whose cache may be as large as `ceilingMb`: the memory, whole MiB, never past the ceiling. */
+export const cacheInUseMb = (limitBytes: number, ceilingMb: number): number => Math.max(0, Math.min(Math.floor(ceilingMb), Math.floor(limitBytes / MI)))
+/** The memory limit a compute pod has in bytes: the one its kubelet applied (the pod's own word), else the one it asks for; undefined when it has none. */
+export function appliedLimit(pod: any): number | undefined {
+  const asked = (pod?.spec?.containers ?? []).find((x: any) => x.name === 'compute')?.resources?.limits?.memory
+  const applied = (pod?.status?.containerStatuses ?? []).find((x: any) => x.name === 'compute')?.resources?.limits?.memory
+  return quantityBytes(applied ?? asked)
+}
+/**
+ * The change a running compute's cache needs to follow its memory, or null: `conf` is the compute's stored Postgres settings (what it holds now), `pod` the compute's pod. A compute started with no cache has no
+ * size lines, and one from before the cache followed memory has its largest equal to its size in use and a limit that no larger cache could follow, so each comes out null. A size may be smaller than before: the cache shrinks with the memory.
+ */
+export function cacheFollowStep(pod: any, conf: string): { from: number; to: number } | null {
+  const limit = appliedLimit(pod), ceiling = confMb(conf, 'neon.max_file_cache_size'), from = confMb(conf, 'neon.file_cache_size_limit')
+  if (limit === undefined || ceiling === undefined || from === undefined) return null
+  const to = cacheInUseMb(limit, ceiling)
+  return to === from ? null : { from, to }
+}
+/** A size line of a compute's Postgres settings (`key=1024MB`), in MiB; undefined when the settings have none. */
+export function confMb(conf: string, key: string): number | undefined {
+  const m = new RegExp(`^${key.replace(/\./g, '\\.')}=([0-9]+)MB$`, 'm').exec(conf)
+  return m ? Number(m[1]) : undefined
+}
+/** The settings with the size line of `key` set to `mb` MiB (the line is where it was); unchanged when the settings have no such line. */
+export const withConfMb = (conf: string, key: string, mb: number): string => conf.replace(new RegExp(`^${key.replace(/\./g, '\\.')}=[0-9]+MB$`, 'm'), `${key}=${mb}MB`)
+
 // ---- a compute's memory: what a database asks for, and what its pod has
 
 export interface Memory { request: string; limit: string }

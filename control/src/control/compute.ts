@@ -1,13 +1,14 @@
 // Part of the control layer's program (src/control.ts says what the program is): a compute: its spec, the key compute_ctl trusts, and the Deployment of one pod it is.
 import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as edSign } from 'node:crypto'
-import { type Db } from '../records'
+import { type Db, dbObjectPath } from '../records'
+import { sharedBuffersOf } from '../databases'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
 import { computeImageFor, placementPatch } from '../storage-spec'
 import { CNS, COMPUTE_CACHE_MB, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S } from './config'
 import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
-import { dbObjects, patchDbStatus } from './db-records'
+import { dbObjects, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
-import { cacheVolumeMi, type Memory, watcherScript } from '../usage'
+import { autoscaleOf, cacheFollowStep, cacheInUseMb, cacheVolumeMi, desiredMemory, mi, type Memory, quantityBytes, scaledRequest, watcherScript, withConfMb } from '../usage'
 
 // The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
 
@@ -23,7 +24,7 @@ export function scram(password: string, iterations = 4096): string {
 // TLS for logins: the certificate and key are the database's own, from the Secret `tls-<db>` that cert-manager makes for its Certificate (the platform's CA signs it) and the pod mounts at /tls; hba_file is the
 // platform's ConfigMap `peat-pg-hba`, mounted at /hba (a remote login must be TLS and scram-sha-256)
 const TLS_CONF = ["ssl=on", "ssl_cert_file='/tls/tls.crt'", "ssl_key_file='/tls/tls.key'", "ssl_min_protocol_version='TLSv1.2'", "hba_file='/hba/pg_hba.conf'"]
-const BASE_CONF = [...TLS_CONF, 'shared_buffers=128MB', 'effective_io_concurrency=2', 'fsync=off', 'max_connections=100', 'wal_level=logical', 'wal_sender_timeout=5s', 'wal_keep_size=0', 'restart_after_crash=off', "shared_preload_libraries='neon'", "listen_addresses='0.0.0.0'"]
+const BASE_CONF = [...TLS_CONF, 'effective_io_concurrency=2', 'fsync=off', 'max_connections=100', 'wal_level=logical', 'wal_sender_timeout=5s', 'wal_keep_size=0', 'restart_after_crash=off', "shared_preload_libraries='neon'", "listen_addresses='0.0.0.0'"]
 const PRIMARY_CONF = ['max_replication_write_lag=15MB', 'max_replication_flush_lag=10GB', "synchronous_standby_names='walproposer'"]
 
 // The compute's wait on a pageserver that has stopped answering: a backend with a request in flight on a connection that the pageserver's death did not close waits for the whole of
@@ -39,11 +40,14 @@ export const psConnstr = (host: string) => `postgresql://no_user@${host}:6400${P
 /** Where the local cache's file is, on a volume of its own: its size is the cache's and a little over, so the cache can never take the scratch directory's room nor the scratch the cache's. */
 export const CACHE_DIR = '/var/cache/peat'
 
-function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any) {
-  const conf = [...BASE_CONF]
-  // the local cache: its largest size is fixed at the compute's start; its size in use can be changed by a reload, up to that
+/** What a compute is started with that depends on the database: its memory limit (the cache's size in use follows it) and its buffer. */
+export interface ComputeStart { memoryLimit: string; sharedBuffers: string }
+function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any, start: ComputeStart) {
+  const conf = [...BASE_CONF, `shared_buffers=${start.sharedBuffers}`]
+  // the local cache: its largest size (the platform's maximum, which the cache's volume is made for) is fixed at the compute's start; its size in use is the memory the compute has now and is changed by a reload
+  // as that changes (followCacheToMemory below), up to the largest
   // (the file is on the pod's `cache` volume: startCompute writes these lines only for a pod it makes from the current template, which has the volume at this size)
-  if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)
+  if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, COMPUTE_CACHE_MB)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)
   if (PS_RESPONSE_DISCONNECT_MS) conf.push(`neon.pageserver_response_disconnect_timeout=${PS_RESPONSE_DISCONNECT_MS}`)
   if (d.mode === 'primary') conf.push(...PRIMARY_CONF)
   else {
@@ -115,18 +119,31 @@ export async function livePod(name: string): Promise<any | null> {
 }
 export const podReady = (p: any): boolean => !!p?.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')
 
+/**
+ * The memory a database's compute is started with: its own (`spec.memory` of its object) over the platform's; and whether its size is
+ * left to its use (`spec.autoscale`): it then starts at its least, with a watcher of its own memory. A compute that is no database's (a
+ * move's target) has the platform's size.
+ */
+export async function sizeFor(d: { namespace: string; name: string }): Promise<{ memory: Memory; autoscaled: boolean; sharedBuffers: string }> {
+  const o = await kube('GET', dbObjectPath(d.namespace, d.name))
+  const spec = o.status === 200 ? o.json?.spec : undefined
+  const platform = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }
+  const scale = autoscaleOf(spec)
+  const sharedBuffers = sharedBuffersOf(o.status === 200 ? o.json : undefined)
+  return scale ? { memory: { request: scaledRequest(spec?.memory?.request, platform.request, scale.min), limit: mi(scale.min) }, autoscaled: true, sharedBuffers } : { memory: desiredMemory(spec?.memory, platform), autoscaled: false, sharedBuffers }
+}
 /** The compute's spec as it should be now, written into its Secret (create or replace). */
-export async function writeSpec(d: Db): Promise<void> {
+export async function writeSpec(d: Db, start: ComputeStart): Promise<void> {
   const pw = Buffer.from(ok(await kube('GET', `/api/v1/namespaces/${NS}/secrets/db-${d.root ? d.name : rootOf(d)}-login`), 'read login').json.data.password, 'base64').toString()
   const node = await attachedNode(d.tenant)
   const sk = await safekeepersOf(d.tenant, d.timeline)
-  const cfg = computeSpec(d, pw, pageserverHost(node), sk, (await jwtKeyPair()).jwk)
+  const cfg = computeSpec(d, pw, pageserverHost(node), sk, (await jwtKeyPair()).jwk, start)
   await apply(`/api/v1/namespaces/${CNS}/secrets`, `compute-${d.name}`, { apiVersion: 'v1', kind: 'Secret', metadata: { name: `compute-${d.name}`, namespace: CNS, labels: { 'peat-compute-spec': 'true' } }, stringData: { 'config.json': JSON.stringify(cfg) } })
 }
 /** Keep the stored spec's pageserver and safekeepers current without touching its login hash: for a compute about to be made again, or one that is not running while the storage moved. */
 export async function refreshSpec(d: Db): Promise<void> {
   const got = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`)
-  if (got.status !== 200) return writeSpec(d)
+  if (got.status !== 200) { const size = await sizeFor(d); return writeSpec(d, { memoryLimit: size.memory.limit, sharedBuffers: size.sharedBuffers }) }
   const cfg = JSON.parse(Buffer.from(got.json.data['config.json'], 'base64').toString())
   cfg.spec.pageserver_connstring = psConnstr(pageserverHost(await attachedNode(d.tenant)))
   cfg.spec.storage_auth_token = tenantToken(d.tenant)
@@ -136,6 +153,53 @@ export async function refreshSpec(d: Db): Promise<void> {
     cfg.spec.safekeepers_generation = sk.generation
   }
   await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`, { stringData: { 'config.json': JSON.stringify(cfg) } }, 'application/merge-patch+json')
+}
+
+// ---- a running compute's cache follows its memory
+// The cache's size in use is a setting Postgres reloads (`neon.file_cache_size_limit`, up to the largest the compute started with, which is `neon.max_file_cache_size` in its stored spec), so when a compute's memory has
+// changed (a resize, autoscale) its spec is posted to compute_ctl's /configure with the new size: no restart, no dropped session (the call the certificate renewal and the compute hook make too). The stored spec says what the
+// compute has: it is changed only after compute_ctl accepted the new one, so a failed call is tried again. A compute started with no cache, or by an older release (its largest equal to its size in use), has nothing to follow.
+const cacheFollowing = new Set<string>()
+const cacheFollowTried = new Map<string, number>()
+export const CACHE_RETRY_MS = 60_000
+/** The result of one look at a compute's cache: `reloaded` (with the size), `failed` (why), or nothing to do. */
+export type CacheFollow = { did: 'reloaded'; from: number; to: number } | { did: 'failed'; to: number; why: string } | null
+export async function followCacheToMemory(p: any): Promise<CacheFollow> {
+  const uid = String(p.metadata?.uid ?? ''), name = String(p.metadata?.labels?.compute ?? '')
+  if (!uid || !name || cacheFollowing.has(uid) || !podReady(p) || !p.status?.podIP) return null
+  const secret = `/api/v1/namespaces/${CNS}/secrets/compute-${name}`
+  const read = async () => {
+    const got = await kube('GET', secret)
+    if (got.status !== 200) return null
+    const cfg = JSON.parse(Buffer.from(got.json.data['config.json'], 'base64').toString())
+    return { cfg, conf: String(cfg?.spec?.cluster?.postgresql_conf ?? '') }
+  }
+  const first = await read()
+  const step = first ? cacheFollowStep(p, first.conf) : null
+  if (!step) return null
+  const want = step.to
+  if ((cacheFollowTried.get(`${uid}:${want}`) ?? 0) > Date.now() - CACHE_RETRY_MS) return null
+  cacheFollowTried.set(`${uid}:${want}`, Date.now())
+  cacheFollowing.add(uid)
+  try {
+    const d = await getDb(name)
+    if (!d) return null
+    await refreshSpec(d)
+    const now = await read()
+    const again = now ? cacheFollowStep(p, now.conf) : null
+    if (!now || !again) return null
+    const cfg = now.cfg
+    cfg.spec.cluster.postgresql_conf = withConfMb(now.conf, 'neon.file_cache_size_limit', again.to)
+    const r = await fetch(`http://${p.status.podIP}:3080/configure`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await adminToken()}` }, body: JSON.stringify(cfg), signal: AbortSignal.timeout(20_000) })
+    if (!r.ok) return { did: 'failed', to: want, why: `configure answered ${r.status} ${(await r.text()).slice(0, 160)}` }
+    await kube('PATCH', secret, { stringData: { 'config.json': JSON.stringify(cfg) } }, 'application/merge-patch+json')
+    return { did: 'reloaded', from: again.from, to: again.to }
+  } catch (e) {
+    return { did: 'failed', to: want, why: String(e) }
+  } finally {
+    cacheFollowing.delete(uid)
+    for (const k of cacheFollowTried.keys()) if (cacheFollowTried.size > 2000 && Date.now() - (cacheFollowTried.get(k) ?? 0) > CACHE_RETRY_MS * 10) cacheFollowTried.delete(k)
+  }
 }
 
 /**

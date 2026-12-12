@@ -29,8 +29,11 @@ that goes over its limit.
 
 ## What more memory gives
 
-- **More of the local cache in memory.** A compute keeps the pages it has read in a cache file on its machine's disk. The more memory
-  it has, the more of that file is served from memory instead of disk.
+- **A larger local cache, and more of it in memory.** A compute keeps the pages it has read in a cache file on its machine's disk. The
+  cache is as large as the compute's memory, up to the Platform's `computes.cache` (8 GiB by default), so a database given 4 GiB caches
+  up to 4 GiB of what it reads, and the more memory it has, the more of that file is served from memory instead of disk. The cache
+  follows the memory as it changes, in a resize or by autoscale, with no restart; its pages stay, apart from those a smaller cache
+  gives up. A compute that started before the cache followed memory keeps its cache as it was until its next start.
 - **More room for sorts, joins and sessions** before a query spills to temporary files.
 
 It does not raise the number of connections a database takes. That is set when the database starts.
@@ -53,7 +56,7 @@ next start, when it is placed again: `peat stop orders`, then connect.
 ## Shrinking
 
 Lowering a database's own size works the same way on Kubernetes 1.35 or newer. The cache's pages in memory are given back as the limit
-falls, so a database is not stopped for holding cached data. Do not set a limit below what its sessions and queries actually need: a
+falls, so a database is not stopped for holding cached data, and the cache itself becomes smaller with the memory. Do not set a limit below what its sessions and queries actually need: a
 database that goes over its limit is restarted, and its sessions end.
 
 - **Kubernetes 1.33 and 1.34** may refuse to lower a running pod's memory limit. The answer then says it was refused, and the size is

@@ -2,6 +2,7 @@ import { autoscaleOf, growNow, mi, scaledRequest, scaleStep, watcherScript } fro
 import { desiredMemory, liveResize, resizeMissing, resizeNote, resizePatch } from '../src/usage'
 import { expect, test } from 'bun:test'
 import { quantityBytes, usageLines } from '../src/usage'
+import { appliedLimit, cacheFollowStep, cacheInUseMb, confMb, withConfMb } from '../src/usage'
 
 const pod = (compute: string, memory: string | undefined, more: any = {}) => ({
   metadata: { name: `compute-${compute}-x`, labels: { app: 'peat-compute', compute }, ...(more.deleting ? { deletionTimestamp: '2026-12-01T00:00:00Z' } : {}) },
@@ -43,7 +44,8 @@ test('a compute is started with the local cache at the size the control layer wa
   const { join } = await import('node:path')
   const src = (f: string) => readFileSync(join(import.meta.dir, '../src/control', f), 'utf8')
   const compute = src('compute.ts')
-  expect(compute).toContain("if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)")
+  // the largest is the platform's maximum; the size in use is the memory the compute starts with, never past it
+  expect(compute).toContain("if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, COMPUTE_CACHE_MB)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)")
   // the file's volume and its mount are there exactly when the lines are, and the scratch directory keeps its own limit
   expect(compute).toContain("...(COMPUTE_CACHE_MB > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : [])")
   expect(compute).toContain("...(COMPUTE_CACHE_MB > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(COMPUTE_CACHE_MB)}Mi` } }] : [])")
@@ -53,7 +55,10 @@ test('a compute is started with the local cache at the size the control layer wa
   const database = src('database.ts')
   expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas === 0) {")
   // and the spec is written new only for a pod made from the new template
-  expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)\n  else await writeSpec(d)")
+  expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)\n  else await writeSpec(d, { memoryLimit: size.memory.limit, sharedBuffers: size.sharedBuffers })")
+  // and for the memory and buffer it is written for, the template is made from the same reading
+  expect(database).toContain("const size = await sizeFor(d)\n  if (dep.status === 200")
+  expect(database).toContain("template: computePodTemplate(d, opts.moveTarget, size.memory, size.autoscaled) },")
   expect(database).toContain("const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'")
   expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget, size.memory, size.autoscaled) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
 })
@@ -200,4 +205,79 @@ test("an autoscaled compute's request is its own or the platform's, never above 
   expect(scaledRequest(undefined, '512Mi', 1 * Gi)).toBe('512Mi')
   expect(scaledRequest('2Gi', '512Mi', 1 * Gi)).toBe('1024Mi')
   expect(scaledRequest('128Mi', '512Mi', 1 * Gi)).toBe('128Mi')
+})
+
+// ---- the local cache follows a compute's memory
+const MIB = 2 ** 20
+const cachedConf = (max: number, now: number) => `ssl=on\nshared_buffers=128MB\nneon.max_file_cache_size=${max}MB\nneon.file_cache_size_limit=${now}MB\nneon.file_cache_path='/var/cache/peat/file.cache'\n`
+
+test('the cache in use is the memory the compute has, whole MiB, never past the largest the compute started with', () => {
+  expect(cacheInUseMb(1024 * MIB, 8192)).toBe(1024)
+  expect(cacheInUseMb(4 * 2 ** 30, 8192)).toBe(4096)
+  expect(cacheInUseMb(16 * 2 ** 30, 8192)).toBe(8192)
+  expect(cacheInUseMb(1024 * MIB + 5000, 8192)).toBe(1024)
+  expect(cacheInUseMb(64 * MIB, 8192)).toBe(64)
+  expect(cacheInUseMb(0, 8192)).toBe(0)
+})
+
+test('a size line of the stored settings is read and set in place, and no other line is touched', () => {
+  const conf = cachedConf(8192, 1024)
+  expect(confMb(conf, 'neon.max_file_cache_size')).toBe(8192)
+  expect(confMb(conf, 'neon.file_cache_size_limit')).toBe(1024)
+  expect(confMb(conf, 'shared_buffers')).toBe(128)
+  expect(confMb('ssl=on\n', 'neon.file_cache_size_limit')).toBeUndefined()
+  // the dot of a name is a dot, not any letter
+  expect(confMb('neonXfile_cache_size_limit=5MB\n', 'neon.file_cache_size_limit')).toBeUndefined()
+  expect(withConfMb(conf, 'neon.file_cache_size_limit', 4096)).toBe(cachedConf(8192, 4096))
+  expect(withConfMb('ssl=on\n', 'neon.file_cache_size_limit', 4096)).toBe('ssl=on\n')
+})
+
+test('the limit a compute pod has is the kubelet\'s applied one, else the one it asks for', () => {
+  expect(appliedLimit(running('512Mi', '4Gi'))).toBe(4 * 2 ** 30)
+  // a resize asked and not applied yet: the cache follows the memory the compute has, not the one it will have
+  expect(appliedLimit(running('512Mi', '4Gi', { applied: { requests: { memory: '512Mi' }, limits: { memory: '1Gi' } } }))).toBe(2 ** 30)
+  expect(appliedLimit({ spec: { containers: [{ name: 'compute', resources: { limits: { memory: '2Gi' } } }] } })).toBe(2 * 2 ** 30)
+  expect(appliedLimit({ spec: { containers: [] } })).toBeUndefined()
+})
+
+test('a compute whose memory grew is told a larger cache, one whose memory shrank a smaller one, and one that has what its memory gives nothing', () => {
+  // started at 1 GiB with the platform's largest at 8 GiB, then resized to 4 GiB
+  expect(cacheFollowStep(running('512Mi', '4Gi'), cachedConf(8192, 1024))).toEqual({ from: 1024, to: 4096 })
+  // past the largest it started with, it stops at the largest
+  expect(cacheFollowStep(running('512Mi', '16Gi'), cachedConf(8192, 4096))).toEqual({ from: 4096, to: 8192 })
+  expect(cacheFollowStep(running('512Mi', '16Gi'), cachedConf(8192, 8192))).toBeNull()
+  // autoscale gave memory back
+  expect(cacheFollowStep(running('512Mi', '1Gi'), cachedConf(8192, 4096))).toEqual({ from: 4096, to: 1024 })
+  expect(cacheFollowStep(running('512Mi', '1Gi'), cachedConf(8192, 1024))).toBeNull()
+  // the kubelet has not applied the new size: nothing yet
+  expect(cacheFollowStep(running('512Mi', '4Gi', { applied: { requests: { memory: '512Mi' }, limits: { memory: '1Gi' } } }), cachedConf(8192, 1024))).toBeNull()
+})
+
+test('a compute with nothing to follow is left alone: started without a cache, or by a release whose largest cache was its size in use', () => {
+  expect(cacheFollowStep(running('512Mi', '4Gi'), 'ssl=on\nshared_buffers=128MB\n')).toBeNull()
+  // the older release: largest = in use = 1 GiB; a memory of 4 GiB cannot be followed past the largest the compute has
+  expect(cacheFollowStep(running('512Mi', '4Gi'), cachedConf(1024, 1024))).toBeNull()
+  expect(cacheFollowStep({ spec: { containers: [] } }, cachedConf(8192, 1024))).toBeNull()
+})
+
+test('the control layer wiring: the size loop gives a compute\'s cache the memory it has in the background, by compute_ctl\'s /configure, and writes the stored spec only after it accepted', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const src = (f: string) => readFileSync(join(import.meta.dir, '../src/control', f), 'utf8')
+  const run = src('databases-run.ts')
+  // after the resize, once per pod each pass, never awaited by the loop (a compute slow to answer holds up no other), and counted
+  expect(run).toContain('void followCacheToMemory(p).then(')
+  expect(run).toContain("bump('cache_resizes_total')")
+  expect(run).toContain("bump('cache_resize_failures_total')")
+  const compute = src('compute.ts')
+  const fn = compute.slice(compute.indexOf('export async function followCacheToMemory'), compute.indexOf('/**\n * The compute\'s readiness'))
+  expect(fn).toContain('!podReady(p)')
+  expect(fn).toContain('cacheFollowing.has(uid)')
+  expect(fn).toContain(':3080/configure')
+  expect(fn).toContain('await refreshSpec(d)')
+  expect(fn.indexOf(':3080/configure')).toBeLessThan(fn.indexOf("await kube('PATCH', secret"))
+  // a failed or refused reload leaves the compute serving: it is never replaced or deleted for it
+  expect(fn).not.toContain('replaceCompute')
+  expect(fn).not.toContain("'DELETE'")
+  expect(fn).not.toContain('stopCompute')
 })

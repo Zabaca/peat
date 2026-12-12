@@ -7,12 +7,11 @@ import { computeImageFor, startVerdict, within } from '../storage-spec'
 import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
 import { apply, kube, ok } from './cluster'
 import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus } from './db-records'
-import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, writeSpec } from './compute'
+import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, sizeFor, writeSpec } from './compute'
 import { bump } from './watch'
 import { isLeader, ME } from './leader'
 import { forgetAddrs, forgetClusters } from './gateway-view'
 import { MOVE_TARGET_LABEL } from '../move'
-import { autoscaleOf, desiredMemory, mi, type Memory, scaledRequest } from '../usage'
 
 // ---- a database's name and certificate
 // A client dials `<db>.<database namespace>.svc` (or `<db>.<DB_DOMAIN>` from outside): an ExternalName Service that leads to the gateways'
@@ -72,18 +71,6 @@ export class ClosedDb extends Error {}
  * Returns the pod's name when a pod already exists, else the Deployment's. A closed database is refused, except for the platform's own
  * one-off start (`evenClosed`: a safekeeper replacement's first start of a timeline never written, which no client reaches).
  */
-/**
- * The memory a database's compute is started with: its own (`spec.memory` of its object) over the platform's; and whether its size is
- * left to its use (`spec.autoscale`): it then starts at its least, with a watcher of its own memory. A compute that is no database's (a
- * move's target) has the platform's size.
- */
-export async function sizeFor(d: { namespace: string; name: string }): Promise<{ memory: Memory; autoscaled: boolean }> {
-  const o = await kube('GET', dbObjectPath(d.namespace, d.name))
-  const spec = o.status === 200 ? o.json?.spec : undefined
-  const platform = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }
-  const scale = autoscaleOf(spec)
-  return scale ? { memory: { request: scaledRequest(spec?.memory?.request, platform.request, scale.min), limit: mi(scale.min) }, autoscaled: true } : { memory: desiredMemory(spec?.memory, platform), autoscaled: false }
-}
 export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarget?: boolean } = {}): Promise<string> {
   // a stop under way (its door, stopThroughDoor) runs to its end first, so the start makes a fresh compute, never takes the one that is ending
   for (let i = 0; i < 120; i++) {
@@ -99,8 +86,10 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
   await ensureCertificate(d.name)
   // the spec is written new for a pod made from a new template (a wake from sleep, a first start); at one replica with no live pod the pod is made from the template as it
   // stands, so the stored spec, the one that template was made for, is only kept current (as a replacement does): a cache size changed since must not meet the older volume
+  // (the memory and the buffer it is written for are the ones the template below is made with, read once)
+  const size = await sizeFor(d)
   if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)
-  else await writeSpec(d)
+  else await writeSpec(d, { memoryLimit: size.memory.limit, sharedBuffers: size.sharedBuffers })
   // a replica's wake position, read before its pod starts (its probe holds it not Ready until it has replayed that far)
   const wake = d.mode === 'replica' ? await commitLsnOf(d).catch(() => null) : null
   if (d.mode === 'replica') ok(await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`, { stringData: { 'wake-lsn': wake ?? '0/0' } }, 'application/merge-patch+json'), `write ${d.name}'s wake position`)
@@ -109,7 +98,6 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
     // sleeps, or the restart hours) and with it its volumes and sizes, so that the spec just written (the local cache's file on the `cache` volume) is read by a pod that has what it
     // names. No pod of it runs at zero replicas, so a changed template replaces nothing. A move's target keeps what marks it (its label, the script's mount).
     const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'
-    const size = await sizeFor(d)
     ok(await kube('PATCH', depPath(d.name), [{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget, size.memory, size.autoscaled) }, { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
   }
   else if (dep.status === 200) {
@@ -124,7 +112,7 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
       apiVersion: 'apps/v1', kind: 'Deployment',
       // `peat-pg` is the database's Postgres version: a move of every Deployment to a new compute image selects by it (`-l peat-compute-deploy,peat-pg!=19`), so that one version's image is never set on the other's databases
       metadata: { name: `compute-${d.name}`, namespace: CNS, labels: { 'peat-compute-deploy': 'true', 'peat-pg': String(d.pg), compute: d.name } },
-      spec: { replicas: 1, revisionHistoryLimit: 0, selector: { matchLabels: { app: 'peat-compute', compute: d.name } }, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 1, maxUnavailable: 1 } }, template: await (async () => { const size = await sizeFor(d); return computePodTemplate(d, opts.moveTarget, size.memory, size.autoscaled) })() },
+      spec: { replicas: 1, revisionHistoryLimit: 0, selector: { matchLabels: { app: 'peat-compute', compute: d.name } }, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 1, maxUnavailable: 1 } }, template: computePodTemplate(d, opts.moveTarget, size.memory, size.autoscaled) },
     }), `create deployment compute-${d.name}`)
   }
   markAwake(d, true)
