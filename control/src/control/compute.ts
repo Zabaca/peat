@@ -141,18 +141,26 @@ export async function writeSpec(d: Db, start: ComputeStart): Promise<void> {
   await apply(`/api/v1/namespaces/${CNS}/secrets`, `compute-${d.name}`, { apiVersion: 'v1', kind: 'Secret', metadata: { name: `compute-${d.name}`, namespace: CNS, labels: { 'peat-compute-spec': 'true' } }, stringData: { 'config.json': JSON.stringify(cfg) } })
 }
 /** Keep the stored spec's pageserver and safekeepers current without touching its login hash: for a compute about to be made again, or one that is not running while the storage moved. */
-export const refreshSpec = (d: Db): Promise<void> => withComputeLock(d.name, () => refreshStored(d))
-/** `refreshSpec` for a caller that holds the compute's lock already (the lock is not re-entrant). */
-export async function refreshStored(d: Db): Promise<void> {
+export async function refreshSpec(d: Db): Promise<void> {
+  const routing = await readRouting(d) // the storage reads are slow when a pageserver is lost, and a hook for this compute must not wait for them
+  await withComputeLock(d.name, () => applyRouting(d, routing))
+}
+/** What the storage controller intends a compute to be pointed at: the pageserver it means to attach the tenant to (during a live migration that is the destination, which may not serve the tenant yet) and, for a primary, the safekeepers that hold its timeline with their generation. Read from the storage controller and the safekeepers (the network, slow when a pageserver is lost). */
+export interface Routing { pageserver: string; tenantToken: string | null; safekeepers: { members: string[]; generation: number } | null }
+export async function readRouting(d: Db): Promise<Routing> {
+  const pageserver = psConnstr(pageserverHost(await attachedNode(d.tenant)))
+  return { pageserver, tenantToken: tenantToken(d.tenant), safekeepers: d.mode === 'primary' ? await safekeepersOf(d.tenant, d.timeline) : null }
+}
+/** Write a routing into the stored spec (the Secret's reads and writes only, so it can be held under the compute's lock); a spec that is not there is written whole. For a compute that is not running: a running one is pointed by the hooks alone. */
+export async function applyRouting(d: Db, routing: Routing): Promise<void> {
   const got = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`)
   if (got.status !== 200) { const size = await sizeFor(d); return writeSpec(d, { memoryLimit: size.memory.limit, sharedBuffers: size.sharedBuffers }) }
   const cfg = JSON.parse(Buffer.from(got.json.data['config.json'], 'base64').toString())
-  cfg.spec.pageserver_connstring = psConnstr(pageserverHost(await attachedNode(d.tenant)))
-  cfg.spec.storage_auth_token = tenantToken(d.tenant)
-  if (d.mode === 'primary') {
-    const sk = await safekeepersOf(d.tenant, d.timeline)
-    cfg.spec.safekeeper_connstrings = sk.members
-    cfg.spec.safekeepers_generation = sk.generation
+  cfg.spec.pageserver_connstring = routing.pageserver
+  cfg.spec.storage_auth_token = routing.tenantToken
+  if (routing.safekeepers) {
+    cfg.spec.safekeeper_connstrings = routing.safekeepers.members
+    cfg.spec.safekeepers_generation = routing.safekeepers.generation
   }
   await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`, { stringData: { 'config.json': JSON.stringify(cfg) } }, 'application/merge-patch+json')
 }
@@ -161,8 +169,10 @@ export async function refreshStored(d: Db): Promise<void> {
 // Four callers post a whole spec to a running compute (the compute hook for a moved pageserver, the one for new safekeepers, a renewed certificate, the cache following the memory) and each read the stored spec, changed
 // a part of it and wrote it back. Two of them at once either meet compute_ctl's 412 (it is applying the other's: a hook that gets it replaces the compute, and its sessions end) or write back a spec read before the
 // other's change (an old pageserver in the Secret that the next pod reads). So each compute has a lock, held for the whole of read, post and write; compute_ctl's own 412 is waited out by the hooks before they give up.
-// (The lock is this process's: the hooks may be served by another replica of the control layer, which is why the cache's write is of its one line on the spec read just before.)
+// (The lock is this process's: the hooks may be served by another replica of the control layer, which is why the cache's write is of its one line on the spec read just before, and why postStoredSpec reads the stored routing again after a post.)
 const computeLocks = new Map<string, Promise<void>>()
+/** For tests: a test that timed out leaves the lock it held, and every later test would wait for it. */
+export const forgetComputeLocks = () => computeLocks.clear()
 export async function withComputeLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
   const prev = computeLocks.get(name) ?? Promise.resolve()
   let release!: () => void
@@ -185,16 +195,46 @@ export async function storeSpec(name: string, cfg: unknown): Promise<boolean> {
   return r.status >= 200 && r.status < 300
 }
 /** A spec posted to a running compute's compute_ctl: `ok`, else the status (0: no answer) and why. A 412 (compute_ctl is busy applying another) is asked again `retryBusy` times, `retryMs` apart. */
-export async function postConfigure(podIP: string, cfg: unknown, o: { retryBusy?: number; retryMs?: number } = {}): Promise<{ ok: boolean; status: number; why: string }> {
+export async function postConfigure(podIP: string, cfg: unknown, o: { retryBusy?: number; retryMs?: number; timeoutMs?: number } = {}): Promise<{ ok: boolean; status: number; why: string }> {
   for (let i = 0; ; i++) {
     try {
-      const r = await fetch(`http://${podIP}:3080/configure`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await adminToken()}` }, body: JSON.stringify(cfg), signal: AbortSignal.timeout(20_000) })
+      const r = await fetch(`http://${podIP}:3080/configure`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await adminToken()}` }, body: JSON.stringify(cfg), signal: AbortSignal.timeout(o.timeoutMs ?? 20_000) })
       if (r.ok) return { ok: true, status: r.status, why: '' }
       const why = `${r.status} ${(await r.text()).slice(0, 200)}`
       if (r.status === 412 && i < (o.retryBusy ?? 0)) { await new Promise((res) => setTimeout(res, o.retryMs ?? 2000)); continue }
       return { ok: false, status: r.status, why }
     } catch (e) { return { ok: false, status: 0, why: String(e) } }
   }
+}
+
+// ---- a post of the stored spec on this replica's own account, that a hook of the other replica does not meet
+// The storage controller's hooks are answered by either replica of the control layer, so the per-compute lock (the process's own) does not cover a hook the other replica answers: it can store a new pageserver (or safekeepers)
+// and post it while this replica's post, built from the spec it read a moment before, is on its way, and that post points the compute back with a stored spec that says otherwise. A caller that posts on its own account
+// (the cache following the memory, a renewed certificate) therefore posts the STORED spec as it is, the pageserver and the safekeepers in it included, and reads the stored spec again after: when its routing is not what was
+// posted, it posts again, up to three rounds. It never takes the routing from the storage controller: what the controller gives for a tenant is where it INTENDS to attach it, which in a live migration is the destination
+// while that is still a secondary downloading layers; only the controller's own notification (the hooks) says where the tenant is attached and serving, and for a running compute only the hooks write the routing.
+const ROUTING_ROUNDS = 3
+const routingOf = (cfg: any) => JSON.stringify([cfg?.spec?.pageserver_connstring, cfg?.spec?.safekeeper_connstrings, cfg?.spec?.safekeepers_generation])
+/** What a caller wants posted: the stored spec as it is now, changed as it wishes (or null: nothing to post after all). `round` is 1 for the first post and more when the stored routing moved under it and the spec is posted again (it is then posted even if the caller would have nothing new to say). */
+export type Prepare = (stored: { cfg: any; conf: string }, round: number) => any | null
+/** `commit`, when given, is run under the same hold of the lock right after compute_ctl accepted the post (so that no hook posts the stored spec between the two), and says why it could not (null: done). */
+export async function postStoredSpec(name: string, podIP: string, prepare: Prepare, commit?: (cfg: any) => Promise<string | null>, timeoutMs = 8000): Promise<{ posted: false } | { posted: true; ok: true; cfg: any } | { posted: true; ok: false; why: string }> {
+  for (let round = 1; round <= ROUTING_ROUNDS; round++) {
+    const done = await withComputeLock(name, async () => {
+      const stored = await readStoredSpec(name)
+      if (!stored) throw new Error(`compute-${name} has no stored spec`)
+      const cfg = prepare(stored, round)
+      if (!cfg) return null
+      const r = await postConfigure(podIP, cfg, { timeoutMs })
+      const why = r.ok && commit ? await commit(cfg) : null
+      return { cfg, r: why ? { ok: false, status: 0, why } : r }
+    })
+    if (!done) return { posted: false }
+    if (!done.r.ok) return { posted: true, ok: false, why: done.r.why }
+    const after = await readStoredSpec(name)
+    if (!after || routingOf(after.cfg) === routingOf(done.cfg)) return { posted: true, ok: true, cfg: done.cfg }
+  }
+  return { posted: true, ok: false, why: `the stored pageserver or safekeepers changed during each of ${ROUTING_ROUNDS} posts` }
 }
 
 // ---- a running compute's cache follows its memory
@@ -221,21 +261,23 @@ export async function followCacheToMemory(p: any): Promise<CacheFollow> {
   try {
     const d = await getDb(name)
     if (!d) return null
-    return await withComputeLock(name, async (): Promise<CacheFollow> => {
-      await refreshStored(d)
-      const now = await readStoredSpec(name)
-      const again = now ? cacheFollowStep(p, now.conf) : null
-      if (!now || !again) return null
-      const sized = { ...now.cfg, spec: { ...now.cfg.spec, skip_pg_catalog_updates: true, cluster: { ...now.cfg.spec.cluster, postgresql_conf: withConfMb(now.conf, 'neon.file_cache_size_limit', again.to) } } }
-      const r = await postConfigure(p.status.podIP, sized)
-      if (!r.ok) return { did: 'failed', to: want, why: `configure answered ${r.why}` }
-      // only the size line, on the spec as it is now
+    let from = step.from, to = want
+    const r = await postStoredSpec(name, p.status.podIP, (stored, round) => {
+      const again = cacheFollowStep(p, stored.conf)
+      // posted again because the routing moved: the size is stored already, and the spec goes as it is
+      if (!again) return round > 1 ? { ...stored.cfg, spec: { ...stored.cfg.spec, skip_pg_catalog_updates: true } } : null
+      from = again.from; to = again.to
+      return { ...stored.cfg, spec: { ...stored.cfg.spec, skip_pg_catalog_updates: true, cluster: { ...stored.cfg.spec.cluster, postgresql_conf: withConfMb(stored.conf, 'neon.file_cache_size_limit', again.to) } } }
+    }, async () => {
+      // only the size line, on the spec as it is now, written before the lock is let go
       const fresh = await readStoredSpec(name)
-      if (!fresh) return { did: 'failed', to: want, why: 'the compute took the size, but its stored spec is gone' }
-      fresh.cfg.spec.cluster.postgresql_conf = withConfMb(fresh.conf, 'neon.file_cache_size_limit', again.to)
-      if (!(await storeSpec(name, fresh.cfg))) return { did: 'failed', to: want, why: 'the compute took the size, but its stored spec could not be written' }
-      return { did: 'reloaded', from: again.from, to: again.to }
+      if (!fresh) return 'the compute took the size, but its stored spec is gone'
+      fresh.cfg.spec.cluster.postgresql_conf = withConfMb(fresh.conf, 'neon.file_cache_size_limit', to)
+      return (await storeSpec(name, fresh.cfg)) ? null : 'the compute took the size, but its stored spec could not be written'
     })
+    if (!r.posted) return null
+    if (!r.ok) return { did: 'failed', to: want, why: r.why.startsWith('the compute took') ? r.why : `configure answered ${r.why}` }
+    return { did: 'reloaded', from, to }
   } catch (e) {
     return { did: 'failed', to: want, why: String(e) }
   } finally {

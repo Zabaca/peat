@@ -4,7 +4,7 @@ import { type Db, knownDb, readRecords } from '../records'
 import { CNS, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE } from './config'
 import { kube, ok, pageserverHost, scoped, storcon } from './cluster'
 import { dbObjects, getDb, listDbs, RECORDS } from './db-records'
-import { computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, podReady, podsOf, postConfigure, readStoredSpec, refreshSpec, refreshStored, START_GRACE_S, STUCK_S, withComputeLock } from './compute'
+import { computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, podReady, podsOf, postStoredSpec, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
 import { tlsSecret } from './database'
 import { isLeader, reapHaPods } from './leader'
 import { moveTargets } from './move-run'
@@ -164,16 +164,10 @@ export async function reloadRenewedCerts() {
     const startedAt = Date.parse(String((p.status?.containerStatuses ?? []).find((c: any) => c.name === 'compute')?.state?.running?.startedAt ?? ''))
     if (!cert || !certNeedsReload({ notBeforeMs: cert.notBeforeMs, startedAtMs: startedAt, nowMs: Date.now(), serial: cert.serial, reloadedFor: certReloaded.get(p.metadata.uid), settleMs: 300_000 })) continue
     try {
-      const d = await getDb(name)
-      if (!d) continue
-      // the spec made current and posted under the compute's lock: nothing else writes its spec or calls its compute_ctl meanwhile
-      const r = await withComputeLock(name, async () => {
-        await refreshStored(d)
-        const stored = await readStoredSpec(name)
-        if (!stored) throw new Error(`compute-${name} has no stored spec`)
-        return await postConfigure(p.status.podIP, stored.cfg)
-      })
-      if (!r.ok) { console.log(`cert-reload ${name}: configure answered ${r.why}: tried again at the next look`); bump('cert_reload_failures_total'); continue }
+      if (!(await getDb(name))) continue
+      // the stored spec, posted as it is (only the reload is wanted: the roles are not applied again, and a catalog step that outlasts the post's timeout cannot leave compute_ctl busy when a hook comes)
+      const r = await postStoredSpec(name, p.status.podIP, (stored) => ({ ...stored.cfg, spec: { ...stored.cfg.spec, skip_pg_catalog_updates: true } }))
+      if (r.posted && !r.ok) { console.log(`cert-reload ${name}: configure answered ${r.why}: tried again at the next look`); bump('cert_reload_failures_total'); continue }
       certReloaded.set(p.metadata.uid, cert.serial)
       bump('cert_reloads_total')
       console.log(`cert-reload: ${name} (${p.metadata.name}) asked to reload: its certificate (serial ${cert.serial}) was issued at ${new Date(cert.notBeforeMs).toISOString()}, after its container started`)
