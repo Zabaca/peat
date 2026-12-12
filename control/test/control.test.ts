@@ -935,7 +935,7 @@ describe('a changed machine label or taint reaches what was made before it', () 
       const loop = control.slice(control.indexOf('async function reconcileComputes'), control.indexOf('// ---- a running compute\'s certificate'))
       const asked = loop.indexOf('replaceAtOnce(p, placementRefused, ')
       expect(asked).toBeGreaterThan(0)
-      expect(asked).toBeLessThan(loop.indexOf('age > STUCK_S'))
+      expect(asked).toBeLessThan(loop.indexOf('notReady > STUCK_S'))
       // only a pod it deleted ends the look: one it kept goes on to the ordinary checks below, the stuck one among them
       expect(loop).toContain("=== 'deleted') return")
       expect(loop).not.toContain('return await replaceAtOnce')

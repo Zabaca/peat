@@ -156,6 +156,57 @@ describe('reconcileComputes over a Deployment whose placement is older than the 
     await look()
     expect(patched()).toHaveLength(calls)
   })
+  // a pod that has been Ready for an hour and fails its readiness query for a moment (a slow query, a machine's report that came late, a safekeeper restarting under it) was replaced by the stuck check at the next look:
+  // it counted its time from when the pod was made, so any pod older than STUCK_S was stuck the moment it was not Ready, and every session it held ended
+  const readyFalse = (secondsAgo: number) => ({ phase: 'Running', conditions: [{ type: 'Ready', status: 'False', lastTransitionTime: new Date(Date.now() - secondsAgo * 1000).toISOString() }] })
+  test('an old compute that has been not Ready for seconds is kept, and the log says nothing of replacing it', async () => {
+    pod('orders-blip', { spec: { nodeName: 'machine-1' }, status: readyFalse(5) })
+    const lines = await look()
+    expect(deleted()).toEqual([])
+    expect(patched()).toEqual([])
+    expect(present('orders-blip')).toBe(true)
+    expect(lines.some((l) => l.includes('replacing compute pod'))).toBe(false)
+  })
+  test('an old compute that has been not Ready for longer than STUCK_S is replaced, the log saying for how long', async () => {
+    pod('orders-hung', { spec: { nodeName: 'machine-1' }, status: readyFalse(300) })
+    const lines = await look()
+    expect(deleted()).toEqual(['orders-hung'])
+    expect(lines.some((l) => l.includes('replacing compute pod orders-hung') && /stuck: not Ready for 30\d s/.test(l))).toBe(true)
+  })
+  test('a compute that never became Ready is stuck STUCK_S after it was made, as before', async () => {
+    pod('orders-never', { spec: { nodeName: 'machine-1' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'False', lastTransitionTime: long }] } })
+    await look()
+    expect(deleted()).toEqual(['orders-never'])
+  })
+  test('a compute not Ready for a moment is kept on every look until STUCK_S has passed since it last turned', async () => {
+    pod('orders-slow', { spec: { nodeName: 'machine-1' }, status: readyFalse(100) })
+    await look()
+    expect(deleted()).toEqual([])
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'orders-slow', namespace: cns, labels: { app: 'peat-compute', compute: 'orders' }, ownerReferences: owner, creationTimestamp: long, uid: 'uid-orders-slow' }, spec: { nodeName: 'machine-1' }, status: readyFalse(130) })
+    await look()
+    expect(deleted()).toEqual(['orders-slow'])
+  })
+})
+
+describe('notReadyFor: how long a pod has been not Ready', () => {
+  let c: typeof import('../src/control/compute')
+  beforeAll(async () => { c = await import('../src/control/compute') })
+  const t0 = Date.parse('2026-12-12T10:00:00Z')
+  const at = (s: number) => new Date(t0 + s * 1000).toISOString()
+  test('0 for a Ready pod, however old', () => {
+    expect(c.notReadyFor({ metadata: { creationTimestamp: at(-3600) }, status: { conditions: [{ type: 'Ready', status: 'True', lastTransitionTime: at(-3500) }] } }, t0)).toBe(0)
+  })
+  test('counted from when the Ready condition last turned, not from when the pod was made', () => {
+    expect(c.notReadyFor({ metadata: { creationTimestamp: at(-3600) }, status: { conditions: [{ type: 'Ready', status: 'False', lastTransitionTime: at(-7) }] } }, t0)).toBe(7)
+  })
+  test('counted from when the pod was made when no Ready condition says better', () => {
+    expect(c.notReadyFor({ metadata: { creationTimestamp: at(-90) }, status: { conditions: [{ type: 'PodScheduled', status: 'False' }] } }, t0)).toBe(90)
+    expect(c.notReadyFor({ metadata: { creationTimestamp: at(-90) }, status: {} }, t0)).toBe(90)
+    expect(c.notReadyFor({ metadata: { creationTimestamp: at(-90) }, status: { conditions: [{ type: 'Ready', status: 'False' }] } }, t0)).toBe(90)
+  })
+  test('0 for a pod that says nothing of when', () => {
+    expect(c.notReadyFor({ metadata: {}, status: {} }, t0)).toBe(0)
+  })
 })
 
 // ---- a running compute's cache follows its memory, driven over the same API server in memory
