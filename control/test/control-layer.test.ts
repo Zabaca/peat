@@ -161,7 +161,7 @@ describe('reconcileComputes over a Deployment whose placement is older than the 
 
 describe('reconcileSizes: a running compute\'s local cache follows the memory its pod has', () => {
   let sizes: typeof import('../src/control/databases-run')
-  const POD_IP = '10.244.1.7'
+  const POD_IP = '192.0.2.7'
   const posted: { url: string; body: any }[] = []
   let configureAnswer = 200
   const tenant = 'a'.repeat(32), timeline = 'b'.repeat(32)
