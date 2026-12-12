@@ -4,7 +4,7 @@
 // is an index-only scan the compute keeps in memory and never asks the pageserver), "the store unreachable" is a NetworkPolicy taken off
 // the storage pods' egress (the store itself is never touched), a machine cut is the installer's own command (as a power cut does) and is
 // started again by the guard's undo log, and a lost safekeeper is replaced by the control layer's own automation (`/sk-replace`).
-import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, median, pgbenchTps, type Ctx } from './lib'
+import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, median, pgbenchTps, settled, type Ctx } from './lib'
 import { RESTORED_CLUSTER } from './guard'
 
 export interface Opts { want?: 'with-gateway' | 'without-gateway'; gb?: number }
@@ -302,11 +302,12 @@ const cacheDrills: DrillSpec[] = [
     },
   },
   {
-    name: 'buffers', group: 'pod', title: 'what a larger buffer buys: one database of 4 GiB with about 3 GiB of often-read data (pgbench), the same read-heavy and mixed loads at 128MB of buffer and at a quarter and a half of its memory, its cache already following its memory', minutes: 70, clear: false, machineCut: false,
+    name: 'buffers', group: 'pod', title: 'what a larger buffer buys: one database of 4 GiB with about 3 GiB of often-read data (pgbench), the same read-heavy and mixed loads at 128MB of buffer and at a quarter and a half of its memory, its cache already following its memory', minutes: 75, clear: false, machineCut: false,
     async run(c, o) {
       const D = 'drill-buffers', ns = c.g.names.computeNamespace, MEM_MB = 4096, CLIENTS = 16
       const gb = o.gb ?? 3, scale = Math.round(gb * 64) // a scale of pgbench is about 15 MB of accounts and their index
-      const WARM_S = 150, RUN_S = 60, READ_RUNS = 3, MIX_RUNS = 2
+      // a buffer and a cache fill while the load runs: the warm-up is rounds of one load until two in a row are within 5% of each other (at least three, at most ten), then the runs that are measured
+      const ROUND_S = 60, MAX_ROUNDS = 10, RUN_S = 60, READ_RUNS = 5, MIX_RUNS = 3
       await c.createDb(D); await c.waitReady(ns, `app=peat-compute,compute=${D}`, 180)
       await c.setCheckpoint(D, 30)
       const node = clientMachine(await gather(c, D))
@@ -334,7 +335,8 @@ const cacheDrills: DrillSpec[] = [
         await restartCompute(c, D)
         const now = await cacheOf(c, D), buffers = (await settingOf(c, D, 'shared_buffers')).trim()
         c.record(`${mb}MB: shared_buffers in blocks of 8 kB; cache largest, in use (MB)`, `${buffers}; ${now.max}; ${now.use}`, `asked ${mb}MB (${mb * 128} blocks)`)
-        const warm = await pgbench(c, node, D, '-S', WARM_S)
+        const rounds: number[] = []
+        while (rounds.length < MAX_ROUNDS && !settled(rounds)) { const t = await pgbench(c, node, D, '-S', ROUND_S); if (t === null) break; rounds.push(t) }
         const hit0 = (await c.sql(D, "select blks_hit, blks_read from pg_stat_database where datname = 'app'")).trim().split('|').map(Number)
         const reads: number[] = []
         for (let i = 0; i < READ_RUNS; i++) { const t = await pgbench(c, node, D, '-S', RUN_S); if (t !== null) reads.push(t) }
@@ -344,8 +346,8 @@ const cacheDrills: DrillSpec[] = [
         for (let i = 0; i < MIX_RUNS; i++) { const t = await pgbench(c, node, D, '-b select-only@9 -b tpcb-like@1', RUN_S); if (t !== null) mixes.push(t) }
         const read = median(reads), mixed = median(mixes)
         medians.push({ read, mixed })
-        c.record(`${mb}MB: read-heavy (select-only, ${CLIENTS} sessions) tps: warm-up ${WARM_S} s; ${READ_RUNS} runs of ${RUN_S} s; median`, `${warm ?? 'none'}; ${reads.join(', ') || 'none'}; ${read ?? 'none'}`, `buffer hits ${dh + dr > 0 ? Math.round((dh / (dh + dr)) * 1000) / 10 : 'unread'}% of the blocks read in the measured runs`)
-        c.record(`${mb}MB: mixed (9 select-only to 1 tpcb-like) tps: ${MIX_RUNS} runs of ${RUN_S} s; median`, `${mixes.join(', ') || 'none'}; ${mixed ?? 'none'}`)
+        c.record(`${mb}MB: read-heavy (select-only, ${CLIENTS} sessions) tps: warm-up rounds of ${ROUND_S} s until settled; ${READ_RUNS} runs of ${RUN_S} s; median`, `${rounds.map((t) => Math.round(t)).join(', ') || 'none'}${settled(rounds) ? '' : ' (NOT SETTLED)'}; ${reads.map((t) => Math.round(t)).join(', ') || 'none'}; ${read === null ? 'none' : Math.round(read)}`, `buffer hits ${dh + dr > 0 ? Math.round((dh / (dh + dr)) * 1000) / 10 : 'unread'}% of the blocks read in the measured runs`)
+        c.record(`${mb}MB: mixed (9 select-only to 1 tpcb-like) tps: ${MIX_RUNS} runs of ${RUN_S} s; median`, `${mixes.map((t) => Math.round(t)).join(', ') || 'none'}; ${mixed === null ? 'none' : Math.round(mixed)}`)
       }
       const base = medians[0]!.read
       c.record('read-heavy median tps by buffer (128MB, a quarter of the memory, a half)', medians.map((m) => m.read ?? 'none').join('; '), `gain over 128MB: a quarter ${gainPercent(base, medians[1]!.read) ?? 'n/a'}%, a half ${gainPercent(base, medians[2]!.read) ?? 'n/a'}%`)

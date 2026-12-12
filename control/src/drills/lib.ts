@@ -98,6 +98,15 @@ export function median(xs: number[]): number | null {
   const v = [...xs].sort((a, b) => a - b), i = Math.floor(v.length / 2)
   return v.length % 2 ? v[i]! : (v[i - 1]! + v[i]!) / 2
 }
+/**
+ * Whether a load has settled, from its rounds so far (each round's transactions per second, in order): at least three, and the last two within `within` (a share, 0.05) of each other. A buffer or a cache fills while
+ * a load runs, and a number taken before it has filled says what a cold one gives, not what a warm one does.
+ */
+export function settled(rounds: number[], within = 0.05): boolean {
+  if (rounds.length < 3) return false
+  const a = rounds[rounds.length - 2]!, b = rounds[rounds.length - 1]!
+  return a > 0 && Math.abs(b - a) / a <= within
+}
 /** The share by which `tps` is more than `base`, in per cent, one decimal; null when either is missing or the base is nothing. */
 export const gainPercent = (base: number | null, tps: number | null): number | null => (base && base > 0 && tps !== null ? Math.round(((tps - base) / base) * 1000) / 10 : null)
 /** The bar the problem sets for growing a buffer: a buffer of a quarter of the compute's memory must give at least this many per cent more read-heavy transactions per second than the platform's 128MB (the cache already following memory). */

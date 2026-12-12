@@ -6,7 +6,7 @@ import { DEFAULT_NAMES } from '../src/names'
 import { DRILLS } from '../src/drills/drills'
 import { FAKE_MACHINES, FakeClock, FakeCtx, PlanExec, fakeSettings } from '../src/drills/fake'
 import { CLEAR_MINUTES, DEFAULT_VOLUMES, Guard, PEAT_ALERTS, RESTORED_CLUSTER, Refusal, SILENCE_MINUTES, assertMachine, assertNamespace, assertNoPending, assertReplayable, drillSettings, egressReachesStore, machineCommand, namespacesOf, parseMachineCommand, peatAlertNames, pendingPath, quietConflict, readPending, silenceMatchers, volumeTarget, type DrillSettings, type Exec, type Replay, type Result, type Shape } from '../src/drills/guard'
-import { DB, READER_EXPECT, READER_SQL, FILLER_BYTES, FILLER_ROWS, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, diffSnapshots, gainPercent, median, pgbenchTps, sqlClientAction, type Snapshot } from '../src/drills/lib'
+import { DB, READER_EXPECT, READER_SQL, FILLER_BYTES, FILLER_ROWS, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, diffSnapshots, gainPercent, median, pgbenchTps, settled, sqlClientAction, type Snapshot } from '../src/drills/lib'
 import { plan } from '../src/drills/run'
 
 /**
@@ -804,6 +804,15 @@ describe('the numbers the buffer measurement reads', () => {
     expect(median([40, 10, 30, 20])).toBe(25)
     expect(median([7])).toBe(7)
     expect(median([])).toBeNull()
+  })
+  test('a load has settled when at least three rounds are done and the last two are within 5% of each other', () => {
+    expect(settled([])).toBe(false)
+    expect(settled([40000, 41000])).toBe(false)
+    expect(settled([36000, 52000, 60000])).toBe(false)
+    expect(settled([36000, 52000, 53000])).toBe(true)
+    expect(settled([60000, 60000, 66000])).toBe(false)
+    expect(settled([60000, 57000, 55000])).toBe(true)
+    expect(settled([0, 0, 0])).toBe(false)
   })
   test('the gain is in per cent to one decimal, and the bar is met at 20% and not below it', () => {
     expect(gainPercent(1000, 1250)).toBe(25)
