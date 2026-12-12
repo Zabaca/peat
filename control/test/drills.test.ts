@@ -358,14 +358,14 @@ describe('the silence', () => {
     expect(read('drills.ts')).toContain('await c.setCheckpoint(D, 30)')
     expect(read('drills.ts')).toContain('await c.setCheckpoint(DB, 30)')
   })
-  test('a drill database\'s memory and buffer are one merge patch of its own object, and only a drill database\'s, in whole Mi or Gi and 256 to 16384 MB', async () => {
+  test('a drill database\'s memory and buffer are one merge patch of its own object, and only a drill database\'s, in whole Mi or Gi and 128 to 16384 MB', async () => {
     const x = new PlanExec(); const g = guard(x, true)
     await g.setDrillDatabase('drill-buffers', { memoryLimit: '4096Mi', sharedBuffers: '1024MB' })
     const set = g.actions.find((a) => a.what.startsWith('set drill-buffers'))!
     expect(set.argv).toEqual(['kubectl', '-n', DEFAULT_NAMES.dbNamespace, 'patch', 'databases.peat.zabaca.com', 'drill-buffers', '--type=merge', '-p', JSON.stringify({ metadata: { annotations: { 'peat.zabaca.com/drill-shared-buffers': '1024MB' } }, spec: { memory: { limit: '4096Mi' } } })])
     // a dry run sends nothing
     expect(x.argvs.some((a) => a.includes('patch'))).toBe(false)
-    for (const [db, o] of [['orders', { memoryLimit: '4Gi' }], ['tenant-one', { sharedBuffers: '1024MB' }], ['drill-x', { memoryLimit: '4GB' }], ['drill-x', { memoryLimit: '0Gi' }], ['drill-x', { memoryLimit: '4Gi; x' }], ['drill-x', { sharedBuffers: '128MB' }], ['drill-x', { sharedBuffers: '16385MB' }], ['drill-x', { sharedBuffers: '1GB' }]] as const) await expect(g.setDrillDatabase(db, o), `${db} ${JSON.stringify(o)}`).rejects.toBeInstanceOf(Refusal)
+    for (const [db, o] of [['orders', { memoryLimit: '4Gi' }], ['tenant-one', { sharedBuffers: '1024MB' }], ['drill-x', { memoryLimit: '4GB' }], ['drill-x', { memoryLimit: '0Gi' }], ['drill-x', { memoryLimit: '4Gi; x' }], ['drill-x', { sharedBuffers: '127MB' }], ['drill-x', { sharedBuffers: '16385MB' }], ['drill-x', { sharedBuffers: '1GB' }]] as const) await expect(g.setDrillDatabase(db, o), `${db} ${JSON.stringify(o)}`).rejects.toBeInstanceOf(Refusal)
     // for real, the one command goes to the Database object in the databases' namespace and a failure says so
     const rec = new Recorder(() => ({ code: 1, out: '', err: 'denied' }))
     await expect(guard(rec).setDrillDatabase('drill-x', { memoryLimit: '2Gi' })).rejects.toThrow(/patch drill-x: denied/)
@@ -826,6 +826,13 @@ describe('the numbers the buffer measurement reads', () => {
     expect(barVerdict(1000, null)).toMatch(/^NOT JUDGED/)
     expect(barVerdict(null, 1300)).toMatch(/^NOT JUDGED/)
   })
+  test('the cache-follow drill\'s database is a fixed 2 GiB started anew: its cache has the step\'s top to grow into, and the drill can show the following', async () => {
+    const drill = DRILLS.find((d) => d.name === 'cache-follow')!
+    const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    await drill.run(new FakeCtx(g, 'cache-follow', 1), {} as any)
+    const memory = g.actions.filter((a) => /^set drill-cache/.test(a.what)).map((a) => JSON.stringify(a.argv))
+    expect(memory[0]).toContain('2048Mi')
+  })
   test('the measurement\'s sizes are the run\'s to choose: the database\'s memory and the buffers, today\'s values by default, each passed by the guard', async () => {
     const buffers = DRILLS.find((d) => d.name === 'buffers')!
     const run = async (o: Record<string, unknown>) => {
@@ -836,6 +843,8 @@ describe('the numbers the buffer measurement reads', () => {
     }
     const today = await run({})
     expect(today.patched).toContain('4096Mi')
+    // every size is named, 128MB too: with none named the step the database is in would give it a buffer of its own
+    expect(today.patched).toContain('drill-shared-buffers\\":\\"128MB')
     expect(today.patched).toContain('1024MB')
     expect(today.patched).toContain('2048MB')
     expect(today.said).toContain('the bar: a buffer of a quarter of the memory (1024MB)')

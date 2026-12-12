@@ -47,7 +47,10 @@ describe('Platform', () => {
     expect(p.safekeepers).toMatchObject({ count: 3, zoneLabel: 'kubernetes.io/hostname', memory: { request: '128Mi', limit: '512Mi' } })
     expect(p.controller).toMatchObject({ records: 'kubernetes', memory: { request: '64Mi', limit: '256Mi' } })
     expect(p.gateways).toMatchObject({ count: 2, service: { type: 'ClusterIP' } })
-    expect(p.computes).toMatchObject({ defaultPgVersion: 19, idleAfter: '30m', scratch: '2Gi', cache: '8Gi', memory: { request: '512Mi', limit: '1Gi' } })
+    expect(p.computes).toMatchObject({ defaultPgVersion: 19, idleAfter: '30m', scratch: '2Gi', memory: { request: '512Mi', limit: '1Gi' }, steps: { width: 4, bufferShare: 0.25, connectionsPerGiB: 100, maxConnections: 4000, requestBuffers: 2 } })
+    // no default for the cache: a stored one is what could not be told from a choice, so the ceiling is never read from it, and the bound is the operator's alone
+    expect(p.computes.cache).toBeUndefined()
+    expect(p.computes.cacheMax).toBeUndefined()
     expect(p.databases.deleteHold).toBe('7d')
     expect(p.upgrades).toMatchObject({ quietHours: [], restartHours: [], checkTimeout: '10m' })
     expect(p.control).toMatchObject({ replicas: 2 })
@@ -55,6 +58,18 @@ describe('Platform', () => {
     // nothing given is left as none: keys made, the platform's own authority
     expect(p.keys).toEqual({})
     expect(p.certificates).toEqual({})
+  })
+  test('the memory steps take rules that make a table: a width of 2 or more, a share of a bottom that is no more than half, connection and request rules above nothing; a cache bound is a size', () => {
+    const base = { release: 'r', objectStore: minimal.objectStore }
+    expect(check(platformSpec, { ...base, computes: { steps: { width: 2, bufferShare: 0.125, connectionsPerGiB: 50, maxConnections: 1000, requestBuffers: 3 }, cacheMax: '16Gi' } })).toEqual([])
+    const bad = (steps: Record<string, unknown>) => check(platformSpec, { ...base, computes: { steps } })
+    expect(bad({ width: 1 })).toEqual(['computes.steps.width: is at least 2'])
+    expect(bad({ width: 2.5 })).toEqual(['computes.steps.width: is a whole number'])
+    expect(bad({ bufferShare: 0.9 })).toEqual(['computes.steps.bufferShare: is at most 0.5'])
+    expect(bad({ bufferShare: 0 })).toEqual(['computes.steps.bufferShare: is at least 0.05'])
+    expect(bad({ maxConnections: 50 })).toEqual(['computes.steps.maxConnections: is at least 100'])
+    expect(bad({ requestBuffers: 0.5 })).toEqual(['computes.steps.requestBuffers: is at least 1'])
+    expect(check(platformSpec, { ...base, computes: { cacheMax: '8GB' } })).toHaveLength(1)
   })
   test('a missing release, an unknown field, a wrong enum, five keepers allowed but four refused, a bad window, a bad hold', () => {
     expect(check(platformSpec, { objectStore: minimal.objectStore })).toEqual(['release: is required'])

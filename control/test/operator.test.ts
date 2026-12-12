@@ -113,6 +113,33 @@ describe('a first install from one Platform', () => {
   })
 })
 
+describe('a Platform made before the cache\'s ceiling was each database\'s own', () => {
+  /** A first install made Ready, as the test above does. */
+  const ready = async (spec: Record<string, unknown>) => {
+    k.put(platform(spec))
+    await reconcile(k)
+    for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas, updatedReplicas: o.spec.replicas }
+    for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${i + 1}`, namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, template: { spec: { nodeSelector: { 'kubernetes.io/hostname': m }, containers: [{ image: 'ghcr.io/zabaca/peat/storage:release-2026-12-01' }] } } }, status: { readyReplicas: 1, updatedReplicas: 1 } })
+    return reconcile(k)
+  }
+  test('a stored computes.cache is not handed to the control layer and the status says it is not read, naming the bound', async () => {
+    const r = await ready({ computes: { cache: '1Gi' } })
+    expect(r.message).toContain('every piece is ready on release-2026-12-01')
+    expect(r.message).toContain('computes.cache (1Gi) is not read any more, only 0 (the cache off) is')
+    expect(r.message).toContain('computes.cacheMax')
+    expect(env(k.get('apps/v1', 'deployments', 'peat', 'peat-control'))['COMPUTE_CACHE']).toBeUndefined()
+  })
+  test('computes.cache at 0 turns the cache off and is no stale value; none at all says nothing', async () => {
+    const off = await ready({ computes: { cache: '0' } })
+    expect(off.message).toBe('every piece is ready on release-2026-12-01')
+    expect(env(k.get('apps/v1', 'deployments', 'peat', 'peat-control'))['COMPUTE_CACHE']).toBe('0')
+  })
+  test('a Platform that sets no cache says nothing of it', async () => {
+    const r = await ready({})
+    expect(r.message).toBe('every piece is ready on release-2026-12-01')
+  })
+})
+
 describe('what the operator refuses or leaves alone', () => {
   test('an object of a piece\'s name that it did not make is left as it is and named in the status', async () => {
     k.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'storage-broker', namespace: 'peat' }, spec: { replicas: 1, template: { spec: { containers: [{ image: 'someone-else' }] } } } })

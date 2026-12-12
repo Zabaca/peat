@@ -16,6 +16,7 @@
 import { durationMs } from '../api/schema'
 import { GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
 import { SAFEKEEPER_RESOURCES, hostDir, placementFor, type Placement } from '../storage-spec'
+import { quantityBytes } from '../usage'
 import { MOVE_SCRIPT, moveExecRole, MOVE_SCRIPT_CONFIG_MAP, MOVE_SCRIPT_PATH, MOVE_TARGET_LABEL } from '../move'
 import type { Resolved } from './platform'
 import { TOKENS, type Holder } from './keys'
@@ -351,7 +352,14 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'COMPUTE_MEMORY_LIMIT', value: s.computes.memory.limit },
     { name: 'PGDATA_LIMIT', value: s.computes.scratch },
     { name: 'STATS_ACCOUNT', value: STATS_ACCOUNT },
-    { name: 'COMPUTE_CACHE', value: s.computes.cache },
+    // the cache is read at 0 only (off); the ceiling is each database's own most, within the optional bound (steps.ts)
+    ...(quantityBytes(s.computes.cache) === 0 ? [{ name: 'COMPUTE_CACHE', value: '0' }] : []),
+    ...(s.computes.cacheMax !== undefined ? [{ name: 'COMPUTE_CACHE_MAX', value: s.computes.cacheMax }] : []),
+    { name: 'COMPUTE_STEP_WIDTH', value: String(s.computes.steps.width) },
+    { name: 'COMPUTE_STEP_BUFFER_SHARE', value: String(s.computes.steps.bufferShare) },
+    { name: 'COMPUTE_STEP_CONNECTIONS_PER_GIB', value: String(s.computes.steps.connectionsPerGiB) },
+    { name: 'COMPUTE_STEP_MAX_CONNECTIONS', value: String(s.computes.steps.maxConnections) },
+    { name: 'COMPUTE_STEP_REQUEST_BUFFERS', value: String(s.computes.steps.requestBuffers) },
     // a compute waits 10 s, not Neon's 150 s, on a pageserver that stopped answering, and a dial to a machine that lost power gives up after 5 s
     { name: 'PS_RESPONSE_DISCONNECT_MS', value: '10000' },
     { name: 'PS_CONN_OPTS', value: '?tcp_user_timeout=5000' },

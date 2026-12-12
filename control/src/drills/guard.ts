@@ -530,13 +530,13 @@ export class Guard {
 
   /**
    * A drill database's memory limit and its buffer, written on its Database object (a merge patch of `spec.memory.limit` and the buffer annotation the control layer honours on a drill's database alone). The memory is
-   * given to the compute where it runs; the buffer is taken at its next start. Only a database named drill*, a limit in whole Mi or Gi and a buffer of 256 to 16384 MB; the object goes when the database is deleted.
+   * given to the compute where it runs; the buffer is taken at its next start. Only a database named drill*, a limit in whole Mi or Gi and a buffer of 128 to 16384 MB; the object goes when the database is deleted.
    */
   async setDrillDatabase(db: string, o: { memoryLimit?: string; sharedBuffers?: string }): Promise<void> {
     if (!/^drill[a-z0-9-]{0,26}$/.test(db)) throw new Refusal(`only a drill database's object: ${JSON.stringify(db)}`)
     if (o.memoryLimit !== undefined && !/^[1-9][0-9]{0,4}(Mi|Gi)$/.test(o.memoryLimit)) throw new Refusal(`a memory limit in whole Mi or Gi: ${JSON.stringify(o.memoryLimit)}`)
     const mb = o.sharedBuffers === undefined ? undefined : /^([0-9]{3,5})MB$/.exec(o.sharedBuffers)
-    if (o.sharedBuffers !== undefined && (!mb || Number(mb[1]) < 256 || Number(mb[1]) > 16384)) throw new Refusal(`a buffer of 256MB to 16384MB: ${JSON.stringify(o.sharedBuffers)}`)
+    if (o.sharedBuffers !== undefined && (!mb || Number(mb[1]) < 128 || Number(mb[1]) > 16384)) throw new Refusal(`a buffer of 128MB to 16384MB: ${JSON.stringify(o.sharedBuffers)}`)
     const patch = {
       ...(o.sharedBuffers !== undefined ? { metadata: { annotations: { [DRILL_SHARED_BUFFERS]: o.sharedBuffers } } } : {}),
       ...(o.memoryLimit !== undefined ? { spec: { memory: { limit: o.memoryLimit } } } : {}),
