@@ -39,28 +39,30 @@ test('a compute being replaced counts once, and one without a limit counts its r
   expect(usageLines([pod('orders', undefined)])[1]).toBe(`peat_database_compute_memory_bytes{database="orders"} ${256 * 2 ** 20}`)
 })
 
-test('a compute is started with the local cache at the size the control layer was given, on a volume of its own, and without either at 0', async () => {
+test('a compute is started with the local cache at its database\'s own most, on a volume of its own, and without either when the Platform turns the cache off', async () => {
   const { readFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const src = (f: string) => readFileSync(join(import.meta.dir, '../src/control', f), 'utf8')
   const compute = src('compute.ts')
-  // the largest is the platform's maximum; the size in use is the memory the compute starts with, never past it
-  expect(compute).toContain("if (COMPUTE_CACHE_MB > 0) conf.push(CACHE_FOLLOWS_MARK, `neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, COMPUTE_CACHE_MB)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)")
+  // the largest is the database's own most (steps.ts: cacheCeilingMb); the size in use is the memory the compute starts with, never past it
+  expect(compute).toContain("if (start.cacheMb > 0) conf.push(CACHE_FOLLOWS_MARK, `neon.max_file_cache_size=${start.cacheMb}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, start.cacheMb)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)")
   // the file's volume and its mount are there exactly when the lines are, and the scratch directory keeps its own limit
-  expect(compute).toContain("...(COMPUTE_CACHE_MB > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : [])")
-  expect(compute).toContain("...(COMPUTE_CACHE_MB > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(COMPUTE_CACHE_MB)}Mi` } }] : [])")
+  expect(compute).toContain("...(cacheMb > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : [])")
+  expect(compute).toContain("...(cacheMb > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(cacheMb)}Mi` } }] : [])")
   expect(compute).toContain("{ name: 'pgdata', emptyDir: { sizeLimit: PGDATA_LIMIT } }")
-  expect(src('config.ts')).toContain("quantityBytes(process.env['COMPUTE_CACHE'] || '0')")
+  expect(src('config.ts')).toContain("off: quantityBytes(process.env['COMPUTE_CACHE']) === 0")
   // a start hands the Deployment the current template whole, so a database made before a setting changed gets the volume its new spec names
   const database = src('database.ts')
   expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas === 0) {")
   // and the spec is written new only for a pod made from the new template
-  expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)\n  else await writeSpec(d, { memoryLimit: size.memory.limit, sharedBuffers: size.sharedBuffers })")
+  expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)\n  else await writeSpec(d, startOf(size))")
   // and for the memory and buffer it is written for, the template is made from the same reading
   expect(database).toContain("const size = await sizeFor(d)\n  if (dep.status === 200")
-  expect(database).toContain("template: computePodTemplate(d, opts.moveTarget, size.memory, size.autoscaled) },")
+  expect(database).toContain("template: computePodTemplate(d, size, opts.moveTarget) },")
   expect(database).toContain("const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'")
-  expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget, size.memory, size.autoscaled) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
+  expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, size, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
+  // the step each new template was made in is written to the Database's status, never to its spec
+  expect(database).toContain('await recordStep(d, size)')
 })
 
 test('the cache volume is the cache and a little over: a tenth, at least 64 MiB', async () => {
@@ -70,10 +72,10 @@ test('the cache volume is the cache and a little over: a tenth, at least 64 MiB'
   expect(cacheVolumeMi(8192)).toBe(9012)
 })
 
-test('the cache, the scratch and a compute\'s memory take a quantity of bytes and nothing else', async () => {
+test('the cache, its bound, the scratch and a compute\'s memory take a quantity of bytes and nothing else', async () => {
   const { platformSpec } = await import('../src/api/v1alpha1')
   const c = platformSpec.properties!.computes!.properties!
-  for (const f of ['cache', 'scratch']) {
+  for (const f of ['cache', 'cacheMax', 'scratch']) {
     const re = new RegExp(c[f]!.pattern!)
     for (const ok of ['1Gi', '512Mi', '0', '2G', '1.5Gi']) expect(re.test(ok), `${f} ${ok}`).toBe(true)
     for (const bad of ['1GB', '1 Gi', '512m', '-1Gi', 'lots', '']) expect(re.test(bad), `${f} ${bad}`).toBe(false)

@@ -30,13 +30,46 @@ that goes over its limit.
 ## What more memory gives
 
 - **A larger local cache, and more of it in memory.** A compute keeps the pages it has read in a cache file on its machine's disk. The
-  cache is as large as the compute's memory, up to the Platform's `computes.cache` (8 GiB by default), so a database given 4 GiB caches
-  up to 4 GiB of what it reads, and the more memory it has, the more of that file is served from memory instead of disk. The cache
-  follows the memory as it changes, in a resize or by autoscale, with no restart; its pages stay, apart from those a smaller cache
-  gives up. A compute that started before the cache followed memory keeps its cache as it was until its next start.
+  cache is as large as the compute's memory, so a database given 4 GiB caches up to 4 GiB of what it reads, and the more memory it
+  has, the more of that file is served from memory instead of disk. The cache follows the memory as it changes, in a resize or by
+  autoscale, with no restart; its pages stay, apart from those a smaller cache gives up. How large it may become is fixed when the
+  compute starts: the most memory its database may have (the top of its range, or its size), within `computes.cacheMax` on the
+  Platform if you set one. A compute that started before the cache followed memory keeps its cache as it was until its next start.
 - **More room for sorts, joins and sessions** before a query spills to temporary files.
 
-It does not raise the number of connections a database takes. That is set when the database starts.
+It raises the number of connections a database takes only at its next start: that is set when the database starts, from its memory
+step (below).
+
+## Memory steps
+
+Some of what Postgres is told at start depends on how much memory the database may have: its buffer (`shared_buffers`) and its number
+of connections (`max_connections`), and Postgres reads both only at start. So Peat sorts a database's memory into **steps**, each four
+times the one before, and starts a database with the settings of its step:
+
+| Memory | Step | Buffer | Connections | Asks its machine for at least |
+|---|---|---|---|---|
+| up to 1 GiB | 1 | 128MB | 100 | what it asked for |
+| 1 to 4 GiB | 2 | 256MB | 100 for each GiB of its most, up to 400 | 512 MiB |
+| 4 to 16 GiB | 3 | 1 GiB | up to 1,600 | 2 GiB |
+| 16 to 64 GiB | 4 | 4 GiB | up to 4,000 | 8 GiB |
+
+The buffer is a quarter of the bottom of the step, and never below 128MB; connections are 100 for each GiB of the most memory the
+database may have, between 100 and 4,000; and a database in step 2 or above asks its machine for at least twice its buffer. A database
+up to 1 GiB gets exactly the settings every database had before steps. All the numbers can be changed in the Platform's
+`computes.steps` (`width`, `bufferShare`, `connectionsPerGiB`, `maxConnections`, `requestBuffers`); see [Settings](settings.md).
+
+- **Fixed size:** the step of that size. `peat resize orders --memory 6Gi` puts the database in step 3 at its next start.
+- **A range** (`--min` and `--max`): the step is the one holding what the database held, inside the range, and the connection limit is
+  for the most it may have. A database whose range is inside one step always starts in that step.
+- **What it held:** every start looks at the most memory the database needed for 15 minutes in a row in its last awake period (what its
+  sessions held, or the data it read, whichever was more) and takes the step holding that, never below its least or past its most. A
+  database that has not been awake for 15 minutes, or never held more than the step below, starts in the step of its least.
+- **While it runs, it keeps its step's bottom.** A database that started in step 3 is not taken below 4 GiB by autoscale until it
+  stops, so the buffer it was given is not left larger than its memory.
+
+A database takes its step **at its next start**, not while it runs; a running database keeps the settings it started with. The
+Database's `status.step` says the step it started in and why: its bottom and top, the buffer and connection limit, the cache's largest
+size, and `held`, the most it has held for 15 minutes since. The step is Peat's choice and is never written into the Database's spec.
 
 ## When a size cannot be given
 
@@ -86,7 +119,8 @@ spec:
     max: 8Gi
 ```
 
-- **It starts at the least** each time it wakes, whatever it grew to before it slept, and climbs again in steps of a second or two.
+- **It starts at the least of its memory step** each time it wakes (the least, unless it held more for 15 minutes before it slept:
+  see Memory steps above), whatever it grew to before it slept, and climbs again in steps of a second or two.
 - **It grows at once.** A small watcher beside Postgres reads the database's own memory four times a second. When what its sessions
   and queries hold passes three quarters of its limit, it asks for room and gets enough that it sits at half: in our test a database
   went from 512 MiB to 3.7 GiB in four steps while fourteen sessions piled up 2.3 GB between them, and none was cut.
@@ -96,9 +130,11 @@ spec:
   room.
 - **`peat resize orders --memory 4Gi`** sets a fixed size again.
 
-What it follows is the memory that sessions and queries hold. Cached data does not count: it is given back whenever something else
-needs the room, and it is read from the machine's disk nearly as fast. So a database under a heavy read load can stay at its least
-and still be fast.
+What it follows is the memory that sessions and queries hold, and the data the database has read: the size of the set of pages its
+cache has read in the last 15 minutes, which the compute reports, counted once a minute. Of the two, the larger counts, so a database
+that reads a lot but holds little in its sessions grows until its limit holds what it reads, and a shrink never goes below it. A
+growth by what it reads is steadier than one by sessions: it follows the data a load touches, not a single query. A compute that does
+not report this (the cache is off, or the compute is older) is followed by its sessions alone.
 
 **What it cannot outrun:** one query that takes gigabytes within a second or two. A resize takes a second or two to land, and a
 database that passes its limit first is restarted. Set a least large enough for your heaviest single query, or cap what one query may

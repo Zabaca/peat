@@ -7,11 +7,12 @@ import { computeImageFor, startVerdict, within } from '../storage-spec'
 import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
 import { apply, kube, ok } from './cluster'
 import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus } from './db-records'
-import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, sizeFor, writeSpec } from './compute'
+import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, sizeFor, startOf, writeSpec } from './compute'
 import { bump } from './watch'
 import { isLeader, ME } from './leader'
 import { forgetAddrs, forgetClusters } from './gateway-view'
 import { MOVE_TARGET_LABEL } from '../move'
+import type { StartPlan } from '../steps'
 
 // ---- a database's name and certificate
 // A client dials `<db>.<database namespace>.svc` (or `<db>.<DB_DOMAIN>` from outside): an ExternalName Service that leads to the gateways'
@@ -64,6 +65,17 @@ export const nameService = (name: string) => ({
   spec: { type: 'ExternalName', externalName: FRONT_DOOR },
 })
 
+/**
+ * The step a compute is started in, in the Database's status (never in its spec: the owner's file applied again never fights it), for a person to read and for the
+ * next start's pick: `held`, the most memory the database holds for 15 minutes in this awake period, starts again from nothing. Written once the new compute's template is.
+ * A write that fails is said and costs nothing: the compute runs the step it was made with, and the next start reads what the status held before.
+ */
+async function recordStep(d: Db, size: StartPlan): Promise<void> {
+  await patchDbStatus(d.namespace, d.name, { step: { ...size.record, held: null } }).then(
+    () => console.log(`database: ${d.namespace}/${d.name}: started in the memory step ${size.record.bottom} to ${size.record.top}: buffer ${size.record.sharedBuffers}, ${size.record.maxConnections} connections, cache ${size.record.cache} (${size.record.because})`),
+    (e) => console.log(`database ${d.namespace}/${d.name}: its step was not written to its status: ${e}`),
+  )
+}
 /** A start refused because the database is closed (its object, read past every cache, says so). */
 export class ClosedDb extends Error {}
 /**
@@ -89,7 +101,7 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
   // (the memory and the buffer it is written for are the ones the template below is made with, read once)
   const size = await sizeFor(d)
   if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)
-  else await writeSpec(d, { memoryLimit: size.memory.limit, sharedBuffers: size.sharedBuffers })
+  else await writeSpec(d, startOf(size))
   // a replica's wake position, read before its pod starts (its probe holds it not Ready until it has replayed that far)
   const wake = d.mode === 'replica' ? await commitLsnOf(d).catch(() => null) : null
   if (d.mode === 'replica') ok(await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`, { stringData: { 'wake-lsn': wake ?? '0/0' } }, 'application/merge-patch+json'), `write ${d.name}'s wake position`)
@@ -98,7 +110,8 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
     // sleeps, or the restart hours) and with it its volumes and sizes, so that the spec just written (the local cache's file on the `cache` volume) is read by a pod that has what it
     // names. No pod of it runs at zero replicas, so a changed template replaces nothing. A move's target keeps what marks it (its label, the script's mount).
     const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'
-    ok(await kube('PATCH', depPath(d.name), [{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, moveTarget, size.memory, size.autoscaled) }, { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
+    ok(await kube('PATCH', depPath(d.name), [{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, size, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
+    await recordStep(d, size)
   }
   else if (dep.status === 200) {
     // at one replica with no live pod (a pod being replaced): as before, only the image is brought current, and where it may run (a changed machine label or taint: the pod
@@ -112,8 +125,9 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
       apiVersion: 'apps/v1', kind: 'Deployment',
       // `peat-pg` is the database's Postgres version: a move of every Deployment to a new compute image selects by it (`-l peat-compute-deploy,peat-pg!=19`), so that one version's image is never set on the other's databases
       metadata: { name: `compute-${d.name}`, namespace: CNS, labels: { 'peat-compute-deploy': 'true', 'peat-pg': String(d.pg), compute: d.name } },
-      spec: { replicas: 1, revisionHistoryLimit: 0, selector: { matchLabels: { app: 'peat-compute', compute: d.name } }, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 1, maxUnavailable: 1 } }, template: computePodTemplate(d, opts.moveTarget, size.memory, size.autoscaled) },
+      spec: { replicas: 1, revisionHistoryLimit: 0, selector: { matchLabels: { app: 'peat-compute', compute: d.name } }, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 1, maxUnavailable: 1 } }, template: computePodTemplate(d, size, opts.moveTarget) },
     }), `create deployment compute-${d.name}`)
+    await recordStep(d, size)
   }
   markAwake(d, true)
   if (d.mode === 'replica') void replicaCatchup(d, wake).catch((e) => console.log(`replica ${d.name}: the catch-up look: ${e}`))

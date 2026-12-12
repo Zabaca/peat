@@ -156,7 +156,15 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
     // (a compute's: made larger, it reaches running computes without a restart; made smaller, each takes it at its next start. guide/resizing.md)
     memory: memory('a compute', '512Mi', '1Gi'),
     scratch: str('The size of a compute\'s scratch directory (temporary files, sorts). A Kubernetes quantity.', { default: '2Gi', pattern: QUANTITY }),
-    cache: str('The largest a compute\'s local cache may be: pages it has read from storage, kept in a file on its machine\'s disk (a volume of its own, beside the scratch directory, made this large) so that reading them again does not go back to a pageserver. The cache in use is as large as the compute\'s memory limit, up to this, and follows the memory as it changes (a resize, autoscale), with no restart; the machine\'s memory holds as much of the file as the limit leaves room for. A Kubernetes quantity in whole MiB; 0 turns it off. A change reaches a database at its next start.', { default: '8Gi', pattern: QUANTITY }),
+    cache: str('Only 0 is read: it turns the local cache off for every compute. Any other value is ignored (a compute\'s cache may be as large as its database\'s most memory, whatever this says: a Platform made before that held a stored default here that could not be told from a choice); computes.cacheMax is the bound an operator sets. Default: none (the cache is on).', { pattern: QUANTITY }),
+    cacheMax: str('An upper bound on a compute\'s local cache, for an operator who must protect the machines\' disks: the cache is as large as its database\'s most memory, and no larger than this. The cache is a file on the machine\'s disk that grows only as pages are cached, up to the memory the compute has; a volume of its own is made this large and costs no disk until it fills. A Kubernetes quantity in whole MiB. A change reaches a database at its next start. Default: none.', { pattern: QUANTITY }),
+    steps: obj("The memory steps: a database's memory sits in one step of a fixed table, inside the least and most its owner sets, and the settings Postgres fixes when it starts come from the step (a database up to 1 GiB gets the settings every compute had before steps: a 128 MB buffer, 100 connections). Each step is `width` times as wide as the one below: up to 1 GiB, then 1 GiB to `width` GiB, and so on. A change reaches a database at its next start.", {
+      width: int('How many times wider each step is than the one below: 4 (up to 1 GiB, 1 to 4, 4 to 16, 16 to 64 GiB) or 2 for narrower steps, a buffer that stays nearer a quarter of memory and more changes of step.', { minimum: 2, maximum: 16, default: 4 }),
+      bufferShare: { type: 'number', description: "The part of a step's bottom that is its buffer (Postgres's shared_buffers): a quarter by default, never below 128 MB. The buffer a filled step never gives back is then at most this share of the memory a compute holds.", minimum: 0.05, maximum: 0.5, default: 0.25 },
+      connectionsPerGiB: int("The connection limit for each GiB of the step's top (or of the database's most, when that is lower): 100 by default, never below 100.", { minimum: 1, maximum: 1000, default: 100 }),
+      maxConnections: int('The most connections any step gives.', { minimum: 100, maximum: 100000, default: 4000 }),
+      requestBuffers: { type: 'number', description: 'A compute above the first step asks its machine for at least this many times its buffer, so a machine is never promised more buffers than it has memory.', minimum: 1, maximum: 8, default: 2 },
+    }, { default: {} }),
   }, { default: {} }),
   databases: obj('How databases are kept.', {
     deleteHold: str("How long a deleted database's data stays in the store before it is removed: a duration (7d, 36h), or never.", { pattern: '^(never|[0-9]+(s|m|h|d))$', default: '7d' }),
@@ -262,6 +270,13 @@ export const databaseStatus: Schema = obj('The database as it is.', {
   awake: bool('Whether a compute runs now: false once a stopped compute has ended.'),
   memory: obj('The memory its compute asks for and may use now, while it is awake (a change of spec.memory or of the platform\'s reaches a running compute without a restart, on a cluster that can resize a running pod: Kubernetes 1.33 or newer).', { request: str('What it asks for.'), limit: str('What it may use.') }),
   sizedAt: int('The generation of this object its running compute\'s size was last judged at: memory and resize are about the spec of that generation.'),
+  step: obj("The memory step its compute started in, and what the step gave it. Peat picks the step inside the least and most the owner set (never in the spec: a file applied again never fights it); every start picks again from the most memory the database held for 15 minutes in its last awake period, its least when it held none.", {
+    bottom: str('The step\'s bottom: its memory is above this (0 for the first step).'), top: str('The step\'s top: its memory is up to this.'),
+    sharedBuffers: str("Postgres's shared_buffers for the compute."), maxConnections: int("Postgres's max_connections for the compute."),
+    cache: str('The largest its local cache may be (its database\'s most memory, within the Platform\'s computes.cacheMax), or off.'),
+    request: str('What its compute asks its machine for.'), because: str('Why this step.'), at: str('When the compute started in it.', { format: 'date-time' }),
+    held: str('While it is awake: the most memory it has held for 15 minutes in a row since it started, what its next start takes its step from.'),
+  }),
   scaled: str('With spec.autoscale: the last change the platform made to its size by itself, or why it could not (its machine had no room to grow it).'),
   resize: str('Why its compute does not have the size asked for yet: waiting for room on its machine, not fitting it, or a cluster that cannot resize a running pod (the size is then taken at its next start).'),
   stopping: str('While a stop is under way: when it began (no gateway is handed its compute meanwhile; a connection wakes a fresh one once it has ended).', { format: 'date-time' }),
@@ -313,7 +328,7 @@ export interface PlatformSpec {
   gateways: { count: number; domain?: string; service: { type: 'ClusterIP' | 'LoadBalancer' | 'NodePort'; annotations?: Record<string, string> }; memory: Memory; allowFrom: string[] }
   network: { apiServer?: { addresses: string[]; ports: number[] } }
   certificates: { issuer?: { name: string; kind: 'Issuer' | 'ClusterIssuer' } }
-  computes: { defaultPgVersion: PgVersion; idleAfter: string; memory: Memory; scratch: string; cache: string }
+  computes: { defaultPgVersion: PgVersion; idleAfter: string; memory: Memory; scratch: string; cache?: string; cacheMax?: string; steps: { width: number; bufferShare: number; connectionsPerGiB: number; maxConnections: number; requestBuffers: number } }
   databases: { deleteHold: string }
   upgrades: { quietHours: Window[]; restartHours: Window[]; checkTimeout: string }
   keys: { authSecret?: string; caSecret?: string }

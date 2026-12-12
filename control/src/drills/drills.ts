@@ -282,7 +282,7 @@ const cacheDrills: DrillSpec[] = [
       const D = 'drill-cache', ns = c.g.names.computeNamespace
       await c.createDb(D); await c.waitReady(ns, `app=peat-compute,compute=${D}`, 180)
       const start = await cacheOf(c, D)
-      c.record('cache at the start: largest, in use (MB)', `${start.max}; ${start.use}`, start.max > start.use ? 'the largest is the platform\'s maximum, the size in use is the memory' : 'THE LARGEST IS NOT ABOVE THE SIZE IN USE: nothing for the cache to grow into (the Platform\'s computes.cache)')
+      c.record('cache at the start: largest, in use (MB)', `${start.max}; ${start.use}`, start.max > start.use ? 'the largest is the database\'s most memory, the size in use is the memory' : 'THE LARGEST IS NOT ABOVE THE SIZE IN USE: nothing for the cache to grow into (the Platform\'s computes.cache)')
       // a session open across both changes: it must still be there at the end
       const node = clientMachine(await gather(c, D))
       c.sqlClientOn(node)

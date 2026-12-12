@@ -3,6 +3,7 @@ import { claimPort, dbObjectPath, endMaking, hold, purgeHeld, readRecords, unfin
 import { COPYING, databaseAction, FINALIZER } from '../databases'
 import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
 import { autoscaleOf, desiredMemory, growNow, scaledRequest, liveResize, mi, quantityBytes, resizeMissing, resizeNote, type ScaleState, scaleStep } from '../usage'
+import { type HeldState, heldSample, markOf, ownWithStep, readBytes, scaleBounds, stepRequest, wholeHeld } from '../steps'
 import { type MemberProbe, ownMemberProbe, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
 import { CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE } from './config'
 import { apply, hex32, kube, kubeletSummary, ok, scoped, storcon } from './cluster'
@@ -231,6 +232,38 @@ async function addressOf(node: string): Promise<string | undefined> {
   nodeAddress.set(node, { at: Date.now(), address })
   return address
 }
+// ---- what a database reads, counted by autoscale
+// Each awake compute's cache says how much distinct data it has read in the last 15 minutes (Neon's working set estimate, from compute_ctl's /autoscaling_metrics); it is asked once a
+// minute, in the background, and the last answer is the one the next passes use (none yet, or none given: nothing counted).
+const readsSeen = new Map<string, { at: number; bytes?: number; asking: boolean }>()
+export const READS_EVERY_MS = 60_000
+export function readsOf(p: any): number | undefined {
+  const uid = String(p.metadata?.uid ?? ''), ip = p.status?.podIP
+  if (!uid || !ip || !podReady(p)) return undefined
+  const had = readsSeen.get(uid)
+  if (!had || (!had.asking && Date.now() - had.at >= READS_EVERY_MS)) {
+    readsSeen.set(uid, { at: had?.at ?? 0, bytes: had?.bytes, asking: true })
+    void fetch(`http://${ip}:3080/autoscaling_metrics`, { signal: AbortSignal.timeout(5000) })
+      .then(async (r) => (r.ok ? readBytes(await r.text()) : undefined), () => undefined)
+      .then((bytes) => readsSeen.set(uid, { at: Date.now(), bytes: bytes ?? readsSeen.get(uid)?.bytes, asking: false }))
+  }
+  return readsSeen.get(uid)?.bytes
+}
+// ---- what a database held, for the step its next start takes
+// The most memory a compute needs for 15 minutes in a row (heldSample, steps.ts), kept in memory per pod and, once it rises, in its Database's status (`status.step.held`), where a start reads it.
+// Only for a compute that started in a step (its pod carries the mark) and whose status still describes that start.
+const heldStates = new Map<string, HeldState>()
+async function noteHeld(p: any, o: any, need: number): Promise<void> {
+  const mark = markOf(p), uid = String(p.metadata.uid)
+  if (!mark) return
+  const state = heldSample(heldStates.get(uid), Date.now(), need)
+  heldStates.set(uid, state)
+  if (!state.best || o.status?.step?.at !== mark.at) return
+  const best = wholeHeld(state.best)
+  if (best <= (quantityBytes(o.status?.step?.held) ?? 0)) return
+  await patchDbStatus(o.metadata.namespace, o.metadata.name, { step: { held: mi(best) } })
+  console.log(`database: ${o.metadata.namespace}/${o.metadata.name}: it has held ${mi(best)} for 15 minutes: its next start takes the step of that`)
+}
 /** The limit an autoscaled compute should have now, as its own memory setting; and what to say when it changed or could not. Null when its machine gives no reading (it keeps what it has). */
 async function scaledMemory(p: any, o: any, scale: { min: number; max: number }): Promise<{ own: { request?: string; limit: string }; said?: string } | null> {
   const address = p.spec?.nodeName ? await addressOf(p.spec.nodeName) : undefined
@@ -241,9 +274,13 @@ async function scaledMemory(p: any, o: any, scale: { min: number; max: number })
   const limit = quantityBytes(p.spec.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory)
   if (!Number.isFinite(working) || limit === undefined) return null
   const free = Number(sum.node?.memory?.availableBytes)
-  const step = scaleStep({ limit, working, machineFree: Number.isFinite(free) ? free : undefined, now: Date.now() }, scale, scaleStates.get(p.metadata.uid) ?? {}, AUTOSCALE_QUIET_MS)
+  const mark = markOf(p)
+  const reads = readsOf(p)
+  // the compute needs what its sessions hold or the data it reads, whichever is more: that is what the step its next start takes is taken from
+  await noteHeld(p, o, Math.max(working, reads ?? 0)).catch((e) => console.log(`database ${o.metadata.namespace}/${o.metadata.name}: what it held was not recorded: ${e}`))
+  const step = scaleStep({ limit, working, reads, machineFree: Number.isFinite(free) ? free : undefined, now: Date.now() }, scaleBounds(scale, mark), scaleStates.get(p.metadata.uid) ?? {}, AUTOSCALE_QUIET_MS)
   scaleStates.set(p.metadata.uid, step.state)
-  const own = { request: scaledRequest(o.spec?.memory?.request, COMPUTE_MEMORY_REQUEST, scale.min), limit: mi(step.limit) }
+  const own = { request: stepRequest(scaledRequest(o.spec?.memory?.request, COMPUTE_MEMORY_REQUEST, scale.min), mark), limit: mi(step.limit) }
   if (step.limit !== limit) return { own, said: `${step.limit > limit ? 'grown' : 'shrunk'} from ${mi(limit)} to ${mi(step.limit)}: ${step.why}` }
   return { own, ...(step.why ? { said: step.why } : {}) }
 }
@@ -254,6 +291,7 @@ export async function reconcileSizes() {
     .filter((p) => !p.metadata.deletionTimestamp && p.status?.phase === 'Running' && p.metadata.labels?.[MOVE_TARGET_LABEL] !== 'target')
   for (const k of resizeTried.keys()) if (!pods.some((p) => k.startsWith(`${p.metadata.uid}:`))) resizeTried.delete(k)
   for (const k of scaleStates.keys()) if (!pods.some((p) => p.metadata.uid === k)) scaleStates.delete(k)
+  for (const m of [heldStates, readsSeen] as Map<string, unknown>[]) for (const k of m.keys()) if (!pods.some((p) => p.metadata.uid === k)) m.delete(k)
   for (const p of pods) {
     const o = objects.get(String(p.metadata.labels?.compute))
     if (!o || o.metadata.deletionTimestamp) continue
@@ -270,7 +308,8 @@ export async function reconcileSizes() {
         else { bump('cache_resize_failures_total'); console.log(`database: ${ns}/${name}: its cache could not follow its memory to ${r.to} MB (${r.why}): tried again within a minute`) }
       }, (e) => console.log(`database: ${ns}/${name}: its cache and its memory: ${e}`))
       if (scale && !scaled && !resizeUnsupported) { follow(); continue }
-      const own = scaled ? scaled.own : scale ? { request: scaledRequest(o.spec?.memory?.request, COMPUTE_MEMORY_REQUEST, scale.min), limit: mi(scale.min) } : o.spec?.memory
+      const mark = markOf(p)
+      const own = scaled ? scaled.own : scale ? { request: stepRequest(scaledRequest(o.spec?.memory?.request, COMPUTE_MEMORY_REQUEST, scale.min), mark), limit: mi(scaleBounds(scale, mark).min) } : ownWithStep(o.spec?.memory, platform, mark)
       const want = desiredMemory(own, platform)
       const patch = liveResize(p, own, platform)
       if (scaled?.said && scaled.said !== o.status?.scaled) { console.log(`database: ${ns}/${name}: ${scaled.said}`); await patchDbStatus(ns, name, { scaled: scaled.said }) }
@@ -325,10 +364,11 @@ export async function growCompute(name: string, podName: string, held: number, c
   if (limit === undefined || !(held > 0)) return { status: 400, body: { grown: false, why: 'no size to judge' } }
   const address = pod.json.spec?.nodeName ? await addressOf(pod.json.spec.nodeName).catch(() => undefined) : undefined
   const free = address ? Number((await kubeletSummary(address).catch(() => null))?.node?.memory?.availableBytes) : NaN
-  const step = growNow({ limit, held, machineFree: Number.isFinite(free) ? free : undefined }, scale)
+  const mark = markOf(pod.json)
+  const step = growNow({ limit, held, machineFree: Number.isFinite(free) ? free : undefined }, scaleBounds(scale, mark))
   const ns = o.metadata.namespace
   if (step.limit === limit) { if (o.status?.scaled !== step.why) await patchDbStatus(ns, name, { scaled: step.why }).catch(() => {}); return { status: 200, body: { grown: false, why: step.why, wait: 30 } } }
-  const patch = liveResize(pod.json, { request: scaledRequest(o.spec?.memory?.request, COMPUTE_MEMORY_REQUEST, scale.min), limit: mi(step.limit) }, { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT })
+  const patch = liveResize(pod.json, { request: stepRequest(scaledRequest(o.spec?.memory?.request, COMPUTE_MEMORY_REQUEST, scale.min), mark), limit: mi(step.limit) }, { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT })
   if (!patch) return { status: 200, body: { grown: false, why: 'it has that size' } }
   const res = await kube('PATCH', `/api/v1/namespaces/${CNS}/pods/${podName}/resize`, patch, 'application/json-patch+json')
   if (res.status >= 300) return { status: 200, body: { grown: false, why: `refused: ${String(res.json?.message ?? res.status).slice(0, 160)}` } }

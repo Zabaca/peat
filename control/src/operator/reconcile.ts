@@ -18,6 +18,7 @@ import { piecesOf, podReady, runStep, safekeeperMisplaced, safekeeperPlacementOp
 import { differences } from './differences'
 import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
 import { moveExecPods, moveExecRole } from '../move'
+import { quantityBytes } from '../usage'
 
 export const FIELD_MANAGER = OPERATOR
 /** The operator's record of where each pinned piece runs, in the platform namespace. */
@@ -583,8 +584,10 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const mapNote = map && (map.release !== spec.release || map.registry !== spec.images.registry.replace(/\/$/, '')) ? `; the operator's image map is of release ${map.release} on ${map.registry}, not ${spec.release} on ${spec.images.registry.replace(/\/$/, '')}: the images it does not pin are the registry's tags` : ''
   // the pieces' way out to the API server when neither the Platform nor the cluster's endpoint names it: said, as it is the broad rule
   const apiNote = r.network.apiServerFrom === 'any' ? '; the pieces reach the API server at any address on 443 and 6443 (no EndpointSlice kubernetes in default to read, and no network.apiServer)' : ''
+  // a Platform made before the cache's ceiling was each database's own holds a stored default in computes.cache: it is not read, and the status says so
+  const cacheNote = spec.computes.cache !== undefined && quantityBytes(spec.computes.cache) !== 0 ? `; computes.cache (${spec.computes.cache}) is not read any more, only 0 (the cache off) is: a compute's cache is as large as its database's most memory, and computes.cacheMax is the bound an operator sets` : ''
   const heldNote = heldBack.length ? `; ${heldBack.join(', ')} ${heldBack.length > 1 ? 'keep their' : 'keeps its'} running settings until a step applies the change` : ''
-  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + heldNote + mapNote + apiNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
+  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + heldNote + cacheNote + mapNote + apiNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
   // the release every piece runs, recorded once all are ready on it, whatever is refused: what the next upgrade starts from; never a
   // release no record names, nor images the pieces do not agree on (the images recorded under the release recorded)
   const record = !notReady.length && !status.release && (decision.kind === 'none' || startHeld) && !unstartable && running?.release !== UNRECORDED

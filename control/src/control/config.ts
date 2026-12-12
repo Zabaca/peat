@@ -3,6 +3,7 @@ import { controlUrl, fromEnv, frontDoor, GROUP, parseLabel, placement } from '..
 import { SAFEKEEPER_RESOURCES } from '../storage-spec'
 import { parseWindows } from '../quiet-hours'
 import { quantityBytes } from '../usage'
+import { type CacheRule, DEFAULT_STEP_SETTINGS, type StepSettings } from '../steps'
 
 export const NAMES = fromEnv()
 export const NS = NAMES.namespace // the control layer, the storage, the records, the leases
@@ -49,11 +50,25 @@ export const PORT_BASE = 15010
 export const COMPUTE_MEMORY_REQUEST = process.env['COMPUTE_MEMORY_REQUEST'] ?? '512Mi'
 export const COMPUTE_MEMORY_LIMIT = process.env['COMPUTE_MEMORY_LIMIT'] ?? '1Gi'
 export const PGDATA_LIMIT = process.env['PGDATA_LIMIT'] ?? '2Gi'
-// The compute's local cache (Neon's local file cache: a file, on a volume of its own, holding pages read from storage), in whole MiB; 0, the
-// default when the setting is absent, leaves it off, as Neon's own default does. Measured 2026-11-29 on a one-machine trial: a full read of a
+// The compute's local cache (Neon's local file cache: a file, on a volume of its own, holding pages read from storage). Its ceiling is the database's own most
+// memory (steps.ts: cacheCeilingMb), so the Platform's `computes.cache` is read only at 0, which turns the cache off: every Platform made before the ceiling
+// was the database's holds a stored 1Gi (or 8Gi) that cannot be told from an operator's choice, and any other value in it is not read. `computes.cacheMax`
+// (COMPUTE_CACHE_MAX) is the optional upper bound an operator sets to protect disk; none by default. Measured 2026-11-29 on a one-machine trial: a full read of a
 // 513 MB table took 2.2 to 3.0 s with it off and 0.2 s with it on (the first read after a start fills it).
-export const COMPUTE_CACHE_MB = Math.floor((quantityBytes(process.env['COMPUTE_CACHE'] || '0') ?? 0) / 2 ** 20)
-if (process.env['COMPUTE_CACHE'] && quantityBytes(process.env['COMPUTE_CACHE']) === undefined) console.log(`COMPUTE_CACHE: ${JSON.stringify(process.env['COMPUTE_CACHE'])} is not a size (1Gi, 512Mi): computes start without the local cache`)
+export const CACHE_RULE: CacheRule = {
+  off: quantityBytes(process.env['COMPUTE_CACHE']) === 0,
+  boundMb: Math.floor((quantityBytes(process.env['COMPUTE_CACHE_MAX']) ?? 0) / 2 ** 20),
+}
+if (process.env['COMPUTE_CACHE_MAX'] && quantityBytes(process.env['COMPUTE_CACHE_MAX']) === undefined) console.log(`COMPUTE_CACHE_MAX: ${JSON.stringify(process.env['COMPUTE_CACHE_MAX'])} is not a size (8Gi, 512Mi): the cache has no upper bound`)
+// The memory steps (steps.ts), the Platform's `computes.steps`: a value that is no number is the default
+const stepNumber = (name: string, fallback: number): number => { const n = Number(process.env[name]); return process.env[name] && Number.isFinite(n) && n > 0 ? n : fallback }
+export const STEP_SETTINGS: StepSettings = {
+  width: stepNumber('COMPUTE_STEP_WIDTH', DEFAULT_STEP_SETTINGS.width),
+  bufferShare: stepNumber('COMPUTE_STEP_BUFFER_SHARE', DEFAULT_STEP_SETTINGS.bufferShare),
+  connectionsPerGiB: stepNumber('COMPUTE_STEP_CONNECTIONS_PER_GIB', DEFAULT_STEP_SETTINGS.connectionsPerGiB),
+  maxConnections: stepNumber('COMPUTE_STEP_MAX_CONNECTIONS', DEFAULT_STEP_SETTINGS.maxConnections),
+  requestBuffers: stepNumber('COMPUTE_STEP_REQUEST_BUFFERS', DEFAULT_STEP_SETTINGS.requestBuffers),
+}
 // A woken replica is Ready once it has replayed its primary's write-ahead log up to the safekeepers' commit position at the wake (so its first
 // read sees every write acknowledged before it), or, if it cannot within this many seconds of Postgres starting, anyway, said in its status
 export const REPLICA_CATCHUP_S = Number(process.env['REPLICA_CATCHUP_S'] ?? '20')

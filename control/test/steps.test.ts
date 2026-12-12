@@ -1,0 +1,234 @@
+import { expect, test } from 'bun:test'
+import { cacheCeilingMb, DEFAULT_STEP_SETTINGS, heldSample, markOf, ownWithStep, pickStep, planStart, readBytes, readPages, scaleBounds, STEP_ANNOTATION, stepAt, stepOf, stepRequest, stepStart, wholeHeld, type StepSettings } from '../src/steps'
+import { scaleStep } from '../src/usage'
+
+const Mi = 2 ** 20, Gi = 2 ** 30
+const four = DEFAULT_STEP_SETTINGS
+const two: StepSettings = { ...four, width: 2 }
+const platform = { request: '512Mi', limit: '1Gi' }
+const noRule = { off: false, boundMb: 0 }
+
+// ---- the step table
+test('a memory sits in the step whose top it does not pass: 1 GiB is in the first, a byte more in the second', () => {
+  expect(stepOf(1 * Mi, four).index).toBe(0)
+  expect(stepOf(1 * Gi, four).index).toBe(0)
+  expect(stepOf(1 * Gi + 1, four).index).toBe(1)
+  expect(stepOf(4 * Gi, four).index).toBe(1)
+  expect(stepOf(5 * Gi, four).index).toBe(2)
+  expect(stepOf(16 * Gi, four).index).toBe(2)
+  expect(stepOf(40 * Gi, four).index).toBe(3)
+  expect(stepOf(64 * Gi, four).index).toBe(3)
+  expect(stepOf(65 * Gi, four).index).toBe(4)
+  expect(stepOf(2 * Gi, two).index).toBe(1)
+  expect(stepOf(3 * Gi, two).index).toBe(2)
+  expect(stepAt(2, four)).toEqual({ index: 2, bottom: 4 * Gi, top: 16 * Gi })
+  expect(stepAt(0, four)).toEqual({ index: 0, bottom: 0, top: 1 * Gi })
+})
+
+test("the table is the one the rules give: a quarter of the step's bottom as the buffer, 100 connections for each GiB of its top (4,000 at most), twice the buffer as the request", () => {
+  const row = (i: number, s = four) => { const x = stepStart(stepAt(i, s), Infinity, s); return [x.sharedBuffersMb, x.maxConnections, x.requestFloor / Mi] }
+  expect(row(0)).toEqual([128, 100, 0]) // today's, and today's request
+  expect(row(1)).toEqual([256, 400, 512])
+  expect(row(2)).toEqual([1024, 1600, 2048])
+  expect(row(3)).toEqual([4096, 4000, 8192])
+  expect(row(4)).toEqual([16384, 4000, 32768])
+  // at 2x: the buffer is between an eighth and a quarter of memory
+  expect(row(1, two)).toEqual([256, 200, 512])
+  expect(row(3, two)).toEqual([1024, 800, 2048])
+})
+
+test('a most inside a step cuts its top: the connection limit is for what the database can reach; a limit never goes below 100', () => {
+  expect(stepStart(stepAt(1, four), 2 * Gi, four).maxConnections).toBe(200)
+  expect(stepStart(stepAt(2, four), 9 * Gi, four).maxConnections).toBe(900)
+  expect(stepStart(stepAt(0, four), 256 * Mi, four).maxConnections).toBe(100)
+  // the operator's rules: a wider share of the bottom, fewer connections, a lower cap
+  const own: StepSettings = { width: 4, bufferShare: 0.5, connectionsPerGiB: 50, maxConnections: 500, requestBuffers: 3 }
+  expect(stepStart(stepAt(2, own), Infinity, own)).toMatchObject({ sharedBuffersMb: 2048, maxConnections: 500, requestFloor: 6144 * Mi })
+  expect(stepStart(stepAt(1, own), Infinity, own)).toMatchObject({ sharedBuffersMb: 512, maxConnections: 200 })
+})
+
+test('the step a database starts in is the one holding what it held, inside its range', () => {
+  const range = { min: 512 * Mi, max: 8 * Gi }
+  expect(pickStep(range, undefined, four).index).toBe(0)
+  expect(pickStep(range, 700 * Mi, four).index).toBe(0)
+  expect(pickStep(range, 2 * Gi, four).index).toBe(1)
+  expect(pickStep(range, 5 * Gi, four).index).toBe(2)
+  // never past its most, never below its least
+  expect(pickStep(range, 60 * Gi, four).index).toBe(2)
+  expect(pickStep({ min: 5 * Gi, max: 9 * Gi }, 100 * Mi, four).index).toBe(2)
+  expect(pickStep({ min: 5 * Gi, max: 9 * Gi }, undefined, four).index).toBe(2)
+  // a fixed size is its own range
+  expect(pickStep({ min: 6 * Gi, max: 6 * Gi }, 100 * Mi, four).index).toBe(2)
+})
+
+// ---- what a start takes from the step
+const plan = (spec: any, more: Partial<Parameters<typeof planStart>[0]> = {}) => planStart({ spec, platform, settings: four, cache: noRule, now: Date.parse('2026-12-12T00:00:00Z'), ...more })
+
+test('a database up to 1 GiB gets exactly the settings every compute had before steps: 128MB, 100 connections, its own memory and request', () => {
+  for (const spec of [undefined, {}, { memory: { limit: '768Mi' } }, { memory: { request: '256Mi', limit: '1Gi' } }]) {
+    const p = plan(spec)
+    expect(p.sharedBuffers, JSON.stringify(spec)).toBe('128MB')
+    expect(p.maxConnections).toBe(100)
+    expect(p.step.requestFloor).toBe(0)
+    expect(p.mark).toMatchObject({ bottom: 0, requestFloor: 0 })
+  }
+  expect(plan(undefined).memory).toEqual({ request: '512Mi', limit: '1Gi' })
+  expect(plan({ memory: { request: '256Mi', limit: '1Gi' } }).memory).toEqual({ request: '256Mi', limit: '1Gi' })
+  // an autoscaled one: its least, its request lowered to it, as before
+  expect(plan({ autoscale: { min: '256Mi', max: '8Gi' } }).memory).toEqual({ request: '256Mi', limit: '256Mi' })
+  expect(plan({ autoscale: { min: '512Mi', max: '8Gi' } }).memory).toEqual({ request: '512Mi', limit: '512Mi' })
+  expect(plan({ autoscale: { min: '512Mi', max: '8Gi' } }).autoscaled).toBe(true)
+  // a platform whose own request is under twice the first step's buffer still gets it
+  expect(planStart({ spec: undefined, platform: { request: '128Mi', limit: '1Gi' }, settings: four, cache: noRule, now: 0 }).memory.request).toBe('128Mi')
+})
+
+test("an autoscaled database starts no lower than its step's bottom and asks for at least twice its buffer, never above its limit", () => {
+  const p = plan({ autoscale: { min: '512Mi', max: '64Gi' } }, { held: 5 * Gi })
+  expect(p.memory).toEqual({ request: '2048Mi', limit: '4096Mi' })
+  expect(p.sharedBuffers).toBe('1024MB')
+  expect(p.maxConnections).toBe(1600)
+  expect(p.mark).toEqual({ at: '2026-12-12T00:00:00.000Z', bottom: 4 * Gi, requestFloor: 2 * Gi })
+  // a least above the bottom is the start, and a request under the floor is raised to it but not past the limit
+  expect(plan({ autoscale: { min: '6Gi', max: '9Gi' } }).memory).toEqual({ request: '2048Mi', limit: '6144Mi' })
+  expect(plan({ autoscale: { min: '4Gi', max: '9Gi' }, memory: { request: '3Gi' } }, { held: 5 * Gi }).memory).toEqual({ request: '3072Mi', limit: '4096Mi' })
+  const wide: StepSettings = { ...four, bufferShare: 0.5, requestBuffers: 8 }
+  expect(planStart({ spec: { autoscale: { min: '1Gi', max: '8Gi' } }, platform, settings: wide, cache: noRule, now: 0, held: 3 * Gi }).memory).toEqual({ request: '1024Mi', limit: '1024Mi' })
+})
+
+test('a fixed size is in the step of that size, whatever it held; its request is raised in a step above the first', () => {
+  const p = plan({ memory: { limit: '6Gi' } }, { held: 100 * Mi })
+  expect(p.step.step.index).toBe(2)
+  expect(p.sharedBuffers).toBe('1024MB')
+  expect(p.maxConnections).toBe(600)
+  expect(p.memory).toEqual({ request: '2048Mi', limit: '6Gi' })
+  expect(p.autoscaled).toBe(false)
+})
+
+test("a drill's own buffer replaces the step's, and nothing else of the step", () => {
+  const p = plan({ memory: { limit: '4Gi' } }, { drillBuffers: '1024MB' })
+  expect(p.sharedBuffers).toBe('1024MB')
+  expect(p.maxConnections).toBe(400)
+  expect(p.memory.request).toBe('512Mi')
+})
+
+test("the cache's ceiling is the database's own most, within the platform's bound and none at all when the platform turns the cache off", () => {
+  expect(cacheCeilingMb(8 * Gi, noRule)).toBe(8192)
+  expect(cacheCeilingMb(8 * Gi, { off: false, boundMb: 2048 })).toBe(2048)
+  expect(cacheCeilingMb(1 * Gi, { off: false, boundMb: 2048 })).toBe(1024)
+  expect(cacheCeilingMb(8 * Gi, { off: true, boundMb: 0 })).toBe(0)
+  expect(plan({ autoscale: { min: '512Mi', max: '8Gi' } }).cacheMb).toBe(8192)
+  expect(plan({ autoscale: { min: '512Mi', max: '8Gi' } }, { cache: { off: false, boundMb: 4096 } }).cacheMb).toBe(4096)
+  expect(plan({ autoscale: { min: '512Mi', max: '8Gi' } }, { cache: { off: true, boundMb: 0 } }).cacheMb).toBe(0)
+  // a fixed size: its step's top (a resize inside the step is followed in place)
+  expect(plan({ memory: { limit: '2Gi' } }).cacheMb).toBe(4096)
+  expect(plan(undefined).cacheMb).toBe(1024)
+  expect(plan({ memory: { limit: '2Gi' } }, { cache: { off: false, boundMb: 512 } }).cacheMb).toBe(512)
+})
+
+test("the status says what the step gave and why; it is the record of a choice, never of the spec", () => {
+  const p = plan({ autoscale: { min: '512Mi', max: '64Gi' } }, { held: 5 * Gi })
+  expect(p.record).toEqual({ bottom: '4096Mi', top: '16384Mi', sharedBuffers: '1024MB', maxConnections: 1600, cache: '65536Mi', request: '2048Mi', because: 'it held 5120Mi for 15 minutes in its last awake period', at: '2026-12-12T00:00:00.000Z' })
+  expect(plan({ autoscale: { min: '512Mi', max: '64Gi' } }).record.because).toBe('its least: nothing held for 15 minutes in its last awake period')
+  expect(plan({ memory: { limit: '2Gi' } }).record.because).toBe('its size')
+  expect(plan({ memory: { limit: '2Gi' } }, { cache: { off: true, boundMb: 0 } }).record.cache).toBe('off')
+})
+
+test("a compute's pod records its step in one annotation, read back whole or not at all", () => {
+  const mark = { at: '2026-12-12T00:00:00.000Z', bottom: 4 * Gi, requestFloor: 2 * Gi }
+  expect(markOf({ metadata: { annotations: { [STEP_ANNOTATION]: JSON.stringify(mark) } } })).toEqual(mark)
+  expect(markOf({ metadata: {} })).toBeUndefined()
+  expect(markOf({ metadata: { annotations: { [STEP_ANNOTATION]: 'x' } } })).toBeUndefined()
+  expect(markOf({ metadata: { annotations: { [STEP_ANNOTATION]: '{"at":"t","bottom":"a","requestFloor":1}' } } })).toBeUndefined()
+})
+
+// ---- what a compute held
+const minute = 60_000
+/** Readings every 30 s from `from` to `to` (minutes) of `need(minute)`, folded into one history. */
+const run = (from: number, to: number, need: (m: number) => number, state?: ReturnType<typeof heldSample>) => {
+  let s = state
+  for (let t = from * 2; t <= to * 2; t++) s = heldSample(s, (t / 2) * minute, need(t / 2))
+  return s!
+}
+
+test('what is held counts only for 15 minutes in a row: the highest, over every such run, of the lowest reading in it', () => {
+  expect(run(0, 14.5, () => 3 * Gi).best).toBe(0)
+  expect(run(0, 15, () => 3 * Gi).best).toBe(3 * Gi)
+  // a rise held for less than 15 minutes is not held
+  expect(run(0, 20, (m) => (m < 10 ? 1 * Gi : 5 * Gi)).best).toBe(1 * Gi)
+  // a dip inside the window pulls the run's lowest down, and a run after it counts alone
+  expect(run(0, 30, (m) => (m === 7 ? 1 * Gi : 4 * Gi)).best).toBe(4 * Gi)
+  expect(run(0, 21, (m) => (m === 7 ? 1 * Gi : 4 * Gi)).best).toBe(1 * Gi)
+  // it only rises: a later quiet time keeps what was held
+  const high = run(0, 16, () => 4 * Gi)
+  expect(run(16.5, 60, () => 1 * Gi, high).best).toBe(4 * Gi)
+})
+
+test('a gap in the readings starts the history again: a run is never read across a time nobody looked', () => {
+  const a = run(0, 10, () => 3 * Gi)
+  const after = heldSample(a, 30 * minute, 3 * Gi)
+  expect(after.samples).toHaveLength(1)
+  expect(after.best).toBe(0)
+})
+
+test('a held memory is kept in units of 64 MiB, so a reading that drifts a little is no change', () => {
+  expect(wholeHeld(700 * Mi)).toBe(704 * Mi)
+  expect(wholeHeld(704 * Mi)).toBe(704 * Mi)
+  expect(wholeHeld(705 * Mi)).toBe(768 * Mi)
+})
+
+// ---- what a database reads
+const metricsText = '# TYPE lfc_approximate_working_set_size_windows gauge\nlfc_approximate_working_set_size_windows{duration_seconds="60"} 100\nlfc_approximate_working_set_size_windows{duration_seconds="900"} 95273\nlfc_approximate_working_set_size_windows{duration_seconds="3600"} 99000\n'
+test("the data a compute has read is its cache's working set estimate over 15 minutes, in pages of 8 KiB; nothing when it gives none", () => {
+  expect(readPages(metricsText, 900)).toBe(95273)
+  expect(readPages(metricsText, 60)).toBe(100)
+  expect(readPages(metricsText, 120)).toBeUndefined()
+  expect(readBytes(metricsText)).toBe(95273 * 8192)
+  // the cache is off or empty: Neon says -1, or gives nothing at all
+  expect(readBytes('lfc_approximate_working_set_size_windows{duration_seconds="900"} -1\n')).toBeUndefined()
+  expect(readBytes('')).toBeUndefined()
+  expect(readBytes('lfc_hits 5\n')).toBeUndefined()
+})
+
+test('autoscale counts what a database reads: it grows to hold the data its cache has seen, whichever is more of that and what its sessions hold', () => {
+  const bounds = { min: 512 * Mi, max: 4 * Gi }
+  const QUIET = 5 * 60_000
+  // sessions hold little, the data read is 750 MiB: more than 85% of a 512 MiB limit
+  const grown = scaleStep({ limit: 512 * Mi, working: 100 * Mi, reads: 750 * Mi, now: 0 }, bounds, {}, QUIET)
+  expect(grown.limit).toBe(768 * Mi)
+  expect(grown.why).toBe('the data it read in 15 minutes was 146% of its limit')
+  // without the reads it stays where it is, as before
+  expect(scaleStep({ limit: 512 * Mi, working: 100 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(512 * Mi)
+  // it grows again until its limit holds the data with the room an 85% share leaves
+  expect(scaleStep({ limit: 768 * Mi, working: 100 * Mi, reads: 750 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(1152 * Mi)
+  expect(scaleStep({ limit: 1152 * Mi, working: 100 * Mi, reads: 750 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(1152 * Mi)
+  // sessions that hold more than the data it read decide, as before
+  expect(scaleStep({ limit: 1 * Gi, working: 900 * Mi, reads: 100 * Mi, now: 0 }, bounds, {}, QUIET).why).toBe('it held 88% of its limit')
+  // never past its most
+  expect(scaleStep({ limit: 4 * Gi, working: 100 * Mi, reads: 8 * Gi, now: 0 }, bounds, {}, QUIET).limit).toBe(4 * Gi)
+})
+
+test("a shrink never goes below what the database reads: it lands at twice that, and waits while the data read keeps the limit busy", () => {
+  const bounds = { min: 512 * Mi, max: 8 * Gi }
+  const QUIET = 5 * 60_000
+  const state = scaleStep({ limit: 8 * Gi, working: 100 * Mi, reads: 1 * Gi, now: 0 }, bounds, {}, QUIET).state
+  expect(scaleStep({ limit: 8 * Gi, working: 100 * Mi, reads: 1 * Gi, now: QUIET }, bounds, state, QUIET).limit).toBe(2 * Gi)
+  // the data read is not small against the limit: no shrink at all
+  expect(scaleStep({ limit: 2 * Gi, working: 100 * Mi, reads: 1.5 * Gi, now: 2 * QUIET }, bounds, {}, QUIET).limit).toBe(2 * Gi)
+})
+
+test("a compute that started in a step is not taken below the step's bottom while it runs, and keeps the request it asked for", () => {
+  const mark = { at: 't', bottom: 4 * Gi, requestFloor: 2 * Gi }
+  const bounds = scaleBounds({ min: 512 * Mi, max: 64 * Gi }, mark)
+  expect(bounds).toEqual({ min: 4 * Gi, max: 64 * Gi })
+  const QUIET = 5 * 60_000
+  const state = scaleStep({ limit: 8 * Gi, working: 100 * Mi, now: 0 }, bounds, {}, QUIET).state
+  expect(scaleStep({ limit: 8 * Gi, working: 100 * Mi, now: QUIET }, bounds, state, QUIET).limit).toBe(4 * Gi)
+  // with no step, as before
+  expect(scaleBounds({ min: 512 * Mi, max: 64 * Gi }, undefined)).toEqual({ min: 512 * Mi, max: 64 * Gi })
+  // never a floor above its most
+  expect(scaleBounds({ min: 512 * Mi, max: 3 * Gi }, mark).min).toBe(3 * Gi)
+  expect(stepRequest('512Mi', mark)).toBe('2048Mi')
+  expect(stepRequest('3Gi', mark)).toBe('3072Mi')
+  expect(stepRequest('512Mi', undefined)).toBe('512Mi')
+  expect(stepRequest('512Mi', { ...mark, requestFloor: 0 })).toBe('512Mi')
+})

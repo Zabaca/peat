@@ -46,6 +46,12 @@ reconnect and retry, as they should for any Postgres.
 A database's own compute takes the new release the next time it starts. One that stays awake takes it inside
 `upgrades.restartHours`, if you set them.
 
+The memory steps ([Resizing](resizing.md#memory-steps)) and the cache's new ceiling reach a database the same way: at its next start, never
+by replacing a compute that is running. A Platform made before them may still hold a `computes.cache` of `1Gi` (the old default, which
+the operator stored): it is no longer read, except `0`, which turns the cache off. A compute's cache may now be as large as its
+database's most memory; set `computes.cacheMax` to put an upper bound on it. The Platform's status says when it holds a `computes.cache`
+that is not read.
+
 ## Keeping upgrades out of busy hours
 
 ```yaml

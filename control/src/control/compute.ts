@@ -1,14 +1,15 @@
 // Part of the control layer's program (src/control.ts says what the program is): a compute: its spec, the key compute_ctl trusts, and the Deployment of one pod it is.
 import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as edSign } from 'node:crypto'
 import { type Db, dbObjectPath } from '../records'
-import { sharedBuffersOf } from '../databases'
+import { DEFAULT_SHARED_BUFFERS, sharedBuffersOf } from '../databases'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
 import { computeImageFor, placementPatch } from '../storage-spec'
-import { CNS, COMPUTE_CACHE_MB, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S } from './config'
+import { CACHE_RULE, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
 import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
-import { autoscaleOf, CACHE_FOLLOWS_MARK, cacheFollowStep, cacheInUseMb, cacheVolumeMi, desiredMemory, mi, type Memory, quantityBytes, scaledRequest, watcherScript, withConfMb } from '../usage'
+import { CACHE_FOLLOWS_MARK, cacheFollowStep, cacheInUseMb, cacheVolumeMi, type Memory, quantityBytes, watcherScript, withConfMb } from '../usage'
+import { planStart, type StartPlan, STEP_ANNOTATION } from '../steps'
 
 // The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
 
@@ -24,7 +25,7 @@ export function scram(password: string, iterations = 4096): string {
 // TLS for logins: the certificate and key are the database's own, from the Secret `tls-<db>` that cert-manager makes for its Certificate (the platform's CA signs it) and the pod mounts at /tls; hba_file is the
 // platform's ConfigMap `peat-pg-hba`, mounted at /hba (a remote login must be TLS and scram-sha-256)
 const TLS_CONF = ["ssl=on", "ssl_cert_file='/tls/tls.crt'", "ssl_key_file='/tls/tls.key'", "ssl_min_protocol_version='TLSv1.2'", "hba_file='/hba/pg_hba.conf'"]
-const BASE_CONF = [...TLS_CONF, 'effective_io_concurrency=2', 'fsync=off', 'max_connections=100', 'wal_level=logical', 'wal_sender_timeout=5s', 'wal_keep_size=0', 'restart_after_crash=off', "shared_preload_libraries='neon'", "listen_addresses='0.0.0.0'"]
+const BASE_CONF = [...TLS_CONF, 'effective_io_concurrency=2', 'fsync=off', 'wal_level=logical', 'wal_sender_timeout=5s', 'wal_keep_size=0', 'restart_after_crash=off', "shared_preload_libraries='neon'", "listen_addresses='0.0.0.0'"]
 const PRIMARY_CONF = ['max_replication_write_lag=15MB', 'max_replication_flush_lag=10GB', "synchronous_standby_names='walproposer'"]
 
 // The compute's wait on a pageserver that has stopped answering: a backend with a request in flight on a connection that the pageserver's death did not close waits for the whole of
@@ -40,14 +41,15 @@ export const psConnstr = (host: string) => `postgresql://no_user@${host}:6400${P
 /** Where the local cache's file is, on a volume of its own: its size is the cache's and a little over, so the cache can never take the scratch directory's room nor the scratch the cache's. */
 export const CACHE_DIR = '/var/cache/peat'
 
-/** What a compute is started with that depends on the database: its memory limit (the cache's size in use follows it) and its buffer. */
-export interface ComputeStart { memoryLimit: string; sharedBuffers: string }
+/** What a compute is started with that depends on the database: its memory limit (the cache's size in use follows it), its buffer and connection limit (the step's), and the largest its cache may be (0: no cache). */
+export interface ComputeStart { memoryLimit: string; sharedBuffers: string; maxConnections: number; cacheMb: number }
+export const startOf = (plan: StartPlan): ComputeStart => ({ memoryLimit: plan.memory.limit, sharedBuffers: plan.sharedBuffers, maxConnections: plan.maxConnections, cacheMb: plan.cacheMb })
 function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any, start: ComputeStart) {
-  const conf = [...BASE_CONF, `shared_buffers=${start.sharedBuffers}`]
-  // the local cache: its largest size (the platform's maximum, which the cache's volume is made for) is fixed at the compute's start; its size in use is the memory the compute has now and is changed by a reload
+  const conf = [...BASE_CONF, `max_connections=${start.maxConnections}`, `shared_buffers=${start.sharedBuffers}`]
+  // the local cache: its largest size (the database's own most, which the cache's volume is made for) is fixed at the compute's start; its size in use is the memory the compute has now and is changed by a reload
   // as that changes (followCacheToMemory below), up to the largest
   // (the file is on the pod's `cache` volume: startCompute writes these lines only for a pod it makes from the current template, which has the volume at this size)
-  if (COMPUTE_CACHE_MB > 0) conf.push(CACHE_FOLLOWS_MARK, `neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, COMPUTE_CACHE_MB)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)
+  if (start.cacheMb > 0) conf.push(CACHE_FOLLOWS_MARK, `neon.max_file_cache_size=${start.cacheMb}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, start.cacheMb)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)
   if (PS_RESPONSE_DISCONNECT_MS) conf.push(`neon.pageserver_response_disconnect_timeout=${PS_RESPONSE_DISCONNECT_MS}`)
   if (d.mode === 'primary') conf.push(...PRIMARY_CONF)
   else {
@@ -132,17 +134,18 @@ export function notReadyFor(p: any, nowMs = Date.now()): number {
 }
 
 /**
- * The memory a database's compute is started with: its own (`spec.memory` of its object) over the platform's; and whether its size is
- * left to its use (`spec.autoscale`): it then starts at its least, with a watcher of its own memory. A compute that is no database's (a
- * move's target) has the platform's size.
+ * What a database's compute is started with (steps.ts: planStart): its memory (its own over the platform's, or, when its size is left to its use, its least, or its step's bottom
+ * when that is more), its step's buffer and connection limit, and the cache's ceiling: the database's own most, inside the platform's optional bound. The step is the one holding the
+ * most memory the database held for 15 minutes in its last awake period (`status.step.held`), inside its range. A compute that is no database's (a move's target) has the platform's size.
  */
-export async function sizeFor(d: { namespace: string; name: string }): Promise<{ memory: Memory; autoscaled: boolean; sharedBuffers: string }> {
+export async function sizeFor(d: { namespace: string; name: string }): Promise<StartPlan> {
   const o = await kube('GET', dbObjectPath(d.namespace, d.name))
-  const spec = o.status === 200 ? o.json?.spec : undefined
-  const platform = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }
-  const scale = autoscaleOf(spec)
-  const sharedBuffers = sharedBuffersOf(o.status === 200 ? o.json : undefined)
-  return scale ? { memory: { request: scaledRequest(spec?.memory?.request, platform.request, scale.min), limit: mi(scale.min) }, autoscaled: true, sharedBuffers } : { memory: desiredMemory(spec?.memory, platform), autoscaled: false, sharedBuffers }
+  const obj = o.status === 200 ? o.json : undefined
+  const drill = sharedBuffersOf(obj)
+  return planStart({
+    spec: obj?.spec, platform: { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }, held: quantityBytes(obj?.status?.step?.held),
+    settings: STEP_SETTINGS, cache: CACHE_RULE, drillBuffers: drill === DEFAULT_SHARED_BUFFERS ? undefined : drill, now: Date.now(),
+  })
 }
 /** The compute's spec as it should be now, written into its Secret (create or replace). */
 export async function writeSpec(d: Db, start: ComputeStart): Promise<void> {
@@ -166,7 +169,7 @@ export async function readRouting(d: Db): Promise<Routing> {
 /** Write a routing into the stored spec (the Secret's reads and writes only, so it can be held under the compute's lock); a spec that is not there is written whole. For a compute that is not running: a running one is pointed by the hooks alone. */
 export async function applyRouting(d: Db, routing: Routing): Promise<void> {
   const got = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`)
-  if (got.status !== 200) { const size = await sizeFor(d); return writeSpec(d, { memoryLimit: size.memory.limit, sharedBuffers: size.sharedBuffers }) }
+  if (got.status !== 200) return writeSpec(d, startOf(await sizeFor(d)))
   const cfg = JSON.parse(Buffer.from(got.json.data['config.json'], 'base64').toString())
   cfg.spec.pageserver_connstring = routing.pageserver
   cfg.spec.storage_auth_token = routing.tenantToken
@@ -367,10 +370,12 @@ export const COMPUTE_PLACEMENT = {
 export const computePlacementOps = (dep: any): object[] => placementPatch(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)
 
 /** A compute's pod. A move's target (`moveTarget`) carries the label its network rule selects and mounts the move's script at /move. */
-export const computePodTemplate = (d: Db, moveTarget = false, memory: Memory = { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }, watch = false) => {
+export const computePodTemplate = (d: Db, plan: Pick<StartPlan, 'memory' | 'autoscaled' | 'cacheMb' | 'mark'>, moveTarget = false) => {
+  const { memory, cacheMb } = plan, watch = plan.autoscaled
   const labels = { app: 'peat-compute', compute: d.name, tenant: d.tenant, ...(moveTarget ? { [MOVE_TARGET_LABEL]: 'target' } : {}) }
   return {
-    metadata: { labels },
+    // the step the compute starts in: what a running compute's loops read of it (the memory it never goes below, the request it asks for at least)
+    metadata: { labels, annotations: { [STEP_ANNOTATION]: JSON.stringify(plan.mark) } },
     spec: {
       restartPolicy: 'Always', terminationGracePeriodSeconds: 10, enableServiceLinks: false,
       // a compute runs a tenant's SQL: it gets no service account token, and only the platform's machines (COMPUTE_PLACEMENT)
@@ -393,11 +398,11 @@ export const computePodTemplate = (d: Db, moveTarget = false, memory: Memory = {
         // Ready means the login works: compute_ctl starts Postgres first and creates the spec's role and database a little later (longer under load), and a pod that is only listening answers a client with
         // "password authentication failed" (found 2026-11-17, making databases in batches of ten); so the probe asks Postgres whether the role and database exist (an exec probe judges only the exit code, so the answer is piped to grep: the first version of it passed on an empty answer). A tcp probe on 5432 was the first version.
         readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d)] }, periodSeconds: 1, timeoutSeconds: 3 },
-        volumeMounts: [{ name: 'config', mountPath: '/config' }, { name: 'pgdata', mountPath: '/var/db/postgres' }, ...(COMPUTE_CACHE_MB > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : []), { name: 'tls', mountPath: '/tls', readOnly: true }, { name: 'hba', mountPath: '/hba', readOnly: true }, ...(moveTarget ? [{ name: 'move', mountPath: '/move', readOnly: true }] : [])],
+        volumeMounts: [{ name: 'config', mountPath: '/config' }, { name: 'pgdata', mountPath: '/var/db/postgres' }, ...(cacheMb > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : []), { name: 'tls', mountPath: '/tls', readOnly: true }, { name: 'hba', mountPath: '/hba', readOnly: true }, ...(moveTarget ? [{ name: 'move', mountPath: '/move', readOnly: true }] : [])],
       }],
       volumes: [
         { name: 'config', secret: { secretName: `compute-${d.name}` } },
-        ...(COMPUTE_CACHE_MB > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(COMPUTE_CACHE_MB)}Mi` } }] : []),
+        ...(cacheMb > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(cacheMb)}Mi` } }] : []),
         { name: 'pgdata', emptyDir: { sizeLimit: PGDATA_LIMIT } }, // a tenant's temporary files must not fill the machine's 30 GiB system disk (the pod is evicted at the limit)
         { name: 'tls', secret: { secretName: tlsSecret(d.name), defaultMode: 0o440 } },
         { name: 'hba', configMap: { name: 'peat-pg-hba' } },

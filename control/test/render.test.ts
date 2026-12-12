@@ -129,7 +129,24 @@ describe('volumes', () => {
   test('a compute\'s scratch is capped: the setting reaches the control layer', () => {
     const env = Object.fromEntries((podOf(named(all, 'Deployment', 'peat-control')).containers[0].env as any[]).filter((e) => 'value' in e).map((e) => [e.name, e.value]))
     expect(env['PGDATA_LIMIT']).toBe('2Gi')
-    expect(env['COMPUTE_CACHE']).toBe('8Gi')
+    // the cache's ceiling is each database's own most; `computes.cache` reaches the control layer only at 0 (off), and `computes.cacheMax` is the optional bound
+    expect(env['COMPUTE_CACHE']).toBeUndefined()
+    expect(env['COMPUTE_CACHE_MAX']).toBeUndefined()
+    expect(['COMPUTE_STEP_WIDTH', 'COMPUTE_STEP_BUFFER_SHARE', 'COMPUTE_STEP_CONNECTIONS_PER_GIB', 'COMPUTE_STEP_MAX_CONNECTIONS', 'COMPUTE_STEP_REQUEST_BUFFERS'].map((k) => env[k])).toEqual(['4', '0.25', '100', '4000', '2'])
+  })
+  test('the cache is off at computes.cache 0, a stored value is never handed over, the bound and the step rules are', () => {
+    const envOf = (computes: Record<string, unknown>) => {
+      const m = render(resolved({ computes }), KEPT)
+      return Object.fromEntries((podOf(named(m, 'Deployment', 'peat-control')).containers[0].env as any[]).filter((e) => 'value' in e).map((e) => [e.name, e.value]))
+    }
+    expect(envOf({ cache: '0' })['COMPUTE_CACHE']).toBe('0')
+    expect(envOf({ cache: '0Gi' })['COMPUTE_CACHE']).toBe('0')
+    // a Platform made before the ceiling was each database's own stored 1Gi (or 8Gi): not a choice, and not passed on
+    expect(envOf({ cache: '1Gi' })['COMPUTE_CACHE']).toBeUndefined()
+    expect(envOf({ cache: '8Gi' })['COMPUTE_CACHE']).toBeUndefined()
+    expect(envOf({ cacheMax: '16Gi' })['COMPUTE_CACHE_MAX']).toBe('16Gi')
+    const e = envOf({ steps: { width: 2, bufferShare: 0.125, connectionsPerGiB: 50, maxConnections: 1000, requestBuffers: 3 } })
+    expect(['COMPUTE_STEP_WIDTH', 'COMPUTE_STEP_BUFFER_SHARE', 'COMPUTE_STEP_CONNECTIONS_PER_GIB', 'COMPUTE_STEP_MAX_CONNECTIONS', 'COMPUTE_STEP_REQUEST_BUFFERS'].map((k) => e[k])).toEqual(['2', '0.125', '50', '1000', '3'])
   })
 })
 

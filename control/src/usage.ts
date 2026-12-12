@@ -37,7 +37,7 @@ export function usageLines(pods: any[]): string[] {
 export const cacheVolumeMi = (mb: number): number => mb + Math.max(64, Math.ceil(mb / 10))
 
 // ---- the local cache follows a compute's memory
-// A compute starts with the cache's largest size (`neon.max_file_cache_size`, read by Postgres only at start) at the platform's maximum (`computes.cache`, which also sizes the cache's volume) and the size in use
+// A compute starts with the cache's largest size (`neon.max_file_cache_size`, read by Postgres only at start) at the most memory its database may have (within the Platform's `computes.cacheMax`, steps.ts: `cacheCeilingMb`; it also sizes the cache's volume) and the size in use
 // (`neon.file_cache_size_limit`, changed by a reload) at the memory it has: a compute given more memory, in place or by autoscale, gets a larger cache in use by a reload, with no restart. The cache is a file on disk
 // and the machine's page cache holds as much of it as the memory leaves room for, so the size in use is the memory itself; the file is never larger than the volume made for it.
 /** The cache size in use, in MiB, for a compute with `limitBytes` of memory whose cache may be as large as `ceilingMb`: the memory, whole MiB, never past the ceiling. */
@@ -157,6 +157,11 @@ export interface ScaleSample {
   limit: number
   /** What it holds that cannot be given back at once (the kubelet's working set: its processes' memory and the cache pages in use), in bytes. */
   working: number
+  /**
+   * The size of the data it has read in the last 15 minutes (its cache's working set estimate), in bytes; undefined when not known. Data it reads is not memory its sessions hold,
+   * but a database whose cache cannot hold what it reads goes back to the storage for it, so the memory counts as much as what the sessions hold, whichever is more.
+   */
+  reads?: number
   /** What its machine has free, in bytes; undefined when not known. */
   machineFree?: number
   now: number
@@ -176,19 +181,24 @@ const wholeMi = (bytes: number) => Math.ceil(bytes / (64 * MI)) * 64 * MI
  */
 export function scaleStep(s: ScaleSample, a: { min: number; max: number }, state: ScaleState, quietMs: number): { limit: number; state: ScaleState; why: string } {
   const min = wholeMi(a.min), max = Math.max(min, wholeMi(a.max))
+  // what it needs: what its sessions hold, or the data it reads when that is more (the limit is then what lets its cache hold it)
+  const byReads = (s.reads ?? 0) > s.working
+  const need = byReads ? (s.reads as number) : s.working
+  const share = `${Math.round((need / s.limit) * 100)}% of its limit`
+  const held = byReads ? `the data it read in 15 minutes was ${share}` : `it held ${share}`
   if (s.limit < min) return { limit: min, state: {}, why: 'below its least' }
-  if (s.limit > max && s.working < max * SCALE_GROW_AT) return { limit: max, state: {}, why: 'above its most' }
-  if (s.working >= s.limit * SCALE_GROW_AT && s.limit < max) {
+  if (s.limit > max && need < max * SCALE_GROW_AT) return { limit: max, state: {}, why: 'above its most' }
+  if (need >= s.limit * SCALE_GROW_AT && s.limit < max) {
     const step = Math.max(256 * MI, Math.floor(s.limit / 2))
     const next = Math.min(max, wholeMi(s.limit + step))
     if (s.machineFree !== undefined && s.machineFree < (next - s.limit) * 1.1) return { limit: s.limit, state: {}, why: 'its machine has no room to grow it' }
-    return { limit: next, state: {}, why: `it held ${Math.round((s.working / s.limit) * 100)}% of its limit` }
+    return { limit: next, state: {}, why: held }
   }
-  if (s.working < s.limit * SCALE_QUIET_AT && s.limit > min) {
+  if (need < s.limit * SCALE_QUIET_AT && s.limit > min) {
     const since = state.quietSince ?? s.now
     if (s.now - since < quietMs) return { limit: s.limit, state: { quietSince: since }, why: '' }
-    const next = Math.max(min, wholeMi(s.working * 2))
-    if (next < s.limit) return { limit: next, state: {}, why: `quiet for ${Math.round(quietMs / 60_000)} min at ${Math.round((s.working / s.limit) * 100)}% of its limit` }
+    const next = Math.max(min, wholeMi(need * 2))
+    if (next < s.limit) return { limit: next, state: {}, why: `quiet for ${Math.round(quietMs / 60_000)} min at ${Math.round((need / s.limit) * 100)}% of its limit` }
   }
   return { limit: s.limit, state: {}, why: '' }
 }

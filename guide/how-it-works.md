@@ -12,8 +12,8 @@ An ordinary Postgres keeps its data on the disk of the machine it runs on. In Pe
 - **The storage** keeps every database's data and its whole history of changes, and serves pages of it to whichever compute asks.
 
 A compute keeps a local cache of the pages it has read, so reading them again does not go back to the storage. The cache is as large as
-the compute's memory, up to the Platform's `computes.cache` (8 GiB by default), and it grows and shrinks with the memory when a database
-is resized or autoscaled, with no restart. The cache is empty after a wake and fills as the database is used.
+the compute's memory, up to the most memory its database may have, and it grows and shrinks with the memory when a database is resized
+or autoscaled, with no restart. The cache is empty after a wake and fills as the database is used.
 
 That split is where Peat's features come from. A database with no compute costs no memory or CPU, so it can sleep. A branch is a new
 compute reading the same stored history from a chosen point, so it copies nothing. A restore to a moment is the same thing at an

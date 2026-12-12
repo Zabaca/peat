@@ -68,11 +68,13 @@ let api: FakeKube
 let watch: typeof import('../src/control/watch')
 let leader: typeof import('../src/control/leader')
 let cns = ''
+/** What the node's kubelet says of its pods, for a test that has one say it (by default it answers nothing). */
+let kubelet: (address: string) => Promise<any> = async () => { throw new Error('no network in this test') }
 const realFetch = globalThis.fetch
 beforeAll(async () => {
   // the module is read once for what it exports, then every importer after this gets its `kube` over the fake API server
   const real = await import('../src/control/cluster')
-  mock.module('../src/control/cluster', () => ({ ...real, kube: (m: string, path: string, body?: unknown, ct?: string) => api.request(m, path, body, ct) }))
+  mock.module('../src/control/cluster', () => ({ ...real, kube: (m: string, path: string, body?: unknown, ct?: string) => api.request(m, path, body, ct), kubeletSummary: (address: string) => kubelet(address) }))
   watch = await import('../src/control/watch')
   leader = await import('../src/control/leader')
   cns = (await import('../src/control/config')).CNS
@@ -238,7 +240,7 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
   let uids = 0 // a pod of each test is another pod: what the loop remembers of a pod it remembers by its uid
   const podOf = (limit: string, over: Record<string, any> = {}) => api.put({
     apiVersion: 'v1', kind: 'Pod',
-    metadata: { name: 'compute-orders-x', namespace: cns, labels: { app: 'peat-compute', compute: 'orders' }, uid: `pod-uid-${++uids}` },
+    metadata: { name: 'compute-orders-x', namespace: cns, labels: { app: 'peat-compute', compute: 'orders' }, uid: `pod-uid-${++uids}`, ...(over['annotations'] ? { annotations: over['annotations'] } : {}) },
     spec: { nodeName: 'machine-1', containers: [{ name: 'compute', resources: { requests: { memory: '512Mi' }, limits: { memory: limit } } }] },
     status: { phase: 'Running', podIP: POD_IP, conditions: [{ type: 'Ready', status: 'True' }], containerStatuses: [{ name: 'compute', resources: { requests: { memory: '512Mi' }, limits: { memory: over['applied'] ?? limit } } }] },
   })
@@ -285,6 +287,106 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
     podOf('4Gi')
     await pass() // the node's kubelet cannot be reached in this test: no reading, the size is left as it is, and the cache is not
     expect(storedConf()).toBe(conf(8192, 4096))
+  })
+
+  // these come before any test that tells the loop a cluster cannot resize a pod: it remembers that for good
+  // ---- autoscale counts what a database reads, and a compute started in a step is held to it
+  const MIB = 2 ** 20
+  const stepAnnotation = (at: string, bottomMi: number, floorMi: number) => ({ 'peat.zabaca.com/memory-step': JSON.stringify({ at, bottom: bottomMi * MIB, requestFloor: floorMi * MIB }) })
+  /** What the node's kubelet says of the compute pod: the memory its sessions and queries hold. */
+  const kubeletSays = (workingMi: number) => {
+    kubelet = async () => ({ node: { memory: { availableBytes: 64 * 2 ** 30 } }, pods: [{ podRef: { name: 'compute-orders-x', namespace: cns }, containers: [{ name: 'compute', memory: { workingSetBytes: workingMi * MIB } }] }] })
+  }
+  /** The text compute_ctl gives at /autoscaling_metrics when the database has read `readMi` MiB in the last 15 minutes. */
+  const metrics = (readMi: number) => `# TYPE lfc_approximate_working_set_size_windows gauge\nlfc_approximate_working_set_size_windows{duration_seconds="60"} 10\nlfc_approximate_working_set_size_windows{duration_seconds="900"} ${(readMi * MIB) / 8192}\n`
+  let readMi: number | null = null
+  const scaling = (min: string, max: string) => { const o = api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders'); api.put({ ...o, spec: { autoscale: { min, max } } }) }
+  const statusOfOrders = () => api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders').status
+  const resizeCalls = () => api.calls.filter((c) => c.startsWith('PATCH') && c.endsWith('/resize'))
+  beforeEach(() => {
+    // the node has an address (the loop keeps one for a minute, so a test that comes after one without it would not see it), and its kubelet answers nothing unless a test has it say something
+    api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'machine-1' }, status: { addresses: [{ type: 'InternalIP', address: '192.0.2.50' }] } })
+    kubelet = async () => { throw new Error('no network in this test') }; readMi = null
+    const wrapped = globalThis.fetch
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).includes(':3080/autoscaling_metrics')) return readMi === null ? new Response('no', { status: 500 }) : new Response(metrics(readMi))
+      return wrapped(url as any, init)
+    }) as unknown as typeof fetch
+  })
+  /** A pass of the size loop, with the read of the compute's metrics, which the loop asks for in the background, let to land first. */
+  const passReading = async () => { await pass(); await new Promise((res) => setTimeout(res, 20)) }
+
+  test('a database that reads more than its limit holds grows though its sessions hold little: the data it read counts as much as what its sessions hold', async () => {
+    scaling('512Mi', '4Gi')
+    podOf('512Mi')
+    kubeletSays(100)
+    readMi = 768
+    await passReading() // the first pass only asks the compute what it has read
+    expect(resizeCalls()).toEqual([])
+    const lines = await pass()
+    expect(resizeCalls()).toHaveLength(1)
+    expect(lines.some((l) => l.includes('grown from 512Mi to 768Mi: the data it read in 15 minutes was 150% of its limit'))).toBe(true)
+    expect(statusOfOrders().scaled).toBe('grown from 512Mi to 768Mi: the data it read in 15 minutes was 150% of its limit')
+  })
+
+  test('the same database reading little stays where it is, and one whose compute gives no answer is sized by its sessions alone', async () => {
+    scaling('512Mi', '4Gi')
+    podOf('512Mi')
+    kubeletSays(100)
+    readMi = 100
+    await passReading(); await pass()
+    expect(resizeCalls()).toEqual([])
+    readMi = null // compute_ctl answers 500: nothing counted
+    podOf('512Mi')
+    await passReading(); await pass()
+    expect(resizeCalls()).toEqual([])
+  })
+
+  test('a compute started in a step above the first keeps the request it asked for: its Database\'s own smaller one is never put back by the loop', async () => {
+    const o = api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders')
+    api.put({ ...o, spec: { memory: { limit: '6Gi' } } })
+    // a fixed 6 GiB compute started in the step of 4 to 16 GiB: it asks its machine for 2 GiB, whatever the platform's request is
+    const mark = stepAnnotation('2026-12-12T00:00:00.000Z', 4096, 2048)
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-x', namespace: cns, labels: { app: 'peat-compute', compute: 'orders' }, uid: `pod-uid-${++uids}`, annotations: mark }, spec: { nodeName: 'machine-1', containers: [{ name: 'compute', resources: { requests: { memory: '2048Mi' }, limits: { memory: '6Gi' } } }] }, status: { phase: 'Running', podIP: POD_IP, conditions: [{ type: 'Ready', status: 'True' }], containerStatuses: [{ name: 'compute', resources: { requests: { memory: '2048Mi' }, limits: { memory: '6Gi' } } }] } })
+    await pass()
+    expect(resizeCalls()).toEqual([])
+    // a compute with no step (started before steps) is as it was: the platform's request is what its Database asks for
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-x', namespace: cns, labels: { app: 'peat-compute', compute: 'orders' }, uid: `pod-uid-${++uids}` }, spec: { nodeName: 'machine-1', containers: [{ name: 'compute', resources: { requests: { memory: '2048Mi' }, limits: { memory: '6Gi' } } }] }, status: { phase: 'Running', podIP: POD_IP, conditions: [{ type: 'Ready', status: 'True' }], containerStatuses: [{ name: 'compute', resources: { requests: { memory: '2048Mi' }, limits: { memory: '6Gi' } } }] } })
+    await pass()
+    expect(resizeCalls()).toHaveLength(1)
+  })
+
+  /** Passes a minute of the loop's clock apart, as the loop's are (every 5 s, here fewer: a reading more than a minute after the last starts the history again). */
+  const heldRun = async (minutes: number, workingMi: (minute: number) => number) => {
+    const real = Date.now
+    let clock = real()
+    Date.now = () => clock
+    try {
+      const log = console.log
+      console.log = () => {}
+      try { for (let m = 0; m <= minutes; m++) { kubeletSays(workingMi(m)); await sizes.reconcileSizes(); await new Promise((res) => setTimeout(res, 3)); clock += 60_000 } } finally { console.log = log }
+    } finally { Date.now = real }
+  }
+
+  test('the most memory a compute needs for 15 minutes in a row is kept in its Database\'s status once it rises, and nothing for a shorter time or a stale record', async () => {
+    const at = '2026-12-12T01:00:00.000Z'
+    scaling('512Mi', '8Gi')
+    const o = api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders')
+    api.put({ ...o, status: { ...o.status, step: { bottom: '0Mi', top: '1024Mi', sharedBuffers: '128MB', maxConnections: 100, cache: '8192Mi', request: '512Mi', because: 'its least', at } } })
+    podOf('1Gi', { annotations: stepAnnotation(at, 0, 0) })
+    // 12 minutes at 700 MiB, then more: not yet 15 in a row at one level
+    await heldRun(12, () => 700)
+    expect(statusOfOrders().step.held).toBeUndefined()
+    // 16 minutes in all, a dip at the start (500 MiB) that is out of the window by the end: the most held for 15 in a row is 700 MiB, kept in 64 MiB units
+    podOf('1Gi', { annotations: stepAnnotation(at, 0, 0) }) // another pod: its readings are its own
+    await heldRun(16, (m) => (m < 1 ? 500 : 700))
+    expect(statusOfOrders().step.held).toBe('704Mi')
+    // a pod whose mark is not the one the status describes (a start since) writes nothing
+    const fresh = api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders')
+    api.put({ ...fresh, status: { ...fresh.status, step: { ...fresh.status.step, held: undefined, at: '2026-12-12T09:00:00.000Z' } } })
+    podOf('1Gi', { annotations: stepAnnotation(at, 0, 0) })
+    await heldRun(16, () => 900)
+    expect(statusOfOrders().step.held).toBeUndefined()
   })
 
   test('a compute whose memory grew gets a larger cache by one reload: its stored spec posted to compute_ctl with only the size line changed, then kept, and nothing replaced', async () => {
@@ -566,8 +668,9 @@ describe('startCompute: the stored spec a new compute is started from', () => {
   beforeAll(async () => { platformNs = (await import('../src/control/config')).NS })
   const tenant = 'c'.repeat(32), timeline = 'd'.repeat(32)
   const stored = (name: string) => JSON.parse(Buffer.from(api.get('v1', 'secrets', cns, `compute-${name}`).data['config.json'], 'base64').toString()).spec.cluster.postgresql_conf as string
-  const database = (name: string, annotations: Record<string, string>, memory?: { limit: string }) => {
-    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'peat-db', annotations }, ...(memory ? { spec: { memory } } : {}), status: { tenant, timeline, pgVersion: 19, createdAt: new Date(Date.now() - 3_600_000).toISOString(), record: { mode: 'primary', root: true, port: 15011 } } })
+  const database = (name: string, annotations: Record<string, string>, memory?: { limit: string }, more: { spec?: Record<string, unknown>; status?: Record<string, unknown> } = {}) => {
+    const spec = { ...(memory ? { memory } : {}), ...(more.spec ?? {}) }
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'peat-db', annotations }, ...(Object.keys(spec).length ? { spec } : {}), status: { tenant, timeline, pgVersion: 19, createdAt: new Date(Date.now() - 3_600_000).toISOString(), record: { mode: 'primary', root: true, port: 15011 }, ...(more.status ?? {}) } })
     // its certificate is there and not about to expire, so that the start does not sign one (that needs the platform's authority mounted)
     const leaf = newLeaf(newCa(), [`${name}.peat-db.svc`])
     api.put({ apiVersion: 'v1', kind: 'Secret', type: 'kubernetes.io/tls', metadata: { name: `tls-${name}`, namespace: cns }, data: { 'tls.crt': Buffer.from(leaf.certPem).toString('base64'), 'tls.key': Buffer.from(leaf.keyPem).toString('base64') } })
@@ -592,23 +695,98 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     }) as unknown as typeof fetch
   })
 
-  test('a database is started with the platform\'s 128MB buffer and a cache in use as large as its memory; a drill\'s database with the buffer it names; neither marks a compute that is no drill\'s', async () => {
+  test('a database is started with its step\'s buffer and a cache in use as large as its memory; a drill\'s database with the buffer it names; neither marks a compute that is no drill\'s', async () => {
     const { CACHE_FOLLOWS_MARK: mark } = await import('../src/usage')
     database('orders', { 'peat.zabaca.com/drill-shared-buffers': '1024MB' }, { limit: '2Gi' }) // the annotation is no drill's: it is not honoured
     database('drill-buffers', { 'peat.zabaca.com/drill': 'true', 'peat.zabaca.com/drill-shared-buffers': '1024MB' }, { limit: '4Gi' })
     database('plain', {}, undefined)
     for (const n of ['orders', 'drill-buffers', 'plain']) await start(n)
     const orders = stored('orders'), drill = stored('drill-buffers'), plain = stored('plain')
-    expect(orders).toContain('shared_buffers=128MB\n')
+    // 2 GiB is in the step of 1 to 4 GiB: a quarter of its bottom, 256MB, and 100 connections for each GiB it may use; the platform's own 1 GiB is in the first step, today's 128MB and 100
+    expect(orders).toContain('shared_buffers=256MB\n')
+    expect(orders).toContain('max_connections=200\n')
     expect(orders).not.toContain('shared_buffers=1024MB')
     expect(drill).toContain('shared_buffers=1024MB\n')
     expect(drill).not.toContain('shared_buffers=128MB')
-    // the cache: the platform's maximum, the size in use the memory the database asks for (the platform's own memory when it asks for none)
+    expect(plain).toContain('shared_buffers=128MB\n')
+    expect(plain).toContain('max_connections=100\n')
+    // the cache: its largest is the database's step's top for a fixed size, the size in use the memory the database asks for (the platform's own memory when it asks for none)
     expect(orders).toContain(`${mark}\n`)
-    expect(orders).toMatch(/neon\.max_file_cache_size=\d+MB\nneon\.file_cache_size_limit=2048MB\n/)
-    expect(drill).toMatch(/neon\.max_file_cache_size=\d+MB\nneon\.file_cache_size_limit=4096MB\n/)
-    expect(plain).toMatch(/neon\.file_cache_size_limit=\d+MB\n/)
+    expect(orders).toMatch(/neon\.max_file_cache_size=4096MB\nneon\.file_cache_size_limit=2048MB\n/)
+    expect(drill).toMatch(/neon\.max_file_cache_size=4096MB\nneon\.file_cache_size_limit=4096MB\n/)
+    expect(plain).toMatch(/neon\.max_file_cache_size=1024MB\nneon\.file_cache_size_limit=1024MB\n/)
     // and the Deployment each was made with has that memory
     expect(api.get('apps/v1', 'deployments', cns, 'compute-orders').spec.template.spec.containers[0].resources.limits.memory).toBe('2Gi')
+  })
+
+  const podSpec = (name: string) => api.get('apps/v1', 'deployments', cns, `compute-${name}`).spec.template
+  const statusOf = (name: string) => api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', name).status
+  const stepMark = (name: string) => JSON.parse(podSpec(name).metadata.annotations['peat.zabaca.com/memory-step'])
+
+  test('a database up to 1 GiB, fixed or autoscaled, is started with exactly the settings every compute had: 128MB, 100 connections, the request it had; its cache may be as large as its most', async () => {
+    database('small', {}, undefined, { spec: { autoscale: { min: '256Mi', max: '8Gi' } } })
+    database('fixed', {}, { limit: '768Mi' })
+    await start('small'); await start('fixed')
+    for (const n of ['small', 'fixed']) {
+      expect(stored(n), n).toContain('shared_buffers=128MB\n')
+      expect(stored(n), n).toContain('max_connections=100\n')
+      expect(stepMark(n).requestFloor, n).toBe(0)
+    }
+    // autoscaled: its least is its start, its request lowered to it; the cache may grow to its most
+    expect(podSpec('small').spec.containers[0].resources).toMatchObject({ requests: { memory: '256Mi' }, limits: { memory: '256Mi' } })
+    expect(stored('small')).toMatch(/neon\.max_file_cache_size=8192MB\nneon\.file_cache_size_limit=256MB\n/)
+    // fixed: the memory it asks for is the one it has, request untouched
+    expect(podSpec('fixed').spec.containers[0].resources).toMatchObject({ requests: { memory: '512Mi' }, limits: { memory: '768Mi' } })
+    expect(stored('fixed')).toMatch(/neon\.max_file_cache_size=1024MB\nneon\.file_cache_size_limit=768MB\n/)
+    // what it started in is in its status, not its spec
+    expect(statusOf('small').step).toMatchObject({ bottom: '0Mi', top: '1024Mi', sharedBuffers: '128MB', maxConnections: 100, cache: '8192Mi' })
+    expect(api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'small').spec).toEqual({ autoscale: { min: '256Mi', max: '8Gi' } })
+  })
+
+  test('an autoscaled database whose range is inside one step starts with that step\'s settings, at no less than its bottom', async () => {
+    database('mid', {}, undefined, { spec: { autoscale: { min: '2Gi', max: '3Gi' } } })
+    await start('mid')
+    // 2 GiB is in the step of 1 to 4 GiB; its most is 3 GiB, so 300 connections; 256MB of buffer; it asks its machine for at least 512Mi, which is under its 2Gi least anyway
+    expect(stored('mid')).toContain('shared_buffers=256MB\n')
+    expect(stored('mid')).toContain('max_connections=300\n')
+    expect(stored('mid')).toMatch(/neon\.max_file_cache_size=3072MB\nneon\.file_cache_size_limit=2048MB\n/)
+    expect(statusOf('mid').step).toMatchObject({ bottom: '1024Mi', top: '4096Mi', sharedBuffers: '256MB', maxConnections: 300, cache: '3072Mi' })
+    expect(stepMark('mid')).toMatchObject({ bottom: 1024 * 2 ** 20, requestFloor: 512 * 2 ** 20 })
+    expect(stepMark('mid').at).toBe(statusOf('mid').step.at)
+  })
+
+  test('a database that held more than a step\'s top for 15 minutes in its last awake period starts in the higher step: its bottom, its buffer, its connection limit, and a request of twice its buffer', async () => {
+    database('grown', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '5120Mi', at: '2026-12-12T00:00:00.000Z' } } })
+    await start('grown')
+    // 5 GiB is in the step of 4 to 16 GiB: a 1 GiB buffer, 1,600 connections, a request of 2 GiB; it starts at the step's bottom, 4 GiB
+    expect(stored('grown')).toContain('shared_buffers=1024MB\n')
+    expect(stored('grown')).toContain('max_connections=1600\n')
+    expect(podSpec('grown').spec.containers[0].resources).toMatchObject({ requests: { memory: '2048Mi' }, limits: { memory: '4096Mi' } })
+    expect(stored('grown')).toMatch(/neon\.max_file_cache_size=65536MB\nneon\.file_cache_size_limit=4096MB\n/)
+    expect(podSpec('grown').spec.volumes.find((v: any) => v.name === 'cache').emptyDir.sizeLimit).toBe('72090Mi')
+    expect(stepMark('grown')).toMatchObject({ bottom: 4 * 2 ** 30, requestFloor: 2 * 2 ** 30 })
+    // and the new awake period starts holding nothing: the old reading is not carried over
+    expect(statusOf('grown').step.held).toBeUndefined()
+    expect(statusOf('grown').step).toMatchObject({ bottom: '4096Mi', top: '16384Mi', sharedBuffers: '1024MB', maxConnections: 1600, request: '2048Mi' })
+  })
+
+  test('a held memory outside its range is cut to the range: never a step past its most, never below its least', async () => {
+    database('capped', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '3Gi' } }, status: { step: { held: '40Gi' } } })
+    database('floored', {}, undefined, { spec: { autoscale: { min: '5Gi', max: '9Gi' } }, status: { step: { held: '700Mi' } } })
+    await start('capped'); await start('floored')
+    expect(statusOf('capped').step).toMatchObject({ bottom: '1024Mi', top: '4096Mi', sharedBuffers: '256MB', maxConnections: 300 })
+    expect(podSpec('capped').spec.containers[0].resources.limits.memory).toBe('1024Mi')
+    expect(statusOf('floored').step).toMatchObject({ bottom: '4096Mi', top: '16384Mi', sharedBuffers: '1024MB', maxConnections: 900 })
+    expect(podSpec('floored').spec.containers[0].resources.limits.memory).toBe('5120Mi')
+  })
+
+  test('a fixed size above a step\'s bottom is in that step whatever it held: a start never reads `held` for it', async () => {
+    database('fixed-big', {}, { limit: '6Gi' }, { status: { step: { held: '100Mi' } } })
+    await start('fixed-big')
+    expect(stored('fixed-big')).toContain('shared_buffers=1024MB\n')
+    expect(stored('fixed-big')).toContain('max_connections=600\n')
+    // it asks its machine for at least 2 GiB: the platform's own 512Mi request is raised to it
+    expect(podSpec('fixed-big').spec.containers[0].resources).toMatchObject({ requests: { memory: '2048Mi' }, limits: { memory: '6Gi' } })
+    expect(stored('fixed-big')).toMatch(/neon\.max_file_cache_size=16384MB\nneon\.file_cache_size_limit=6144MB\n/)
   })
 })
