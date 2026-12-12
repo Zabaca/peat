@@ -3,7 +3,7 @@
 This is the path from an empty Kubernetes cluster to a Postgres database you can connect to. It is a few minutes of typing and a wait for images to pull. To see Peat work before you give it a cluster, run the two-minute laptop trial in the [README](../README.md#quickstart)
 first.
 
-Every command below names `release-2026-12-11`. Newer releases are listed at
+Every command below names `release-2026-12-11.1`. Newer releases are listed at
 [github.com/Zabaca/peat/releases](https://github.com/Zabaca/peat/releases); use one name throughout.
 
 ## Before you start
@@ -24,7 +24,7 @@ its own unless you name a cert-manager issuer.
 ## 1. Install the operator
 
 ```sh
-kubectl apply --server-side -f https://github.com/Zabaca/peat/releases/download/release-2026-12-11/peat.yaml
+kubectl apply --server-side -f https://github.com/Zabaca/peat/releases/download/release-2026-12-11.1/peat.yaml
 ```
 
 This makes Peat's two object kinds, `Platform` and `Database`, four namespaces (`peat`, `peat-compute`, `peat-gateway`, `peat-db`) and the
@@ -39,7 +39,7 @@ kubectl get crd platforms.peat.zabaca.com databases.peat.zabaca.com
 `kubectl` is enough for everything here, but the `peat` command is shorter. Each release carries it as one file for Linux and macOS:
 
 ```sh
-curl -fsSL -o peat https://github.com/Zabaca/peat/releases/download/release-2026-12-11/peat-linux-x64
+curl -fsSL -o peat https://github.com/Zabaca/peat/releases/download/release-2026-12-11.1/peat-linux-x64
 chmod +x peat && sudo mv peat /usr/local/bin/
 ```
 
@@ -65,7 +65,7 @@ kubectl -n peat create secret generic peat-store \
 **For a trial without a bucket,** make a MinIO in the cluster and use its key:
 
 ```sh
-kubectl apply -f https://raw.githubusercontent.com/Zabaca/peat/release-2026-12-11/control/examples/minio.yaml
+kubectl apply -f https://raw.githubusercontent.com/Zabaca/peat/release-2026-12-11.1/control/examples/minio.yaml
 kubectl -n peat create secret generic peat-store \
   --from-literal=AWS_ACCESS_KEY_ID=peat-try --from-literal=AWS_SECRET_ACCESS_KEY=peat-try-secret
 ```
@@ -80,7 +80,7 @@ kind: Platform
 metadata:
   name: peat
 spec:
-  release: release-2026-12-11
+  release: release-2026-12-11.1
   objectStore:
     endpoint: https://s3.example.com   # your store's address
     region: us-east-1                  # its region
@@ -98,7 +98,7 @@ Leave the `gateways` block out if databases are only used from inside the cluste
 step 3:
 
 ```sh
-curl -fsSL -o platform.yaml https://raw.githubusercontent.com/Zabaca/peat/release-2026-12-11/control/examples/trial.yaml
+curl -fsSL -o platform.yaml https://raw.githubusercontent.com/Zabaca/peat/release-2026-12-11.1/control/examples/trial.yaml
 ```
 
 Apply it and watch:

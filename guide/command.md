@@ -9,7 +9,7 @@ Each release carries it as one file: `peat-linux-x64`, `peat-linux-arm64`, `peat
 `SHA256SUMS`.
 
 ```sh
-curl -fsSL -o peat https://github.com/Zabaca/peat/releases/download/release-2026-12-11/peat-linux-x64
+curl -fsSL -o peat https://github.com/Zabaca/peat/releases/download/release-2026-12-11.1/peat-linux-x64
 chmod +x peat && sudo mv peat /usr/local/bin/
 ```
 
