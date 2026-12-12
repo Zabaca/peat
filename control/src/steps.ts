@@ -51,6 +51,8 @@ export function pickStep(range: { min: number; max: number }, held: number | und
 
 /** What decides the cache a compute may have: off (the Platform's `computes.cache` at 0), and the Platform's optional upper bound in MiB (0: none). */
 export interface CacheRule { off: boolean; boundMb: number }
+/** The rule from the Platform's two settings (`computes.cache`, `computes.cacheMax`, as quantities of bytes or undefined): the cache is off at `cache` 0, and at `cacheMax` 0 too (a bound of nothing is no cache, not no bound). */
+export const cacheRuleOf = (cache: number | undefined, cacheMax: number | undefined): CacheRule => ({ off: cache === 0 || cacheMax === 0, boundMb: Math.floor((cacheMax ?? 0) / MI) })
 /** The cache's ceiling in MiB for a database whose most is `most` bytes: that most, never past the Platform's bound; 0 when the cache is off. */
 export const cacheCeilingMb = (most: number, rule: CacheRule): number => {
   if (rule.off) return 0
@@ -78,8 +80,13 @@ export const stepRequest = (request: string, mark: StepMark | undefined): string
 export function ownWithStep(own: { request?: string; limit?: string } | undefined, platform: Memory, mark: StepMark | undefined): { request?: string; limit?: string } | undefined {
   return mark?.requestFloor ? { ...own, request: stepRequest(desiredMemory(own, platform).request, mark) } : own
 }
-/** The least an autoscaled compute's memory goes to while it runs: its Database's least, or the bottom of the step it started in when that is more (never past its most). */
-export const scaleBounds = (scale: { min: number; max: number }, mark: StepMark | undefined) => ({ min: Math.max(scale.min, Math.min(mark?.bottom ?? 0, scale.max)), max: scale.max })
+/**
+ * The least an autoscaled compute's memory goes to while it runs: its Database's least, or the bottom of the step it started in when that is more. The step's bottom holds even when the
+ * owner has since set a most below it: the buffer it started with does not fit in less, so the lowering waits for the next start (the compute then sits at the bottom, and its status says so).
+ */
+export const scaleBounds = (scale: { min: number; max: number }, mark: StepMark | undefined) => ({ min: Math.max(scale.min, mark?.bottom ?? 0), max: scale.max })
+/** The smallest limit a running compute may be given: the bottom of the step it started in (0 for a compute started before steps or in the first step). */
+export const stepFloor = (mark: StepMark | undefined): number => mark?.bottom ?? 0
 
 /** Everything a start takes from the database's object and the Platform's rules. */
 export interface StartPlan {
@@ -94,7 +101,7 @@ export interface StartPlan {
   /** The record for the Database's status. */
   record: StepRecord
 }
-/** What the Database's `status.step` holds. */
+/** What the Database's `status.step` holds (and `held`, with `heldAt`, which the size loop writes). */
 export interface StepRecord { bottom: string; top: string; sharedBuffers: string; maxConnections: number; cache: string; request: string; because: string; at: string }
 
 export interface PlanInput {
@@ -104,40 +111,53 @@ export interface PlanInput {
   held?: number
   settings: StepSettings
   cache: CacheRule
-  /** A drill's own buffer (`256MB` to `16384MB`), which replaces the step's. */
+  /** A drill's own buffer (`128MB` to `16384MB`), which replaces the step's, 128MB too. */
   drillBuffers?: string
+  /** A replica's primary's connection limit: a standby with a lower `max_connections` than its primary can overrun its lock table, so it takes at least this. */
+  minConnections?: number
+  /** The most memory any machine can give a compute (the largest allocatable memory of the platform's machines), in bytes; undefined when not known. A step whose request is more is not started in. */
+  placeable?: number
   now: number
 }
 
 /**
  * What a compute is started with. An autoscaled database starts in the step of what it held last (or its least), at no less than that step's bottom, its
  * buffer and connection limit the step's, its cache's ceiling its most. A database of a fixed size is in the step of that size. A database up to 1 GiB gets
- * exactly the settings every compute had before steps.
+ * exactly the settings every compute had before steps. A step whose request no machine can place is never started in: the step below is taken instead,
+ * so that a wake is never refused for a step.
  */
 export function planStart(i: PlanInput): StartPlan {
   const scale = autoscaleOf(i.spec)
   const fixed = desiredMemory(i.spec?.memory, i.platform)
   const size = quantityBytes(fixed.limit) ?? 0
   const range = scale ?? { min: size, max: size }
-  const step = pickStep(range, i.held, i.settings)
+  const picked = pickStep(range, i.held, i.settings)
   const most = scale ? scale.max : size
-  const start = stepStart(step, most, i.settings)
-  // an autoscaled compute starts no lower than its step's bottom (and never goes below it while it runs); the first step has none
-  const floor = scale ? Math.min(step.bottom, scale.max) : 0
-  const limit = scale ? Math.max(scale.min, floor) : size
-  const wanted = scale ? scaledRequest(i.spec?.memory?.request, i.platform.request, scale.min) : fixed.request
-  // a request above the limit is refused by Kubernetes, so the floor is cut to it
-  const request = Math.min(limit, Math.max(quantityBytes(wanted) ?? 0, start.requestFloor))
-  const memory: Memory = scale ? { request: mi(request), limit: mi(limit) } : { request: start.requestFloor ? mi(request) : fixed.request, limit: fixed.limit }
+  const build = (step: Step) => {
+    const start = stepStart(step, most, i.settings)
+    // an autoscaled compute starts no lower than its step's bottom (and never goes below it while it runs); the first step has none
+    const floor = step.bottom
+    const limit = scale ? Math.max(scale.min, floor) : size
+    const wanted = scale ? scaledRequest(i.spec?.memory?.request, i.platform.request, scale.min) : fixed.request
+    // a request above the limit is refused by Kubernetes, so the floor is cut to it
+    const request = Math.min(limit, Math.max(quantityBytes(wanted) ?? 0, start.requestFloor))
+    const memory: Memory = scale ? { request: mi(request), limit: mi(limit) } : { request: start.requestFloor ? mi(request) : fixed.request, limit: fixed.limit }
+    return { step, start, floor, memory, request }
+  }
+  let got = build(picked)
+  while (i.placeable !== undefined && got.step.index > 0 && got.request > i.placeable) got = build(stepAt(got.step.index - 1, i.settings))
+  const { step, start, floor, memory } = got
+  const connections = Math.max(start.maxConnections, i.minConnections ?? 0)
   const buffers = i.drillBuffers ?? `${start.sharedBuffersMb}MB`
   // a fixed size's cache may grow to its step's top (a resize inside the step is followed in place); an autoscaled one's to its most
   const cacheMb = cacheCeilingMb(scale ? scale.max : step.top, i.cache)
-  const because = i.held !== undefined && scale ? `it held ${mi(i.held)} for 15 minutes in its last awake period` : scale ? 'its least: nothing held for 15 minutes in its last awake period' : 'its size'
+  const base = i.held !== undefined && scale ? `it held ${mi(i.held)} for 15 minutes in its last awake period` : scale ? 'its least: nothing held for 15 minutes in its last awake period' : 'its size'
+  const because = step.index !== picked.index ? `${base}; no machine can place the step above, so this one` : base
   const record: StepRecord = {
-    bottom: mi(step.bottom), top: mi(step.top), sharedBuffers: buffers, maxConnections: start.maxConnections,
+    bottom: mi(step.bottom), top: mi(step.top), sharedBuffers: buffers, maxConnections: connections,
     cache: cacheMb > 0 ? `${cacheMb}Mi` : 'off', request: memory.request, because, at: new Date(i.now).toISOString(),
   }
-  return { memory, autoscaled: Boolean(scale), sharedBuffers: buffers, maxConnections: start.maxConnections, cacheMb, step: start, mark: { at: record.at, bottom: floor, requestFloor: start.requestFloor }, record }
+  return { memory, autoscaled: Boolean(scale), sharedBuffers: buffers, maxConnections: connections, cacheMb, step: { ...start, maxConnections: connections }, mark: { at: record.at, bottom: floor, requestFloor: start.requestFloor }, record }
 }
 
 // ---- what a database held, for the step its next start takes
@@ -165,6 +185,13 @@ export function heldSample(state: HeldState | undefined, at: number, need: numbe
 export const wholeHeld = (bytes: number): number => Math.ceil(bytes / (64 * MI)) * 64 * MI
 
 // ---- what a database reads
+/**
+ * The data a compute has read that counts toward its size, in bytes: nothing for a compute that started before steps (it is sized as it always was, so an upgrade changes no running compute),
+ * and no more than its cache can hold (`ceiling`, the cache's largest: the estimate counts every distinct page read, whatever the cache's size).
+ */
+export const readsCounted = (read: number | undefined, ceiling: number, started: boolean): number | undefined => (started && ceiling > 0 && read !== undefined ? Math.min(read, ceiling) : undefined)
+/** What a compute needs, for the step its next start takes: what its sessions hold, or the data it read when that is more, the data counted for no more than the limit the compute had (it never held more). */
+export const heldNeed = (working: number, reads: number | undefined, limit: number): number => Math.max(working, reads === undefined ? 0 : Math.min(reads, limit))
 /**
  * The pages (8 KiB each) a compute's cache says its database has read in the last `seconds`, from the text its compute_ctl gives at
  * `/autoscaling_metrics`; undefined when it gives none (the cache is off, or the compute is starting).

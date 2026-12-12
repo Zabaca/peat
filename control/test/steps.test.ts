@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { cacheCeilingMb, DEFAULT_STEP_SETTINGS, heldSample, markOf, ownWithStep, pickStep, planStart, readBytes, readPages, scaleBounds, STEP_ANNOTATION, stepAt, stepOf, stepRequest, stepStart, wholeHeld, type StepSettings } from '../src/steps'
+import { cacheCeilingMb, cacheRuleOf, DEFAULT_STEP_SETTINGS, heldNeed, readsCounted, stepFloor, heldSample, markOf, ownWithStep, pickStep, planStart, readBytes, readPages, scaleBounds, STEP_ANNOTATION, stepAt, stepOf, stepRequest, stepStart, wholeHeld, type StepSettings } from '../src/steps'
 import { scaleStep } from '../src/usage'
 
 const Mi = 2 ** 20, Gi = 2 ** 30
@@ -225,10 +225,80 @@ test("a compute that started in a step is not taken below the step's bottom whil
   expect(scaleStep({ limit: 8 * Gi, working: 100 * Mi, now: QUIET }, bounds, state, QUIET).limit).toBe(4 * Gi)
   // with no step, as before
   expect(scaleBounds({ min: 512 * Mi, max: 64 * Gi }, undefined)).toEqual({ min: 512 * Mi, max: 64 * Gi })
-  // never a floor above its most
-  expect(scaleBounds({ min: 512 * Mi, max: 3 * Gi }, mark).min).toBe(3 * Gi)
+  // the floor holds when the owner has since set a most below it: the buffer it started with does not fit in less, so the lowering waits for the next start
+  expect(scaleBounds({ min: 512 * Mi, max: 1 * Gi }, mark).min).toBe(4 * Gi)
+  expect(stepFloor(mark)).toBe(4 * Gi)
+  expect(stepFloor(undefined)).toBe(0)
   expect(stepRequest('512Mi', mark)).toBe('2048Mi')
   expect(stepRequest('3Gi', mark)).toBe('3072Mi')
   expect(stepRequest('512Mi', undefined)).toBe('512Mi')
   expect(stepRequest('512Mi', { ...mark, requestFloor: 0 })).toBe('512Mi')
+})
+
+// ---- the round after the review
+test('a step whose request no machine can place is never started in: the step below is taken, down to the first', () => {
+  const spec = { autoscale: { min: '512Mi', max: '64Gi' } }
+  // held 20 GiB would start in the step of 16 to 64 GiB: a 4096MB buffer, a request of 8192Mi, a limit of 16384Mi
+  const unbounded = plan(spec, { held: 20 * Gi })
+  expect(unbounded.memory).toEqual({ request: '8192Mi', limit: '16384Mi' })
+  // machines under 8 GiB cannot place that request: the step of 4 to 16 GiB (a request of 2048Mi) is taken instead
+  const p = plan(spec, { held: 20 * Gi, placeable: 7 * Gi })
+  expect(p.memory).toEqual({ request: '2048Mi', limit: '4096Mi' })
+  expect(p.sharedBuffers).toBe('1024MB')
+  expect(p.maxConnections).toBe(1600)
+  expect(p.record.because).toBe('it held 20480Mi for 15 minutes in its last awake period; no machine can place the step above, so this one')
+  expect(p.record.bottom).toBe('4096Mi')
+  // machines that can place no step's request get the first, whatever it asks
+  expect(plan(spec, { held: 20 * Gi, placeable: 256 * Mi }).step.step.index).toBe(0)
+  // a step that fits is the one asked for, and nothing known is no bound
+  expect(plan(spec, { held: 20 * Gi, placeable: 64 * Gi }).step.step.index).toBe(3)
+  expect(plan(spec, { held: 20 * Gi }).step.step.index).toBe(3)
+  // a fixed size takes the buffer of a lower step too
+  expect(plan({ memory: { limit: '6Gi' } }, { placeable: 256 * Mi }).sharedBuffers).toBe('128MB')
+})
+
+test('a replica takes at least its primary\'s connection limit', () => {
+  expect(plan({ memory: { limit: '1Gi' } }).maxConnections).toBe(100)
+  expect(plan({ memory: { limit: '1Gi' } }, { minConnections: 1600 }).maxConnections).toBe(1600)
+  expect(plan({ memory: { limit: '1Gi' } }, { minConnections: 1600 }).record.maxConnections).toBe(1600)
+  // its own is kept when it is the larger
+  expect(plan({ memory: { limit: '6Gi' } }, { minConnections: 100 }).maxConnections).toBe(600)
+})
+
+test('a fixed size is marked with the bottom of its step, so that a running compute is never lowered below it', () => {
+  expect(plan({ memory: { limit: '6Gi' } }).mark.bottom).toBe(4 * Gi)
+  expect(plan({ memory: { limit: '768Mi' } }).mark.bottom).toBe(0)
+  expect(plan({ autoscale: { min: '512Mi', max: '64Gi' } }, { held: 5 * Gi }).mark.bottom).toBe(4 * Gi)
+})
+
+test('the cache is off at computes.cache 0 and at computes.cacheMax 0 (a bound of nothing is no cache), bounded by a cacheMax, and on otherwise', () => {
+  expect(cacheRuleOf(undefined, undefined)).toEqual({ off: false, boundMb: 0 })
+  expect(cacheRuleOf(1 * Gi, undefined)).toEqual({ off: false, boundMb: 0 })
+  expect(cacheRuleOf(0, undefined).off).toBe(true)
+  expect(cacheRuleOf(undefined, 0).off).toBe(true)
+  expect(cacheRuleOf(undefined, 8 * Gi)).toEqual({ off: false, boundMb: 8192 })
+  expect(cacheCeilingMb(64 * Gi, cacheRuleOf(undefined, 0))).toBe(0)
+})
+
+test('the data a compute read counts only for a compute that started in a step, and for no more than its cache can hold; what it held is capped by the limit it had', () => {
+  expect(readsCounted(20 * Gi, 8 * Gi, true)).toBe(8 * Gi)
+  expect(readsCounted(2 * Gi, 8 * Gi, true)).toBe(2 * Gi)
+  expect(readsCounted(2 * Gi, 8 * Gi, false)).toBeUndefined() // a compute from before steps is sized as it was
+  expect(readsCounted(2 * Gi, 0, true)).toBeUndefined() // the cache is off
+  expect(readsCounted(undefined, 8 * Gi, true)).toBeUndefined()
+  // a scan that holds the estimate at 20 GiB on a compute with a 1 GiB limit is 1 GiB held, not 20
+  expect(heldNeed(100 * Mi, 20 * Gi, 1 * Gi)).toBe(1 * Gi)
+  expect(heldNeed(100 * Mi, undefined, 1 * Gi)).toBe(100 * Mi)
+  expect(heldNeed(900 * Mi, 500 * Mi, 1 * Gi)).toBe(900 * Mi)
+})
+
+test('a limit above the owner\'s most comes down to it whatever the data read: only what the sessions hold keeps it up', () => {
+  const bounds = { min: 512 * Mi, max: 2 * Gi }
+  const QUIET = 5 * 60_000
+  // the owner lowered the most to 2 GiB: sessions hold 1 GiB, the cache has read 3 GiB: the limit of 4 GiB goes to the most
+  const down = scaleStep({ limit: 4 * Gi, working: 1 * Gi, reads: 3 * Gi, now: 0 }, bounds, {}, QUIET)
+  expect(down.limit).toBe(2 * Gi)
+  expect(down.why).toBe('above its most')
+  // sessions that hold what the most could not give keep it (the kubelet refuses a lowering below it anyway)
+  expect(scaleStep({ limit: 4 * Gi, working: 1900 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(4 * Gi)
 })

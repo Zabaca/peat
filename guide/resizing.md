@@ -33,8 +33,8 @@ that goes over its limit.
   cache is as large as the compute's memory, so a database given 4 GiB caches up to 4 GiB of what it reads, and the more memory it
   has, the more of that file is served from memory instead of disk. The cache follows the memory as it changes, in a resize or by
   autoscale, with no restart; its pages stay, apart from those a smaller cache gives up. How large it may become is fixed when the
-  compute starts: the most memory its database may have (the top of its range, or its size), within `computes.cacheMax` on the
-  Platform if you set one. A compute that started before the cache followed memory keeps its cache as it was until its next start.
+  compute starts: the most of its database's range, or, for a fixed size, the top of its step (so a resize inside the step is followed), within
+  `computes.cacheMax` on the Platform if you set one (`computes.cacheMax: 0` turns the cache off, as `computes.cache: 0` does). A compute that started before the cache followed memory keeps its cache as it was until its next start.
 - **More room for sorts, joins and sessions** before a query spills to temporary files.
 
 It raises the number of connections a database takes only at its next start: that is set when the database starts, from its memory
@@ -49,27 +49,34 @@ times the one before, and starts a database with the settings of its step:
 | Memory | Step | Buffer | Connections | Asks its machine for at least |
 |---|---|---|---|---|
 | up to 1 GiB | 1 | 128MB | 100 | what it asked for |
-| 1 to 4 GiB | 2 | 256MB | 100 for each GiB of its most, up to 400 | 512 MiB |
+| 1 to 4 GiB | 2 | 256MB | up to 400 | 512 MiB |
 | 4 to 16 GiB | 3 | 1 GiB | up to 1,600 | 2 GiB |
 | 16 to 64 GiB | 4 | 4 GiB | up to 4,000 | 8 GiB |
 
-The buffer is a quarter of the bottom of the step, and never below 128MB; connections are 100 for each GiB of the most memory the
-database may have, between 100 and 4,000; and a database in step 2 or above asks its machine for at least twice its buffer. A database
+The buffer is a quarter of the bottom of the step, and never below 128MB; connections are 100 for each GiB of the step's top, cut to
+the database's most when that is lower (a database that may use at most 2 GiB gets 200, not 400), between 100 and 4,000; and a
+database in step 2 or above asks its machine for at least twice its buffer. A database
 up to 1 GiB gets exactly the settings every database had before steps. All the numbers can be changed in the Platform's
 `computes.steps` (`width`, `bufferShare`, `connectionsPerGiB`, `maxConnections`, `requestBuffers`); see [Settings](settings.md).
 
 - **Fixed size:** the step of that size. `peat resize orders --memory 6Gi` puts the database in step 3 at its next start.
-- **A range** (`--min` and `--max`): the step is the one holding what the database held, inside the range, and the connection limit is
-  for the most it may have. A database whose range is inside one step always starts in that step.
+- **A range** (`--min` and `--max`): the step is the one holding what the database held, inside the range; the connection limit is the
+  step's, cut to the most the database may have. A database whose range is inside one step always starts in that step.
 - **What it held:** every start looks at the most memory the database needed for 15 minutes in a row in its last awake period (what its
   sessions held, or the data it read, whichever was more) and takes the step holding that, never below its least or past its most. A
   database that has not been awake for 15 minutes, or never held more than the step below, starts in the step of its least.
-- **While it runs, it keeps its step's bottom.** A database that started in step 3 is not taken below 4 GiB by autoscale until it
-  stops, so the buffer it was given is not left larger than its memory.
+- **While it runs, it keeps its step's bottom.** A database that started in step 3 is not taken below 4 GiB until it stops, so the
+  buffer it was given is not left larger than its memory. That holds for an autoscaled one even if you lower its most below the
+  bottom (it sits at the bottom), and for a fixed one given a smaller `--memory`: the lowering waits for the next start, and
+  `status.resize` says so.
+- **A step no machine can place is not started in.** The step below is taken instead (its `status.step.because` says so), so a wake is
+  never refused for the step.
+- **A replica** takes at least its primary's connection limit.
 
 A database takes its step **at its next start**, not while it runs; a running database keeps the settings it started with. The
 Database's `status.step` says the step it started in and why: its bottom and top, the buffer and connection limit, the cache's largest
-size, and `held`, the most it has held for 15 minutes since. The step is Peat's choice and is never written into the Database's spec.
+size, and `held`, the most it needed for 15 minutes in a row (the data it read counts for no more than the memory it had). `held` is kept
+through the next start and cleared once that compute is Ready. The step is Peat's choice and is never written into the Database's spec.
 
 ## When a size cannot be given
 

@@ -3,7 +3,7 @@ import { controlUrl, fromEnv, frontDoor, GROUP, parseLabel, placement } from '..
 import { SAFEKEEPER_RESOURCES } from '../storage-spec'
 import { parseWindows } from '../quiet-hours'
 import { quantityBytes } from '../usage'
-import { type CacheRule, DEFAULT_STEP_SETTINGS, type StepSettings } from '../steps'
+import { type CacheRule, cacheRuleOf, DEFAULT_STEP_SETTINGS, type StepSettings } from '../steps'
 
 export const NAMES = fromEnv()
 export const NS = NAMES.namespace // the control layer, the storage, the records, the leases
@@ -53,12 +53,9 @@ export const PGDATA_LIMIT = process.env['PGDATA_LIMIT'] ?? '2Gi'
 // The compute's local cache (Neon's local file cache: a file, on a volume of its own, holding pages read from storage). Its ceiling is the database's own most
 // memory (steps.ts: cacheCeilingMb), so the Platform's `computes.cache` is read only at 0, which turns the cache off: every Platform made before the ceiling
 // was the database's holds a stored 1Gi (or 8Gi) that cannot be told from an operator's choice, and any other value in it is not read. `computes.cacheMax`
-// (COMPUTE_CACHE_MAX) is the optional upper bound an operator sets to protect disk; none by default. Measured 2026-11-29 on a one-machine trial: a full read of a
+// (COMPUTE_CACHE_MAX) is the optional upper bound an operator sets to protect disk; none by default, and 0 turns the cache off as `computes.cache` 0 does. Measured 2026-11-29 on a one-machine trial: a full read of a
 // 513 MB table took 2.2 to 3.0 s with it off and 0.2 s with it on (the first read after a start fills it).
-export const CACHE_RULE: CacheRule = {
-  off: quantityBytes(process.env['COMPUTE_CACHE']) === 0,
-  boundMb: Math.floor((quantityBytes(process.env['COMPUTE_CACHE_MAX']) ?? 0) / 2 ** 20),
-}
+export const CACHE_RULE: CacheRule = cacheRuleOf(quantityBytes(process.env['COMPUTE_CACHE']), quantityBytes(process.env['COMPUTE_CACHE_MAX']))
 if (process.env['COMPUTE_CACHE_MAX'] && quantityBytes(process.env['COMPUTE_CACHE_MAX']) === undefined) console.log(`COMPUTE_CACHE_MAX: ${JSON.stringify(process.env['COMPUTE_CACHE_MAX'])} is not a size (8Gi, 512Mi): the cache has no upper bound`)
 // The memory steps (steps.ts), the Platform's `computes.steps`: a value that is no number is the default
 const stepNumber = (name: string, fallback: number): number => { const n = Number(process.env[name]); return process.env[name] && Number.isFinite(n) && n > 0 ? n : fallback }

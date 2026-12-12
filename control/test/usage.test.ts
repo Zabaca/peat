@@ -50,7 +50,7 @@ test('a compute is started with the local cache at its database\'s own most, on 
   expect(compute).toContain("...(cacheMb > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : [])")
   expect(compute).toContain("...(cacheMb > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(cacheMb)}Mi` } }] : [])")
   expect(compute).toContain("{ name: 'pgdata', emptyDir: { sizeLimit: PGDATA_LIMIT } }")
-  expect(src('config.ts')).toContain("off: quantityBytes(process.env['COMPUTE_CACHE']) === 0")
+  expect(src('config.ts')).toContain("cacheRuleOf(quantityBytes(process.env['COMPUTE_CACHE']), quantityBytes(process.env['COMPUTE_CACHE_MAX']))")
   // a start hands the Deployment the current template whole, so a database made before a setting changed gets the volume its new spec names
   const database = src('database.ts')
   expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas === 0) {")

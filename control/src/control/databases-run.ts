@@ -3,9 +3,9 @@ import { claimPort, dbObjectPath, endMaking, hold, purgeHeld, readRecords, unfin
 import { COPYING, databaseAction, FINALIZER } from '../databases'
 import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
 import { autoscaleOf, desiredMemory, growNow, scaledRequest, liveResize, mi, quantityBytes, resizeMissing, resizeNote, type ScaleState, scaleStep } from '../usage'
-import { type HeldState, heldSample, markOf, ownWithStep, readBytes, scaleBounds, stepRequest, wholeHeld } from '../steps'
+import { cacheCeilingMb, type HeldState, heldNeed, heldSample, markOf, ownWithStep, readBytes, readsCounted, scaleBounds, stepFloor, stepRequest, wholeHeld } from '../steps'
 import { type MemberProbe, ownMemberProbe, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
-import { CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE } from './config'
+import { CACHE_RULE, CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE } from './config'
 import { apply, hex32, kube, kubeletSummary, ok, scoped, storcon } from './cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
 import { depPath, followCacheToMemory, livePod, podReady } from './compute'
@@ -234,34 +234,43 @@ async function addressOf(node: string): Promise<string | undefined> {
 }
 // ---- what a database reads, counted by autoscale
 // Each awake compute's cache says how much distinct data it has read in the last 15 minutes (Neon's working set estimate, from compute_ctl's /autoscaling_metrics); it is asked once a
-// minute, in the background, and the last answer is the one the next passes use (none yet, or none given: nothing counted).
-const readsSeen = new Map<string, { at: number; bytes?: number; asking: boolean }>()
+// minute, in the background, and the last answer is the one the next passes use. An answer older than READS_STALE_MS (the compute stopped answering, or says none) counts for nothing: a reading
+// outlives neither a cache that was turned off nor a compute that cannot be asked.
+const readsSeen = new Map<string, { at: number; asking: boolean; bytes?: number; okAt?: number }>()
 export const READS_EVERY_MS = 60_000
+export const READS_STALE_MS = 3 * 60_000
 export function readsOf(p: any): number | undefined {
   const uid = String(p.metadata?.uid ?? ''), ip = p.status?.podIP
   if (!uid || !ip || !podReady(p)) return undefined
   const had = readsSeen.get(uid)
   if (!had || (!had.asking && Date.now() - had.at >= READS_EVERY_MS)) {
-    readsSeen.set(uid, { at: had?.at ?? 0, bytes: had?.bytes, asking: true })
+    readsSeen.set(uid, { ...had, at: had?.at ?? 0, asking: true })
     void fetch(`http://${ip}:3080/autoscaling_metrics`, { signal: AbortSignal.timeout(5000) })
       .then(async (r) => (r.ok ? readBytes(await r.text()) : undefined), () => undefined)
-      .then((bytes) => readsSeen.set(uid, { at: Date.now(), bytes: bytes ?? readsSeen.get(uid)?.bytes, asking: false }))
+      .then((bytes) => { const now = Date.now(); readsSeen.set(uid, bytes === undefined ? { ...readsSeen.get(uid), at: now, asking: false } : { at: now, asking: false, bytes, okAt: now }) })
   }
-  return readsSeen.get(uid)?.bytes
+  const seen = readsSeen.get(uid)
+  return seen?.okAt !== undefined && Date.now() - seen.okAt < READS_STALE_MS ? seen.bytes : undefined
 }
 // ---- what a database held, for the step its next start takes
-// The most memory a compute needs for 15 minutes in a row (heldSample, steps.ts), kept in memory per pod and, once it rises, in its Database's status (`status.step.held`), where a start reads it.
-// Only for a compute that started in a step (its pod carries the mark) and whose status still describes that start.
+// The most memory a compute needs for 15 minutes in a row (heldSample, steps.ts), kept in memory per pod and, once it rises, in its Database's status (`status.step.held`, with `heldAt`, the start it was
+// written in), where a start reads it. Only for a compute that started in a step (its pod carries the mark) and whose status still describes that start. The `held` the status carries when a compute is Ready
+// is the last awake period's, which that start has read: it is cleared then (never at the start itself: a start that fails, or a pod no machine places, would lose it), and this period's takes its place.
 const heldStates = new Map<string, HeldState>()
 async function noteHeld(p: any, o: any, need: number): Promise<void> {
   const mark = markOf(p), uid = String(p.metadata.uid)
-  if (!mark) return
+  if (!mark || o.status?.step?.at !== mark.at) return
+  let recorded = quantityBytes(o.status?.step?.held) ?? 0
+  if (recorded > 0 && o.status.step.heldAt !== mark.at && podReady(p)) {
+    await patchDbStatus(o.metadata.namespace, o.metadata.name, { step: { held: null, heldAt: null } })
+    recorded = 0
+  }
   const state = heldSample(heldStates.get(uid), Date.now(), need)
   heldStates.set(uid, state)
-  if (!state.best || o.status?.step?.at !== mark.at) return
+  if (!state.best) return
   const best = wholeHeld(state.best)
-  if (best <= (quantityBytes(o.status?.step?.held) ?? 0)) return
-  await patchDbStatus(o.metadata.namespace, o.metadata.name, { step: { held: mi(best) } })
+  if (best <= recorded || !podReady(p)) return
+  await patchDbStatus(o.metadata.namespace, o.metadata.name, { step: { held: mi(best), heldAt: mark.at } })
   console.log(`database: ${o.metadata.namespace}/${o.metadata.name}: it has held ${mi(best)} for 15 minutes: its next start takes the step of that`)
 }
 /** The limit an autoscaled compute should have now, as its own memory setting; and what to say when it changed or could not. Null when its machine gives no reading (it keeps what it has). */
@@ -275,9 +284,11 @@ async function scaledMemory(p: any, o: any, scale: { min: number; max: number })
   if (!Number.isFinite(working) || limit === undefined) return null
   const free = Number(sum.node?.memory?.availableBytes)
   const mark = markOf(p)
-  const reads = readsOf(p)
+  // the data it reads counts for a compute that started in a step (an older one is sized as it always was, so an upgrade changes no running compute), and for no more than its cache can hold:
+  // its ceiling (the most of its range, within the Platform's bound), and, for what it held, no more than the limit it had
+  const reads = readsCounted(mark ? readsOf(p) : undefined, cacheCeilingMb(scale.max, CACHE_RULE) * 2 ** 20, Boolean(mark))
   // the compute needs what its sessions hold or the data it reads, whichever is more: that is what the step its next start takes is taken from
-  await noteHeld(p, o, Math.max(working, reads ?? 0)).catch((e) => console.log(`database ${o.metadata.namespace}/${o.metadata.name}: what it held was not recorded: ${e}`))
+  await noteHeld(p, o, heldNeed(working, reads, limit)).catch((e) => console.log(`database ${o.metadata.namespace}/${o.metadata.name}: what it held was not recorded: ${e}`))
   const step = scaleStep({ limit, working, reads, machineFree: Number.isFinite(free) ? free : undefined, now: Date.now() }, scaleBounds(scale, mark), scaleStates.get(p.metadata.uid) ?? {}, AUTOSCALE_QUIET_MS)
   scaleStates.set(p.metadata.uid, step.state)
   const own = { request: stepRequest(scaledRequest(o.spec?.memory?.request, COMPUTE_MEMORY_REQUEST, scale.min), mark), limit: mi(step.limit) }
@@ -311,7 +322,13 @@ export async function reconcileSizes() {
       const mark = markOf(p)
       const own = scaled ? scaled.own : scale ? { request: stepRequest(scaledRequest(o.spec?.memory?.request, COMPUTE_MEMORY_REQUEST, scale.min), mark), limit: mi(scaleBounds(scale, mark).min) } : ownWithStep(o.spec?.memory, platform, mark)
       const want = desiredMemory(own, platform)
-      const patch = liveResize(p, own, platform)
+      // a compute never goes below the step it started in while it runs: the buffer it was given does not fit in less, and a lowered size waits for the next start (an autoscaled one sits at the
+      // step's bottom, whatever most the owner has set since)
+      const floor = stepFloor(mark)
+      const held = floor > 0 && !scale && (quantityBytes(want.limit) ?? Infinity) < floor
+        ? `its new size (${want.limit}) is below the memory step it started in (${mi(floor)}, where its buffer would not fit): it takes the size at its next start`
+        : floor > 0 && scale && scale.max < floor ? `its most (${mi(scale.max)}) is below the memory step it started in: it stays at least ${mi(floor)} until its next start` : ''
+      const patch = floor > 0 && !scale && held ? null : liveResize(p, own, platform)
       if (scaled?.said && scaled.said !== o.status?.scaled) { console.log(`database: ${ns}/${name}: ${scaled.said}`); await patchDbStatus(ns, name, { scaled: scaled.said }) }
       let note = resizeNote(p)
       // one ask for a size, then the kubelet's own retries; asked again only for another size, or after a minute (a patch that failed)
@@ -327,6 +344,7 @@ export async function reconcileSizes() {
         else { console.log(`database: ${ns}/${name}: its running compute resized to ${asked}`); note = 'its new size is being applied' }
       }
       if (patch && resizeUnsupported) note = RESIZE_UNSUPPORTED
+      if (held) note = held
       follow()
       // what the pod has now (the kubelet's own word where it gives one), and why it is not what was asked
       const has = (p.status?.containerStatuses ?? []).find((c: any) => c.name === 'compute')?.resources ?? p.spec.containers?.[0]?.resources ?? {}

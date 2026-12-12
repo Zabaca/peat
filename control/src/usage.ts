@@ -37,7 +37,7 @@ export function usageLines(pods: any[]): string[] {
 export const cacheVolumeMi = (mb: number): number => mb + Math.max(64, Math.ceil(mb / 10))
 
 // ---- the local cache follows a compute's memory
-// A compute starts with the cache's largest size (`neon.max_file_cache_size`, read by Postgres only at start) at the most memory its database may have (within the Platform's `computes.cacheMax`, steps.ts: `cacheCeilingMb`; it also sizes the cache's volume) and the size in use
+// A compute starts with the cache's largest size (`neon.max_file_cache_size`, read by Postgres only at start) at its database's ceiling (the most of its range, or a fixed size's step top; within the Platform's `computes.cacheMax`, steps.ts: `cacheCeilingMb`; it also sizes the cache's volume) and the size in use
 // (`neon.file_cache_size_limit`, changed by a reload) at the memory it has: a compute given more memory, in place or by autoscale, gets a larger cache in use by a reload, with no restart. The cache is a file on disk
 // and the machine's page cache holds as much of it as the memory leaves room for, so the size in use is the memory itself; the file is never larger than the volume made for it.
 /** The cache size in use, in MiB, for a compute with `limitBytes` of memory whose cache may be as large as `ceilingMb`: the memory, whole MiB, never past the ceiling. */
@@ -187,7 +187,8 @@ export function scaleStep(s: ScaleSample, a: { min: number; max: number }, state
   const share = `${Math.round((need / s.limit) * 100)}% of its limit`
   const held = byReads ? `the data it read in 15 minutes was ${share}` : `it held ${share}`
   if (s.limit < min) return { limit: min, state: {}, why: 'below its least' }
-  if (s.limit > max && need < max * SCALE_GROW_AT) return { limit: max, state: {}, why: 'above its most' }
+  // above its most: brought down unless its sessions hold what the most could not give (the data it reads is no reason to stay above the owner's cap: the cache holds what fits)
+  if (s.limit > max && s.working < max * SCALE_GROW_AT) return { limit: max, state: {}, why: 'above its most' }
   if (need >= s.limit * SCALE_GROW_AT && s.limit < max) {
     const step = Math.max(256 * MI, Math.floor(s.limit / 2))
     const next = Math.min(max, wholeMi(s.limit + step))

@@ -281,8 +281,12 @@ const cacheDrills: DrillSpec[] = [
     async run(c) {
       const D = 'drill-cache', ns = c.g.names.computeNamespace
       await c.createDb(D); await c.waitReady(ns, `app=peat-compute,compute=${D}`, 180)
+      // a fixed 2 GiB is in the step of 1 to 4 GiB, whose top (4 GiB) is the cache's ceiling: there is room above the memory to follow into (a database of 1 GiB has a ceiling equal to its memory, and the
+      // cache could show no following). The compute started at the platform's 1 GiB is started again for it, so that it takes that ceiling.
+      await c.g.setDrillDatabase(D, { memoryLimit: '2048Mi' })
+      await restartCompute(c, D)
       const start = await cacheOf(c, D)
-      c.record('cache at the start: largest, in use (MB)', `${start.max}; ${start.use}`, start.max > start.use ? 'the largest is the database\'s most memory, the size in use is the memory' : 'THE LARGEST IS NOT ABOVE THE SIZE IN USE: nothing for the cache to grow into (the Platform\'s computes.cache)')
+      c.record('cache at the start: largest, in use (MB)', `${start.max}; ${start.use}`, start.max > start.use ? 'the largest is the top of the database\'s step, the size in use is the memory' : 'THE LARGEST IS NOT ABOVE THE SIZE IN USE: nothing for the cache to grow into (the Platform\'s computes.cacheMax is at or below the database\'s memory, or the cache is off)')
       // a session open across both changes: it must still be there at the end
       const node = clientMachine(await gather(c, D))
       c.sqlClientOn(node)
@@ -313,11 +317,11 @@ const cacheDrills: DrillSpec[] = [
       await c.setCheckpoint(D, 30)
       const node = clientMachine(await gather(c, D))
       c.sqlClientOn(node)
-      // the cache first follows the memory the database is given while it runs: this is the cache the buffers are measured with
-      const start = await cacheOf(c, D)
+      // the database is given its memory and started anew, so that its step, and the cache's ceiling (the top of the step), are those of its size: the buffers below are measured with a cache as large as the memory
       await c.g.setDrillDatabase(D, { memoryLimit: `${MEM_MB}Mi` })
-      const followed = await waitCacheUse(c, D, Math.min(start.max, MEM_MB), 120)
-      c.record('the cache follows the memory the database is given (largest MB; in use before, after; seconds)', `${start.max}; ${start.use}; ${Math.min(start.max, MEM_MB)}; ${followed ?? 'NOT within 120 s'}`, followed === null ? 'NOT FOLLOWED: the restarts below start with it anyway' : '')
+      await restartCompute(c, D)
+      const start = await cacheOf(c, D)
+      c.record('the cache at the database\'s size (largest MB; in use)', `${start.max}; ${start.use}`, start.use >= Math.min(start.max, MEM_MB) ? '' : 'NOT AS LARGE AS THE MEMORY: the buffers below are measured with a smaller cache')
       // the data: pgbench's accounts, made on the server
       const init = `drill-bench-init`
       await c.startClientPod(init, node, D, `pgbench -i -s ${scale} -I dtGvp 2>&1`)
@@ -331,8 +335,8 @@ const cacheDrills: DrillSpec[] = [
       const sizes = o.buffers ?? [128, MEM_MB / 4, MEM_MB / 2]
       const medians: { read: number | null; mixed: number | null }[] = []
       for (const mb of sizes) {
-        // 128MB is the platform's own: the database carries no buffer of its own for it
-        if (mb !== 128) await c.g.setDrillDatabase(D, { sharedBuffers: `${mb}MB` })
+        // every size is named, 128MB too: the step the database is in gives it a buffer of its own otherwise
+        await c.g.setDrillDatabase(D, { sharedBuffers: `${mb}MB` })
         await restartCompute(c, D)
         const now = await cacheOf(c, D), buffers = (await settingOf(c, D, 'shared_buffers')).trim()
         c.record(`${mb}MB: shared_buffers in blocks of 8 kB; cache largest, in use (MB)`, `${buffers}; ${now.max}; ${now.use}`, `asked ${mb}MB (${mb * 128} blocks)`)

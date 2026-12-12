@@ -1,10 +1,10 @@
 // Part of the control layer's program (src/control.ts says what the program is): a compute: its spec, the key compute_ctl trusts, and the Deployment of one pod it is.
 import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as edSign } from 'node:crypto'
 import { type Db, dbObjectPath } from '../records'
-import { DEFAULT_SHARED_BUFFERS, sharedBuffersOf } from '../databases'
+import { sharedBuffersOf } from '../databases'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
 import { computeImageFor, placementPatch } from '../storage-spec'
-import { CACHE_RULE, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
+import { CACHE_RULE, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
 import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
@@ -141,11 +141,21 @@ export function notReadyFor(p: any, nowMs = Date.now()): number {
 export async function sizeFor(d: { namespace: string; name: string }): Promise<StartPlan> {
   const o = await kube('GET', dbObjectPath(d.namespace, d.name))
   const obj = o.status === 200 ? o.json : undefined
-  const drill = sharedBuffersOf(obj)
+  // a replica takes at least its primary's connection limit: a standby with a lower max_connections than its primary can overrun its lock table
+  const primary = obj?.spec?.replicaOf ? await kube('GET', dbObjectPath(d.namespace, String(obj.spec.replicaOf))) : undefined
+  const primaryConnections = primary?.status === 200 ? Number(primary.json?.status?.step?.maxConnections) : NaN
   return planStart({
     spec: obj?.spec, platform: { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }, held: quantityBytes(obj?.status?.step?.held),
-    settings: STEP_SETTINGS, cache: CACHE_RULE, drillBuffers: drill === DEFAULT_SHARED_BUFFERS ? undefined : drill, now: Date.now(),
+    settings: STEP_SETTINGS, cache: CACHE_RULE, drillBuffers: sharedBuffersOf(obj), minConnections: Number.isFinite(primaryConnections) ? primaryConnections : undefined,
+    placeable: await placeableBytes(), now: Date.now(),
   })
+}
+/** The most memory any of the platform's machines can give a compute (the largest allocatable memory of the machines it runs on), in bytes; undefined when the machines cannot be read. */
+export async function placeableBytes(): Promise<number | undefined> {
+  const r = await kube('GET', `/api/v1/nodes?labelSelector=${encodeURIComponent(`${PEAT_LABEL}=${PEAT_LABEL_VALUE}`)}`).catch(() => null)
+  if (!r || r.status !== 200) return undefined
+  const sizes = ((r.json.items ?? []) as any[]).map((n) => quantityBytes(n.status?.allocatable?.memory)).filter((x): x is number => x !== undefined && x > 0)
+  return sizes.length ? Math.max(...sizes) : undefined
 }
 /** The compute's spec as it should be now, written into its Secret (create or replace). */
 export async function writeSpec(d: Db, start: ComputeStart): Promise<void> {

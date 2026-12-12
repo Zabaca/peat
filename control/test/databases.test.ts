@@ -155,20 +155,21 @@ describe('closed', () => {
 
 describe('the buffer a compute starts with', () => {
   const annotated = (name: string, value: string, drill = true) => db(name, { metadata: { name, namespace: 'shop', annotations: { ...(drill ? { [DRILL]: 'true' } : {}), [DRILL_SHARED_BUFFERS]: value } } })
-  test('every database starts with the platform\'s 128MB', () => {
+  test('a database names none of its own: its step\'s buffer is taken', () => {
     expect(DEFAULT_SHARED_BUFFERS).toBe('128MB')
-    expect(sharedBuffersOf(db('orders'))).toBe('128MB')
-    expect(sharedBuffersOf(undefined)).toBe('128MB')
+    expect(sharedBuffersOf(db('orders'))).toBeUndefined()
+    expect(sharedBuffersOf(undefined)).toBeUndefined()
   })
-  test('a drill\'s database may name its own, from 256MB to 16384MB', () => {
+  test('a drill\'s database may name its own, from 128MB to 16384MB: 128MB too, which is a setting and no absence of one', () => {
     expect(sharedBuffersOf(annotated('drill-buffers', '1024MB'))).toBe('1024MB')
     expect(sharedBuffersOf(annotated('drill-buffers', '256MB'))).toBe('256MB')
+    expect(sharedBuffersOf(annotated('drill-buffers', '128MB'))).toBe('128MB')
     expect(sharedBuffersOf(annotated('drill-buffers', '16384MB'))).toBe('16384MB')
-    for (const bad of ['128MB', '16385MB', '1GB', '1024', '-1024MB', '1024MB; drop', '']) expect(sharedBuffersOf(annotated('drill-buffers', bad)), bad).toBe('128MB')
+    for (const bad of ['127MB', '16385MB', '1GB', '1024', '-1024MB', '1024MB; drop', '']) expect(sharedBuffersOf(annotated('drill-buffers', bad)), bad).toBeUndefined()
   })
   test('a database that is not a drill\'s never takes one, by name or by annotation alone', () => {
-    expect(sharedBuffersOf(annotated('orders', '1024MB', false))).toBe('128MB')
-    expect(sharedBuffersOf(annotated('orders', '1024MB'))).toBe('128MB')
-    expect(sharedBuffersOf(annotated('drill-buffers', '1024MB', false))).toBe('128MB')
+    expect(sharedBuffersOf(annotated('orders', '1024MB', false))).toBeUndefined()
+    expect(sharedBuffersOf(annotated('orders', '1024MB'))).toBeUndefined()
+    expect(sharedBuffersOf(annotated('drill-buffers', '1024MB', false))).toBeUndefined()
   })
 })
