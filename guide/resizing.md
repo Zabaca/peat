@@ -55,8 +55,10 @@ next start, when it is placed again: `peat stop orders`, then connect.
 
 ## Shrinking
 
-Lowering a database's own size works the same way on Kubernetes 1.35 or newer. The cache's pages in memory are given back as the limit
-falls, so a database is not stopped for holding cached data, and the cache itself becomes smaller with the memory. Do not set a limit below what its sessions and queries actually need: a
+Lowering a database's own size works the same way on Kubernetes 1.35 or newer. The cache itself becomes smaller with the memory, once
+the lower limit is applied. The kubelet applies a lower limit only when the memory the compute holds, the cache's pages in memory
+included, is under it: under a steady read load that fills the cache, a shrink (an autoscale step down included) waits, and is asked
+again each minute, until the load eases. Do not set a limit below what its sessions and queries actually need: a
 database that goes over its limit is restarted, and its sessions end.
 
 - **Kubernetes 1.33 and 1.34** may refuse to lower a running pod's memory limit. The answer then says it was refused, and the size is

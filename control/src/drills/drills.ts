@@ -7,7 +7,8 @@
 import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, median, pgbenchTps, settled, type Ctx } from './lib'
 import { RESTORED_CLUSTER } from './guard'
 
-export interface Opts { want?: 'with-gateway' | 'without-gateway'; gb?: number }
+/** `memMb` and `buffers` are the buffers drill's: the database's memory in MB (4096) and the buffer sizes in MB it is measured at (128, a quarter and a half of the memory; the first is the one the others are compared with). */
+export interface Opts { want?: 'with-gateway' | 'without-gateway'; gb?: number; memMb?: number; buffers?: number[] }
 export interface DrillSpec {
   name: string
   group: 'setup' | 'pod' | 'machine' | 'store' | 'wipe' | 'restore' | 'alert' | 'uplink'
@@ -304,7 +305,7 @@ const cacheDrills: DrillSpec[] = [
   {
     name: 'buffers', group: 'pod', title: 'what a larger buffer buys: one database of 4 GiB with about 3 GiB of often-read data (pgbench), the same read-heavy and mixed loads at 128MB of buffer and at a quarter and a half of its memory, its cache already following its memory', minutes: 75, clear: false, machineCut: false,
     async run(c, o) {
-      const D = 'drill-buffers', ns = c.g.names.computeNamespace, MEM_MB = 4096, CLIENTS = 16
+      const D = 'drill-buffers', ns = c.g.names.computeNamespace, MEM_MB = o.memMb ?? 4096, CLIENTS = 16
       const gb = o.gb ?? 3, scale = Math.round(gb * 64) // a scale of pgbench is about 15 MB of accounts and their index
       // a buffer and a cache fill while the load runs: the warm-up is rounds of one load until two in a row are within 5% of each other (at least three, at most ten), then the runs that are measured
       const ROUND_S = 60, MAX_ROUNDS = 10, RUN_S = 60, READ_RUNS = 5, MIX_RUNS = 3
@@ -327,7 +328,7 @@ const cacheDrills: DrillSpec[] = [
       for (let k = 0; k < 120 && !(await c.flushed(D).catch(() => false)); k++) await c.sleep(5) // (a pageserver that restarts under the load is waited for)
       c.record('the data (pgbench scale; database size)', `${scale}; ${(await c.sql(D, "select pg_size_pretty(pg_database_size('app')), pg_database_size('app')")).trim()}`, `asked for about ${gb} GiB of often-read data`)
       // the same loads at each buffer, the compute started anew for each so that it takes the buffer, the cache in use already the memory
-      const sizes = [128, MEM_MB / 4, MEM_MB / 2]
+      const sizes = o.buffers ?? [128, MEM_MB / 4, MEM_MB / 2]
       const medians: { read: number | null; mixed: number | null }[] = []
       for (const mb of sizes) {
         // 128MB is the platform's own: the database carries no buffer of its own for it
@@ -349,10 +350,13 @@ const cacheDrills: DrillSpec[] = [
         c.record(`${mb}MB: read-heavy (select-only, ${CLIENTS} sessions) tps: warm-up rounds of ${ROUND_S} s until settled; ${READ_RUNS} runs of ${RUN_S} s; median`, `${rounds.map((t) => Math.round(t)).join(', ') || 'none'}${settled(rounds) ? '' : ' (NOT SETTLED)'}; ${reads.map((t) => Math.round(t)).join(', ') || 'none'}; ${read === null ? 'none' : Math.round(read)}`, `buffer hits ${dh + dr > 0 ? Math.round((dh / (dh + dr)) * 1000) / 10 : 'unread'}% of the blocks read in the measured runs`)
         c.record(`${mb}MB: mixed (9 select-only to 1 tpcb-like) tps: ${MIX_RUNS} runs of ${RUN_S} s; median`, `${mixes.map((t) => Math.round(t)).join(', ') || 'none'}; ${mixed === null ? 'none' : Math.round(mixed)}`)
       }
-      const base = medians[0]!.read
-      c.record('read-heavy median tps by buffer (128MB, a quarter of the memory, a half)', medians.map((m) => m.read ?? 'none').join('; '), `gain over 128MB: a quarter ${gainPercent(base, medians[1]!.read) ?? 'n/a'}%, a half ${gainPercent(base, medians[2]!.read) ?? 'n/a'}%`)
-      c.record('mixed median tps by buffer (128MB, a quarter, a half)', medians.map((m) => m.mixed ?? 'none').join('; '), `gain over 128MB: a quarter ${gainPercent(medians[0]!.mixed, medians[1]!.mixed) ?? 'n/a'}%, a half ${gainPercent(medians[0]!.mixed, medians[2]!.mixed) ?? 'n/a'}%`)
-      c.record('the bar: a buffer of a quarter of the memory gives at least 20% more read-heavy transactions per second than 128MB', barVerdict(base, medians[1]!.read), 'this platform and this machine only: the live platform decides')
+      const base = medians[0]!.read, names = sizes.map((mb) => `${mb}MB`).join(', ')
+      const gains = (pick: (m: { read: number | null; mixed: number | null }) => number | null) => sizes.slice(1).map((mb, i) => `${mb}MB ${gainPercent(pick(medians[0]!), pick(medians[i + 1]!)) ?? 'n/a'}%`).join(', ')
+      c.record(`read-heavy median tps by buffer (${names})`, medians.map((m) => m.read ?? 'none').join('; '), `gain over ${sizes[0]}MB: ${gains((m) => m.read)}`)
+      c.record(`mixed median tps by buffer (${names})`, medians.map((m) => m.mixed ?? 'none').join('; '), `gain over ${sizes[0]}MB: ${gains((m) => m.mixed)}`)
+      // the bar is about a quarter of the memory: judged only when the sizes include it, against the first
+      const quarter = sizes.indexOf(MEM_MB / 4)
+      c.record(`the bar: a buffer of a quarter of the memory (${MEM_MB / 4}MB) gives at least 20% more read-heavy transactions per second than ${sizes[0]}MB`, quarter > 0 ? barVerdict(base, medians[quarter]!.read) : 'NOT JUDGED: the sizes asked for do not include a quarter of the memory', 'this platform and this machine only: the live platform decides')
       await c.stopClients(); await c.g.control('DELETE', `/db/${D}`)
     },
   },

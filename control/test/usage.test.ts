@@ -2,7 +2,7 @@ import { autoscaleOf, growNow, mi, scaledRequest, scaleStep, watcherScript } fro
 import { desiredMemory, liveResize, resizeMissing, resizeNote, resizePatch } from '../src/usage'
 import { expect, test } from 'bun:test'
 import { quantityBytes, usageLines } from '../src/usage'
-import { appliedLimit, cacheFollowStep, cacheInUseMb, confMb, withConfMb } from '../src/usage'
+import { appliedLimit, CACHE_FOLLOWS_MARK, cacheFollowStep, cacheInUseMb, confMb, withConfMb } from '../src/usage'
 
 const pod = (compute: string, memory: string | undefined, more: any = {}) => ({
   metadata: { name: `compute-${compute}-x`, labels: { app: 'peat-compute', compute }, ...(more.deleting ? { deletionTimestamp: '2026-12-01T00:00:00Z' } : {}) },
@@ -45,7 +45,7 @@ test('a compute is started with the local cache at the size the control layer wa
   const src = (f: string) => readFileSync(join(import.meta.dir, '../src/control', f), 'utf8')
   const compute = src('compute.ts')
   // the largest is the platform's maximum; the size in use is the memory the compute starts with, never past it
-  expect(compute).toContain("if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, COMPUTE_CACHE_MB)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)")
+  expect(compute).toContain("if (COMPUTE_CACHE_MB > 0) conf.push(CACHE_FOLLOWS_MARK, `neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, COMPUTE_CACHE_MB)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)")
   // the file's volume and its mount are there exactly when the lines are, and the scratch directory keeps its own limit
   expect(compute).toContain("...(COMPUTE_CACHE_MB > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : [])")
   expect(compute).toContain("...(COMPUTE_CACHE_MB > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(COMPUTE_CACHE_MB)}Mi` } }] : [])")
@@ -209,7 +209,9 @@ test("an autoscaled compute's request is its own or the platform's, never above 
 
 // ---- the local cache follows a compute's memory
 const MIB = 2 ** 20
-const cachedConf = (max: number, now: number) => `ssl=on\nshared_buffers=128MB\nneon.max_file_cache_size=${max}MB\nneon.file_cache_size_limit=${now}MB\nneon.file_cache_path='/var/cache/peat/file.cache'\n`
+/** The settings of a compute started by this release (marked), and of one started by the release before (the same lines, no mark: its largest is its size in use). */
+const olderConf = (cache: number) => `ssl=on\nshared_buffers=128MB\nneon.max_file_cache_size=${cache}MB\nneon.file_cache_size_limit=${cache}MB\nneon.file_cache_path='/var/cache/peat/file.cache'\n`
+const cachedConf = (max: number, now: number) => `ssl=on\nshared_buffers=128MB\n${CACHE_FOLLOWS_MARK}\nneon.max_file_cache_size=${max}MB\nneon.file_cache_size_limit=${now}MB\nneon.file_cache_path='/var/cache/peat/file.cache'\n`
 
 test('the cache in use is the memory the compute has, whole MiB, never past the largest the compute started with', () => {
   expect(cacheInUseMb(1024 * MIB, 8192)).toBe(1024)
@@ -253,31 +255,18 @@ test('a compute whose memory grew is told a larger cache, one whose memory shran
   expect(cacheFollowStep(running('512Mi', '4Gi', { applied: { requests: { memory: '512Mi' }, limits: { memory: '1Gi' } } }), cachedConf(8192, 1024))).toBeNull()
 })
 
-test('a compute with nothing to follow is left alone: started without a cache, or by a release whose largest cache was its size in use', () => {
+test('a compute with nothing to follow is left alone: started without a cache, or by the release before (its largest was its size in use, whatever its memory is now)', () => {
   expect(cacheFollowStep(running('512Mi', '4Gi'), 'ssl=on\nshared_buffers=128MB\n')).toBeNull()
-  // the older release: largest = in use = 1 GiB; a memory of 4 GiB cannot be followed past the largest the compute has
-  expect(cacheFollowStep(running('512Mi', '4Gi'), cachedConf(1024, 1024))).toBeNull()
+  // the older release: largest = in use = 1 GiB, no mark: not past it, and not below it either (a pod of 512Mi or 256Mi keeps the 1 GiB cache it was made with)
+  expect(cacheFollowStep(running('512Mi', '4Gi'), olderConf(1024))).toBeNull()
+  expect(cacheFollowStep(running('256Mi', '512Mi'), olderConf(1024))).toBeNull()
+  expect(cacheFollowStep(running('128Mi', '256Mi'), olderConf(1024))).toBeNull()
+  expect(cacheFollowStep(running('256Mi', '256Mi'), olderConf(2048))).toBeNull()
   expect(cacheFollowStep({ spec: { containers: [] } }, cachedConf(8192, 1024))).toBeNull()
 })
 
-test('the control layer wiring: the size loop gives a compute\'s cache the memory it has in the background, by compute_ctl\'s /configure, and writes the stored spec only after it accepted', async () => {
-  const { readFileSync } = await import('node:fs')
-  const { join } = await import('node:path')
-  const src = (f: string) => readFileSync(join(import.meta.dir, '../src/control', f), 'utf8')
-  const run = src('databases-run.ts')
-  // after the resize, once per pod each pass, never awaited by the loop (a compute slow to answer holds up no other), and counted
-  expect(run).toContain('void followCacheToMemory(p).then(')
-  expect(run).toContain("bump('cache_resizes_total')")
-  expect(run).toContain("bump('cache_resize_failures_total')")
-  const compute = src('compute.ts')
-  const fn = compute.slice(compute.indexOf('export async function followCacheToMemory'), compute.indexOf('/**\n * The compute\'s readiness'))
-  expect(fn).toContain('!podReady(p)')
-  expect(fn).toContain('cacheFollowing.has(uid)')
-  expect(fn).toContain(':3080/configure')
-  expect(fn).toContain('await refreshSpec(d)')
-  expect(fn.indexOf(':3080/configure')).toBeLessThan(fn.indexOf("await kube('PATCH', secret"))
-  // a failed or refused reload leaves the compute serving: it is never replaced or deleted for it
-  expect(fn).not.toContain('replaceCompute')
-  expect(fn).not.toContain("'DELETE'")
-  expect(fn).not.toContain('stopCompute')
+test('a compute started by this release that is at its largest cache shrinks with its memory (only an unmarked one is left alone for having its largest in use)', () => {
+  expect(cacheFollowStep(running('256Mi', '512Mi'), cachedConf(1024, 1024))).toEqual({ from: 1024, to: 512 })
+  expect(cacheFollowStep(running('512Mi', '2Gi'), cachedConf(1024, 512))).toEqual({ from: 512, to: 1024 })
+  expect(cacheFollowStep(running('512Mi', '1Gi'), cachedConf(1024, 1024))).toBeNull()
 })

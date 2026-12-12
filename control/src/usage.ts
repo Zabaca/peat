@@ -49,10 +49,17 @@ export function appliedLimit(pod: any): number | undefined {
   return quantityBytes(applied ?? asked)
 }
 /**
+ * A line in the Postgres settings of a compute started by a release in which the cache follows the memory (its largest size is the platform's maximum, its size in use is the memory). A compute started before has
+ * its largest equal to its size in use and no mark: it is never changed, whatever its memory (a lowered memory would otherwise cut its cache below the size it was made with). One with the mark may have its size in
+ * use equal to its largest (it is at the platform's maximum) and still shrink with its memory.
+ */
+export const CACHE_FOLLOWS_MARK = '# peat: the local cache follows the memory'
+/**
  * The change a running compute's cache needs to follow its memory, or null: `conf` is the compute's stored Postgres settings (what it holds now), `pod` the compute's pod. A compute started with no cache has no
- * size lines, and one from before the cache followed memory has its largest equal to its size in use and a limit that no larger cache could follow, so each comes out null. A size may be smaller than before: the cache shrinks with the memory.
+ * size lines, and one from before the cache followed memory has no mark (CACHE_FOLLOWS_MARK), so each comes out null. A size may be smaller than before: the cache shrinks with the memory.
  */
 export function cacheFollowStep(pod: any, conf: string): { from: number; to: number } | null {
+  if (!conf.includes(CACHE_FOLLOWS_MARK)) return null
   const limit = appliedLimit(pod), ceiling = confMb(conf, 'neon.max_file_cache_size'), from = confMb(conf, 'neon.file_cache_size_limit')
   if (limit === undefined || ceiling === undefined || from === undefined) return null
   const to = cacheInUseMb(limit, ceiling)

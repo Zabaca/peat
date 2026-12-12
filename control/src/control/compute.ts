@@ -8,7 +8,7 @@ import { CNS, COMPUTE_CACHE_MB, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_ME
 import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
-import { autoscaleOf, cacheFollowStep, cacheInUseMb, cacheVolumeMi, desiredMemory, mi, type Memory, quantityBytes, scaledRequest, watcherScript, withConfMb } from '../usage'
+import { autoscaleOf, CACHE_FOLLOWS_MARK, cacheFollowStep, cacheInUseMb, cacheVolumeMi, desiredMemory, mi, type Memory, quantityBytes, scaledRequest, watcherScript, withConfMb } from '../usage'
 
 // The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
 
@@ -47,7 +47,7 @@ function computeSpec(d: Db, password: string, pageserver: string, sk: { members:
   // the local cache: its largest size (the platform's maximum, which the cache's volume is made for) is fixed at the compute's start; its size in use is the memory the compute has now and is changed by a reload
   // as that changes (followCacheToMemory below), up to the largest
   // (the file is on the pod's `cache` volume: startCompute writes these lines only for a pod it makes from the current template, which has the volume at this size)
-  if (COMPUTE_CACHE_MB > 0) conf.push(`neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, COMPUTE_CACHE_MB)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)
+  if (COMPUTE_CACHE_MB > 0) conf.push(CACHE_FOLLOWS_MARK, `neon.max_file_cache_size=${COMPUTE_CACHE_MB}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, COMPUTE_CACHE_MB)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)
   if (PS_RESPONSE_DISCONNECT_MS) conf.push(`neon.pageserver_response_disconnect_timeout=${PS_RESPONSE_DISCONNECT_MS}`)
   if (d.mode === 'primary') conf.push(...PRIMARY_CONF)
   else {
@@ -141,7 +141,9 @@ export async function writeSpec(d: Db, start: ComputeStart): Promise<void> {
   await apply(`/api/v1/namespaces/${CNS}/secrets`, `compute-${d.name}`, { apiVersion: 'v1', kind: 'Secret', metadata: { name: `compute-${d.name}`, namespace: CNS, labels: { 'peat-compute-spec': 'true' } }, stringData: { 'config.json': JSON.stringify(cfg) } })
 }
 /** Keep the stored spec's pageserver and safekeepers current without touching its login hash: for a compute about to be made again, or one that is not running while the storage moved. */
-export async function refreshSpec(d: Db): Promise<void> {
+export const refreshSpec = (d: Db): Promise<void> => withComputeLock(d.name, () => refreshStored(d))
+/** `refreshSpec` for a caller that holds the compute's lock already (the lock is not re-entrant). */
+export async function refreshStored(d: Db): Promise<void> {
   const got = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`)
   if (got.status !== 200) { const size = await sizeFor(d); return writeSpec(d, { memoryLimit: size.memory.limit, sharedBuffers: size.sharedBuffers }) }
   const cfg = JSON.parse(Buffer.from(got.json.data['config.json'], 'base64').toString())
@@ -155,10 +157,52 @@ export async function refreshSpec(d: Db): Promise<void> {
   await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${d.name}`, { stringData: { 'config.json': JSON.stringify(cfg) } }, 'application/merge-patch+json')
 }
 
+// ---- one door to compute_ctl's /configure, and one lock for what writes a compute's stored spec
+// Four callers post a whole spec to a running compute (the compute hook for a moved pageserver, the one for new safekeepers, a renewed certificate, the cache following the memory) and each read the stored spec, changed
+// a part of it and wrote it back. Two of them at once either meet compute_ctl's 412 (it is applying the other's: a hook that gets it replaces the compute, and its sessions end) or write back a spec read before the
+// other's change (an old pageserver in the Secret that the next pod reads). So each compute has a lock, held for the whole of read, post and write; compute_ctl's own 412 is waited out by the hooks before they give up.
+// (The lock is this process's: the hooks may be served by another replica of the control layer, which is why the cache's write is of its one line on the spec read just before.)
+const computeLocks = new Map<string, Promise<void>>()
+export async function withComputeLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+  const prev = computeLocks.get(name) ?? Promise.resolve()
+  let release!: () => void
+  const mine = new Promise<void>((res) => { release = res })
+  const tail = prev.then(() => mine)
+  computeLocks.set(name, tail)
+  await prev
+  try { return await fn() } finally { release(); if (computeLocks.get(name) === tail) computeLocks.delete(name) }
+}
+/** The compute's stored spec (the Secret `compute-<name>`): the whole of it and its Postgres settings; null when there is none. */
+export async function readStoredSpec(name: string): Promise<{ cfg: any; conf: string } | null> {
+  const got = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${name}`)
+  if (got.status !== 200) return null
+  const cfg = JSON.parse(Buffer.from(got.json.data['config.json'], 'base64').toString())
+  return { cfg, conf: String(cfg?.spec?.cluster?.postgresql_conf ?? '') }
+}
+/** Write the stored spec; whether the write was accepted. */
+export async function storeSpec(name: string, cfg: unknown): Promise<boolean> {
+  const r = await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${name}`, { stringData: { 'config.json': JSON.stringify(cfg) } }, 'application/merge-patch+json')
+  return r.status >= 200 && r.status < 300
+}
+/** A spec posted to a running compute's compute_ctl: `ok`, else the status (0: no answer) and why. A 412 (compute_ctl is busy applying another) is asked again `retryBusy` times, `retryMs` apart. */
+export async function postConfigure(podIP: string, cfg: unknown, o: { retryBusy?: number; retryMs?: number } = {}): Promise<{ ok: boolean; status: number; why: string }> {
+  for (let i = 0; ; i++) {
+    try {
+      const r = await fetch(`http://${podIP}:3080/configure`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await adminToken()}` }, body: JSON.stringify(cfg), signal: AbortSignal.timeout(20_000) })
+      if (r.ok) return { ok: true, status: r.status, why: '' }
+      const why = `${r.status} ${(await r.text()).slice(0, 200)}`
+      if (r.status === 412 && i < (o.retryBusy ?? 0)) { await new Promise((res) => setTimeout(res, o.retryMs ?? 2000)); continue }
+      return { ok: false, status: r.status, why }
+    } catch (e) { return { ok: false, status: 0, why: String(e) } }
+  }
+}
+
 // ---- a running compute's cache follows its memory
 // The cache's size in use is a setting Postgres reloads (`neon.file_cache_size_limit`, up to the largest the compute started with, which is `neon.max_file_cache_size` in its stored spec), so when a compute's memory has
-// changed (a resize, autoscale) its spec is posted to compute_ctl's /configure with the new size: no restart, no dropped session (the call the certificate renewal and the compute hook make too). The stored spec says what the
-// compute has: it is changed only after compute_ctl accepted the new one, so a failed call is tried again. A compute started with no cache, or by an older release (its largest equal to its size in use), has nothing to follow.
+// changed (a resize, autoscale) its spec is posted to compute_ctl's /configure with the new size: no restart, no dropped session (the call the certificate renewal and the compute hook make too). The post carries
+// `skip_pg_catalog_updates`, so that compute_ctl reloads the settings and does nothing else: it does not apply the roles again (a password changed in SQL stays) and has no catalog step that could fail and leave it
+// refusing every later /configure. The stored spec is changed only after compute_ctl accepted, and only its size line, on the spec read just before (never a whole spec read earlier), so a failed call is tried again and
+// nothing else's change is lost. A compute started with no cache, or by an older release (its settings carry no CACHE_FOLLOWS_MARK), has nothing to follow.
 const cacheFollowing = new Set<string>()
 const cacheFollowTried = new Map<string, number>()
 export const CACHE_RETRY_MS = 60_000
@@ -167,14 +211,7 @@ export type CacheFollow = { did: 'reloaded'; from: number; to: number } | { did:
 export async function followCacheToMemory(p: any): Promise<CacheFollow> {
   const uid = String(p.metadata?.uid ?? ''), name = String(p.metadata?.labels?.compute ?? '')
   if (!uid || !name || cacheFollowing.has(uid) || !podReady(p) || !p.status?.podIP) return null
-  const secret = `/api/v1/namespaces/${CNS}/secrets/compute-${name}`
-  const read = async () => {
-    const got = await kube('GET', secret)
-    if (got.status !== 200) return null
-    const cfg = JSON.parse(Buffer.from(got.json.data['config.json'], 'base64').toString())
-    return { cfg, conf: String(cfg?.spec?.cluster?.postgresql_conf ?? '') }
-  }
-  const first = await read()
+  const first = await readStoredSpec(name)
   const step = first ? cacheFollowStep(p, first.conf) : null
   if (!step) return null
   const want = step.to
@@ -184,16 +221,21 @@ export async function followCacheToMemory(p: any): Promise<CacheFollow> {
   try {
     const d = await getDb(name)
     if (!d) return null
-    await refreshSpec(d)
-    const now = await read()
-    const again = now ? cacheFollowStep(p, now.conf) : null
-    if (!now || !again) return null
-    const cfg = now.cfg
-    cfg.spec.cluster.postgresql_conf = withConfMb(now.conf, 'neon.file_cache_size_limit', again.to)
-    const r = await fetch(`http://${p.status.podIP}:3080/configure`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await adminToken()}` }, body: JSON.stringify(cfg), signal: AbortSignal.timeout(20_000) })
-    if (!r.ok) return { did: 'failed', to: want, why: `configure answered ${r.status} ${(await r.text()).slice(0, 160)}` }
-    await kube('PATCH', secret, { stringData: { 'config.json': JSON.stringify(cfg) } }, 'application/merge-patch+json')
-    return { did: 'reloaded', from: again.from, to: again.to }
+    return await withComputeLock(name, async (): Promise<CacheFollow> => {
+      await refreshStored(d)
+      const now = await readStoredSpec(name)
+      const again = now ? cacheFollowStep(p, now.conf) : null
+      if (!now || !again) return null
+      const sized = { ...now.cfg, spec: { ...now.cfg.spec, skip_pg_catalog_updates: true, cluster: { ...now.cfg.spec.cluster, postgresql_conf: withConfMb(now.conf, 'neon.file_cache_size_limit', again.to) } } }
+      const r = await postConfigure(p.status.podIP, sized)
+      if (!r.ok) return { did: 'failed', to: want, why: `configure answered ${r.why}` }
+      // only the size line, on the spec as it is now
+      const fresh = await readStoredSpec(name)
+      if (!fresh) return { did: 'failed', to: want, why: 'the compute took the size, but its stored spec is gone' }
+      fresh.cfg.spec.cluster.postgresql_conf = withConfMb(fresh.conf, 'neon.file_cache_size_limit', again.to)
+      if (!(await storeSpec(name, fresh.cfg))) return { did: 'failed', to: want, why: 'the compute took the size, but its stored spec could not be written' }
+      return { did: 'reloaded', from: again.from, to: again.to }
+    })
   } catch (e) {
     return { did: 'failed', to: want, why: String(e) }
   } finally {

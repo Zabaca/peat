@@ -4,7 +4,7 @@ import { type Db, knownDb, readRecords } from '../records'
 import { CNS, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE } from './config'
 import { kube, ok, pageserverHost, scoped, storcon } from './cluster'
 import { dbObjects, getDb, listDbs, RECORDS } from './db-records'
-import { adminToken, computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, podReady, podsOf, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
+import { computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, podReady, podsOf, postConfigure, readStoredSpec, refreshSpec, refreshStored, START_GRACE_S, STUCK_S, withComputeLock } from './compute'
 import { tlsSecret } from './database'
 import { isLeader, reapHaPods } from './leader'
 import { moveTargets } from './move-run'
@@ -166,10 +166,14 @@ export async function reloadRenewedCerts() {
     try {
       const d = await getDb(name)
       if (!d) continue
-      await refreshSpec(d)
-      const cfg = JSON.parse(Buffer.from(ok(await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${name}`), 'read spec').json.data['config.json'], 'base64').toString())
-      const r = await fetch(`http://${p.status.podIP}:3080/configure`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await adminToken()}` }, body: JSON.stringify(cfg), signal: AbortSignal.timeout(20_000) })
-      if (!r.ok) { console.log(`cert-reload ${name}: configure answered ${r.status} ${(await r.text()).slice(0, 160)}: tried again at the next look`); bump('cert_reload_failures_total'); continue }
+      // the spec made current and posted under the compute's lock: nothing else writes its spec or calls its compute_ctl meanwhile
+      const r = await withComputeLock(name, async () => {
+        await refreshStored(d)
+        const stored = await readStoredSpec(name)
+        if (!stored) throw new Error(`compute-${name} has no stored spec`)
+        return await postConfigure(p.status.podIP, stored.cfg)
+      })
+      if (!r.ok) { console.log(`cert-reload ${name}: configure answered ${r.why}: tried again at the next look`); bump('cert_reload_failures_total'); continue }
       certReloaded.set(p.metadata.uid, cert.serial)
       bump('cert_reloads_total')
       console.log(`cert-reload: ${name} (${p.metadata.name}) asked to reload: its certificate (serial ${cert.serial}) was issued at ${new Date(cert.notBeforeMs).toISOString()}, after its container started`)

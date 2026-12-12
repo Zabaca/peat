@@ -826,10 +826,28 @@ describe('the numbers the buffer measurement reads', () => {
     expect(barVerdict(1000, null)).toMatch(/^NOT JUDGED/)
     expect(barVerdict(null, 1300)).toMatch(/^NOT JUDGED/)
   })
-  test('the measurement compares 128MB with a quarter and a half of 4 GiB, after the cache has followed the memory, and never gives a drill\'s buffer to another database', () => {
-    const text = read('drills.ts')
-    expect(text).toContain("const sizes = [128, MEM_MB / 4, MEM_MB / 2]")
-    expect(text.indexOf('waitCacheUse(c, D, Math.min(start.max, MEM_MB), 120)')).toBeLessThan(text.indexOf('const sizes = [128'))
-    expect(text).toContain("const D = 'drill-buffers'")
+  test('the measurement\'s sizes are the run\'s to choose: the database\'s memory and the buffers, today\'s values by default, each passed by the guard', async () => {
+    const buffers = DRILLS.find((d) => d.name === 'buffers')!
+    const run = async (o: Record<string, unknown>) => {
+      const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+      const c = new FakeCtx(g, 'buffers', 1)
+      await buffers.run(c, o as any)
+      return { patched: g.actions.filter((a) => /^set drill-buffers/.test(a.what)).map((a) => JSON.stringify(a.argv)).join('\n'), said: c.results.map((r) => `${r.what} = ${r.value}`).join('\n') }
+    }
+    const today = await run({})
+    expect(today.patched).toContain('4096Mi')
+    expect(today.patched).toContain('1024MB')
+    expect(today.patched).toContain('2048MB')
+    expect(today.said).toContain('the bar: a buffer of a quarter of the memory (1024MB)')
+    // a 3 GiB machine: a database of 2560 MiB, buffers of 128MB and a quarter of it
+    const small = await run({ memMb: 2560, buffers: [128, 640] })
+    expect(small.patched).toContain('2560Mi')
+    expect(small.patched).toContain('640MB')
+    expect(small.patched).not.toContain('4096Mi')
+    expect(small.patched).not.toContain('2048MB')
+    expect(small.said).toContain('the bar: a buffer of a quarter of the memory (640MB)')
+    // sizes that leave out a quarter of the memory do not judge the bar
+    const other = await run({ memMb: 2560, buffers: [128, 1024] })
+    expect(other.said).toMatch(/the bar: .* = NOT JUDGED: the sizes asked for do not include a quarter of the memory/)
   })
 })

@@ -2,7 +2,7 @@
 //
 //   bun src/drills/run.ts list                                     # the drills, their groups and durations
 //   bun src/drills/run.ts plan <drill> [--want with-gateway]       # every guarded step the drill would take, against a fake world: changes nothing, reads nothing from the cluster
-//   bun src/drills/run.ts run <drill> --kubeconfig <file> --yes [--run N] [--want ...] [--gb N]
+//   bun src/drills/run.ts run <drill> --kubeconfig <file> --yes [--run N] [--want ...] [--gb N] [--mem-mb N] [--buffers 128,1024,2048]
 //   bun src/drills/run.ts recover --kubeconfig <file>             # after a run that was killed or could not undo: replays the pending file, sweeps the drills' objects, starts stopped platform machines
 //
 // What the drills are told about the install (environment values; see guard.ts, `drillSettings`): the platform's names (NAMESPACE, MACHINE_LABEL and the rest of src/names.ts), the machine command
@@ -27,7 +27,7 @@ import { LiveCtx, diffSnapshots, type Ctx } from './lib'
 const argv = process.argv.slice(2)
 const flag = (n: string) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] : undefined }
 const has = (n: string) => argv.includes(`--${n}`)
-const opts = (): Opts => ({ want: flag('want') as Opts['want'], gb: flag('gb') ? Number(flag('gb')) : undefined })
+const opts = (): Opts => ({ want: flag('want') as Opts['want'], gb: flag('gb') ? Number(flag('gb')) : undefined, memMb: flag('mem-mb') ? Number(flag('mem-mb')) : undefined, buffers: flag('buffers') ? flag('buffers')!.split(',').map(Number) : undefined })
 /** The cluster a drill acts on: the file `--kubeconfig` names, never the shell's; and that file's API server, printed before anything is done. */
 function target(): { kubeconfig: string; server: string } {
   const file = flag('kubeconfig')
