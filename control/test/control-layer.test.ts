@@ -172,13 +172,17 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
   let attached = 1
   let storconNode: () => number = () => attached
   let storconGate: (() => Promise<void>) | null = null
+  let storconCalls = 0
   const tenant = 'a'.repeat(32), timeline = 'b'.repeat(32)
   const conf = (max: number, now: number) => `ssl=on\nshared_buffers=128MB\n${CACHE_FOLLOWS_MARK}\nneon.max_file_cache_size=${max}MB\nneon.file_cache_size_limit=${now}MB\nneon.file_cache_path='/var/cache/peat/file.cache'\n`
-  const spec = (c: string) => ({ spec: { skip_pg_catalog_updates: false, cluster: { postgresql_conf: c, roles: [] }, pageserver_connstring: 'postgresql://no_user@old:6400' }, compute_ctl_config: { jwks: { keys: [] } } })
+  const spec = (c: string) => ({ spec: { skip_pg_catalog_updates: false, cluster: { postgresql_conf: c, roles: [] }, pageserver_connstring: ps(1) }, compute_ctl_config: { jwks: { keys: [] } } })
   const storedConf = () => {
     const s = api.get('v1', 'secrets', cns, 'compute-orders')
     return JSON.parse(Buffer.from(s.data['config.json'], 'base64').toString()).spec.cluster.postgresql_conf as string
   }
+  /** The pageserver connection string the control layer writes for a pageserver (set when the module is loaded). */
+  let ps: (n: number) => string = () => ''
+  beforeAll(async () => { const c = await import('../src/control/compute'); const k = await import('../src/control/cluster'); ps = (n) => c.psConnstr(k.pageserverHost(n)) })
   const storedCfg = () => JSON.parse(Buffer.from(api.get('v1', 'secrets', cns, 'compute-orders').data['config.json'], 'base64').toString())
   let uids = 0 // a pod of each test is another pod: what the loop remembers of a pod it remembers by its uid
   const podOf = (limit: string, over: Record<string, any> = {}) => api.put({
@@ -202,7 +206,8 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
   beforeAll(async () => { sizes = await import('../src/control/databases-run') })
   beforeEach(async () => {
     api = new FakeKube()
-    posted.length = 0; configureAnswer = 200; configureHandler = null; attached = 1; storconNode = () => attached; storconGate = null
+    posted.length = 0; configureAnswer = 200; configureHandler = null; attached = 1; storconNode = () => attached; storconGate = null; storconCalls = 0
+    ;(await import('../src/control/compute')).forgetComputeLocks() // a test that timed out holds its compute's lock for good
     ;(await import('../src/control/db-records')).forgetDbs() // what an earlier test's API server held is not this one's
     api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'peat-db' }, status: { tenant, timeline, pgVersion: 19, createdAt: new Date(Date.now() - 3_600_000).toISOString(), record: { mode: 'primary', root: true, port: 15010 } } })
     api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(spec(conf(8192, 1024)))).toString('base64') } })
@@ -212,7 +217,7 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
         const body = JSON.parse(String(init?.body)); posted.push({ url: u, body })
         return configureHandler ? configureHandler(posted.length, body) : new Response(configureAnswer === 200 ? '{}' : 'no', { status: configureAnswer })
       }
-      if (u.includes(`/control/v1/tenant/${tenant}`)) { const gate = storconGate; storconGate = null; if (gate) await gate(); return new Response(JSON.stringify({ shards: [{ node_attached: storconNode() }] })) }
+      if (u.includes(`/control/v1/tenant/${tenant}`)) { storconCalls++; const gate = storconGate; storconGate = null; if (gate) await gate(); return new Response(JSON.stringify({ shards: [{ node_attached: storconNode() }] })) }
       if (u.includes(`/v1/tenant/${tenant}/timeline/${timeline}`) && u.includes('safekeeper-w1-0')) return new Response(JSON.stringify({ mconf: { members: [{ host: 'sk-1', pg_port: 5454 }], generation: 1 } }))
       return Promise.reject(new Error(`no network in this test: ${u}`))
     }) as unknown as typeof fetch
@@ -318,7 +323,8 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
     }
     podOf('4Gi')
     await pass()
-    expect(posted).toHaveLength(1)
+    expect(posted).toHaveLength(2) // and, the stored routing having changed under the post, the stored spec again
+    expect(posted[1]!.body.spec.pageserver_connstring).toBe('postgresql://no_user@newer:6400')
     expect(storedConf()).toBe(conf(8192, 4096))
     expect(storedCfg().spec.pageserver_connstring).toBe('postgresql://no_user@newer:6400')
   })
@@ -334,117 +340,158 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
   })
 
 
-  test('a hook and the cache follow on one compute run one after the other: the hook is not met by a busy compute_ctl and does not replace the compute, and the spec ends with both changes', async () => {
+  const labelled = (limit: string) => { const pod = podOf(limit); api.put({ ...pod, metadata: { ...pod.metadata, labels: { ...pod.metadata.labels, tenant } } }) }
+  const settle = async (done: () => boolean) => { for (let i = 0; i < 300 && !done(); i++) await new Promise((res) => setTimeout(res, 10)) }
+  const quiet = async <T>(fn: () => Promise<T>): Promise<T> => { const log = console.log; console.log = () => {}; try { return await fn() } finally { console.log = log } }
+  /** The stored spec as another replica's hook leaves it: a pageserver of its choosing. */
+  const storeOther = (pageserver: string) => { const cfg = storedCfg(); cfg.spec.pageserver_connstring = pageserver; api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(cfg)).toString('base64') } }) }
+
+  test('a hook and the cache follow on one compute run one after the other: the hook is not met by a busy compute_ctl and does not replace the compute, and the compute ends with both changes', async () => {
     const hooks = await import('../src/control/hooks')
-    attached = 2 // the storage has moved the tenant to the pageserver the hook names
     let release: () => void = () => {}
     const held = new Promise<void>((res) => { release = res })
     configureHandler = async (n) => { if (n === 1) await held; return new Response('{}') }
-    const pod = podOf('4Gi')
-    api.put({ ...pod, metadata: { ...pod.metadata, labels: { ...pod.metadata.labels, tenant } } })
+    labelled('4Gi')
+    const landed: string[] = []
+    const base = configureHandler
+    configureHandler = async (n, body) => { const r = await base(n, body); landed.push(body.spec.pageserver_connstring); return r }
     const log = console.log; console.log = () => {}
+    let r: Awaited<ReturnType<typeof hooks.repoint>>
     try {
       const follow = sizes.reconcileSizes()
-      for (let i = 0; i < 200 && posted.length < 1; i++) await new Promise((res) => setTimeout(res, 10))
+      await settle(() => posted.length >= 1)
       expect(posted).toHaveLength(1) // the follow's post is in flight, held
       const hook = hooks.repoint(tenant, 2)
       await new Promise((res) => setTimeout(res, 150))
       expect(posted).toHaveLength(1) // the hook waits for the lock: it has not called compute_ctl
       release()
       await follow
-      const r = await hook
-      for (let i = 0; i < 100 && !(storedConf() === conf(8192, 4096)); i++) await new Promise((res) => setTimeout(res, 10))
-      expect(r.repointed).toEqual(['orders'])
-      expect(r.restarted).toEqual([])
+      r = await hook
+      await settle(() => landed.length >= 2)
     } finally { console.log = log }
-    expect(posted).toHaveLength(2)
-    expect(posted[1]!.body.spec.pageserver_connstring).toContain('pageserver-w2-0')
-    expect(posted[1]!.body.spec.cluster.postgresql_conf).toBe(conf(8192, 4096))
+    expect(r.repointed).toEqual(['orders'])
+    expect(r.restarted).toEqual([])
+    // the follow's post, then the hook's (it waited for the lock, and the size line was stored in the follow's hold, so the hook's spec carries it); the follow may post again if it read the stored spec after the hook wrote it
+    expect(landed[0]).toBe(ps(1))
+    expect(landed.at(-1)).toBe(ps(2))
+    expect(posted.at(-1)!.body.spec.cluster.postgresql_conf).toBe(conf(8192, 4096))
     expect(storedConf()).toBe(conf(8192, 4096))
-    expect(storedCfg().spec.pageserver_connstring).toContain('pageserver-w2-0')
+    expect(storedCfg().spec.pageserver_connstring).toBe(ps(2))
     expect(api.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
   })
 
-  const labelled = (limit: string) => { const pod = podOf(limit); api.put({ ...pod, metadata: { ...pod.metadata, labels: { ...pod.metadata.labels, tenant } } }) }
-  const settle = async (done: () => boolean) => { for (let i = 0; i < 300 && !done(); i++) await new Promise((res) => setTimeout(res, 10)) }
-
-  test('a hook that another replica of the control layer answers while this one\'s post is on its way is not undone: the compute ends on the pageserver the storage names, and so does the stored spec', async () => {
-    const { psConnstr, pageserverHost } = await import('../src/control/compute').then(async (c) => ({ psConnstr: c.psConnstr, pageserverHost: (await import('../src/control/cluster')).pageserverHost }))
-    const w2 = psConnstr(pageserverHost(2))
+  test('a hook that another replica of the control layer answers while this one\'s post is on its way is not undone: the compute ends on the pageserver the hook named, and so does the stored spec', async () => {
     const landed: string[] = [] // what compute_ctl was last given, in the order the calls reached it
     configureHandler = async (n, body) => {
-      if (n === 1) {
-        // this replica's post, built for the pageserver 1, is on its way; on the other replica the storage moved the tenant to 2: its hook stores that and posts it, and this replica's lock knows nothing of it
-        attached = 2
-        const cfg = storedCfg(); cfg.spec.pageserver_connstring = w2
-        api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'compute-orders', namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify(cfg)).toString('base64') } })
-        landed.push(w2)
-      }
+      if (n === 1) { storeOther(ps(2)); landed.push(ps(2)) } // the other replica's hook stores and posts pageserver 2 while this replica's post, of the spec it read, is on its way
       landed.push(body.spec.pageserver_connstring)
       return new Response('{}')
     }
     podOf('4Gi')
     const lines = await pass()
     await settle(() => storedConf() === conf(8192, 4096) && landed.length >= 3)
-    expect(landed).toHaveLength(3)
-    expect(landed[1]).not.toBe(w2) // the first post did land after the hook's, and pointed the compute back
-    expect(landed.at(-1)).toBe(w2) // and it was corrected
-    expect(storedCfg().spec.pageserver_connstring).toBe(w2)
+    expect(landed).toEqual([ps(2), ps(1), ps(2)]) // the first post did land after the hook's and pointed the compute back; it was corrected
+    expect(storedCfg().spec.pageserver_connstring).toBe(ps(2))
     expect(storedConf()).toBe(conf(8192, 4096))
     expect(lines.some((l) => l.includes('its cache followed its memory: 1024 MB to 4096 MB'))).toBe(true)
     expect(api.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
   })
 
-  test('a storage that keeps moving the tenant is followed three times and then given up on, with the compute still serving and the reload reported as failed', async () => {
-    let reads = 0
-    storconNode = () => (++reads % 2 === 0 ? 2 : 1)
+  test('a stored spec that keeps changing under the post is followed three times and then given up on, with the compute still serving and the reload reported as failed', async () => {
+    configureHandler = async (n) => { storeOther(ps(n % 2 === 1 ? 2 : 1)); return new Response('{}') }
     podOf('4Gi')
     const lines = await pass()
     await settle(() => lines.some((l) => /could not follow/.test(l)))
     expect(posted).toHaveLength(3)
-    expect(lines.some((l) => l.includes('its cache could not follow its memory to 4096 MB') && l.includes('moved'))).toBe(true)
+    expect(lines.some((l) => l.includes('its cache could not follow its memory to 4096 MB') && l.includes('changed'))).toBe(true)
     expect(api.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
   })
 
-  test('a hook is not held by the follow\'s slow read of the storage controller: it posts at once, and the follow, when the read ends, points the compute where the storage now says', async () => {
+  test('the storage controller\'s intent ahead of the hook (a live migration under way: it intends the pageserver 2, which does not serve the tenant yet): the follow posts the stored pageserver 1, never asks the controller, and leaves the spec at 1; the hook then names 2 and the compute ends on 2', async () => {
     const hooks = await import('../src/control/hooks')
+    attached = 2 // what GET /control/v1/tenant says: the intent
+    labelled('4Gi')
+    const lines = await pass()
+    await settle(() => storedConf() === conf(8192, 4096))
+    expect(posted).toHaveLength(1)
+    expect(posted[0]!.body.spec.pageserver_connstring).toBe(ps(1))
+    expect(storedCfg().spec.pageserver_connstring).toBe(ps(1))
+    expect(storconCalls).toBe(0)
+    expect(lines.some((l) => l.includes('its cache followed its memory'))).toBe(true)
+    // the controller's notification, when 2 serves: the compute ends on it
+    const r = await quiet(() => hooks.repoint(tenant, 2))
+    expect(r.repointed).toEqual(['orders'])
+    expect(posted.at(-1)!.body.spec.pageserver_connstring).toBe(ps(2))
+    expect(posted.at(-1)!.body.spec.cluster.postgresql_conf).toBe(conf(8192, 4096))
+    expect(storedCfg().spec.pageserver_connstring).toBe(ps(2))
+  })
+
+  /** A certificate issued 20 minutes ago, after the container's start an hour ago, with the settle time past: the reload is due. */
+  const renewedCert = async () => {
+    const { newCa, newLeaf } = await import('../src/operator/keys')
+    const leaf = newLeaf(newCa(), ['orders.peat-db.svc'], new Date(Date.now() - 20 * 60_000))
+    api.put({ apiVersion: 'v1', kind: 'Secret', type: 'kubernetes.io/tls', metadata: { name: 'tls-orders', namespace: cns }, data: { 'tls.crt': Buffer.from(leaf.certPem).toString('base64'), 'tls.key': Buffer.from(leaf.keyPem).toString('base64') } })
+    const pod = podOf('1Gi')
+    api.put({ ...pod, status: { ...pod.status, containerStatuses: [{ ...pod.status.containerStatuses[0], state: { running: { startedAt: new Date(Date.now() - 3_600_000).toISOString() } } }] } })
+  }
+
+  test('a renewed certificate\'s reload posts the stored spec as it is, pageserver 1 while the controller intends 2, asks only for the reload (skip_pg_catalog_updates), and keeps the stored spec as it was', async () => {
+    attached = 2
+    await renewedCert()
+    const { reloadRenewedCerts } = await import('../src/control/watch')
+    await quiet(() => reloadRenewedCerts())
+    expect(posted).toHaveLength(1)
+    expect(posted[0]!.body.spec.skip_pg_catalog_updates).toBe(true)
+    expect(posted[0]!.body.spec.pageserver_connstring).toBe(ps(1))
+    expect(storedCfg().spec.skip_pg_catalog_updates).toBe(false)
+    expect(storedCfg().spec.pageserver_connstring).toBe(ps(1))
+    expect(storconCalls).toBe(0)
+  })
+
+  test('a hook is not held by a slow storage controller read of a spec refresh: it posts at once, and the refresh, when the read ends, takes the lock only for its writes', async () => {
+    const hooks = await import('../src/control/hooks')
+    const compute = await import('../src/control/compute')
+    const { getDb } = await import('../src/control/db-records')
     let open: () => void = () => {}
     let waiting = false
     storconGate = () => new Promise<void>((res) => { waiting = true; open = res })
-    labelled('4Gi')
-    const log = console.log; console.log = () => {}
-    let took = Infinity, r: Awaited<ReturnType<typeof hooks.repoint>>
-    try {
-      const follow = sizes.reconcileSizes()
-      await settle(() => waiting)
-      expect(waiting).toBe(true) // the follow is reading the storage controller, and has posted nothing
-      expect(posted).toHaveLength(0)
-      const t0 = Date.now()
-      r = await hooks.repoint(tenant, 2)
-      took = Date.now() - t0
-      expect(posted).toHaveLength(1) // the hook's own post, while the follow's read is still held
-      attached = 2
-      open()
-      await follow
-      await settle(() => storedConf() === conf(8192, 4096))
-    } finally { console.log = log }
+    labelled('1Gi')
+    const d = (await getDb('orders'))!
+    const refresh = quiet(() => compute.refreshSpec(d))
+    await settle(() => waiting)
+    expect(waiting).toBe(true) // the refresh is reading the storage controller, and holds no lock
+    const t0 = Date.now()
+    const r = await quiet(() => hooks.repoint(tenant, 2))
+    const took = Date.now() - t0
+    expect(posted).toHaveLength(1)
+    open()
+    await refresh
     expect(took).toBeLessThan(1500)
     expect(r.repointed).toEqual(['orders'])
-    expect(r.restarted).toEqual([])
-    expect(posted.at(-1)!.body.spec.pageserver_connstring).toContain('pageserver-w2-0')
-    expect(posted.at(-1)!.body.spec.cluster.postgresql_conf).toBe(conf(8192, 4096))
-    expect(storedCfg().spec.pageserver_connstring).toContain('pageserver-w2-0')
   })
 
-  test('a hook that cannot write the new pageserver into the stored spec fails, so that the storage controller asks again, and does not post it', async () => {
+  test('a hook that cannot write the new pageserver into the stored spec still posts it, and then answers with a failure the storage controller asks again about (503), not a 500 it counts as final', async () => {
     const hooks = await import('../src/control/hooks')
     labelled('1Gi')
     const request = api.request.bind(api)
     api.request = (m: string, path: string, body?: unknown, ct?: string) => (m === 'PATCH' && path.includes('/secrets/compute-orders') ? Promise.resolve({ status: 500, json: { message: 'etcd is away' } }) : request(m, path, body, ct)) as any
-    const log = console.log; console.log = () => {}
-    try { await expect(hooks.repoint(tenant, 2)).rejects.toThrow(/could not store the new pageserver/) } finally { console.log = log }
-    expect(posted).toEqual([])
+    const err = await quiet(() => hooks.repoint(tenant, 2).then(() => null, (e) => e))
+    expect(err).toBeInstanceOf(hooks.HookRetry)
+    expect(err.status).toBe(503)
+    expect(posted).toHaveLength(1)
+    expect(posted[0]!.body.spec.pageserver_connstring).toBe(ps(2))
     expect(api.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
+  })
+
+  test('the safekeepers hook, too: its post goes out and its answer is the failure to ask again about, when the spec cannot be written', async () => {
+    const hooks = await import('../src/control/hooks')
+    labelled('1Gi')
+    const request = api.request.bind(api)
+    api.request = (m: string, path: string, body?: unknown, ct?: string) => (m === 'PATCH' && path.includes('/secrets/compute-orders') ? Promise.resolve({ status: 500, json: { message: 'etcd is away' } }) : request(m, path, body, ct)) as any
+    const err = await quiet(() => hooks.resafekeepers(tenant, timeline, 2, ['sk-9']).then(() => null, (e) => e))
+    expect(err).toBeInstanceOf(hooks.HookRetry)
+    expect(posted).toHaveLength(1)
+    expect(posted[0]!.body.spec.safekeepers_generation).toBe(2)
   })
 
   test('a hook that meets a busy compute_ctl (412) asks again before it replaces the compute', async () => {

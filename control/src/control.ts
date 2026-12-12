@@ -30,7 +30,7 @@ import { notDeleting, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
 import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
 import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
-import { repoint, resafekeepers } from './control/hooks'
+import { repoint, resafekeepers, HookRetry } from './control/hooks'
 
 // ---- who may call what
 // The API has no login (the network policy names its callers, and a `kubectl exec` or port-forward is the admin's). So a caller is held to the routes it uses, by the class its pod address says it is: the gateways (which accept
@@ -399,7 +399,7 @@ Bun.serve({
       return json({ error: 'not found' }, 404)
     } catch (e) {
       console.log(`error ${req.method} ${path}: ${e}`)
-      return json({ error: String(e) }, 500)
+      return json({ error: String(e) }, e instanceof HookRetry ? e.status : 500)
     }
   },
 })

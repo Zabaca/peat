@@ -9,11 +9,14 @@ import { nodeStates, replaceCompute } from './watch'
 // Every compute of the tenant is handled at once (a compute on a machine that is gone must not hold the others' repoint for its 20 s). A sleeping database's spec is NOT refreshed here (a wake writes a fresh one):
 // an earlier version listed every database record on every notification, and with 1,001 databases and about 680 tenants moved at once that made a pageserver's loss take 76 s to reach a compute instead of 31 s (2026-11-19).
 /** What a hook waits for a compute_ctl that answers 412 (it is applying another spec) before it gives the compute up and replaces it: 5 more tries, 2 s apart. */
+/** A hook answered with a failure that the storage controller asks again about (503: it is a status the controller retries; a 500 it counts as permanent for that call and leaves the notification pending). */
+export class HookRetry extends Error { readonly status = 503 }
 const HOOK_BUSY_RETRY = { retryBusy: 5, retryMs: 2000 }
 export async function repoint(tenant: string, nodeId: number): Promise<{ repointed: string[]; restarted: string[]; skipped: string[] }> {
   const out = { repointed: [] as string[], restarted: [] as string[], skipped: [] as string[] }
   const pods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute%2Ctenant%3D${tenant}`), 'list pods').json.items as any[]
   const running = new Set<string>()
+  const unwritten: string[] = []
   await Promise.all(pods.map(async (p) => {
     if (p.metadata.deletionTimestamp) return
     const name = p.metadata.labels.compute as string
@@ -28,7 +31,8 @@ export async function repoint(tenant: string, nodeId: number): Promise<{ repoint
       if (!stored) throw new Error(`read spec: compute-${name} has none`)
       const cfg = stored.cfg
       cfg.spec.pageserver_connstring = psConnstr(pageserverHost(nodeId))
-      if (!(await storeSpec(name, cfg))) throw new Error(`could not store the new pageserver in compute-${name}'s spec: the hook is answered with a failure, and the storage controller asks again`)
+      // the post goes out even when the write did not: the compute is pointed at the new pageserver, and the answer below is a failure so that the controller asks again and the spec is written then
+      if (!(await storeSpec(name, cfg))) unwritten.push(name)
       if (nodeStates.get(p.spec?.nodeName)?.dead) return 'skipped' as const // the reconciler replaces it, from the spec just written
       const r = await postConfigure(p.status.podIP, cfg, HOOK_BUSY_RETRY)
       if (!r.ok) console.log(`configure ${name}: ${r.why}`)
@@ -43,6 +47,7 @@ export async function repoint(tenant: string, nodeId: number): Promise<{ repoint
       out.restarted.push(name)
     }
   }))
+  if (unwritten.length) throw new HookRetry(`the new pageserver could not be written into the stored spec of ${unwritten.join(', ')} (the computes were pointed at it): asked again`)
   return out
 }
 
@@ -50,6 +55,7 @@ export async function repoint(tenant: string, nodeId: number): Promise<{ repoint
 // ---- the compute hook, second kind: a timeline's safekeepers changed. The controller sends the new generation and the members' host names (the port is the safekeepers' libpq port, 5454).
 export async function resafekeepers(tenant: string, timeline: string, generation: number, hosts: string[]): Promise<{ configured: string[]; replaced: string[]; stored: string[] }> {
   const out = { configured: [] as string[], replaced: [] as string[], stored: [] as string[] }
+  const unwritten: string[] = []
   if (!hosts.length) return out
   const dbs = (await listDbs()).filter((d) => d.tenant === tenant && d.timeline === timeline && d.mode === 'primary')
   await Promise.all(dbs.map(async (d) => {
@@ -60,8 +66,8 @@ export async function resafekeepers(tenant: string, timeline: string, generation
       const cfg = stored.cfg
       cfg.spec.safekeeper_connstrings = hosts.map((h) => `${h}:5454`)
       cfg.spec.safekeepers_generation = generation
-      if (!(await storeSpec(d.name, cfg))) throw new Error(`could not store the new safekeepers in compute-${d.name}'s spec: the hook is answered with a failure, and the storage controller asks again`)
-      out.stored.push(d.name)
+      if (!(await storeSpec(d.name, cfg))) unwritten.push(d.name) // the post goes out all the same, and the answer is a failure, so that the controller asks again
+      else out.stored.push(d.name)
       if (!pod?.status?.podIP) return 'nopod' as const
       const r = await postConfigure(pod.status.podIP, cfg, HOOK_BUSY_RETRY)
       if (!r.ok) console.log(`configure ${d.name}: ${r.why}`)
@@ -72,5 +78,6 @@ export async function resafekeepers(tenant: string, timeline: string, generation
     if (done) out.configured.push(d.name)
     else { await replaceCompute(pod, d, 'the hook could not reconfigure it for the new safekeepers'); out.replaced.push(d.name) }
   }))
+  if (unwritten.length) throw new HookRetry(`the new safekeepers could not be written into the stored spec of ${unwritten.join(', ')} (the computes were given them): asked again`)
   return out
 }

@@ -1161,7 +1161,7 @@ describe('a running compute reloads a renewed certificate (Postgres reads ssl_ce
     expect(fn).not.toContain('managedFields')
     expect(fn).toContain('settleMs: 300_000')
     expect(fn).toContain('certReloaded.set(p.metadata.uid, cert.serial)')
-    expect(fn).toContain('await postWithCurrentRouting(d, p.status.podIP, (stored) => stored.cfg)')
+    expect(fn).toContain('await postStoredSpec(name, p.status.podIP, (stored) =>')
     expect(fn).not.toContain('replaceCompute')
     expect(fn).not.toContain("'DELETE'")
     expect(fn).not.toContain('stopCompute')
