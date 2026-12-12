@@ -28,7 +28,7 @@ export async function repoint(tenant: string, nodeId: number): Promise<{ repoint
       if (!stored) throw new Error(`read spec: compute-${name} has none`)
       const cfg = stored.cfg
       cfg.spec.pageserver_connstring = psConnstr(pageserverHost(nodeId))
-      await storeSpec(name, cfg)
+      if (!(await storeSpec(name, cfg))) throw new Error(`could not store the new pageserver in compute-${name}'s spec: the hook is answered with a failure, and the storage controller asks again`)
       if (nodeStates.get(p.spec?.nodeName)?.dead) return 'skipped' as const // the reconciler replaces it, from the spec just written
       const r = await postConfigure(p.status.podIP, cfg, HOOK_BUSY_RETRY)
       if (!r.ok) console.log(`configure ${name}: ${r.why}`)
@@ -60,7 +60,7 @@ export async function resafekeepers(tenant: string, timeline: string, generation
       const cfg = stored.cfg
       cfg.spec.safekeeper_connstrings = hosts.map((h) => `${h}:5454`)
       cfg.spec.safekeepers_generation = generation
-      await storeSpec(d.name, cfg)
+      if (!(await storeSpec(d.name, cfg))) throw new Error(`could not store the new safekeepers in compute-${d.name}'s spec: the hook is answered with a failure, and the storage controller asks again`)
       out.stored.push(d.name)
       if (!pod?.status?.podIP) return 'nopod' as const
       const r = await postConfigure(pod.status.podIP, cfg, HOOK_BUSY_RETRY)
