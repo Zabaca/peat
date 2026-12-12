@@ -612,7 +612,11 @@ async fn the_copy_is_not_written_while_another_controller_leads() {
     };
     let copy = c.reader().await;
     fill(&c.p).await;
-    wait_for_copy(&copy, |d| d.records.leader.is_some()).await;
+    // The copy holds every record before another controller is named: it follows six kinds
+    // through six watches, so a document can hold the Leader record (the last one filled) while
+    // the tenants filled before it have not reached it yet, and none is written after the switch.
+    let expected = c.p.read_all_records().await.unwrap();
+    wait_for_copy(&copy, |d| d.records.diff(&expected).unwrap().is_empty()).await;
     let leader = c.p.get_leader().await.unwrap().unwrap();
     c.p.update_leader(
         Some(leader),
@@ -628,11 +632,12 @@ async fn the_copy_is_not_written_while_another_controller_leads() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(2000)).await;
     let doc = copy.read().await.unwrap().unwrap();
-    assert_eq!(
-        doc.records.tenants[TENANT_B].shards[1].generation,
-        Some(1),
-        "not written"
-    );
+    let tenant = doc
+        .records
+        .tenants
+        .get(TENANT_B)
+        .expect("the copy lost a tenant");
+    assert_eq!(tenant.shards[1].generation, Some(1), "not written");
 }
 
 /// A start whose Leader record names another controller (the one it takes over from, dead or
