@@ -104,7 +104,7 @@ export async function adminToken(): Promise<string> {
 // Kubernetes does. The spec each pod reads is the Secret `compute-<name>`, kept current by `refreshSpec` before every replacement, so a pod made after a pageserver moved reads the new address.
 export const computeSelector = (name: string) => `app=peat-compute,compute=${name}`
 export const depPath = (name: string) => `/apis/apps/v1/namespaces/${CNS}/deployments/compute-${name}`
-export const STUCK_S = Number(process.env['STUCK_S'] ?? '120') // a compute pod not Ready this long after it was created is stuck
+export const STUCK_S = Number(process.env['STUCK_S'] ?? '120') // a compute pod that has been not Ready this long (`notReadyFor`) is stuck
 export const START_GRACE_S = Number(process.env['START_GRACE_S'] ?? '20') // a young pod is not probed
 export const PROBE_EVERY_MS = Number(process.env['PROBE_EVERY_MS'] ?? '2000')
 export const DEAD_AFTER = Number(process.env['DEAD_AFTER'] ?? '3') // consecutive failed probes before a machine or a pod counts as down
@@ -118,6 +118,18 @@ export async function livePod(name: string): Promise<any | null> {
   return pods[0] ?? null
 }
 export const podReady = (p: any): boolean => !!p?.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')
+/**
+ * How long a pod has been not Ready, in seconds, and 0 when it is Ready: counted from the moment its Ready condition last turned, and for a pod
+ * with no such moment (not placed, or the kubelet has not reported yet) from the moment it was made. A compute that served for hours and fails its
+ * readiness query for a few seconds (a machine's report late, a slow query) has been not Ready for those seconds, not since it was made, and it is
+ * not the stuck pod `STUCK_S` is for: replacing it ends every session it holds.
+ */
+export function notReadyFor(p: any, nowMs = Date.now()): number {
+  if (podReady(p)) return 0
+  const turned = Date.parse(String((p?.status?.conditions ?? []).find((c: any) => c.type === 'Ready')?.lastTransitionTime ?? ''))
+  const since = Number.isFinite(turned) ? turned : Date.parse(String(p?.metadata?.creationTimestamp ?? ''))
+  return Number.isFinite(since) ? Math.max(0, (nowMs - since) / 1000) : 0
+}
 
 /**
  * The memory a database's compute is started with: its own (`spec.memory` of its object) over the platform's; and whether its size is

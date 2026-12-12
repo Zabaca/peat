@@ -4,7 +4,7 @@ import { type Db, knownDb, readRecords } from '../records'
 import { CNS, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE } from './config'
 import { kube, ok, pageserverHost, scoped, storcon } from './cluster'
 import { dbObjects, getDb, listDbs, RECORDS } from './db-records'
-import { computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, podReady, podsOf, postStoredSpec, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
+import { computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, notReadyFor, podReady, podsOf, postStoredSpec, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
 import { tlsSecret } from './database'
 import { isLeader, reapHaPods } from './leader'
 import { moveTargets } from './move-run'
@@ -132,7 +132,9 @@ export async function reconcileComputes() {
       // at once, not after STUCK_S: the scheduler says it cannot place the pod, and the Deployment it came from has an older placement than the machines now have. A pod it could not help (the Deployment refused
       // the patch) goes on to the checks below, the stuck one among them, and is not tried again
       if (await replaceAtOnce(p, placementRefused, async () => { const dep = await kube('GET', depPath(name)); return dep.status === 200 ? dep.json : null }, computePlacementOps, (older) => replaceCompute(p, d, "unschedulable: its Deployment's placement is older than the machines' now", older)) === 'deleted') return
-      if (!podReady(p) && age > STUCK_S) return await replaceCompute(p, d, `stuck: not Ready ${Math.round(age)} s after it was made`)
+      // not Ready for STUCK_S in a row, counted from when its Ready condition last turned: a pod that served and fails its readiness query for a moment is not stuck (replacing it ends every session it holds)
+      const notReady = notReadyFor(p)
+      if (notReady > STUCK_S) return await replaceCompute(p, d, `stuck: not Ready for ${Math.round(notReady)} s`)
       if (age <= START_GRACE_S || !p.status?.podIP) return
       const up = await tcpUp(p.status.podIP, 5432, 1500)
       const fails = up ? 0 : (podFails.get(p.metadata.uid) ?? 0) + 1

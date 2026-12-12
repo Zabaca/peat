@@ -61,7 +61,7 @@ naming the machine and the label, and halts at `upgrades.checkTimeout` like any 
 `peat retry`. A compute takes it whenever its pod is made again: at a wake from sleep, or when the control layer replaces its pod, which
 brings its Deployment current only if that pod is the Deployment's sole pod (an ended or terminating leftover, or a pod no Deployment owns,
 is only deleted: the pod its Deployment has already made would be restarted a second time by the patch); a pod the scheduler says it cannot
-place, of a compute that has the old placement, is replaced at once, not after the 120 s a stuck pod waits (the default; `STUCK_S` sets it).
+place, of a compute that has the old placement, is replaced at once, not after the 120 s a stuck pod waits (the default; `STUCK_S` sets it). A pod is stuck when it has been not Ready for that long in a row, counted from when its Ready condition last turned (from when it was made, if it never was Ready): a compute that serves and misses its readiness query for a few seconds is kept, since replacing it ends every session it holds.
 If its Deployment cannot be given the placement (the patch is refused, or another pod of it is one its Deployment runs), the pod is kept and
 the at-once replacement is not tried again for it, so it waits for the stuck check as before: a refused patch costs one attempt per pod, not
 one every few seconds. So a taint of effect `NoSchedule` disturbs nothing running, and one of effect `NoExecute` restarts every awake
