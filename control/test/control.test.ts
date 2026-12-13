@@ -63,6 +63,7 @@ import {
   type ShardLocations,
 } from '../src/storage-spec'
 import { CONTROL_FILES, controlImports, controlSource } from './control-source'
+import { LFC_PATH } from '../src/lfc'
 
 // The control layer's program (src/control.ts) and its pure decisions (src/storage-spec.ts). The decisions are judged with literal rows;
 // what the program does with them runs only against a cluster, so what is pinned for it here is what its source shows: the order of its
@@ -148,7 +149,7 @@ describe('the names and settings the program reads', () => {
       const specifiers = [...src(f).matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]!)
       // a file of src/control/ reaches the folder's shared modules one level up, and the program's other files beside it
       const own = CONTROL_FILES.filter((x) => x.startsWith('control/')).map((x) => x.slice('control/'.length, -3))
-      for (const s0 of specifiers) { const s = f.startsWith('control/') ? s0.replace(/^\.\.\//, './') : s0; if ((f.startsWith('control/') && s0.startsWith('./') && own.includes(s0.slice(2))) || (f === 'control.ts' && s0.startsWith('./control/') && own.includes(s0.slice('./control/'.length)))) continue; expect(s.startsWith('node:') || ['./storage-spec', './names', './operator/keys', './databases', './records', './quiet-hours', './move', './exec', './api/schema', './usage', './steps', './rollover', './pooling'].includes(s), `${f}: ${s}`).toBe(true) }
+      for (const s0 of specifiers) { const s = f.startsWith('control/') ? s0.replace(/^\.\.\//, './') : s0; if ((f.startsWith('control/') && s0.startsWith('./') && own.includes(s0.slice(2))) || (f === 'control.ts' && s0.startsWith('./control/') && own.includes(s0.slice('./control/'.length)))) continue; expect(s.startsWith('node:') || ['./storage-spec', './names', './operator/keys', './databases', './records', './quiet-hours', './move', './exec', './api/schema', './usage', './steps', './rollover', './lfc', './pooling'].includes(s), `${f}: ${s}`).toBe(true) }
     }
   })
 })
@@ -157,7 +158,7 @@ describe('what the control layer makes, and what its account must be granted', (
   test('the objects it makes carry only its own labels: a label copied from elsewhere could make another tool prune them', () => {
     const keys = [...control.matchAll(/labels: \{([^}]*)\}/g)].flatMap((m) => [...m[1]!.matchAll(/(?:'([^']+)'|\b([a-z][\w-]*))\s*:/g)].map((k) => k[1] ?? k[2]!))
     expect(keys.length).toBeGreaterThan(8)
-    for (const k of keys) expect(['app', 'compute', 'tenant', 'peat-port', 'peat-record', 'peat-compute-spec', 'peat-compute-deploy', 'peat-pg', 'peat-db-cert', 'peat-route', 'peat-sk', 'peat-sk-lost', 'peat-sk-open', 'peat-sk-keeper-tried', 'peat-recovered', 'peat-sk-replacement', 'peat-held', 'peat-superseded', 'peat-pooled'], k).toContain(k)
+    for (const k of keys) expect(['app', 'compute', 'tenant', 'peat-port', 'peat-record', 'peat-compute-spec', 'peat-lfc-state', 'peat-compute-deploy', 'peat-pg', 'peat-db-cert', 'peat-route', 'peat-sk', 'peat-sk-lost', 'peat-sk-open', 'peat-sk-keeper-tried', 'peat-recovered', 'peat-sk-replacement', 'peat-held', 'peat-superseded', 'peat-pooled'], k).toContain(k)
   })
 
   // What the account needs, per namespace, read from the program's calls: the operator's Roles grant exactly this (judged with them).
@@ -270,6 +271,18 @@ describe('a stop through a door: no connection is handed to a compute that is en
     // a gateway's stop that meets another's door answers at once
     expect(control).toContain('await shutTheDoor(name, { waitIfJoined: false })')
   })
+  test('the compute saves the list of pages its cache holds while the door settles, and is ended whatever the save says (the cache across a sleep, lfc.ts)', () => {
+    const behind = control.slice(control.indexOf('async function stopBehindTheDoor'), control.indexOf('// ---- the reconciler'))
+    expect(behind).toContain("const saved = saveBeforeStop(name).then((what) => console.log(`stop ${name}: the cache's list: ${what}`), () => {})")
+    expect(behind.indexOf('const saved = saveBeforeStop(name)')).toBeLessThan(behind.indexOf('setTimeout(res, STOP_SETTLE_MS)'))
+    expect(behind.indexOf('setTimeout(res, STOP_SETTLE_MS)')).toBeLessThan(behind.indexOf('await saved'))
+    expect(behind.indexOf('await saved')).toBeLessThan(behind.indexOf('await stopCompute(name, false, false)'))
+    // a deleted database's list, and an old copy's after a move, go with it
+    expect(control).toContain('await del(`/api/v1/namespaces/${CNS}/secrets/compute-${name}`)\n  await forgetLfcState(name)')
+    expect(control).toContain('await del(path)\n        await forgetLfcState(old)')
+    // and a young compute's prewarm is held to its time by the sizes' loop
+    expect(control).toContain('for (const p of pods) void limitPrewarm(p)')
+  })
   test('while marked: no address, the row asleep, and a start waits for the stop to end', () => {
     expect(control).toContain('!stopping.has(p.metadata.labels.compute)) out[p.metadata.labels.compute] = p.status.podIP')
     expect(control).toContain('const awake = (replicas ?? 0) > 0 && !stopping')
@@ -328,6 +341,12 @@ describe('who may call which route', () => {
     expect(allowed('compute', 'POST', '/compute/standby')).toBe(false)
     expect(allowed('compute', 'POST', '/compute/grow')).toBe(true)
     expect(allowed('compute', 'GET', '/compute/grow')).toBe(false)
+    // and (cache saved across a sleep, lfc.ts) compute_ctl's own read and write of its list: under a path of tenant, timeline and endpoint, by that pair of calls only, and the table's pattern is the program's LFC_PATH
+    const lfc = `/${'a'.repeat(32)}/${'b'.repeat(32)}/peat-orders/lfc_state`
+    for (const method of ['GET', 'PUT']) expect(allowed('compute', method, lfc), `a compute may ${method} its list`).toBe(true)
+    for (const [method, p] of [['POST', lfc], ['DELETE', lfc], ['GET', `${lfc}/x`], ['GET', `/${'a'.repeat(32)}/${'b'.repeat(32)}/other/lfc_state`], ['GET', `/../${'b'.repeat(32)}/peat-orders/lfc_state`]]) expect(allowed('compute', method!, p!), `${method} ${p}`).toBe(false)
+    for (const cls of ['gateway', 'safekeeper', 'controller', 'unknown']) for (const method of ['GET', 'PUT']) expect(allowed(cls, method, lfc), `${cls} ${method}`).toBe(false)
+    for (const p of [lfc, `${lfc}/x`, `/${'a'.repeat(32)}/${'b'.repeat(32)}/other/lfc_state`, `/${'A'.repeat(32)}/${'b'.repeat(32)}/peat-orders/lfc_state`, `/${'a'.repeat(31)}/${'b'.repeat(32)}/peat-orders/lfc_state`, `/${'a'.repeat(32)}/${'b'.repeat(32)}/peat-Orders/lfc_state`]) expect(LFC_PATH.test(p), p).toBe(allowed('compute', 'GET', p))
     // and the ask is answered only to the pod it names: its address is that pod's
     expect(control).toContain("if (!callerIp || pod.json.status?.podIP !== callerIp.replace(/^::ffff:/, '')) return { status: 403, body: { grown: false, why: 'a compute asks for itself only' } }")
     for (const p of served.filter((p) => p !== '/healthz' && p !== '/metrics')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('unknown', method, p), `an unknown caller may not ${method} ${p}`).toBe(false)

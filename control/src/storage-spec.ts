@@ -20,6 +20,40 @@ import { X509Certificate } from 'node:crypto'
 /** What a safekeeper pod asks for and may use: the platform's three at the start and every replacement the control layer makes. */
 export const SAFEKEEPER_RESOURCES = { requests: { cpu: '100m', memory: '128Mi' }, limits: { memory: '512Mi' } }
 
+// ---- the pageserver's memory settings follow its memory limit
+// Neon's defaults are sized for a pageserver with many gigabytes: a compaction of the newest layers (the L0s, each about
+// `checkpoint_distance` = 256 MiB) takes `compaction_threshold` = 10 of them in one pass, 2.5 GiB of layers (its own comment in
+// libs/pageserver_api/src/config.rs puts the pass at that size), and the first pass comes after about 10 layers (2.5 GiB) plus the
+// open one have been written, about 3 GB into a load: more than the 1.5 GiB default limit holds. The settings below derive
+// from the limit, so that one pass, and the flush backpressure that bounds how many layers wait for one, fit in a quarter of the
+// limit (down to the smallest values the pageserver takes: below a 512 MiB limit a pass may be more than a quarter). The rest stays for the page cache, the redo processes (one Postgres child for each database), the layers
+// being read and written, and the runtime. Pure; guide/settings.md says the rule.
+const MI = 2 ** 20
+const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x))
+export interface PageserverTuning {
+  /** `page_cache_size` (8 KiB pages): a sixteenth of the limit, at most Neon's default 64 MiB, at least 8 MiB. */
+  pageCachePages: number
+  /** The L0 layer size (`checkpoint_distance`, bytes): a thirty-second of the limit, in whole MiB, from 16 MiB to Neon's 256 MiB. */
+  checkpointDistance: number
+  /** `compaction_threshold`: how many layers fit in an eighth of the limit (half a pass's budget, the other half being the pass's own working copy), from 2 to Neon's 10. */
+  compactionThreshold: number
+  /** `l0_flush_delay_threshold`: twice the threshold; at that many layers waiting, flushing is slowed so that a pass is never given more. */
+  l0FlushDelayThreshold: number
+  /** What one pass may hold at most (bytes): the delay threshold times the layer size (a quarter of the limit or less, above the floors). */
+  passBytes: number
+}
+export function pageserverTuning(limitBytes: number): PageserverTuning {
+  const budget = Math.floor(limitBytes / 4)
+  const checkpointDistance = clamp(Math.floor(budget / 8 / MI) * MI, 16 * MI, 256 * MI)
+  const compactionThreshold = clamp(Math.floor(budget / (2 * checkpointDistance)), 2, 10)
+  const l0FlushDelayThreshold = 2 * compactionThreshold
+  return {
+    pageCachePages: clamp(Math.floor(limitBytes / 16 / 8192), 1024, 8192),
+    checkpointDistance, compactionThreshold, l0FlushDelayThreshold,
+    passBytes: l0FlushDelayThreshold * checkpointDistance,
+  }
+}
+
 export interface SafekeeperOptions {
   id: number
   /** The machine's name: the StatefulSet is pinned to it by `kubernetes.io/hostname`. */

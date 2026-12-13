@@ -16,6 +16,7 @@ import { markOf, type StartPlan, stepIndexOf } from '../steps'
 import { quantityBytes } from '../usage'
 import { POOLED_SUFFIX } from '../pooling'
 import { poolingOffered } from './pooling'
+import { saveBeforeStop } from './lfc'
 
 // ---- a database's name and certificate
 // A client dials `<db>.<database namespace>.svc` (or `<db>.<DB_DOMAIN>` from outside): an ExternalName Service that leads to the gateways'
@@ -367,7 +368,10 @@ async function joinTheStop(d: Db): Promise<void> {
 export async function stopBehindTheDoor({ d, token }: { d: Db; token: string }): Promise<void> {
   const name = d.name
   try {
+    // the door is shut, so no client is on the compute: it saves the list of pages its cache holds meanwhile (lfc.ts), and the stop waits for the settle as before
+    const saved = saveBeforeStop(name).then((what) => console.log(`stop ${name}: the cache's list: ${what}`), () => {})
     await new Promise((res) => setTimeout(res, STOP_SETTLE_MS))
+    await saved
     // the mark stamped again just before the stop (still this stop's own): an API server slow through the settle cannot let the stale rule
     // (STOPPING_STALE_MS) open the door before the compute is stopped
     const now = await kube('GET', dbObjectPath(d.namespace, name)).catch(() => null)

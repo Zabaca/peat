@@ -12,6 +12,7 @@ import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS,
 import { depPath, followCacheToMemory, livePod, notReadyFor, podReady } from './compute'
 import { applyNames, lowerStep, startCompute, stopCompute, stopThroughDoor } from './database'
 import { bump } from './watch'
+import { forgetPrewarmsExcept, limitPrewarm } from './lfc'
 import { replacementOpen } from './safekeepers'
 import { isLeader } from './leader'
 import { attachedPageserverApi, createDb, deleteDb, makeBranch, makeReplica, notDeleting, Refused, usedPorts } from './calls'
@@ -373,6 +374,9 @@ export async function reconcileSizes() {
   for (const k of resizeTried.keys()) if (!pods.some((p) => k.startsWith(`${p.metadata.uid}:`))) resizeTried.delete(k)
   for (const k of scaleStates.keys()) if (!pods.some((p) => p.metadata.uid === k)) scaleStates.delete(k)
   for (const m of [heldStates, readsSeen] as Map<string, unknown>[]) for (const k of m.keys()) if (!pods.some((p) => p.metadata.uid === k)) m.delete(k)
+  // a young pod's prewarm of its cache's list is held to its time (lfc.ts); in the background, and the uid of a pod that is gone is let go
+  forgetPrewarmsExcept(new Set(pods.map((p) => String(p.metadata.uid))))
+  for (const p of pods) void limitPrewarm(p).catch((e) => console.log(`lfc: ${p.metadata?.labels?.compute}: the prewarm look: ${e}`))
   for (const p of pods) {
     const o = objects.get(String(p.metadata.labels?.compute))
     if (!o || o.metadata.deletionTimestamp) continue

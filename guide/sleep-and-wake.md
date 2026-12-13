@@ -11,6 +11,21 @@ connection wakes it.
 - **Sessions do not survive a sleep.** A database only sleeps when it has no session, so nothing is cut off, but session state and
   temporary tables from before are gone, as after any reconnect.
 
+## The cache after a wake
+
+A compute keeps the pages it has read from the storage in a local cache, a file on its own volume. That file goes with the compute, so a database woken from sleep used to
+start with an empty cache and read everything again, each first read waiting for the storage. Now the compute saves the list of pages its cache holds (not the pages: a few
+tens of bytes for each MiB of cache, the hottest 16 GiB at most) to the control layer as it is put to sleep and every five minutes while it is awake, and the next compute of the
+database reads those pages back from the storage in the background once it is running. Nothing waits for it: the database is ready and serves as soon as it did, and the pages
+arrive while it does. A prewarm that is still reading after two minutes is stopped (the pages it has read stay).
+
+- Only a database with a cache has one; a first wake, or a wake after a reset or a restore in place (the list belongs to the timeline it was taken on), has no list and starts cold.
+- A list is kept in one small Secret of the database's in the compute namespace and goes with the database when it is deleted.
+- The warm rollover carries the old compute's cache to the new one as before; this is for the sleep.
+- `computes.cacheState` on the Platform turns it off (`enabled: false`) or changes the interval and the time limit; a change reaches a database at its next start.
+
+The reads a prewarm makes come from the storage like any other, so a database woken with a large list asks its pageserver for a burst of pages in its first seconds.
+
 ## Setting the idle time
 
 For every database, on the Platform (30 minutes by default):

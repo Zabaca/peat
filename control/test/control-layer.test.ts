@@ -10,6 +10,7 @@ import { placementDiffers } from '../src/storage-spec'
 import { newCa, newLeaf } from '../src/operator/keys'
 import { CACHE_FOLLOWS_MARK, quantityBytes } from '../src/usage'
 import { FakeKube } from './fake-kube'
+import { LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES } from '../src/lfc'
 
 // The control layer's own modules, loaded as the program loads them: from the environment the operator hands its Deployment (`controlEnv`),
 // not from a copy of it. Its signing key is a made one in a folder of its own. The environment is set for the length of this file and put back.
@@ -2494,12 +2495,14 @@ describe('the warm rollover', () => {
       database({ autoscale: range, ...spec })
       await awake()
       const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
-      api.put({ ...made, metadata: { ...made.metadata, annotations: { ...made.metadata.annotations, [rollover.SETTINGS_ANNOTATION]: config.COMPUTE_SETTINGS_STAMP } } })
-      const at = JSON.parse(made.metadata.annotations['peat.zabaca.com/memory-step']).at
+      // the old compute started an hour ago, as its pod's creation says: a mark made in the same millisecond as the standby's would be taken for it (the tests that tell the two marks apart failed one run in several)
+      const mark = { ...JSON.parse(made.metadata.annotations['peat.zabaca.com/memory-step']), at: new Date(Date.now() - 3_600_000).toISOString() }
+      const at = mark.at
+      api.put({ ...made, metadata: { ...made.metadata, annotations: { ...made.metadata.annotations, [rollover.SETTINGS_ANNOTATION]: config.COMPUTE_SETTINGS_STAMP, 'peat.zabaca.com/memory-step': JSON.stringify(mark) } } })
       const o = dbObj()
       api.put({ ...o, status: { ...o.status, step: { ...o.status.step, at, ...(heldMi !== null ? { held: `${heldMi}Mi`, heldAt: fromThisPeriod ? at : 'an earlier start' } : {}) } } })
       ;(await import('../src/control/db-records')).forgetDbs()
-      return { at, mark: JSON.parse(made.metadata.annotations['peat.zabaca.com/memory-step']) }
+      return { at, mark }
     }
     test('it needed more than its step\'s top for 15 minutes in the period of this compute and its most allows more: a step, by growth', async () => {
       const { mark } = await ranged()
@@ -2600,6 +2603,74 @@ describe('the warm rollover', () => {
       // the sleep right after: the next start takes the step it grew into, not the one it began in
       const next = await compute.sizeFor({ namespace: 'peat-db', name: 'orders' })
       expect(next.step.step).toMatchObject({ bottom: 1024 ** 3, top: 2 * 1024 ** 3 })
+    })
+    test('a rollover of a compute autoscale grew to 3 GiB (nothing held yet): the standby is made in the step that holds it, and nothing steps it up again', async () => {
+      await ranged({ min: '512Mi', max: '8Gi' }, null)
+      const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
+      api.put({ ...made, spec: { ...made.spec, containers: made.spec.containers.map((c: any) => ({ ...c, resources: { requests: c.resources?.requests, limits: { memory: '3Gi' } } })) } })
+      await start('command')
+      expect(status()).toMatchObject({ phase: 'done', kind: 'command' })
+      const tpl = deployment().spec.template
+      expect(tpl.spec.containers[0].resources.limits.memory).toBe('3072Mi')
+      expect(JSON.parse(tpl.metadata.annotations['peat.zabaca.com/memory-step'])).toMatchObject({ bottom: 2 * 1024 ** 3, top: 4 * 1024 ** 3 })
+      expect(dbObj().status.step).toMatchObject({ bottom: '2048Mi', top: '4096Mi' })
+      expect(stored().spec.cluster.postgresql_conf).not.toContain('shared_buffers=128MB')
+      // the compute it made needs nothing above its step: no second rollover
+      const o = dbObj()
+      api.put({ ...o, status: { ...o.status, step: { ...o.status.step, held: '3Gi', heldAt: o.status.step.at } } })
+      ;(await import('../src/control/db-records')).forgetDbs()
+      clock += 2 * 3_600_000
+      expect(await verdict()).toEqual({ kind: 'none' })
+    })
+    test('a rollover of a compute a short spike grew to 3 GiB, whose own period measured 600Mi: the standby is made in the first step (the memory is kept, the step is not lifted), and the next start is in it', async () => {
+      await ranged({ min: '512Mi', max: '8Gi' }, 600)
+      const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
+      api.put({ ...made, spec: { ...made.spec, containers: made.spec.containers.map((c: any) => ({ ...c, resources: { requests: c.resources?.requests, limits: { memory: '3Gi' } } })) } })
+      await start('command')
+      expect(status()).toMatchObject({ phase: 'done', kind: 'command' })
+      const tpl = deployment().spec.template
+      expect(tpl.spec.containers[0].resources.limits.memory).toBe('3072Mi')
+      expect(JSON.parse(tpl.metadata.annotations['peat.zabaca.com/memory-step'])).toMatchObject({ bottom: 0, top: 1024 ** 3 })
+      expect(dbObj().status.step).toMatchObject({ bottom: '0Mi', top: '1024Mi', held: '600Mi' })
+      expect((await compute.sizeFor({ namespace: 'peat-db', name: 'orders' })).step.step).toMatchObject({ bottom: 0, top: 1024 ** 3 })
+    })
+    test('a rollover of a compute grown to 3 GiB in its first 15 minutes (the status holds the last period\'s 600Mi, not its own): the standby is made in the step that holds the limit', async () => {
+      await ranged({ min: '512Mi', max: '8Gi' }, 600, false)
+      const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
+      api.put({ ...made, spec: { ...made.spec, containers: made.spec.containers.map((c: any) => ({ ...c, resources: { requests: c.resources?.requests, limits: { memory: '3Gi' } } })) } })
+      await start('command')
+      expect(status()).toMatchObject({ phase: 'done', kind: 'command' })
+      expect(JSON.parse(deployment().spec.template.metadata.annotations['peat.zabaca.com/memory-step'])).toMatchObject({ bottom: 2 * 1024 ** 3, top: 4 * 1024 ** 3 })
+    })
+    test('a step-up ended by another control layer than the one that began it still counts toward the day\'s and carries the need', async () => {
+      await ranged()
+      const mark = JSON.parse(podsNow().find((p) => p.metadata.name === 'compute-orders-old')!.metadata.annotations['peat.zabaca.com/memory-step'])
+      const standby = JSON.stringify({ at: new Date(clock).toISOString(), bottom: 1024 ** 3, requestFloor: 0, top: 2 * 1024 ** 3 })
+      api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-sb', namespace: cns, labels: { app: 'peat-compute', compute: 'orders', tenant, 'peat.zabaca.com/roll': 'r-bbbbbbbbbbbb' }, annotations: { 'peat.zabaca.com/memory-step': standby }, uid: 'uid-sb', creationTimestamp: new Date(clock).toISOString() }, spec: { nodeName: 'machine-2', containers: [{ name: 'compute', resources: { limits: { memory: '1024Mi' } } }] }, status: { phase: 'Running', podIP: NEW_IP, conditions: [{ type: 'Ready', status: 'True' }] } })
+      const o = dbObj()
+      api.put({ ...o, status: { ...o.status, rollover: { id: 'r-bbbbbbbbbbbb', kind: 'step', phase: 'switching', oldPod: 'compute-orders-old', standbyPod: 'compute-orders-sb', terminateAskedAt: new Date(clock).toISOString(), growth: true, carriesHeld: true, stepUps: 1, stepUpsSince: new Date(clock - 3_600_000).toISOString() } } })
+      ;(await import('../src/control/db-records')).forgetDbs()
+      await quietly(() => roll.resumeRollover(dbObj()))
+      expect(status()).toMatchObject({ phase: 'done', stepUps: 2 })
+      expect(status().growth ?? null).toBeNull()
+      expect(Date.parse(status().stepUpsSince)).toBe(clock - 3_600_000)
+      const step = dbObj().status.step
+      expect(step).toMatchObject({ bottom: '1024Mi', top: '2048Mi', held: '1280Mi' })
+      expect(step.heldAt).toBe(step.at)
+      expect(mark.at).not.toBe(step.at)
+    })
+    test('a drill database is stepped whatever the switch says: by its marked name and annotation, not by a name that only begins drill', async () => {
+      const { ROLLOVER } = await import('../src/control/config')
+      ROLLOVER.stepUp = false
+      try {
+        await ranged()
+        const o = dbObj(), pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
+        const named = { ...o, metadata: { ...o.metadata, name: 'drill-x' } }
+        const marked = { ...named, metadata: { ...named.metadata, annotations: { ...(o.metadata.annotations ?? {}), 'peat.zabaca.com/drill': 'true' } } }
+        const nodes = new Map(api.all('nodes').map((n) => [n.metadata.name, n]))
+        expect(roll.verdictFor(named, pod, [named], clock, { nodes })).toEqual({ kind: 'none' })
+        expect(roll.verdictFor(marked, pod, [marked], clock, { nodes })).toMatchObject({ kind: 'start', growth: true })
+      } finally { ROLLOVER.stepUp = true }
     })
     test('a day\'s step-ups: the third is the last, the day\'s count starts at the first, and the status says why the fourth waits', async () => {
       const { ROLLOVER } = await import('../src/control/config')
@@ -3681,5 +3752,255 @@ describe('the pooled address, on the control layer\'s side', () => {
     seen.length = 0
     await pooling.resumePools('orders', call)
     expect(seen.sort()).toEqual(['POST http://192.0.2.71:9090/pool/orders/resume', 'POST http://192.0.2.72:9090/pool/orders/resume'])
+  })
+})
+
+// ---- the cache's hot set across a sleep (src/lfc.ts, src/control/lfc.ts), over the same API server in memory; the calls to a pod's compute_ctl are replaced
+describe('the cache\'s hot set across a sleep', () => {
+  let lfc: typeof import('../src/control/lfc')
+  let compute: typeof import('../src/control/compute')
+  let cluster: typeof import('../src/control/cluster')
+  let records: typeof import('../src/control/db-records')
+  const tenant = 'a'.repeat(32), timeline = 'b'.repeat(32)
+  let lfcIoWas: Pick<typeof import('../src/control/lfc')['lfcIo'], 'now' | 'sleep' | 'ctl'>
+  beforeAll(async () => {
+    lfc = await import('../src/control/lfc')
+    compute = await import('../src/control/compute')
+    cluster = await import('../src/control/cluster')
+    records = await import('../src/control/db-records')
+    lfcIoWas = { now: lfc.lfcIo.now, sleep: lfc.lfcIo.sleep, ctl: lfc.lfcIo.ctl }
+  })
+  afterAll(() => { Object.assign(lfc.lfcIo, lfcIoWas) })
+  const quiet = async <T>(f: () => Promise<T>): Promise<T> => { const log = console.log; console.log = () => {}; try { return await f() } finally { console.log = log } }
+  const lfcDatabase = (name = 'orders', t = tenant, tl = timeline) => (records.forgetDbs(), api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'peat-db' }, status: { tenant: t, timeline: tl, pgVersion: 19, createdAt: new Date(Date.now() - 3_600_000).toISOString(), record: { mode: 'primary', root: true, port: 15010 } } }))
+  const secretOf = (name: string) => api.get('v1', 'secrets', cns, `lfc-${name}`)
+  const dataOf = (name: string, key: string) => Buffer.from(secretOf(name).data[key], 'base64')
+
+  describe('the spec a compute is started with', () => {
+    const start = { memoryLimit: '1Gi', sharedBuffers: '128MB', maxConnections: 100, cacheMb: 1024 }
+    const d: any = { name: 'orders', namespace: 'peat-db', tenant, timeline, mode: 'primary', pg: 19, root: true, parent: '', port: 15010 }
+    const jwk = { kty: 'OKP' }
+    const specOf_ = (over: Partial<typeof start> = {}, standby = false): any => compute.computeSpec(d, 'pw', 'ps', { members: ['sk-1:5454'], generation: 1 }, jwk, { ...start, ...over }, standby).spec
+    test('it names the control layer as its endpoint storage with its tenant token, reads at start and saves on a timer, and its Postgres bounds both', () => {
+      const spec = specOf_()
+      expect(spec.endpoint_storage_addr).toBe(`peat-control.${r.names.namespace}.svc:8080`)
+      expect(spec.autoprewarm).toBe(true)
+      expect(spec.offload_lfc_interval_seconds).toBe(300)
+      expect(spec.endpoint_storage_token).toBe(spec.storage_auth_token)
+      expect(spec.cluster.postgresql_conf).toContain(`neon.file_cache_prewarm_limit=${LFC_PREWARM_CHUNKS}\n`)
+      // the address and the ids join as compute_ctl joins them (`http://{addr}/{tenant}/{timeline}/{endpoint}/lfc_state`): the control layer's route reads that path
+      const url = `http://${spec.endpoint_storage_addr}/${spec.tenant_id}/${spec.timeline_id}/${spec.endpoint_id}/lfc_state`
+      expect(LFC_PATH.test(new URL(url).pathname)).toBe(true)
+    })
+    test('the token is the database\'s tenant token and no other\'s', () => {
+      const header = `Bearer ${specOf_().endpoint_storage_token}`
+      expect(cluster.tenantTokenOk(header, tenant)).toBe(true)
+      expect(cluster.tenantTokenOk(header, 'c'.repeat(32))).toBe(false)
+      expect(cluster.tenantTokenOk(null, tenant)).toBe(false)
+      // a token of another scope, signed by the same key, is not one
+      expect(cluster.tenantTokenOk(`Bearer ${cluster.scoped('admin').authorization!.replace('Bearer ', '')}`, tenant)).toBe(false)
+      // nor is one this layer did not sign
+      const forged = header.split('.'); forged[2] = Buffer.from('x'.repeat(64)).toString('base64url')
+      expect(cluster.tenantTokenOk(forged.join('.'), tenant)).toBe(false)
+    })
+    test('no cache, no lines; a rollover\'s standby has none (the old compute\'s pages are carried to it another way)', () => {
+      for (const spec of [specOf_({ cacheMb: 0 }), specOf_({}, true)]) {
+        expect(spec.autoprewarm).toBeUndefined()
+        expect(spec.endpoint_storage_addr).toBeUndefined()
+        expect(spec.offload_lfc_interval_seconds).toBeUndefined()
+        expect(spec.cluster.postgresql_conf).not.toContain('prewarm_limit')
+      }
+    })
+  })
+
+  describe('the control layer as compute_ctl\'s endpoint storage', () => {
+    const path = (name = 'orders', t = tenant, tl = timeline) => `/${t}/${tl}/peat-${name}/lfc_state`
+    const token = (t = tenant) => `Bearer ${cluster.tenantToken(t)}`
+    const call = (method: 'GET' | 'PUT', p: string, o: { auth?: string | null; body?: BodyInit | null; headers?: Record<string, string> } = {}) =>
+      lfc.lfcStateCall(new Request(`http://peat-control${p}`, { method, headers: { ...(o.auth === null ? {} : { authorization: o.auth ?? token() }), ...(o.headers ?? {}) }, body: o.body ?? undefined }), p)
+    const bytes = (n: number, fill = 7) => new Uint8Array(n).fill(fill)
+    beforeEach(() => { api = new FakeKube(); lfcDatabase() })
+
+    test('nothing saved yet is a 404, which compute_ctl takes as the first start of a database', async () => {
+      expect((await call('GET', path())).status).toBe(404)
+    })
+    test('a list saved is the list given back, whole, and a second save replaces it', async () => {
+      const first = Uint8Array.from({ length: 5000 }, (_, i) => i % 251)
+      expect((await call('PUT', path(), { body: first })).status).toBe(200)
+      const got = await call('GET', path())
+      expect(got.status).toBe(200)
+      expect(new Uint8Array(await got.arrayBuffer())).toEqual(first)
+      const second = bytes(300, 9)
+      expect((await call('PUT', path(), { body: second })).status).toBe(200)
+      expect(new Uint8Array(await (await call('GET', path())).arrayBuffer())).toEqual(second)
+      // kept in one Secret of the database's, under the compute namespace, labelled as the platform's own, with the timeline it was taken on
+      expect(secretOf('orders').metadata.labels).toEqual({ 'peat-lfc-state': 'true', compute: 'orders' })
+      expect(dataOf('orders', 'timeline').toString()).toBe(timeline)
+    })
+    test('a call with no token, a token for another tenant, or a token of another scope is refused and writes nothing', async () => {
+      expect((await call('PUT', path(), { auth: null, body: bytes(10) })).status).toBe(401)
+      expect((await call('PUT', path(), { auth: token('c'.repeat(32)), body: bytes(10) })).status).toBe(401)
+      expect((await call('PUT', path(), { auth: cluster.scoped('admin').authorization!, body: bytes(10) })).status).toBe(401)
+      expect((await call('GET', path(), { auth: null })).status).toBe(401)
+      expect(secretOf('orders')).toBeUndefined()
+    })
+    test('a path that is not the database\'s (another timeline, another tenant, a database that is not there) is a 404 and writes nothing', async () => {
+      lfcDatabase('shop', 'd'.repeat(32), 'e'.repeat(32))
+      for (const p of [path('orders', tenant, 'c'.repeat(32)), path('nobody'), path('shop')]) expect((await call('PUT', p, { body: bytes(10) })).status, p).toBe(404)
+      // the token of one database's tenant, the path of another's: the token does not fit the path
+      expect((await call('PUT', path('shop', 'd'.repeat(32), 'e'.repeat(32)), { auth: token(tenant), body: bytes(10) })).status).toBe(401)
+      expect(secretOf('orders')).toBeUndefined()
+      expect(secretOf('shop')).toBeUndefined()
+    })
+    test('a list taken on a timeline the database has left is not given back', async () => {
+      await call('PUT', path(), { body: bytes(100) })
+      expect((await call('GET', path())).status).toBe(200)
+      // a reset or a restore in place moves the database to another timeline
+      lfcDatabase('orders', tenant, 'c'.repeat(32))
+      expect((await call('GET', path('orders', tenant, 'c'.repeat(32)))).status).toBe(404)
+      // and the list of the new timeline replaces it
+      expect((await call('PUT', path('orders', tenant, 'c'.repeat(32)), { body: bytes(50) })).status).toBe(200)
+      expect(dataOf('orders', 'timeline').toString()).toBe('c'.repeat(32))
+    })
+    test('a list over the bound is refused, by its declared length and by what actually arrives, and the one kept stays', async () => {
+      await call('PUT', path(), { body: bytes(100, 1) })
+      const big = bytes(LFC_STATE_MAX_BYTES + 1)
+      expect((await call('PUT', path(), { body: big })).status).toBe(413)
+      // no declared length: a stream that runs past the bound is cut at it
+      const stream = new ReadableStream<Uint8Array>({ start(c) { for (let i = 0; i < 8; i++) c.enqueue(bytes(Math.ceil(big.length / 4))); c.close() } })
+      expect((await call('PUT', path(), { body: stream })).status).toBe(413)
+      expect(dataOf('orders', 'state')).toEqual(Buffer.from(bytes(100, 1)))
+      // the bound itself is allowed
+      expect((await call('PUT', path(), { body: bytes(LFC_STATE_MAX_BYTES) })).status).toBe(200)
+    })
+    test('an empty list is refused, and what is not a GET or a PUT is not served', async () => {
+      expect((await call('PUT', path(), { body: bytes(0) })).status).toBe(400)
+      expect((await lfc.lfcStateCall(new Request(`http://peat-control${path()}`, { method: 'DELETE', headers: { authorization: token() } }), path())).status).toBe(404)
+    })
+    test('a deleted database\'s list goes with it', async () => {
+      await call('PUT', path(), { body: bytes(10) })
+      expect(secretOf('orders')).toBeDefined()
+      await lfc.forgetLfcState('orders')
+      expect(secretOf('orders')).toBeUndefined()
+      // and forgetting what is not there is nothing
+      await lfc.forgetLfcState('orders')
+    })
+  })
+
+  describe('the save as a compute is put to sleep', () => {
+    const ip = '192.0.2.7'
+    type Reply = { status: number; json: any }
+    let calls: string[]
+    let clock: number
+    let replies: Record<string, Reply[]>
+    beforeEach(() => {
+      api = new FakeKube(); lfcDatabase()
+      calls = []; clock = 1_000_000
+      replies = {}
+      api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-1', namespace: cns, uid: 'u1', labels: { app: 'peat-compute', compute: 'orders' }, creationTimestamp: new Date(clock - 600_000).toISOString() }, spec: { nodeName: 'machine-1' }, status: { phase: 'Running', podIP: ip, conditions: [{ type: 'Ready', status: 'True' }] } })
+      lfc.lfcIo.now = () => clock
+      lfc.lfcIo.sleep = async (ms: number) => { clock += ms }
+      lfc.lfcIo.ctl = async (_ip, method, p) => {
+        calls.push(`${method} ${p}`)
+        const next = replies[`${method} ${p}`]?.shift()
+        if (!next) throw new Error(`no reply set for ${method} ${p}`)
+        return next
+      }
+    })
+    const reply = (key: string, ...r: Reply[]) => { replies[key] = r }
+    test('the compute is asked to save, and the stop waits for it to say it has', async () => {
+      reply('GET /lfc/prewarm', { status: 200, json: { status: 'completed' } })
+      reply('POST /lfc/offload', { status: 202, json: {} })
+      reply('GET /lfc/offload', { status: 200, json: { status: 'offloading' } }, { status: 200, json: { status: 'completed' } })
+      expect(await lfc.saveBeforeStop('orders')).toBe('saved')
+      expect(calls).toEqual(['GET /lfc/prewarm', 'POST /lfc/offload', 'GET /lfc/offload', 'GET /lfc/offload'])
+    })
+    test('a compute still prewarming is not asked: its cache is part filled, and the list kept is the better one', async () => {
+      reply('GET /lfc/prewarm', { status: 200, json: { status: 'prewarming' } })
+      expect(await lfc.saveBeforeStop('orders')).toContain('prewarm is still running')
+      expect(calls).toEqual(['GET /lfc/prewarm'])
+    })
+    test('a save that does not end in time, one compute_ctl refuses, a compute that does not answer: the stop goes on, and says why', async () => {
+      reply('GET /lfc/prewarm', { status: 200, json: { status: 'not_prewarmed' } })
+      reply('POST /lfc/offload', { status: 202, json: {} })
+      reply('GET /lfc/offload', ...Array.from({ length: 100 }, () => ({ status: 200, json: { status: 'offloading' } })))
+      expect(await lfc.saveBeforeStop('orders')).toBe('not saved in time')
+      expect(clock - 1_000_000).toBeLessThanOrEqual(3000 + 200)
+      reply('GET /lfc/prewarm', { status: 200, json: { status: 'skipped' } })
+      reply('POST /lfc/offload', { status: 429, json: {} })
+      expect(await lfc.saveBeforeStop('orders')).toBe('compute_ctl answered 429')
+      reply('GET /lfc/prewarm', { status: 200, json: { status: 'skipped' } })
+      reply('POST /lfc/offload', { status: 202, json: {} })
+      reply('GET /lfc/offload', { status: 200, json: { status: 'failed' } })
+      expect(await lfc.saveBeforeStop('orders')).toBe('not saved (failed)')
+      replies = {}
+      expect(await lfc.saveBeforeStop('orders')).toContain('not saved (')
+    })
+    test('a database with no compute, or one not Ready, is not asked', async () => {
+      expect(await lfc.saveBeforeStop('nobody')).toBe('no compute to ask')
+      api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-1', namespace: cns, uid: 'u1', labels: { app: 'peat-compute', compute: 'orders' }, creationTimestamp: new Date(clock - 600_000).toISOString() }, spec: { nodeName: 'machine-1' }, status: { phase: 'Running', podIP: ip, conditions: [{ type: 'Ready', status: 'False' }] } })
+      expect(await lfc.saveBeforeStop('orders')).toBe('no compute to ask')
+      expect(calls).toEqual([])
+    })
+  })
+
+  describe('a prewarm that runs too long', () => {
+    let calls: string[]
+    let clock: number
+    let state: string
+    const pod = (uid: string, startedAgoMs: number, over: Record<string, any> = {}) => ({ metadata: { uid, labels: { compute: 'orders' } }, status: { phase: 'Running', podIP: '192.0.2.7', containerStatuses: [{ name: 'compute', state: { running: { startedAt: new Date(clock - startedAgoMs).toISOString() } } }], ...over } })
+    beforeEach(() => {
+      calls = []; clock = Date.parse('2026-12-13T10:00:00Z'); state = 'prewarming'
+      lfc.forgetPrewarmsExcept(new Set())
+      lfc.lfcIo.now = () => clock
+      lfc.lfcIo.ctl = async (_ip, method, p) => { calls.push(`${method} ${p}`); return { status: 200, json: method === 'GET' ? { status: state } : {} } }
+    })
+    test('left alone inside its time, cancelled once it has run past it, and not asked about again', async () => {
+      const p = pod('u1', 5000)
+      expect(await lfc.limitPrewarm(p)).toBeNull() // first seen prewarming
+      clock += 60_000
+      expect(await lfc.limitPrewarm(p)).toBeNull()
+      expect(calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
+      clock += 61_000
+      expect(await lfc.limitPrewarm(p)).toBe('cancelled')
+      expect(calls.filter((c) => c.startsWith('DELETE'))).toEqual(['DELETE /lfc/prewarm'])
+      const asked = calls.length
+      clock += 5000
+      expect(await lfc.limitPrewarm(p)).toBeNull()
+      expect(calls).toHaveLength(asked)
+    })
+    test('one that finishes in time is let be and then not looked at again', async () => {
+      const p = pod('u2', 5000)
+      expect(await lfc.limitPrewarm(p)).toBeNull()
+      state = 'completed'
+      clock += 20_000
+      expect(await lfc.limitPrewarm(p)).toBeNull()
+      const asked = calls.length
+      clock += 200_000
+      expect(await lfc.limitPrewarm(p)).toBeNull()
+      expect(calls).toHaveLength(asked)
+      expect(calls.some((c) => c.startsWith('DELETE'))).toBe(false)
+    })
+    test('a pod that started before the prewarm could still be running, a pod with no address and one not Running are not asked', async () => {
+      expect(await lfc.limitPrewarm(pod('u3', 10 * 60_000))).toBeNull()
+      expect(await lfc.limitPrewarm(pod('u4', 5000, { podIP: undefined }))).toBeNull()
+      expect(await lfc.limitPrewarm(pod('u5', 5000, { phase: 'Pending' }))).toBeNull()
+      expect(calls).toEqual([])
+    })
+    test('a compute that does not answer is looked at again, and a pod\'s record goes with the pod', async () => {
+      lfc.lfcIo.ctl = async () => { throw new Error('refused') }
+      const p = pod('u6', 5000)
+      expect(await lfc.limitPrewarm(p)).toBeNull()
+      expect(await lfc.limitPrewarm(p)).toBeNull()
+      lfc.lfcIo.ctl = async (_ip, method, path) => { calls.push(`${method} ${path}`); return { status: 200, json: { status: 'prewarming' } } }
+      expect(await lfc.limitPrewarm(p)).toBeNull()
+      clock += 130_000
+      expect(await lfc.limitPrewarm(p)).toBe('cancelled')
+      lfc.forgetPrewarmsExcept(new Set())
+      calls.length = 0
+      // the same uid seen again (it never is): looked at afresh
+      expect(await lfc.limitPrewarm(pod('u6', 5000))).toBeNull()
+      expect(calls).toEqual(['GET /lfc/prewarm'])
+    })
   })
 })

@@ -15,6 +15,7 @@ import { depPath, livePod, podReady, scram } from './compute'
 import { POOLED_SUFFIX } from '../pooling'
 import { applyNames, startCompute, stopCompute, tlsSecret } from './database'
 import { leading, NotLeading } from './leader'
+import { forgetLfcState } from './lfc'
 import { usedPorts } from './calls'
 import { MOVE_SETTLE_MS } from './databases-run'
 
@@ -354,6 +355,7 @@ async function finishMoveBack(ns: string, name: string): Promise<void> {
         await del(`/api/v1/namespaces/${DB_NS}/services/${old}${POOLED_SUFFIX}`)
         if (port) await del(`/api/v1/namespaces/${NS}/configmaps/port-${port}`)
         for (const path of [depPath(old), `/api/v1/namespaces/${CNS}/secrets/compute-${old}`]) await del(path)
+        await forgetLfcState(old)
       } else {
         // the next start makes the compute again on the old version's image, its spec written afresh
         await del(depPath(name))

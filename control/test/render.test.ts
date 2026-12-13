@@ -3,6 +3,7 @@ import type { Platform } from '../src/api/v1alpha1'
 import { controlUser, frontDoor } from '../src/names'
 import { AUTH_PRIVATE, makeMissing } from '../src/operator/keys'
 import { storageOf } from '../src/operator/storage'
+import { pageserverTuning } from '../src/storage-spec'
 import { choosePlacements, resolve, specOf, type Resolved } from '../src/operator/platform'
 import { COMPUTE_POLICY, CONTROL_ACCOUNT, EXEC_SHAPE_POLICY, NODE_POLICY, SECRETS, SERVICE_POLICY, STATEFULSET_POLICY, moveExecGrant, render, type Manifest } from '../src/operator/render'
 
@@ -362,6 +363,38 @@ describe('sizes and settings', () => {
     expect(mem(named(all, 'Deployment', 'storage-broker'))).toMatchObject({ requests: { memory: '32Mi' }, limits: { memory: '128Mi' } })
     expect(mem(named(all, 'Deployment', 'peat-control'))).toMatchObject({ requests: { memory: '64Mi' }, limits: { memory: '256Mi' } })
     expect(mem(named(all, 'Deployment', 'peat-gateway'))).toMatchObject({ requests: { memory: '64Mi' }, limits: { memory: '384Mi' } })
+  })
+  // The pageserver's memory settings follow its limit (pageserverTuning): Neon's defaults let one compaction pass take 10 layers of 256 MiB
+  // (2.5 GiB, the first pass after about 3 GB of load), over the 1.5 GiB default limit.
+  const MiB = 2 ** 20
+  const tomlOf = (m: Manifest) => podOf(m).initContainers[1].args[0] as string
+  test('the default install writes pageserver settings under which one compaction pass and the layers waiting for it fit in a quarter of the limit', () => {
+    const toml = tomlOf(named(all, 'StatefulSet', 'pageserver-w1'))
+    expect(toml).toContain('\npage_cache_size=8192\n[tenant_config]\ncheckpoint_distance=50331648\ncompaction_threshold=4\nl0_flush_delay_threshold=8\nTOML\n')
+    // the layers a pass may hold, at most: the delay threshold (where flushes slow down) times the layer size
+    const t = pageserverTuning(1536 * MiB)
+    expect(t).toMatchObject({ checkpointDistance: 48 * MiB, compactionThreshold: 4, l0FlushDelayThreshold: 8, passBytes: 384 * MiB })
+    expect(t.passBytes).toBeLessThanOrEqual(1536 * MiB / 4)
+    // and no longer Neon's 10 layers of 256 MiB
+    expect(toml).not.toContain('checkpoint_distance=268435456')
+  })
+  test('the settings follow the limit a platform sets: a larger pageserver gets larger layers and more of them, up to Neon\'s own defaults', () => {
+    const big = resolved({ pageservers: { memory: { request: '8Gi', limit: '32Gi' } } })
+    expect(tomlOf(named(render(big, KEPT), 'StatefulSet', 'pageserver-w1'))).toContain('page_cache_size=8192\n[tenant_config]\ncheckpoint_distance=268435456\ncompaction_threshold=10\nl0_flush_delay_threshold=20\n')
+    const small = resolved({ pageservers: { memory: { request: '256Mi', limit: '512Mi' } } })
+    expect(tomlOf(named(render(small, KEPT), 'StatefulSet', 'pageserver-w1'))).toContain('page_cache_size=4096\n[tenant_config]\ncheckpoint_distance=16777216\ncompaction_threshold=4\nl0_flush_delay_threshold=8\n')
+  })
+  test('for every limit a pass stays within a quarter of it (from 512 MiB), the threshold never passes the delay threshold, and sizes only grow with the limit', () => {
+    let prev = pageserverTuning(256 * MiB)
+    for (let mib = 256; mib <= 65536; mib += 128) {
+      const t = pageserverTuning(mib * MiB)
+      if (mib >= 512) expect(t.passBytes).toBeLessThanOrEqual(mib * MiB / 4)
+      expect(t.l0FlushDelayThreshold).toBeGreaterThanOrEqual(t.compactionThreshold)
+      expect(t.checkpointDistance).toBeLessThanOrEqual(256 * MiB)
+      expect(t.checkpointDistance).toBeGreaterThanOrEqual(prev.checkpointDistance)
+      expect(t.pageCachePages).toBeGreaterThanOrEqual(prev.pageCachePages)
+      prev = t
+    }
   })
   test('every container of the platform\'s pieces has a memory limit', () => {
     for (const m of workloads(all)) for (const c of podOf(m).containers) expect([m.metadata.name, c.resources?.limits?.memory !== undefined]).toEqual([m.metadata.name, true])

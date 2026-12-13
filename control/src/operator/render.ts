@@ -15,7 +15,7 @@
 // would otherwise take the pieces with it). Each object carries the operator's own two labels and nothing of the Platform's.
 import { durationMs } from '../api/schema'
 import { GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
-import { SAFEKEEPER_RESOURCES, hostDir, placementFor, type Placement } from '../storage-spec'
+import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, type Placement } from '../storage-spec'
 import { quantityBytes } from '../usage'
 import { MOVE_SCRIPT, moveExecRole, MOVE_SCRIPT_CONFIG_MAP, MOVE_SCRIPT_PATH, MOVE_TARGET_LABEL } from '../move'
 import type { Resolved } from './platform'
@@ -231,6 +231,8 @@ export function pageserver(r: Resolved, at: { id: number; node: string }, image 
   const labels = { app: 'pageserver', 'node-id': String(id) }
   const host = `${pageserverPiece(id)}-0.pageserver.${n.namespace}.svc.cluster.local`
   const vol = r.spec.pageservers.storage.hostPath!
+  // the memory settings follow the container's limit (pageserverTuning says how and why); a limit that is no quantity (the kind forbids one) gets the default's
+  const tune = pageserverTuning(quantityBytes(r.spec.pageservers.memory.limit) ?? 1536 * 2 ** 20)
   const script = `set -eu
 id=${id}
 mkdir -p /vol/neon
@@ -252,6 +254,11 @@ http_auth_type='NeonJWT'
 auth_validation_public_key_path='/auth/auth_public_key.pem'
 control_plane_api_token='$(cat /tok/pageserver_to_controller.jwt)'
 remote_storage=${remoteStorage(r, r.store.pageservers)}
+page_cache_size=${tune.pageCachePages}
+[tenant_config]
+checkpoint_distance=${tune.checkpointDistance}
+compaction_threshold=${tune.compactionThreshold}
+l0_flush_delay_threshold=${tune.l0FlushDelayThreshold}
 TOML
 printf '{"host":"%s","http_host":"%s","http_port":${PORTS.pageserverHttp},"port":${PORTS.pageserverPg},"availability_zone_id":"%s"}' "$host" "$host" "$NODE_NAME" > /vol/neon/metadata.json
 `
@@ -355,6 +362,10 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     // the cache is read at 0 only (off); the ceiling is each database's own most, within the optional bound (steps.ts)
     ...(quantityBytes(s.computes.cache) === 0 ? [{ name: 'COMPUTE_CACHE', value: '0' }] : []),
     ...(s.computes.cacheMax !== undefined ? [{ name: 'COMPUTE_CACHE_MAX', value: s.computes.cacheMax }] : []),
+    // the cache's hot set across a sleep (lfc.ts)
+    { name: 'LFC_STATE_ENABLED', value: String(s.computes.cacheState.enabled) },
+    { name: 'LFC_STATE_SAVE_EVERY', value: s.computes.cacheState.saveEvery },
+    { name: 'LFC_STATE_PREWARM_MAX', value: s.computes.cacheState.prewarmMax },
     { name: 'COMPUTE_STEP_WIDTH', value: String(s.computes.steps.width) },
     { name: 'COMPUTE_STEP_BUFFER_SHARE', value: String(s.computes.steps.bufferShare) },
     { name: 'COMPUTE_STEP_CONNECTIONS_PER_GIB', value: String(s.computes.steps.connectionsPerGiB) },

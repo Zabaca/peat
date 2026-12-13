@@ -18,8 +18,8 @@ export type PgVersion = (typeof PG_VERSIONS)[number]
 /** A size as a Kubernetes quantity of bytes (1Gi, 512Mi, 2G): what usage.ts's quantityBytes reads. */
 const QUANTITY = '^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$'
 
-const memory = (what: string, request: string, limit: string): Schema =>
-  obj(`The memory ${what} asks for and may use.`, {
+const memory = (what: string, request: string, limit: string, rule = ''): Schema =>
+  obj(`The memory ${what} asks for and may use.${rule}`, {
     request: str('What the pod asks for (a Kubernetes quantity).', { default: request, pattern: QUANTITY }),
     limit: str('What it may use before it is killed.', { default: limit, pattern: QUANTITY }),
   }, { default: { request, limit } })
@@ -108,7 +108,7 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
   pageservers: obj('The pageservers: where the databases\' pages are kept and served.', {
     count: int('How many; default 2, and 1 with spread none (which allows no more: two would share one machine\'s directory).', { minimum: 1, maximum: 64 }),
     machines: list('The machine of each, by node name, in order; default the operator chooses from the labelled machines.', str('A node name.')),
-    memory: memory('a pageserver', '768Mi', '1536Mi'),
+    memory: memory('a pageserver', '768Mi', '1536Mi', ' The pageserver\'s own settings follow the limit, so that it is not killed under load: the size of the layers it writes (a thirty-second of the limit, 48 MiB at the default, from 16 MiB to Neon\'s 256 MiB), how many wait before it merges them (4 at the default, from 2 to Neon\'s 10), at most twice that many before writes are slowed, and a page cache of a sixteenth of the limit (at most 64 MiB). One merge then holds a quarter of the limit at most. Raise the limit and they grow with it.'),
     storage: storage('the pageservers', '/var/lib/peat/pageserver'),
   }, { default: {} }),
   safekeepers: obj('The safekeepers: the write-ahead log, kept on a majority before a commit is acknowledged.', {
@@ -163,6 +163,11 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
     scratch: str('The size of a compute\'s scratch directory (temporary files, sorts). A Kubernetes quantity.', { default: '2Gi', pattern: QUANTITY }),
     cache: str('Only 0 is read: it turns the local cache off for every compute. Any other value is ignored (a compute\'s cache may be as large as its database\'s own ceiling, whatever this says: a Platform made before that held a stored default here that could not be told from a choice); computes.cacheMax is the bound an operator sets. Default: none (the cache is on).', { pattern: QUANTITY }),
     cacheMax: str('An upper bound on a compute\'s local cache, for an operator who must protect the machines\' disks: the cache is as large as its database\'s ceiling (the most of its range, or for a fixed size the top of its step), and no larger than this. 0 turns the cache off, as computes.cache 0 does. The cache is a file on the machine\'s disk that grows only as pages are cached, up to the memory the compute has; a volume of its own is made this large and costs no disk until it fills. A Kubernetes quantity in whole MiB. A change reaches a database at its next start. Default: none (no bound).', { pattern: QUANTITY }),
+    cacheState: obj("What a compute's local cache holds across a sleep (guide/sleep-and-wake.md). A database woken from sleep starts with an empty cache file, so its first reads each wait for the storage. With this on, the compute saves the list of pages its cache holds (a few tens of bytes per MiB of cache, at most the hottest 16 GiB) to the control layer: every `saveEvery` while awake and as it is put to sleep; the next compute of the database reads those pages back from the storage in the background, once it is running, and serves while it does. Nothing waits for it: a compute is Ready as before. Only a database with a cache has one, and a rollover's new compute is warmed from the old one as before. A change reaches a database at its next start.", {
+      enabled: bool('False: nothing is saved and a woken compute starts with an empty cache, as before.', { default: true }),
+      saveEvery: duration('How often an awake compute saves the list, besides as it is put to sleep (a database awake for less than this is saved only then). A duration (5m), at least 10s.', { default: '5m' }),
+      prewarmMax: duration('How long a compute may read its saved pages back before the rest is left: the prewarm is cancelled and the pages already read stay. A duration (2m), at least 1s.', { default: '2m' }),
+    }, { default: {} }),
     steps: obj("The memory steps: a database's memory sits in one step of a fixed table, inside the least and most its owner sets, and the settings Postgres fixes when it starts come from the step (a database up to 1 GiB gets the settings every compute had before steps: a 128 MB buffer, 100 connections). Each step is `width` times as wide as the one below: up to 1 GiB, then 1 GiB to `width` GiB, and so on. The connection limit is `connectionsPerGiB` for each GiB of the step's top, cut to the database's most. A change reaches a database at its next start.", {
       width: int('How many times wider each step is than the one below: 2 (up to 1 GiB, 1 to 2, 2 to 4, 4 to 8, 8 to 16, 16 to 32, 32 to 64 GiB), or 4 for wider steps (1 to 4, 4 to 16, 16 to 64 GiB), fewer changes of step and a buffer that can fall to a sixteenth of the memory. A buffer at a quarter of memory measurably speeds reads where one at a sixteenth barely does, so the default keeps the buffer within an eighth of the memory at worst, at the cost of twice as many rollovers as a database grows. A running compute keeps the step it started in: a change here reaches a database at its next start or rollover.', { minimum: 2, maximum: 16, default: 2 }),
       bufferShare: { type: 'number', description: "The part of a step's bottom that is its buffer (Postgres's shared_buffers): a quarter by default, never below 128 MB. The buffer a filled step never gives back is then at most this share of the memory a compute holds.", minimum: 0.05, maximum: 0.5, default: 0.25 },
@@ -335,6 +340,8 @@ export const databaseStatus: Schema = obj('The database as it is.', {
     unlogged: int('Unlogged tables that hold rows were found: an automatic rollover waits for a sleep, the restart hours or a person (peat rollover <name> --unlogged).'),
     staleSince: str('When its compute was first seen stale.', { format: 'date-time' }),
     stepUps: int('Step-ups by growth (its memory need passed the top of its step) that ended well in the day that began at `stepUpsSince`: at `computes.rollover.stepUpsPerDay` it takes no more by itself until the day is over.'), stepUpsSince: str('When that day began.', { format: 'date-time' }),
+    growth: bool('A rollover under way is a step-up by growth: it counts toward the day\'s step-ups when it ends well, whichever control layer ends it.'),
+    carriesHeld: bool('A rollover under way carries the memory need the size loop held to the new compute (so the database wakes in the step it grew into), whichever control layer ends it.'),
     gapMs: int('The last rollover: how long no compute accepted a connection.'), sessionsCut: int('The last rollover: how many sessions the old compute held when it was stopped.'), cache: str('The last rollover: what became of its local cache.'),
   }),
   repoint: obj('An in-place reset or restore, under way or the last completed attempt.', {
@@ -391,7 +398,7 @@ export interface PlatformSpec {
   gateways: { count: number; domain?: string; service: { type: 'ClusterIP' | 'LoadBalancer' | 'NodePort'; annotations?: Record<string, string> }; memory: Memory; pooler: { enabled: boolean; poolSize: number; maxClients: number }; allowFrom: string[] }
   network: { apiServer?: { addresses: string[]; ports: number[] } }
   certificates: { issuer?: { name: string; kind: 'Issuer' | 'ClusterIssuer' } }
-  computes: { defaultPgVersion: PgVersion; idleAfter: string; memory: Memory; scratch: string; cache?: string; cacheMax?: string; steps: { width: number; bufferShare: number; connectionsPerGiB: number; maxConnections: number; requestBuffers: number }; rollover: { enabled: boolean; longTransaction: string; wait: string; putOff: string; failuresPerDay: number; staleAfter: string; drainWait: string; stepUp: boolean; stepUpsPerDay: number; resumeAfter?: string } }
+  computes: { defaultPgVersion: PgVersion; idleAfter: string; memory: Memory; scratch: string; cache?: string; cacheMax?: string; cacheState: { enabled: boolean; saveEvery: string; prewarmMax: string }; steps: { width: number; bufferShare: number; connectionsPerGiB: number; maxConnections: number; requestBuffers: number }; rollover: { enabled: boolean; longTransaction: string; wait: string; putOff: string; failuresPerDay: number; staleAfter: string; drainWait: string; stepUp: boolean; stepUpsPerDay: number; resumeAfter?: string } }
   databases: { deleteHold: string }
   upgrades: { quietHours: Window[]; restartHours: Window[]; checkTimeout: string }
   keys: { authSecret?: string; caSecret?: string }

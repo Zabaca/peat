@@ -135,6 +135,8 @@ export interface PlanInput {
   placeable?: number
   /** A rollover's standby never starts with less memory than the compute it replaces holds now (its limit, which autoscale may have grown past its step's bottom): a smaller one would be killed as its sessions come, or shrink what the database was using. Within the range. */
   atLeast?: number
+  /** `held` was measured by the compute this start replaces (the status's `heldAt` is that compute's own start), so it is what the database needs and the step is its. When it is not (a compute made by an earlier release, or one awake for less than 15 minutes) a rollover's standby takes the step of the larger of `held` and `atLeast`: the limit then says how big the compute is. */
+  measured?: boolean
   now: number
 }
 
@@ -149,7 +151,10 @@ export function planStart(i: PlanInput): StartPlan {
   const fixed = desiredMemory(i.spec?.memory, i.platform)
   const size = quantityBytes(fixed.limit) ?? 0
   const range = scale ?? { min: size, max: size }
-  const wanted0 = pickStep(range, i.held, i.settings)
+  // a rollover's standby takes the step of what the compute it replaces needed (`held`, measured by that compute); only when that compute has measured no need (one made by an earlier release, or awake for
+  // less than the 15 minutes that make one) its limit says how big it is, and the step is the larger of the two. A limit that a short spike grew is no need: it must not lift the database into a step it does not use.
+  const fromLimit = scale && !i.measured && i.atLeast !== undefined && i.atLeast > (i.held ?? 0)
+  const wanted0 = pickStep(range, fromLimit ? i.atLeast : i.held, i.settings)
   // a cap (a start refused for room, or never Ready, one step above): the step below it, down to the first, whatever the database held
   const capped = i.maxStep !== undefined && wanted0.index > i.maxStep
   const picked = capped ? stepAt(Math.max(0, i.maxStep!), i.settings) : wanted0
@@ -172,7 +177,7 @@ export function planStart(i: PlanInput): StartPlan {
   const buffers = i.drillBuffers ?? `${start.sharedBuffersMb}MB`
   // a fixed size's cache may grow to its step's top (a resize inside the step is followed in place); an autoscaled one's to its most
   const cacheMb = cacheCeilingMb(scale ? scale.max : step.top, i.cache)
-  const base = i.held !== undefined && scale ? `it held ${mi(i.held)} for 15 minutes in its last awake period` : scale ? 'its least: nothing held for 15 minutes in its last awake period' : 'its size'
+  const base = fromLimit ? `the compute it replaced had ${mi(i.atLeast!)}${i.held !== undefined ? `, more than the ${mi(i.held)} it held for 15 minutes` : ''}` : i.held !== undefined && scale ? `it held ${mi(i.held)} for 15 minutes in its last awake period` : scale ? 'its least: nothing held for 15 minutes in its last awake period' : 'its size'
   const because = capped ? `${base}; the step above could not be started for room, so this one` : base
   const becauseFull = step.index !== picked.index ? `${because}; no machine can place the step above, so this one` : because
   const record: StepRecord = {

@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { exec, type ExecDeps } from '../exec'
 import { type Db, dbObjectPath } from '../records'
-import { repointPending } from '../databases'
+import { isDrill, repointPending } from '../databases'
 import { markOf, planStart, type StartPlan, startedTop } from '../steps'
 import { autoscaleOf, mi, quantityBytes } from '../usage'
 import { allowsUnlogged, beforeKey, stepUpsToday, DATABASES_SQL, databasesFrom, BUDGET_LABEL, drainIsRemoval, drainReason, resizeStuckReason, FAULT_ENV, faultFor, isStandbyPod, platformStop, psqlCommand, quietFrom, QUIET_SQL, ROLL_LABEL, type RolloverStatus, rolloverActive, rolloverVerdict, type RolloverVerdict, staleReason, standbyKey, UNLOGGED_SQL, unloggedFrom, withoutComments } from '../rollover'
@@ -134,7 +134,7 @@ export function verdictFor(o: any, pod: any, objects: any[], now = io.now(), mor
     // after which it has a mark. Judged as the first step it would be rolled, at any hour, as soon as its owner's size is above 1 GiB: an upgrade would replace every such database at once
     stepUp: !!markOf(pod) && ownersStepBottom(o, more.placeable) >= startedTop(markOf(pod)),
     // a database whose need passed its step's top: the platform's switch (a drill database is stepped whatever it says)
-    stepGrowth: ROLLOVER.stepUp || String(o.metadata?.name ?? '').startsWith('drill') ? growthWhy(o, pod, more.placeable) : null,
+    stepGrowth: ROLLOVER.stepUp || isDrill(o) ? growthWhy(o, pod, more.placeable) : null,
     stale: stamp.image ? staleReason(pod, stamp) : null,
     busyNodes: busyNodes(objects, String(o.metadata.name)), node: pod?.spec?.nodeName,
     optOut: o.spec?.rollover?.automatic === false, platformStop: more.stop ?? null,
@@ -352,7 +352,7 @@ export async function rollOver(o: any, pod: any, v: Extract<RolloverVerdict, { k
     leading(`rollover ${key}`)
     await patchDbStatus(ns, name, {
       // staleSince stays: a release rollover that is put off is tried again after the put-off, not a day after it was first seen again
-      rollover: { id, kind: v.trigger, why: v.why, phase: 'preparing', oldPod, standbyPod: null, pods: [oldPod], nodes: [node], message: 'making the standby', startedAt: isoNow(), switchedAt: null, terminateAskedAt: null, putOffUntil: null, failures: fails || null, failuresSince: since ?? null },
+      rollover: { id, kind: v.trigger, why: v.why, phase: 'preparing', oldPod, standbyPod: null, pods: [oldPod], nodes: [node], message: 'making the standby', startedAt: isoNow(), switchedAt: null, terminateAskedAt: null, putOffUntil: null, failures: fails || null, failuresSince: since ?? null, growth: v.growth ? true : null, carriesHeld: ctx.carriesHeld ? true : null },
       ...(v.trigger === 'command' ? { answered: { rollover: o.spec.requests.rollover } } : {}),
     })
     forgetDbs()
@@ -391,7 +391,7 @@ async function prepare(c: Ctx, oldPod: any): Promise<void> {
   const { ns, name, id, d } = c
   // the step it goes to: the one a start takes now (its owner's size, what it held), never below the step it runs in (a rollover does not shrink a running compute)
   // (never with less memory than the compute it replaces holds: autoscale may have grown it past the bottom of its step, and a standby that starts below what the sessions hold is killed as they come)
-  const plan = await sizeFor(d, { atLeast: quantityBytes(oldPod.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory) })
+  const plan = await sizeFor(d, { atLeast: quantityBytes(oldPod.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory), measured: c.carriesHeld })
   c.plan = plan
   const standbySpec = await buildSpec(d, startOf(plan), 'replica', true)
   const dep = ok(await kube('GET', depPath(name)), `read compute-${name}`).json
@@ -649,7 +649,7 @@ async function finish(c: Ctx): Promise<void> {
   const gap = c.doorAt ? io.now() - c.doorAt : undefined
   await patchStatus({ metadata: { namespace: ns, name } }, {
     phase: 'done', completed: c.id, endedAt: isoNow(), message: `rolled over to ${c.standby}: ${c.cache ?? 'its cache was not carried'}${c.note ? `; ${c.note}` : ''}${c.unlogged ? `; ${c.unlogged} unlogged table(s) came up empty, as they do after any restart` : ''}`,
-    pods: null, nodes: null, ...(gap !== undefined ? { gapMs: gap } : {}), sessionsCut: c.sessions, ...(c.cache ? { cache: c.cache } : {}), failures: null, failuresSince: null, stoppedAt: null, putOffUntil: null, staleSince: null, unlogged: null,
+    pods: null, nodes: null, ...(gap !== undefined ? { gapMs: gap } : {}), sessionsCut: c.sessions, ...(c.cache ? { cache: c.cache } : {}), failures: null, failuresSince: null, stoppedAt: null, putOffUntil: null, staleSince: null, unlogged: null, growth: null, carriesHeld: null,
     // a step-up by growth is one of the day's: the day began at the first of them
     ...(c.growth ? { stepUps: (c.stepUps0?.n ?? 0) + 1, stepUpsSince: c.stepUps0?.n ? c.stepUps0.since : isoNow() } : {}),
   })
@@ -783,7 +783,9 @@ export async function resumeRollover(o: any): Promise<void> {
   if (!d || !r.id || !r.oldPod) return
   const key = keyOf(ns, name)
   holding.set(key, r.nodes ?? [])
-  const ctx: Ctx = { ns, name, id: r.id, d, trigger: String(r.kind ?? ''), old: r.oldPod, oldIP: '', plan: undefined as unknown as StartPlan, terminateAsked: false, oldStopped: false, done: false, switching: false, sessions: 0, oldMax: 0, standby: r.standbyPod, allowUnlogged: true }
+  const ctx: Ctx = { ns, name, id: r.id, d, trigger: String(r.kind ?? ''), old: r.oldPod, oldIP: '', plan: undefined as unknown as StartPlan, terminateAsked: false, oldStopped: false, done: false, switching: false, sessions: 0, oldMax: 0, standby: r.standbyPod, allowUnlogged: true,
+    // what the layer that began it knew: a step-up by growth counts toward the day's, and the need it carried goes on to the new compute
+    ...(r.growth ? { growth: true } : {}), stepUps0: { n: stepUpsToday(r, io.now()), since: r.stepUpsSince }, carriesHeld: r.carriesHeld === true }
   try {
     leading(`rollover ${key}`)
     const pods = await podsOf(name)
@@ -800,7 +802,9 @@ export async function resumeRollover(o: any): Promise<void> {
       ctx.standby = String(standby.metadata.name)
       ctx.standbyIP = String(standby.status?.podIP ?? '')
       ctx.oldStopped = true
-      ctx.plan = await sizeFor(d)
+      // the step the standby was made in (its pod's mark), so that the spec applied is the one it started with
+      const made = markOf(standby)
+      ctx.plan = await sizeFor(d, { atLeast: made?.top ?? quantityBytes(standby.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory), measured: ctx.carriesHeld })
       ctx.cfg = await buildSpec(d, startOf(ctx.plan), 'primary')
       ctx.oldMax = 0
       await applySpec(ctx)

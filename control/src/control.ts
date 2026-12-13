@@ -33,6 +33,8 @@ import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from
 import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
 import { repoint, resafekeepers, HookRetry } from './control/hooks'
 import { reconcileRollovers } from './control/rollover'
+import { lfcStateCall } from './control/lfc'
+import { LFC_PATH } from './lfc'
 import { currentDuringRollover, FAULT_ENV, faultFor, ROLL_ID, rolloverActive, standbyAnswer } from './rollover'
 
 // ---- who may call what
@@ -56,7 +58,8 @@ const CALLER_ROUTES: Record<string, [string, RegExp][]> = {
   ],
   safekeeper: [['GET', /^\/sk\/\d+\/may-start-empty$/]],
   controller: [['PUT', /^\/hook\/[^/]+$/]],
-  compute: [['GET', /^\/compute\/(current|standby)$/], ['POST', /^\/compute\/grow$/]],
+  // and compute_ctl's own two calls for the cache's saved list (lfc.ts): a compute may read and write a list under a path made of its own tenant, timeline and endpoint, which the call checks against its token (the same pattern as LFC_PATH, lfc.ts: this table is read as text by a test)
+  compute: [['GET', /^\/compute\/(current|standby)$/], ['POST', /^\/compute\/grow$/], ['GET', /^\/[0-9a-f]{32}\/[0-9a-f]{32}\/peat-[a-z][a-z0-9-]{0,35}\/lfc_state$/], ['PUT', /^\/[0-9a-f]{32}\/[0-9a-f]{32}\/peat-[a-z][a-z0-9-]{0,35}\/lfc_state$/]],
   unknown: [['GET', /^\/(healthz|metrics)$/]],
 }
 let callerCache: { at: number; ips: Promise<Map<string, string>> } | undefined
@@ -227,6 +230,8 @@ Bun.serve({
       // `peat-superseded`. Loopback only, like the routes below.
       if (req.method === 'POST' && path === '/records/copy') return json(await copyRecords(RECORDS, { dry: url.searchParams.get('dry') === '1', held: url.searchParams.getAll('held').filter((n) => HELD_SELECTOR.test(n)) }))
       if (req.method === 'GET' && path === '/hook-log') return json(hookLog)
+      // compute_ctl's save and read of its cache's list of pages (the "endpoint storage" its spec names: this layer)
+      if ((req.method === 'GET' || req.method === 'PUT') && LFC_PATH.test(path)) return lfcStateCall(req, path)
       if (req.method === 'GET' && path === '/compute/current') {
         // is this pod still the current compute of its database? (asked by the compute pod's own shell when compute_ctl exits)
         const name = url.searchParams.get('name') ?? '', pod = url.searchParams.get('pod') ?? ''
