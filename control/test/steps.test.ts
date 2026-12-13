@@ -346,3 +346,16 @@ test('the step a compute started in is its own mark\'s: a mark that names its to
   expect(p.mark).toMatchObject({ bottom: 2 * Gi, top: 4 * Gi })
   expect(markOf({ metadata: { annotations: { [STEP_ANNOTATION]: JSON.stringify(p.mark) } } })).toEqual(p.mark)
 })
+
+test('a standby never starts with less memory than the compute it replaces holds: an autoscaled compute grown past its step\'s bottom keeps it, inside its range; a fixed size and a first start are not touched', () => {
+  const spec = { autoscale: { min: '512Mi', max: '4Gi' } }
+  const base = plan(spec, { settings: two, held: 1280 * Mi })
+  expect(base.memory.limit).toBe('1024Mi')
+  expect(plan(spec, { settings: two, held: 1280 * Mi, atLeast: 1536 * Mi }).memory.limit).toBe('1536Mi')
+  // never above the owner's most, never below the step's bottom
+  expect(plan(spec, { settings: two, held: 1280 * Mi, atLeast: 9 * Gi }).memory.limit).toBe('4096Mi')
+  expect(plan(spec, { settings: two, held: 1280 * Mi, atLeast: 600 * Mi }).memory.limit).toBe('1024Mi')
+  // the request is the step's own, whatever the limit
+  expect(plan(spec, { settings: two, held: 1280 * Mi, atLeast: 1536 * Mi }).memory.request).toBe(base.memory.request)
+  expect(plan({ memory: { limit: '2Gi' } }, { settings: two, atLeast: 3 * Gi }).memory.limit).toBe('2Gi')
+})

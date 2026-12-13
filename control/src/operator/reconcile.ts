@@ -297,20 +297,25 @@ async function pruneMoveGrants(k: Kube, computeNs: string | undefined, platform:
 
 /** How long the control layer's Lease may go unrenewed before no control layer is taken to be acting: its pods renew it every few seconds, and a restart of them takes seconds. */
 export const CONTROL_DOWN_MS = 180_000
+/** The Lease's `resourceVersion` the operator last saw, and when it first saw that one on its own clock: a control layer that acts changes it with every renewal (a clock of this process, never the Lease's own `renewTime`, which another machine's clock wrote). */
+let leaseSeen: { platformNs: string; version: string; at: number } | undefined
+/** For tests: the operator starts watching the Lease afresh. */
+export const forgetLeaseSeen = () => { leaseSeen = undefined }
 /**
  * A disruption budget the control layer made for a compute holds a drain at the compute's door until the control layer rolls the compute away or lifts the budget itself. With no control layer acting
- * (its Lease not renewed for CONTROL_DOWN_MS, or gone) nothing would, and a drain would wait for ever: the operator takes the budgets back, and the control layer makes them again once it acts. Returns how many it removed.
+ * nothing would, and a drain would wait for ever: the operator takes the budgets back, and the control layer makes them again once it acts. A control layer acts while its Lease is renewed: the operator
+ * judges that by whether the Lease's resourceVersion changed, timed on its own clock (CONTROL_DOWN_MS since it last saw it change, or since it first looked), never by comparing the renewTime the Lease holds with its own clock, which
+ * the control layer's machine wrote. A Lease it cannot read says nothing: the budgets stay. Returns how many it removed.
  */
 export async function liftBudgetsOfAbsentControl(k: Kube, platformNs: string | undefined, computeNs: string | undefined, now: Date): Promise<number> {
   if (!platformNs || !computeNs) return 0
+  const lease = await k.request('GET', `/apis/coordination.k8s.io/v1/namespaces/${platformNs}/leases/peat-control-leader`)
+  if (lease.status !== 200 && lease.status !== 404) return 0
+  const version = lease.status === 200 ? String(lease.json.metadata?.resourceVersion ?? '') : 'absent'
+  if (!leaseSeen || leaseSeen.platformNs !== platformNs || leaseSeen.version !== version) { leaseSeen = { platformNs, version, at: now.getTime() }; return 0 }
+  if (now.getTime() - leaseSeen.at < CONTROL_DOWN_MS) return 0
   const listed = await k.request('GET', `/apis/policy/v1/namespaces/${computeNs}/poddisruptionbudgets?labelSelector=${BUDGET_LABEL}%3Dtrue`)
   const items = listed.status === 200 ? ((listed.json.items ?? []) as any[]) : []
-  if (items.length === 0) return 0
-  const lease = await k.request('GET', `/apis/coordination.k8s.io/v1/namespaces/${platformNs}/leases/peat-control-leader`)
-  // a Lease that cannot be read says nothing: the budgets stay
-  if (lease.status !== 200 && lease.status !== 404) return 0
-  const renewed = lease.status === 200 ? Date.parse(String(lease.json.spec?.renewTime ?? lease.json.spec?.acquireTime ?? '')) : NaN
-  if (lease.status === 200 && Number.isFinite(renewed) && now.getTime() - renewed < CONTROL_DOWN_MS) return 0
   let n = 0
   for (const b of items) { const gone = await k.request('DELETE', `/apis/policy/v1/namespaces/${computeNs}/poddisruptionbudgets/${b.metadata.name}`); if (gone.status < 300) n++ }
   if (n) console.log(`no control layer has renewed its Lease for ${Math.round(CONTROL_DOWN_MS / 60_000)} min or more: ${n} disruption budget(s) of the computes are lifted, so that a drain is not held for one that is not there; the control layer makes them again when it acts`)

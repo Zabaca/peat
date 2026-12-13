@@ -346,6 +346,17 @@ describe('reading', () => {
     expect(await peat('ca')).toBe(0)
     expect(lines.at(-1)).toBe('-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----')
   })
+  test('show tells an awake database its memory step, and when its compute needs more than the step\'s top, what becomes of it', async () => {
+    made('orders', 'shop', { awake: true, memory: { request: '512Mi', limit: '1536Mi' }, step: { bottom: '0Mi', top: '1024Mi', sharedBuffers: '128MB', maxConnections: 100, next: 'it needed 1280Mi for 15 minutes, above the top of its step (1024Mi): it steps up next; waits for the end of the platform\'s quiet hours (02:30 to 08:30 America/Los_Angeles)' } })
+    expect(await peat('show', 'orders')).toBe(0)
+    expect(lines.join('\n')).toContain('  memory step 0Mi to 1024Mi: buffer 128MB, 100 connections; its memory now 1536Mi')
+    expect(lines.join('\n').split('\n').at(-1)).toBe('  it needed 1280Mi for 15 minutes, above the top of its step (1024Mi): it steps up next; waits for the end of the platform\'s quiet hours (02:30 to 08:30 America/Los_Angeles)')
+    // asleep: nothing of a compute that is not there
+    made('quiet', 'shop', { awake: false, step: { bottom: '0Mi', top: '1024Mi', sharedBuffers: '128MB', maxConnections: 100 } })
+    lines = []
+    expect(await peat('show', 'quiet')).toBe(0)
+    expect(lines.join('\n')).not.toContain('memory step')
+  })
   test('status and retry, on the Platform', async () => {
     k.put({ apiVersion: DB, kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-2026-12-15' }, status: { phase: 'Halted', release: 'release-2026-12-01', survives: "one machine's loss", message: 'halted', pieces: [{ kind: 'Deployment', namespace: 'peat', name: 'storage-controller', release: 'release-2026-12-15', ready: true }], upgrade: { halted: { step: 'pageserver-w1', reason: 'a secondary is not warm' } } } })
     expect(await peat('status')).toBe(0)

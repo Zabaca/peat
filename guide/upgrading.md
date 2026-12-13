@@ -57,7 +57,8 @@ is restarted as before, and a database that is asleep takes the release when it 
 to opt that one out (it is then replaced at its next sleep or in the restart hours, as before rollovers).
 
 An upgrade from a release made before the [memory steps](resizing.md#memory-steps) replaces no database at once: the computes it made record no
-step, so none is rolled for a step whatever size its owner gave it, and each is replaced, warm, in the restart hours like any stale compute.
+step, so none is rolled for a step whatever size its owner gave it, and each is replaced, warm, in the restart hours like any stale compute. With no restart hours set it is 24 hours after the platform first saw it stale
+(`computes.rollover.staleAfter`), so a database that never sleeps is replaced within a day and not before.
 
 Draining a machine (`kubectl drain`) does not cut an awake database either: each awake compute has a disruption budget, the compute rolls
 to another machine, and the drain goes on once it has (after `computes.rollover.drainWait`, 10 minutes, it goes on anyway). The budget

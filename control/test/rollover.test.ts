@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   allowsUnlogged, AUTOMATIC_EVERY_MS, drainReason, PLATFORM_STOP_WINDOW_MS, resizeStuckReason, conninfoOf, databasesFrom, DATABASES_SQL, psqlCommand, UNLOGGED_SQL, unloggedFrom, currentDuringRollover, DEFAULT_ROLLOVER_SETTINGS, failuresToday, faultFor, isStandbyPod, platformStop, quietFrom, ROLL_LABEL, rolloverHandles, type RolloverFacts, rolloverExecPods, rolloverOwns, rolloverSettingsOf, type RolloverStatus,
-  rolloverVerdict, SETTINGS_ANNOTATION, settingsStamp, staleReason, standbyAnswer, withoutComments,
+  rolloverVerdict, SETTINGS_ANNOTATION, settingsStamp, staleReason, standbyAnswer, stepUpsToday, withoutComments,
 } from '../src/rollover'
 
 const NOW = Date.parse('2026-12-12T12:00:00Z')
@@ -307,10 +307,60 @@ describe('the exec the operator grants a rollover', () => {
   })
 })
 
+describe('the step-up by growth: a database whose memory need passed the top of its step', () => {
+  const growth = 'it needed 1280Mi for 15 minutes, above the top of its step (1024Mi), and its most allows a higher one'
+  const quiet = [{ start: '11:00', end: '13:00' }]
+  test('it starts as a step, marked as a growth, outside the quiet hours', () => {
+    expect(rolloverVerdict(facts({ stepGrowth: growth }))).toEqual({ kind: 'start', trigger: 'step', why: growth, growth: true })
+  })
+  test('the owner\'s own change of size is not a growth: it goes inside the quiet hours, as a person\'s resize does', () => {
+    expect(rolloverVerdict(facts({ stepUp: true, stepGrowth: growth, quiet }))).toMatchObject({ kind: 'start', trigger: 'step' })
+    expect(rolloverVerdict(facts({ stepUp: true, stepGrowth: growth, quiet }))).not.toHaveProperty('growth')
+  })
+  test('a growth waits out the quiet hours, as the option says', () => {
+    expect(rolloverVerdict(facts({ stepGrowth: growth, quiet }))).toMatchObject({ kind: 'wait' })
+    expect(rolloverVerdict(facts({ stepGrowth: growth, quiet: [{ start: '01:00', end: '02:00' }] }))).toMatchObject({ kind: 'start', growth: true })
+  })
+  test('one automatic rollover an hour, the stops, the platform\'s stop, the owner\'s opt-out and a machine another rollover holds all hold it', () => {
+    const done = (ago: number, kind = 'release'): RolloverStatus => ({ phase: 'done', kind: kind as any, endedAt: new Date(NOW - ago).toISOString() })
+    expect(rolloverVerdict(facts({ stepGrowth: growth, status: done(60_000) }))).toEqual({ kind: 'none' })
+    expect(rolloverVerdict(facts({ stepGrowth: growth, status: done(AUTOMATIC_EVERY_MS + 60_000) }))).toMatchObject({ kind: 'start' })
+    expect(rolloverVerdict(facts({ stepGrowth: growth, status: { phase: 'stopped', stoppedAt: new Date(NOW - 1000).toISOString(), failures: 3, failuresSince: new Date(NOW - 1000).toISOString() } }))).toMatchObject({ kind: 'stopped' })
+    expect(rolloverVerdict(facts({ stepGrowth: growth, platformStop: 'every automatic rollover is stopped' }))).toMatchObject({ kind: 'wait' })
+    expect(rolloverVerdict(facts({ stepGrowth: growth, optOut: true }))).toEqual({ kind: 'none' })
+    expect(rolloverVerdict(facts({ stepGrowth: growth, busyNodes: new Set(['machine-1']) }))).toMatchObject({ kind: 'wait' })
+    expect(rolloverVerdict(facts({ stepGrowth: growth, settings: { ...DEFAULT_ROLLOVER_SETTINGS, enabled: false } }))).toEqual({ kind: 'none' })
+  })
+  test('a person\'s request rolls it whatever the hour, the hour between rollovers or the day\'s step-ups', () => {
+    const used: RolloverStatus = { phase: 'done', kind: 'step', endedAt: new Date(NOW - 60_000).toISOString(), stepUps: 3, stepUpsSince: new Date(NOW - 3_600_000).toISOString() }
+    expect(rolloverVerdict(facts({ stepGrowth: growth, quiet, command: true, status: used }))).toMatchObject({ kind: 'start', trigger: 'command' })
+  })
+  test('a database that has stepped up as often as a day allows waits for the day to be over, and says why', () => {
+    const since = new Date(NOW - 5 * 3_600_000).toISOString()
+    const used = (n: number): RolloverStatus => ({ phase: 'done', kind: 'step', endedAt: new Date(NOW - 2 * 3_600_000).toISOString(), stepUps: n, stepUpsSince: since })
+    const v = rolloverVerdict(facts({ stepGrowth: growth, status: used(3) }))
+    expect(v).toMatchObject({ kind: 'wait', until: Date.parse(since) + 86_400_000 })
+    expect((v as any).message).toMatch(/stepped up 3 times in a day.*stepUpsPerDay.*peat rollover/)
+    expect(rolloverVerdict(facts({ stepGrowth: growth, status: used(2) }))).toMatchObject({ kind: 'start', growth: true })
+    // the day is over: the count starts again
+    expect(rolloverVerdict(facts({ stepGrowth: growth, status: { ...used(3), stepUpsSince: new Date(NOW - 25 * 3_600_000).toISOString() } }))).toMatchObject({ kind: 'start', growth: true })
+    // the owner's own change is not counted against the day
+    expect(rolloverVerdict(facts({ stepUp: true, stepGrowth: growth, status: used(3) }))).toMatchObject({ kind: 'start' })
+    expect(stepUpsToday(used(3), NOW)).toBe(3)
+    expect(stepUpsToday(used(3), NOW + 20 * 3_600_000)).toBe(0)
+    expect(stepUpsToday(undefined, NOW)).toBe(0)
+  })
+  test('the day\'s step-ups are a setting', () => {
+    const settings = { ...DEFAULT_ROLLOVER_SETTINGS, stepUpsPerDay: 1 }
+    const status: RolloverStatus = { phase: 'done', kind: 'step', endedAt: new Date(NOW - 2 * 3_600_000).toISOString(), stepUps: 1, stepUpsSince: new Date(NOW - 3 * 3_600_000).toISOString() }
+    expect(rolloverVerdict(facts({ settings, stepGrowth: growth, status }))).toMatchObject({ kind: 'wait' })
+  })
+})
+
 describe('the settings, from the environment the operator hands the control layer', () => {
   test('defaults, and a value that is no duration or number is the default', () => {
     expect(rolloverSettingsOf({})).toEqual(DEFAULT_ROLLOVER_SETTINGS)
-    expect(rolloverSettingsOf({ ROLLOVER_LONG_TRANSACTION: '10s', ROLLOVER_WAIT: '30s', ROLLOVER_PUT_OFF: '5m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h', ROLLOVER_DRAIN_WAIT: '3m', ROLLOVER_ENABLED: 'false', ROLLOVER_RESUME_AFTER: '2026-12-01T00:00:00Z' })).toEqual({ enabled: false, longTransactionMs: 10_000, waitMs: 30_000, putOffMs: 300_000, failuresPerDay: 5, staleAfterMs: 48 * 3_600_000, drainWaitMs: 180_000, resumeAfter: Date.parse('2026-12-01T00:00:00Z') })
+    expect(rolloverSettingsOf({ ROLLOVER_LONG_TRANSACTION: '10s', ROLLOVER_WAIT: '30s', ROLLOVER_PUT_OFF: '5m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h', ROLLOVER_DRAIN_WAIT: '3m', ROLLOVER_ENABLED: 'false', ROLLOVER_RESUME_AFTER: '2026-12-01T00:00:00Z', ROLLOVER_STEP_UP: 'false', ROLLOVER_STEP_UPS_PER_DAY: '5' })).toEqual({ enabled: false, longTransactionMs: 10_000, waitMs: 30_000, putOffMs: 300_000, failuresPerDay: 5, staleAfterMs: 48 * 3_600_000, drainWaitMs: 180_000, resumeAfter: Date.parse('2026-12-01T00:00:00Z'), stepUp: false, stepUpsPerDay: 5 })
     expect(rolloverSettingsOf({ ROLLOVER_WAIT: 'soon', ROLLOVER_FAILURES_PER_DAY: 'many' })).toEqual(DEFAULT_ROLLOVER_SETTINGS)
   })
 })

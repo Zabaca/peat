@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { X509Certificate } from 'node:crypto'
 import { ENTRIES, verifiedScope } from '../src/operator/keys'
-import { CONTROL_DOWN_MS, liftBudgetsOfAbsentControl, PLACEMENTS_CONFIG_MAP, reconcile } from '../src/operator/reconcile'
+import { CONTROL_DOWN_MS, forgetLeaseSeen, liftBudgetsOfAbsentControl, PLACEMENTS_CONFIG_MAP, reconcile } from '../src/operator/reconcile'
 import { KEYS_SECRET, MANAGED_BY } from '../src/operator/render'
 import { EXEC_ROLE, OPERATOR_EXEC_POLICY, OPERATOR_POLICIES, SECRETS_ROLE, installManifests } from '../src/install/install'
 import { RELEASE_IMAGES_ENV, imagesOf, parseReleaseImages, specOf, type ReleaseImages } from '../src/operator/platform'
@@ -519,28 +519,50 @@ describe('the Platform\'s RolloverStopped event is told once even when its statu
 
 describe('the disruption budgets of the computes are lifted when no control layer acts', () => {
   const budget = (n: string) => ({ apiVersion: 'policy/v1', kind: 'PodDisruptionBudget', metadata: { name: `compute-${n}`, namespace: 'peat-compute', labels: { 'peat-compute-budget': 'true' } }, spec: { minAvailable: 1, selector: { matchLabels: { compute: n } } } })
-  const lease = (agoMs: number) => ({ apiVersion: 'coordination.k8s.io/v1', kind: 'Lease', metadata: { name: 'peat-control-leader', namespace: 'peat' }, spec: { holderIdentity: 'x', leaseDurationSeconds: 10, renewTime: new Date(Date.now() - agoMs).toISOString().replace('Z', '000Z') } })
+  // the renewTime is written by another machine's clock: here it is a year off, as a clock gone wrong would have it, and only the resourceVersion says whether the Lease is renewed
+  const lease = (version: string, renewTime = '2025-01-01T00:00:00.000000Z') => ({ apiVersion: 'coordination.k8s.io/v1', kind: 'Lease', metadata: { name: 'peat-control-leader', namespace: 'peat', resourceVersion: version }, spec: { holderIdentity: 'x', leaseDurationSeconds: 10, renewTime } })
   const left = () => k.all('poddisruptionbudgets').map((b: any) => b.metadata.name).sort()
-  test('a Lease renewed a moment ago keeps them; one not renewed for minutes, or none, takes them back; a budget that is not the control layer\'s is left alone', async () => {
+  const T0 = Date.parse('2026-12-13T12:00:00Z')
+  const look = (afterMs: number) => liftBudgetsOfAbsentControl(k, 'peat', 'peat-compute', new Date(T0 + afterMs))
+  beforeEach(() => forgetLeaseSeen())
+  test('a Lease that keeps changing keeps them, whatever its renewTime says; one that has not changed for the time on the operator\'s own clock takes them back; a budget that is not the control layer\'s is left alone', async () => {
     k.put(budget('a')); k.put(budget('b'))
     k.put({ ...budget('mine'), metadata: { name: 'someone-elses', namespace: 'peat-compute' } })
-    k.put(lease(5_000))
-    expect(await liftBudgetsOfAbsentControl(k, 'peat', 'peat-compute', new Date())).toBe(0)
+    k.put(lease('100'))
+    // the first look says nothing of how long: it starts the count
+    expect(await look(0)).toBe(0)
+    k.put(lease('101', '2030-01-01T00:00:00.000000Z'))
+    expect(await look(CONTROL_DOWN_MS - 1000)).toBe(0)
+    k.put(lease('102'))
+    expect(await look(2 * CONTROL_DOWN_MS)).toBe(0)
     expect(left()).toEqual(['compute-a', 'compute-b', 'someone-elses'])
-    k.put(lease(CONTROL_DOWN_MS + 5_000))
-    expect(await liftBudgetsOfAbsentControl(k, 'peat', 'peat-compute', new Date())).toBe(2)
+    // it stays as it was for the whole time: nobody renews it
+    expect(await look(3 * CONTROL_DOWN_MS - 1000)).toBe(0)
+    expect(await look(3 * CONTROL_DOWN_MS + 1000)).toBe(2)
     expect(left()).toEqual(['someone-elses'])
-    // no Lease at all: none acts
+  })
+  test('a Lease renewed a moment ago by a clock that is far ahead is no more acting than one that is far behind: only a change counts', async () => {
+    k.put(budget('a'))
+    k.put(lease('7', new Date(T0 + 1000).toISOString()))
+    expect(await look(0)).toBe(0)
+    expect(await look(CONTROL_DOWN_MS + 1000)).toBe(1)
+  })
+  test('no Lease at all: none acts, once the operator has looked for as long', async () => {
     k.put(budget('c'))
-    await k.request('DELETE', '/apis/coordination.k8s.io/v1/namespaces/peat/leases/peat-control-leader')
-    expect(await liftBudgetsOfAbsentControl(k, 'peat', 'peat-compute', new Date())).toBe(1)
-    expect(left()).toEqual(['someone-elses'])
+    expect(await look(0)).toBe(0)
+    expect(await look(CONTROL_DOWN_MS + 1000)).toBe(1)
+    expect(left()).toEqual([])
+    // a Lease that appears starts the count again
+    k.put(budget('d')); k.put(lease('1'))
+    expect(await look(CONTROL_DOWN_MS + 2000)).toBe(0)
+    expect(left()).toEqual(['compute-d'])
   })
   test('a Lease that cannot be read says nothing: the budgets stay', async () => {
     k.put(budget('a'))
     const real = k.request.bind(k)
     k.request = (m: string, path: string, body?: unknown, ct?: string) => (path.includes('/leases/') ? Promise.resolve({ status: 500, json: {} }) : real(m, path, body, ct))
-    expect(await liftBudgetsOfAbsentControl(k, 'peat', 'peat-compute', new Date())).toBe(0)
+    expect(await look(0)).toBe(0)
+    expect(await look(5 * CONTROL_DOWN_MS)).toBe(0)
     expect(left()).toEqual(['compute-a'])
   })
 })
