@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { createPrivateKey, createPublicKey, randomBytes, sign as edSign, verify as edVerify } from 'node:crypto'
 import { NS, PS_SUFFIX, SK_MAX_ID, SK_SUFFIX, STORCON } from './config'
+import { isTenantToken, tokenClaims } from '../lfc'
 
 // ---- Kubernetes, as the pod sees it
 export const API = `https://${process.env['KUBERNETES_SERVICE_HOST'] ?? 'kubernetes.default.svc'}:${process.env['KUBERNETES_SERVICE_PORT'] ?? '443'}`
@@ -91,6 +92,10 @@ export const hookTokenOk = (header: string | null): boolean => {
     return JSON.parse(Buffer.from(t[1]!, 'base64url').toString()).scope === 'generations_api'
   } catch { return false }
 }
+
+/** Whether a bearer header is a token this layer signed for `tenant` (scope `tenant`): the one a compute holds for its own storage. Refuses when there is no key to check against. */
+export const tenantTokenOk = (header: string | null, tenant: string): boolean =>
+  !!verifyKey && isTenantToken(tokenClaims(header, (signed, sig) => edVerify(null, Buffer.from(signed), verifyKey!, sig)), tenant)
 
 // ---- Neon's storage controller and pageserver
 export const storcon = async (method: string, path: string, body?: unknown, timeoutMs = 60_000) => {

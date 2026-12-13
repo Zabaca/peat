@@ -4,13 +4,14 @@ import { type Db, dbObjectPath } from '../records'
 import { sharedBuffersOf } from '../databases'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
 import { computeImageFor, placementPatch } from '../storage-spec'
-import { CACHE_RULE, CNS, COMPUTE_IMAGES, COMPUTE_SETTINGS_STAMP, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
+import { CACHE_RULE, CNS, COMPUTE_IMAGES, CONTROL_URL, LFC_STATE, COMPUTE_SETTINGS_STAMP, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
 import { apply, kube, observedNode, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
 import { CACHE_FOLLOWS_MARK, cacheFollowStep, cacheInUseMb, cacheVolumeMi, type Memory, quantityBytes, watcherScript, withConfMb } from '../usage'
 import { planStart, type StartPlan, STEP_ANNOTATION } from '../steps'
 import { isStandbyPod, ROLL_LABEL, SETTINGS_ANNOTATION } from '../rollover'
+import { endpointOf, lfcConfLine, lfcSpecLines } from '../lfc'
 
 // The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
 
@@ -51,6 +52,8 @@ export function computeSpec(d: Db, password: string, pageserver: string, sk: { m
   // as that changes (followCacheToMemory below), up to the largest
   // (the file is on the pod's `cache` volume: startCompute writes these lines only for a pod it makes from the current template, which has the volume at this size)
   if (start.cacheMb > 0) conf.push(CACHE_FOLLOWS_MARK, `neon.max_file_cache_size=${start.cacheMb}MB`, `neon.file_cache_size_limit=${cacheInUseMb(quantityBytes(start.memoryLimit) ?? 0, start.cacheMb)}MB`, `neon.file_cache_path='${CACHE_DIR}/file.cache'`)
+  // the cache's hot set across a sleep (lfc.ts): the list of pages it holds is saved to the control layer (see the spec lines below) and read back at the next start; this line bounds both
+  conf.push(...lfcConfLine(LFC_STATE, { cacheMb: start.cacheMb, standbyOfPrimary }))
   if (PS_RESPONSE_DISCONNECT_MS) conf.push(`neon.pageserver_response_disconnect_timeout=${PS_RESPONSE_DISCONNECT_MS}`)
   if (d.mode === 'primary') conf.push(...PRIMARY_CONF)
   else {
@@ -65,12 +68,13 @@ export function computeSpec(d: Db, password: string, pageserver: string, sk: { m
     spec: {
       format_version: 1.0, suspend_timeout_seconds: -1, skip_pg_catalog_updates: false,
       cluster: { roles: [{ name: 'app', encrypted_password: scram(password), options: null }], databases: [{ name: 'app', owner: 'app', options: null, restrict_conn: false, invalid: false }], settings: null, postgresql_conf: conf.join('\n') + '\n' },
-      tenant_id: d.tenant, timeline_id: d.timeline, endpoint_id: `peat-${d.name}`.slice(0, 40),
+      tenant_id: d.tenant, timeline_id: d.timeline, endpoint_id: endpointOf(d.name),
       mode: d.mode === 'primary' ? 'Primary' : 'Replica',
       pageserver_connstring: psConnstr(pageserver),
       safekeeper_connstrings: d.mode === 'primary' ? sk.members : [],
       safekeepers_generation: d.mode === 'primary' ? sk.generation : null,
       storage_auth_token: tenantToken(d.tenant), shard_stripe_size: 2048,
+      ...lfcSpecLines(LFC_STATE, { cacheMb: start.cacheMb, standbyOfPrimary, controlAddr: CONTROL_URL.replace(/^http:\/\//, ''), token: tenantToken(d.tenant) }),
     },
     compute_ctl_config: { jwks: { keys: [jwk] } },
   }
