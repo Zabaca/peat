@@ -93,7 +93,10 @@ export const lookupSql = (role: string, verifier: string): string[] => {
   ]
 }
 const checkSql = (role: string) => `select (select count(*) from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace where n.nspname = '${POOLER_SCHEMA}' and p.proname = 'lookup')::int as functions, (select passwd from pg_catalog.pg_shadow where usename = '${role}') as verifier`
-const madeFor = new Map<string, string>() // database -> the pod it was last found made on
+/** A database whose lookup was found as it should be is not looked at again for this long (a person who changes it is put right within a minute). */
+const LOOKUP_RECHECK_MS = 60_000
+const madeFor = new Map<string, { pod: string; at: number }>() // database -> the pod it was last found made on, and when
+const checkedRecently = (name: string, pod: string): boolean => { const m = madeFor.get(name); return !!m && m.pod === pod && Date.now() - m.at < LOOKUP_RECHECK_MS }
 
 async function login(d: Db): Promise<string> {
   const root = d.root ? d.name : (d as any).parent ?? d.name
@@ -103,7 +106,12 @@ async function login(d: Db): Promise<string> {
 const asApp = async <T>(d: Db, podIP: string, run: (sql: any) => Promise<T>): Promise<T> => {
   const sql = new Bun.SQL({ hostname: podIP, port: 5432, username: 'app', password: await login(d), database: 'app', max: 1, connectionTimeout: 20, idleTimeout: 5,
     tls: { ca: readFileSync(`${CA_DIR}/tls.crt`, 'utf8'), rejectUnauthorized: true, servername: `${d.name}.${DB_NS}.svc` } as any })
-  try { return await run(sql) } finally { await sql.close().catch(() => undefined) }
+  // a database's own login is its owner's: the owner can hold a lock on its pooler role, or sit on the connection, so nothing here waits on it for long (one database never stalls the sweep over the others)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const limit = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('the database did not answer in 30 s')), 30_000) })
+  try {
+    return await Promise.race([(async () => { await sql.unsafe("set lock_timeout = '5s'"); await sql.unsafe("set statement_timeout = '20s'"); return run(sql) })(), limit])
+  } finally { clearTimeout(timer); await sql.close().catch(() => undefined) }
 }
 /** Whether the lookup is in the database as it should be (its function there, its role with the password this platform derives): a read only. */
 export async function lookupCurrent(d: Db, podIP: string, secret: string): Promise<boolean> {
@@ -132,9 +140,9 @@ export async function makeLookups(): Promise<void> {
     const name = d.name
     if (!awake.has(name) || d.closed || d.mode === 'replica' || !mayBePooled(name)) continue
     const pod = await livePod(name).catch(() => null)
-    if (!pod || !podReady(pod) || !pod.status?.podIP || madeFor.get(name) === pod.metadata.name) continue
+    if (!pod || !podReady(pod) || !pod.status?.podIP || checkedRecently(name, String(pod.metadata.name))) continue
     if (!(await hasPooledAddress(name))) continue
-    try { await ensureLookup(d, String(pod.status.podIP), secret); madeFor.set(name, String(pod.metadata.name)) } catch (e) { console.log(`pooling: the lookup of ${name} was not made: ${String((e as any)?.message ?? e).slice(0, 200)}`) }
+    try { await ensureLookup(d, String(pod.status.podIP), secret); madeFor.set(name, { pod: String(pod.metadata.name), at: Date.now() }) } catch (e) { console.log(`pooling: the lookup of ${name} was not made: ${String((e as any)?.message ?? e).slice(0, 200)}`) }
   }
 }
 
@@ -166,11 +174,11 @@ export async function readyForPooling(name: string, deadlineMs = 120_000): Promi
   }
   if (!pod) return { ok: false, status: 504, error: `${name}'s compute was not Ready in ${Math.round(deadlineMs / 1000)} s` }
   const secret = await master()
-  if (madeFor.get(name) !== pod.metadata.name) {
+  if (!checkedRecently(name, String(pod.metadata.name))) {
     // a read only: found made, it is noted; not found, the sweep makes it and this waits for that
     for (let i = 0; ; i++) {
       try {
-        if (await lookupCurrent(d, String(pod.status.podIP), secret)) { madeFor.set(name, String(pod.metadata.name)); break }
+        if (await lookupCurrent(d, String(pod.status.podIP), secret)) { madeFor.set(name, { pod: String(pod.metadata.name), at: Date.now() }); break }
       } catch (e) { console.log(`pooling: ${name}: its lookup could not be read: ${String((e as any)?.message ?? e).slice(0, 200)}`) }
       if (i >= 30) return { ok: false, status: 503, error: 'the pooled address of this database is not ready yet: try again in a moment' }
       await new Promise((res) => setTimeout(res, 1000))
