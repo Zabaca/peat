@@ -47,13 +47,20 @@ spec:
 ## Reset or restore in place
 
 ```sh
-peat reset orders-dev --parent
-peat restore orders --in-place --at 2026-12-01T09:30:00Z
+peat reset orders-dev --parent --yes
+peat restore orders --in-place --at 2026-12-01T09:30:00Z --yes
 ```
 
 These replace the state behind an **existing** Database. Its Kubernetes object, name, address, port and login stay the same. Reset
 is for a child branch and uses its parent's current head; in-place restore uses only that Database's own history in this version.
 Neither operation merges changes.
+
+Both discard data from your view, so `peat` asks for `--yes`, as `peat delete` does; without it the command changes nothing and
+says what would be kept. After a reset, what the child held is kept in storage for the Platform's `databases.deleteHold` (7 days
+unless the Platform sets another), then removed. After a restore in place, what was written after the restore point stays in storage
+but no `peat` command reaches it again (a named copy of it is [issue 119](https://github.com/Zabaca/peat/issues/119)); to keep both,
+restore into a new database instead (`peat restore <from> <db> --at`). A request written into `spec.requests` by hand is not asked
+twice: the request is the yes.
 
 The control layer creates the replacement timeline first, and the database serves on while it does. Only then is the database shut
 (its phase reads `Resetting` or `Restoring`), its compute stopped and its record switched; a database that was awake is started
@@ -69,8 +76,10 @@ What becomes of the timeline it left:
   keeps no named copy of it, and a time or log position after the point no longer leads to it. A timeline that a second restore
   leaves beside the history is kept for the hold, then removed.
 
-Asking again while an operation is under way never leaves the database shut. One that is still preparing is given up (its request
-is answered as refused, saying so) and the new one starts; one whose switch has begun ends first, then the new one runs.
+Asking again while an operation is under way never leaves the database shut. One that has not switched the database yet is given
+up (its request is answered as refused, saying so, and its unused timeline is removed) and the new one starts; one that has ends
+first, then the new one runs. A request never goes on with an earlier request's replacement: that one was made when the earlier
+request was, and would drop what was written since.
 
 A reset takes the parent's Postgres version with its data: after the parent has moved to a newer version, a reset child is on that
 version too. A child whose own `pgVersion` names another version is refused until it is changed or removed.

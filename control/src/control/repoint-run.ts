@@ -2,18 +2,21 @@
 //
 // Both replace the timeline a database names and keep everything a client knows of it (its name, address, port and login). How it goes, and what holds when it stops half way:
 //   1. preparing: the replacement timeline is made (a branch of the parent's head, or of the database's own history at the point asked for). The database serves on: nothing of it is touched, and a
-//      failure here is tried again with the door open. A newer request met here takes this one's place (its unused timeline is removed).
+//      failure here is tried again with the door open.
 //   2. switching: a warm rollover of its compute is waited for, then the door is shut (the phase Resetting or Restoring: no start, no rollover), its compute is stopped and its record is written
 //      with the new timeline. A failure before the record is written opens the door again on the old timeline.
 //   3. after the record names the new timeline the operation only ever goes forward: the timeline it left is kept by the platform's hold (or stays as the new one's history), its compute is
-//      started again if it was awake, and the request is answered. A newer request met here waits for this one to end.
+//      started again if it was awake and looked at (it must be told to serve the new timeline), and the request is answered.
 // A mark (`repoint-<name>`, a ConfigMap of the platform namespace) holds the replacement's id and how far the operation got, so a restarted control layer goes on with the same timeline, never a second.
+// The mark is its request's own. Anything else that meets it (a newer request, a status written again from the record, a request with none under way) never goes on with it as its own: it ends it
+// by what the database's record names. On the old timeline nothing of the database has changed, however far the mark says it got, and it is given up (its unused timeline removed); on the new
+// one only its end is left, and that is carried out. A mark left over is therefore never the timeline a later request switches the database to.
 import { type Db, dbObjectPath, hold, readRecords } from '../records'
 import { deleteAfter, repointPending } from '../databases'
 import { rolloverActive } from '../rollover'
-import { NS } from './config'
+import { CNS, NS } from './config'
 import { hex32, kube, ok, storcon } from './cluster'
-import { createBranchTimeline, DELETE_HOLD, Refused } from './calls'
+import { createBranchTimeline, DELETE_HOLD, Refused, StillCreating } from './calls'
 import { depPath } from './compute'
 import { forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
 import { startCompute, stopCompute } from './database'
@@ -51,11 +54,14 @@ const ROLLOVER_WAIT_MS = 60_000
  * What a test replaces: the waits, and the stop and the start of the compute. The stop is a close's and a move's: the database is shut by its phase first, then its compute is stopped and waited for
  * until it is gone. It is not the stop through a door (stopThroughDoor): that one joins a stop another pod began and stops nothing itself, so after a control layer that ended in the middle of its
  * stop the record would be switched under a compute still running on the old timeline, and the start below would take that compute for the new one.
+ * A compute that has not gone when the stop's wait is over is an error, said: the record is not switched under a pod that may still write to the timeline the database is leaving.
  */
 export const repointIo = {
   sleep: (ms: number) => new Promise<void>((res) => setTimeout(res, ms)),
   now: () => Date.now(),
-  stop: (name: string) => stopCompute(name, true),
+  stop: async (name: string): Promise<void> => {
+    if (!(await stopCompute(name, true))) throw new Error(`${name}'s compute had not gone when the wait for it was over: its timeline is not switched while a pod of it may still write`)
+  },
   start: (d: Db) => startCompute(d, { evenClosed: true }),
 }
 /** The switch waits (for a rollover to end): nothing failed, and the next pass goes on. */
@@ -68,9 +74,15 @@ const doing = (mark: Mark) => mark.kind === 'reset' ? `resetting from ${mark.sou
 const about = (mark: Mark) => ({ kind: mark.kind, request: mark.request, source: mark.source, at: mark.at || null, fromTimeline: mark.oldTimeline, toTimeline: mark.newTimeline, lsn: mark.lsn || null })
 const doorOf = (object: any) => object.spec?.closed === true ? 'Closed' : 'Ready'
 
+/** The mark's version as this control layer last read or wrote it: its next write is refused when another wrote the mark since (a leader change in the middle of an operation). */
+const versions = new WeakMap<Mark, string>()
+const versionOf = (mark: Mark, written: any): void => { const rv = written?.metadata?.resourceVersion; if (rv) versions.set(mark, String(rv)) }
 async function readMark(name: string): Promise<Mark | null> {
   const r = ok(await kube('GET', path(name)), `read the mark of ${name}`, [404])
-  return r.status === 404 ? null : ({ ...(r.json.data ?? {}) }) as Mark
+  if (r.status === 404) return null
+  const mark = { ...(r.json.data ?? {}) } as Mark
+  versionOf(mark, r.json)
+  return mark
 }
 /** The mark of a new operation. Another pod's (made in the same moment) decides: no two replacement timelines are made for one request. */
 async function beginMark(name: string, old: Db, request: RepointRequest, awake: boolean): Promise<Mark> {
@@ -85,10 +97,13 @@ async function beginMark(name: string, old: Db, request: RepointRequest, awake: 
     throw new Error(`another ${found?.kind ?? 'operation'} (${found?.request ?? 'unknown'}) was begun in the same moment: read again on the next pass`)
   }
   ok(made, `mark the ${request.kind}`)
+  versionOf(wanted, made.json)
   return wanted
 }
 async function advance(name: string, mark: Mark, more: Partial<Mark>): Promise<void> {
-  ok(await kube('PATCH', path(name), { data: more }, 'application/merge-patch+json'), `advance the ${mark.kind} of ${name}`)
+  const rv = versions.get(mark)
+  const written = ok(await kube('PATCH', path(name), { ...(rv ? { metadata: { resourceVersion: rv } } : {}), data: more }, 'application/merge-patch+json'), `advance the ${mark.kind} of ${name} (refused when its mark was written by another control layer since it was read)`)
+  versionOf(mark, written.json)
   Object.assign(mark, more)
 }
 async function forgetMark(name: string): Promise<void> {
@@ -110,11 +125,12 @@ async function dropReplacement(mark: Mark): Promise<void> {
  * An operation given up before its switch: its replacement removed, its request answered as refused with the reason, the door as the spec has it, its mark gone. Only its own answer is written, here
  * and at the end (the status is merged): an operation may run for minutes, and writing back the other answers as they were read at its start would take back one given meanwhile (a rollover's).
  */
-async function giveUp(ns: string, name: string, object: any, mark: Mark, why: string): Promise<void> {
+async function giveUp(ns: string, name: string, object: any, mark: Mark, why: string, answer = true): Promise<void> {
+  leading(`repoint ${ns}/${name}: give up`)
   await dropReplacement(mark)
   await patchDbStatus(ns, name, {
     phase: doorOf(object), message: `${mark.kind} given up: ${why}`,
-    answered: { [mark.kind]: mark.request },
+    ...(answer ? { answered: { [mark.kind]: mark.request } } : {}),
     repoint: { ...about(mark), state: 'refused', message: `given up: ${why}` },
   })
   await forgetMark(name)
@@ -140,10 +156,36 @@ async function rolloverEnded(ns: string, name: string, mark: Mark): Promise<void
   }
 }
 
+/** The timeline the database's compute is told to serve (its stored spec) when one is up (its Deployment at one replica), `''` when it is up with no spec to read, null when none is up. */
+async function computeServes(name: string): Promise<string | null> {
+  const dep = await kube('GET', depPath(name))
+  if (dep.status !== 200 || dep.json.spec?.replicas !== 1) return null
+  const stored = ok(await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${name}`), `read the spec of ${name}'s compute`, [404])
+  if (stored.status === 404) return ''
+  return String(JSON.parse(Buffer.from(stored.json.data?.['config.json'] ?? '', 'base64').toString() || '{}').spec?.timeline_id ?? '')
+}
+/**
+ * The compute after the switch: started if the database served before, and then looked at, started here or not. A wake that read the database before its door was shut can write its compute's spec
+ * and bring its compute up after the stop: that compute is told to serve the timeline the database left, its start is taken for this one's, and what it writes is lost at its next start. So whatever
+ * is up must be told the new timeline: one that is not is stopped and (if the database served) started once more; found a second time it is stopped and the operation fails, said, with the door
+ * shut, and is tried again on the next pass.
+ */
+async function startOnNew(next: Db, serve: boolean, mark: Mark): Promise<void> {
+  if (serve) await repointIo.start(next)
+  for (let found = 1; ; found++) {
+    const serves = await computeServes(next.name)
+    if (serves === null || serves === next.timeline) return
+    console.log(`repoint ${next.namespace}/${next.name}: its compute is told to serve timeline ${serves || '(none)'} and not ${next.timeline}, the one the ${mark.kind} switched it to (a wake from before the door was shut): stopped`)
+    await repointIo.stop(next.name)
+    if (found === 2) throw new Error(`${next.name}'s compute was twice found on timeline ${serves || '(none)'}, which the ${mark.kind} left: it is stopped and ${next.name} stays shut until a start takes its new timeline ${next.timeline}`)
+    if (serve) await repointIo.start(next)
+  }
+}
+
 /**
  * Resets or restores an existing Database without changing its Kubernetes name, route, port or login, or (with no request) settles one left under way.
- * An operation under way is settled before a newer request is looked at, so no request ever waits behind a mark for good: one that has not begun its switch is given up (the newer request starts
- * on the next pass); one that has is carried to its end first.
+ * An operation under way is settled before a newer request is looked at, so no request ever waits behind a mark for good, and none ever goes on with a mark it did not write (the head of this
+ * file says how a mark met by anything but its own request is ended: by what the record names).
  */
 export async function runRepoint(ns: string, name: string, request: RepointRequest | null): Promise<void> {
   const object = ok(await kube('GET', dbObjectPath(ns, name)), `read ${name}`).json
@@ -152,8 +194,11 @@ export async function runRepoint(ns: string, name: string, request: RepointReque
   let mark = await readMark(name)
   if (mark && (!request || mark.kind !== request.kind || mark.request !== request.request)) {
     if (ended(mark, object)) { await forgetMark(name); mark = null }
-    else if (mark.phase === 'preparing' && current.timeline === mark.oldTimeline) { await giveUp(ns, name, object, mark, 'a later request took its place before the switch'); return }
-    else { await carry(ns, name, object, current, mark); return }
+    // the record names the mark's new timeline: the switch was made, and its end (the hold of the timeline left, the compute, the answer) is carried out before anything newer
+    else if (current.timeline === mark.newTimeline) { await carry(ns, name, object, current, mark); return }
+    // it does not: nothing of the database changed, whatever the mark says of how far it got (a switch that waited, or stopped before its record was written, days ago or now). To go on with it
+    // would switch the database to a replacement made when the mark was, and drop every write since
+    else { await giveUp(ns, name, object, mark, current.timeline === mark.oldTimeline ? 'a later request took its place before the database was switched' : `${name}'s timeline changed while it was under way`); return }
   }
   if (!request) {
     // the status says an operation is under way and no mark holds one (the mark was removed by hand, or a give-up ended between its two writes): the status is closed, the door as the spec has it
@@ -229,7 +274,7 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
       if (!history) await hold(RECORDS, { ...old, root: false }, deleteAfter(DELETE_HOLD))
       await advance(name, mark, { phase: 'retained' })
     }
-    if (mark.awake === 'true' && object.spec?.closed !== true) await repointIo.start(next)
+    await startOnNew(next, mark.awake === 'true' && object.spec?.closed !== true, mark)
 
     const deployment = await kube('GET', depPath(name)).catch(() => null)
     const awakeNow = deployment?.status === 200 && deployment.json.spec?.replicas === 1
@@ -252,11 +297,15 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
     }
     // a door this operation shut is opened again while the record still names the old timeline: the database serves on it while the operation waits or is tried again
     const door = mark.phase === 'switching' ? { phase: doorOf(object) } : {}
-    if (e instanceof Refused && mark.phase === 'preparing') {
+    // a refusal ends the operation, and its replacement timeline with it: one may exist from an earlier try whose answer was lost. Not removed, the refusal is not written and the mark stays, so
+    // the next pass refuses again and removes it then: the mark is the only thing that names the timeline
+    if (e instanceof Refused && mark.phase === 'preparing' && await dropReplacement(mark).then(() => true, (drop) => { console.log(`repoint ${key}: the unused replacement timeline of a refused ${mark.kind} is not removed yet: ${drop}`); return false })) {
       await patchDbStatus(ns, name, { ...door, message: `${mark.kind} refused: ${e.message}`, answered: { [mark.kind]: mark.request }, repoint: { ...about(mark), state: 'refused', message: e.message } }).catch((patch) => console.log(`repoint ${key}: record refusal: ${patch}`))
       await forgetMark(name).catch((remove) => console.log(`repoint ${key}: remove refused mark: ${remove}`))
       return
     }
+    // the storage is still making the replacement (an earlier try's creation that outlived its answer): nothing failed, and the next pass asks again for the same timeline
+    if (e instanceof StillCreating) e = new Waiting(`${doing(mark)}: the storage is still making the replacement timeline`)
     if (e instanceof Waiting) {
       await patchDbStatus(ns, name, { ...door, message: e.message, repoint: { ...about(mark), state: mark.phase === 'preparing' ? 'preparing' : 'switching', message: e.message } }).catch((patch) => console.log(`repoint ${key}: record the wait: ${patch}`))
       return
@@ -268,6 +317,21 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
     }).catch((patch) => console.log(`repoint ${key}: record failure: ${patch}`))
     throw e
   }
+}
+
+/**
+ * A status written again from the platform's record ends the operation its mark holds, by what the record names. The rebuilt status counts the request answered, so the request would never go on
+ * with its mark, and the mark would wait for whatever came next. On the new timeline the switch was made: its end is carried out. On the old one it is given up, with nothing written to the
+ * answers (the rebuild wrote them).
+ */
+export async function settleRebuilt(ns: string, name: string): Promise<void> {
+  const mark = await readMark(name)
+  if (!mark) return
+  const object = ok(await kube('GET', dbObjectPath(ns, name)), `read ${name}`).json
+  const current = recordOf(object)
+  if (!current) return
+  if (current.timeline === mark.newTimeline) return carry(ns, name, object, current, mark)
+  await giveUp(ns, name, object, mark, "its status was written again from the platform's record before the database was switched: ask again", false)
 }
 
 /**

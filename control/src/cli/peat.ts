@@ -8,8 +8,8 @@
 //   peat make <db> [--pg 18|19]                            a new empty database (the platform's default version when none is named)
 //   peat branch <from> <db>                                a copy-on-write branch of <from> as it is now
 //   peat restore <from> <db> --at <time | log position>    <from> as it was at a moment, as a new database (<from> is untouched)
-//   peat restore <db> --in-place --at <time | log position> restore the existing database from its own history
-//   peat reset <db> --parent                               overwrite a child with its parent's current state
+//   peat restore <db> --in-place --at <time | log position> --yes   the existing database back to a moment of its own history (what was written after it is discarded)
+//   peat reset <db> --parent --yes                         a child put back to its parent's current state (what was written to the child is discarded)
 //   peat replica <of> <db>                                 a read replica of <of>
 //   peat stop <db>                                         put it to sleep now (the next connection wakes it)
 //   peat rollover <db> [--unlogged]                        replace its running compute by a warm one now, at any hour (no restart: the cache is carried, only a moment's writes wait); --unlogged goes ahead with unlogged tables that hold rows, which come up empty
@@ -181,9 +181,11 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
       }
       case 'restore': {
         if (opts['in-place']) {
-          if (b) throw new Refused('peat restore <db> --in-place --at <time | log position>')
+          if (b) throw new Refused('peat restore <db> --in-place --at <time | log position> --yes')
           const target = await find(checkName(a))
           const at = parseAt(typeof opts['at'] === 'string' ? opts['at'] : undefined, (deps.now ?? Date.now)())
+          // it discards data from the owner's view, as a delete does: asked for the same way, saying what is kept
+          if (!opts['yes']) { out.line(`restoring ${target.metadata.namespace}/${a}${where} in place puts it back to ${at} and discards what was written to it after that: those writes stay in storage, but no peat command reaches them again (peat restore ${a} <new name> --at ${at} makes the same moment a new database and leaves this one as it is): add --yes`); return 1 }
           const request = new Date((deps.now ?? Date.now)()).toISOString()
           await patch(target, { spec: { requests: { restore: { id: request, source: target.metadata.name, at } } } })
           if (!wait) { out.line(`${target.metadata.namespace}/${target.metadata.name}${where}: restore asked; peat show ${a} follows it`); return 0 }
@@ -197,8 +199,10 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         return await make(checkName(b), { parent: a, at }, parent.metadata.namespace, `making ${a} as it was at ${at}, as a new database`)
       }
       case 'reset': {
-        if (!opts['parent']) throw new Refused('peat reset <db> --parent resets a child to its parent\'s current state')
+        if (!opts['parent']) throw new Refused('peat reset <db> --parent --yes resets a child to its parent\'s current state')
         const target = await find(checkName(a))
+        // it discards data from the owner's view, as a delete does: asked for the same way, saying what is kept and for how long
+        if (!opts['yes']) { out.line(`resetting ${target.metadata.namespace}/${a}${where} puts it back to the current state of its parent${target.spec?.parent ? ` ${target.spec.parent}` : ''} and discards what was written to ${a} itself: what it holds now is kept in storage for the platform's delete hold (7 days unless the platform sets another), then removed: add --yes`); return 1 }
         const request = new Date((deps.now ?? Date.now)()).toISOString()
         await patch(target, { spec: { requests: { reset: request } } })
         if (!wait) { out.line(`${target.metadata.namespace}/${target.metadata.name}${where}: reset asked; peat show ${a} follows it`); return 0 }
@@ -391,7 +395,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
 /** `peat help`: the commands and options, as the header of this file gives them. */
 const HELP = [
   'peat: a platform\'s databases, through your own Kubernetes login',
-  '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>', '  peat restore <db> --in-place --at <time | log position>', '  peat reset <db> --parent',
+  '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>', '  peat restore <db> --in-place --at <time | log position> --yes', '  peat reset <db> --parent --yes',
   '  peat replica <of> <db>', '  peat stop <db>', '  peat rollover <db> [--unlogged]', '  peat resize <db> --memory <size> [--request <size>] | --min <size> --max <size>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
   'options: -n/--namespace (default: the kubeconfig context\'s), -A (look a database up in every namespace), --kubeconfig, --context, --no-wait, --timeout <seconds>',
 ]

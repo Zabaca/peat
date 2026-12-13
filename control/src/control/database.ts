@@ -79,6 +79,8 @@ export async function recordStep(d: Db, size: StartPlan): Promise<void> {
 }
 /** A start refused because the database is closed (its object, read past every cache, says so). */
 export class ClosedDb extends Error {}
+/** A start refused because the record it was handed names a timeline the database has left since it was read (a reset, a restore in place, a recovery under its name): the caller reads again. */
+export class StaleDb extends Error {}
 /**
  * Make the database's compute exist: the spec Secret current, the Service, and the Deployment at one replica (made if it is not there).
  * Returns the pod's name when a pod already exists, else the Deployment's. A closed database is refused, except for the platform's own
@@ -94,7 +96,10 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
   const existing = await livePod(d.name)
   const dep = await kube('GET', depPath(d.name))
   if (existing && dep.status === 200 && dep.json.spec.replicas === 1) return existing.metadata.name
-  if (!opts.evenClosed && (await freshDb(d))?.closed) throw new ClosedDb(`${d.name} is closed: it is opened before anything connects`)
+  const fresh = opts.evenClosed ? null : await freshDb(d)
+  if (fresh?.closed) throw new ClosedDb(`${d.name} is closed: it is opened before anything connects`)
+  // the same read says whether the record handed here is still the database's: a compute is never made for a timeline the database has left
+  if (fresh && fresh.timeline !== d.timeline) throw new StaleDb(`${d.name} was read before its timeline changed (${d.timeline}, now ${fresh.timeline}): it is read again and started on the one it names now`)
   // created once and left to cert-manager to renew: `apply` replaces on a conflict, and a replace of a custom resource needs its resourceVersion (found 2026-11-19, the first wake: 422), so an existing one is not touched
   await ensureCertificate(d.name)
   // the spec is written new for a pod made from a new template (a wake from sleep, a first start); at one replica with no live pod the pod is made from the template as it
@@ -220,7 +225,8 @@ export async function lowerStep(d: Db, mine: any[], requireSmaller = true): Prom
 }
 export const rootOf = (d: Db): string => d.parent.split('/')[0] === '' ? d.name : d.parent // a branch's login is its root's; parent holds the root's name for a branch of a branch too (see makeBranch)
 
-export async function stopCompute(name: string, waitGone = false, markAsleep = true): Promise<void> {
+/** Stops the database's compute. Answers whether it is known to be gone: false only for a caller that waits (`waitGone`) whose wait ended with a pod still there (see computeGone). */
+export async function stopCompute(name: string, waitGone = false, markAsleep = true): Promise<boolean> {
   // scale to zero first (so nothing makes the pod again), then delete what is left (a pod on a machine that is gone would otherwise sit `Terminating` for as long as the machine is off)
   const sc = await kube('PATCH', depPath(name), { spec: { replicas: 0 } }, 'application/merge-patch+json')
   if (sc.status >= 300 && sc.status !== 404) ok(sc, `scale compute-${name} down`)
@@ -233,17 +239,24 @@ export async function stopCompute(name: string, waitGone = false, markAsleep = t
   // take 45 to 60 s to reach a client (seen 2026-11-19, the compute-worker cut: the pod and the gateway's own address answered at +13 to +27 s, the Service at +44 to +62 s). It is made again by the next start.
   // waitGone: the caller is about to delete the compute's timeline. A compute that is still shutting down keeps its walproposer reconnecting to the safekeepers, which answer "timeline not found" (3 ERROR lines on the
   // safekeepers per deleted compute, found 2026-11-18: an earlier version deleted the timeline right after asking the pod to go). So wait until the pod is gone (at most 20 s) before the timeline is deleted.
-  if (!waitGone) return
-  await computeGone(name)
+  if (!waitGone) return true
+  const gone = await computeGone(name)
   if (markAsleep) asleep()
+  return gone
 }
-/** Waits until the database's compute pods are gone (at most 20 s). */
-async function computeGone(name: string): Promise<void> {
-  for (let i = 0; i < 40; i++) {
+/** How long a stop waits for the compute's pods to be gone: 40 looks, half a second apart (a test shortens it). */
+export const goneWait = { looks: 40, everyMs: 500 }
+/**
+ * Waits until the database's compute pods are gone (at most 20 s), and answers whether they are. A pod on a machine that is off stays `Terminating` for as long as the machine is, so the wait
+ * ends with it still there: what that means is the caller's (a delete goes on; a reset or a restore in place does not switch the timeline under it).
+ */
+async function computeGone(name: string): Promise<boolean> {
+  for (let i = 0; i < goneWait.looks; i++) {
     const left = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods').json.items as any[]
-    if (left.length === 0) return
-    await new Promise((res) => setTimeout(res, 500))
+    if (left.length === 0) return true
+    await new Promise((res) => setTimeout(res, goneWait.everyMs))
   }
+  return false
 }
 
 /**

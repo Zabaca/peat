@@ -16,7 +16,7 @@ import { replacementOpen } from './safekeepers'
 import { isLeader } from './leader'
 import { attachedPageserverApi, createDb, deleteDb, makeBranch, makeReplica, notDeleting, Refused, usedPorts } from './calls'
 import { cleanupMove, deleteOldCopies, MOVE_STATES_DONE, movesRunning, runMove, runMoveBack, stopsRunning, WOKEN_AFTER_STOP } from './move-run'
-import { dropRepoint, repointsRunning, runRepoint } from './repoint-run'
+import { dropRepoint, repointsRunning, runRepoint, settleRebuilt } from './repoint-run'
 
 // ---- the Database objects: made, closed, opened, stopped and deleted as they ask (databaseAction, databases.ts, decides)
 const finalize = (o: any) => kube('PATCH', dbObjectPath(o.metadata.namespace, o.metadata.name), { metadata: { finalizers: [...(o.metadata.finalizers ?? []), FINALIZER] } }, 'application/merge-patch+json')
@@ -97,6 +97,10 @@ export async function reconcileDatabases() {
         await saveDb(recs.get(name)!.db, { ...(o.spec?.closed ? { phase: 'Closed', message: "closed: its status was written again from the platform's record of it" } : { phase: 'Ready', message: "ready: its status was written again from the platform's record of it" }), ...(Object.keys(answered).length ? { answered } : {}) })
         await endMaking(RECORDS, name).catch((e) => console.log(`database ${key}: release its claim: ${e}`))
         console.log(`database: ${key}: its status written again from its record`)
+        // a reset or a restore in place that was under way when the status went is ended now, by what the record names: its request reads answered from here on, so nothing would go on with
+        // its mark, and a mark left behind is a timeline switch waiting for whatever comes next
+        const run = settleRebuilt(ns, name).catch((e) => console.log(`repoint ${key}: ended after its status was written again: ${e}`)).finally(() => repointsRunning.delete(key))
+        repointsRunning.set(key, run)
       } else if (act.do === 'make') {
         if (o.status?.phase !== 'Failed') await patchDbStatus(ns, name, { phase: 'Creating', message: `making a ${act.kind === 'root' ? 'new database' : act.kind === 'branch' ? (act.at ? `restore of ${act.from} at ${act.at}` : `branch of ${act.from}`) : `replica of ${act.from}`}` })
         const d = act.kind === 'root' ? await createDb(name, act.pg, ns) : act.kind === 'branch' ? (await makeBranch(act.from!, name, act.at, ns)).db : await makeReplica(act.from!, name, ns)
