@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  allowsUnlogged, AUTOMATIC_EVERY_MS, unloggedFrom, currentDuringRollover, DEFAULT_ROLLOVER_SETTINGS, failuresToday, faultFor, isStandbyPod, platformStop, quietFrom, ROLL_LABEL, rolloverHandles, type RolloverFacts, rolloverExecPods, rolloverOwns, rolloverSettingsOf, type RolloverStatus,
+  allowsUnlogged, AUTOMATIC_EVERY_MS, conninfoOf, databasesFrom, DATABASES_SQL, psqlCommand, UNLOGGED_SQL, unloggedFrom, currentDuringRollover, DEFAULT_ROLLOVER_SETTINGS, failuresToday, faultFor, isStandbyPod, platformStop, quietFrom, ROLL_LABEL, rolloverHandles, type RolloverFacts, rolloverExecPods, rolloverOwns, rolloverSettingsOf, type RolloverStatus,
   rolloverVerdict, SETTINGS_ANNOTATION, settingsStamp, staleReason, standbyAnswer, withoutComments,
 } from '../src/rollover'
 
@@ -57,8 +57,8 @@ describe('what a pod made for a rollover starts from: never the primary spec unl
 })
 
 describe('when a rollover starts, and what stops it', () => {
-  test('a person\'s request starts it at once, and clears the failures', () => {
-    expect(rolloverVerdict(facts({ command: true }))).toMatchObject({ kind: 'start', trigger: 'command', resetFailures: true })
+  test('a person\'s request starts it at once', () => {
+    expect(rolloverVerdict(facts({ command: true }))).toMatchObject({ kind: 'start', trigger: 'command' })
     expect(rolloverVerdict(facts({ command: true, status: { failures: 5, failuresSince: new Date(NOW - 1000).toISOString(), phase: 'stopped' } }))).toMatchObject({ kind: 'start' })
   })
   test('nothing asks: nothing happens; one under way is left to itself', () => {
@@ -91,29 +91,37 @@ describe('when a rollover starts, and what stops it', () => {
     expect(rolloverVerdict(facts({ stale: 'old', status: failed(3_600_000) }))).toMatchObject({ kind: 'stopped' })
     // a day later the count has aged out, but the stop is the status's own and stays
     expect(rolloverVerdict(facts({ stepUp: true, status: { phase: 'stopped', message: 'stopped: 3 rollovers failed', failures: 3, failuresSince: new Date(NOW - 25 * 3_600_000).toISOString() } }))).toMatchObject({ kind: 'stopped' })
-    // a person's request is taken, and starts it again
-    expect(rolloverVerdict(facts({ command: true, status: { phase: 'stopped' } }))).toMatchObject({ kind: 'start', resetFailures: true })
+    // a person's request is taken, and starts a rollover: only one that ends well clears the stop (the status's stoppedAt stays through a start and a put-off, and the next automatic verdict is still the stop)
+    expect(rolloverVerdict(facts({ command: true, status: { phase: 'stopped' } }))).toMatchObject({ kind: 'start' })
+    const afterPutOff: RolloverStatus = { phase: 'waiting', stoppedAt: new Date(NOW - 5 * 86_400_000).toISOString(), message: 'put off: no room' }
+    expect(rolloverVerdict(facts({ stepUp: true, status: afterPutOff }))).toMatchObject({ kind: 'stopped' })
+    expect(rolloverVerdict(facts({ stepUp: true, status: { ...afterPutOff, stoppedAt: undefined } }))).toMatchObject({ kind: 'start' })
     expect(failuresToday(failed(3_600_000), NOW)).toBe(3)
     expect(failuresToday(failed(25 * 3_600_000), NOW)).toBe(0)
     expect(failuresToday({ failures: 2 }, NOW)).toBe(0)
   })
-  test('every automatic rollover on the platform stops when the last three databases to try one all failed, and a person\'s success starts them again', () => {
+  test('every automatic rollover on the platform stops when the switch failed on three databases, and only the operator\'s resumeAfter clears it', () => {
     const at = (min: number) => new Date(NOW - min * 60_000).toISOString()
     const db = (name: string, r: RolloverStatus) => ({ metadata: { name }, status: { rollover: r } })
-    const failed = (name: string, min: number, kind: 'release' | 'step' | 'command' = 'release') => db(name, { phase: 'failed', kind, endedAt: at(min) })
+    const failed = (name: string, min: number) => db(name, { phase: 'failed', kind: 'release', endedAt: at(min), switchFailedAt: at(min) })
     expect(platformStop([failed('a', 3), failed('b', 2), failed('c', 1)])).toMatchObject({ databases: ['a', 'b', 'c'] })
     expect(platformStop([failed('a', 3), failed('b', 2)])).toBeNull()
     // the same database failing again is one database
-    expect(platformStop([failed('a', 3), db('a', { phase: 'failed', kind: 'release', endedAt: at(1) }), failed('b', 2)])).toBeNull()
-    // one that ended well after them breaks the run, whoever asked for it
-    expect(platformStop([failed('a', 4), failed('b', 3), failed('c', 2), db('d', { phase: 'done', kind: 'command', endedAt: at(1) })])).toBeNull()
-    // one that ended well before them does not
-    expect(platformStop([db('d', { phase: 'done', kind: 'release', endedAt: at(9) }), failed('a', 4), failed('b', 3), failed('c', 2)])).not.toBeNull()
-    // a person's own failed request is not an automatic one; a database that stopped after its third failure still counts as failed
-    expect(platformStop([failed('a', 3, 'command'), failed('b', 2), failed('c', 1)])).toBeNull()
-    expect(platformStop([db('a', { phase: 'stopped', kind: 'release', endedAt: at(3) }), failed('b', 2), failed('c', 1)])).not.toBeNull()
+    expect(platformStop([failed('a', 3), db('a', { phase: 'failed', kind: 'release', endedAt: at(1), switchFailedAt: at(1) }), failed('b', 2)])).toBeNull()
+    // a rollover that ended well after them, a person's too, on another database or on their own, clears nothing: the failure of a switch is kept
+    expect(platformStop([failed('a', 4), failed('b', 3), failed('c', 2), db('d', { phase: 'done', kind: 'command', endedAt: at(1) })])).not.toBeNull()
+    expect(platformStop([db('a', { phase: 'done', kind: 'command', endedAt: at(1), switchFailedAt: at(4) }), failed('b', 3), failed('c', 2)])).not.toBeNull()
+    // a database whose rollover never failed at its switch (a check, a put-off, a standby that was not made) is not counted, whatever its phase
+    expect(platformStop([db('a', { phase: 'failed', kind: 'release', endedAt: at(3) }), failed('b', 2), failed('c', 1)])).toBeNull()
+    // the operator clears it: failures before computes.rollover.resumeAfter are not counted
+    const three = [failed('a', 3), failed('b', 2), failed('c', 1)]
+    expect(platformStop(three, NOW - 90_000)).toBeNull()
+    expect(platformStop(three, NOW - 600_000)!.message).toContain('computes.rollover.resumeAfter')
+    // three new failures after it stop the platform again
+    expect(platformStop([...three, failed('d', 0.5)], NOW - 90_000)).toBeNull()
+    expect(platformStop([failed('c', 1), failed('d', 0.5), failed('e', 0.4)], NOW - 90_000)).not.toBeNull()
     // it holds every automatic start; a person's goes on
-    const stop = platformStop([failed('a', 3), failed('b', 2), failed('c', 1)])!.message
+    const stop = platformStop(three)!.message
     expect(rolloverVerdict(facts({ stepUp: true, platformStop: stop }))).toMatchObject({ kind: 'wait', message: stop })
     expect(rolloverVerdict(facts({ command: true, platformStop: stop }))).toMatchObject({ kind: 'start' })
   })
@@ -148,6 +156,22 @@ describe('when a rollover starts, and what stops it', () => {
   test('the unlogged tables that hold rows are the lines of the query that end in t', () => {
     expect(unloggedFrom('public.a|t\npublic.b|f\n"my table"|t\n')).toBe(2)
     expect(unloggedFrom('')).toBe(0)
+    // the check does not wait for a table a tenant holds locked: a lock wait of 2 s and a statement of 10 s, set before the first query
+    expect(UNLOGGED_SQL.indexOf("lock_timeout = '2s'")).toBeGreaterThanOrEqual(0)
+    expect(UNLOGGED_SQL.indexOf("lock_timeout")).toBeLessThan(UNLOGGED_SQL.indexOf('exists('))
+    expect(UNLOGGED_SQL).toContain("statement_timeout = '10s'")
+  })
+  test('a database name is a name, never a connection string: psql is asked for it as dbname=\'...\' with the quote and the backslash escaped, and the names come back from hex whatever they hold', () => {
+    expect(conninfoOf('app')).toBe("dbname='app'")
+    expect(conninfoOf('a=b host=evil')).toBe("dbname='a=b host=evil'")
+    expect(conninfoOf("it's")).toBe("dbname='it\\'s'")
+    expect(conninfoOf('back\\slash')).toBe("dbname='back\\\\slash'")
+    expect(conninfoOf('postgresql://x/y')).toBe("dbname='postgresql://x/y'")
+    expect(psqlCommand('a=b')[psqlCommand('a=b').indexOf('-d') + 1]).toBe("dbname='a=b'")
+    expect(DATABASES_SQL).toContain("encode(convert_to(datname, 'UTF8'), 'hex')")
+    const hex = (n: string) => Buffer.from(n).toString('hex')
+    expect(databasesFrom(`${hex('app')}\n${hex('two\nlines')}\n${hex("we=ird'db")}\n`)).toEqual(['app', 'two\nlines', "we=ird'db"])
+    expect(databasesFrom('')).toEqual([])
   })
   test('a person says to go ahead with unlogged tables by a word after the request', () => {
     expect(allowsUnlogged('2026-12-12T12:00:00.000Z unlogged')).toBe(true)
@@ -225,7 +249,7 @@ describe('the exec the operator grants a rollover', () => {
 describe('the settings, from the environment the operator hands the control layer', () => {
   test('defaults, and a value that is no duration or number is the default', () => {
     expect(rolloverSettingsOf({})).toEqual(DEFAULT_ROLLOVER_SETTINGS)
-    expect(rolloverSettingsOf({ ROLLOVER_LONG_TRANSACTION: '10s', ROLLOVER_WAIT: '30s', ROLLOVER_PUT_OFF: '5m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h', ROLLOVER_ENABLED: 'false' })).toEqual({ enabled: false, longTransactionMs: 10_000, waitMs: 30_000, putOffMs: 300_000, failuresPerDay: 5, staleAfterMs: 48 * 3_600_000 })
+    expect(rolloverSettingsOf({ ROLLOVER_LONG_TRANSACTION: '10s', ROLLOVER_WAIT: '30s', ROLLOVER_PUT_OFF: '5m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h', ROLLOVER_ENABLED: 'false', ROLLOVER_RESUME_AFTER: '2026-12-01T00:00:00Z' })).toEqual({ enabled: false, longTransactionMs: 10_000, waitMs: 30_000, putOffMs: 300_000, failuresPerDay: 5, staleAfterMs: 48 * 3_600_000, resumeAfter: Date.parse('2026-12-01T00:00:00Z') })
     expect(rolloverSettingsOf({ ROLLOVER_WAIT: 'soon', ROLLOVER_FAILURES_PER_DAY: 'many' })).toEqual(DEFAULT_ROLLOVER_SETTINGS)
   })
 })

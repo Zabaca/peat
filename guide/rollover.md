@@ -31,10 +31,10 @@ default/orders: rolled over; writes waited about 3.0 s; 4 session(s) were open
    safekeepers refuse it for good and it answers the log position it stopped at.
 4. Only that answer, a success carrying the position, lets the standby be promoted, at that position. The old compute has stopped
    before the new one writes: no moment has two writers. On every other outcome (no answer, a refusal, an answer with no position)
-   the standby is not promoted at all: the control layer removes the standby and the old pod, waits until **every** pod of the
-   database is gone, and only then makes a new compute from the stored spec, which settles the log with the safekeepers itself,
-   as a plain replacement does. If a pod cannot be confirmed gone, no new compute is made: the database is left stopped, the status
-   says so, and it starts at its next connection.
+   the standby is not promoted at all: the control layer removes the standby and the old pod and starts a new compute at once, as
+   a plain replacement does. That start writes a fresh spec and settles the log with the safekeepers at a higher term, which shuts
+   out any writer that is left (the old compute, or a standby that was promoted) for good. It does not wait for the old pods to be
+   gone, and a connection that wakes the database meanwhile starts the same compute.
 5. The standby becomes the database's compute, and the old pod goes.
 
 **What a client sees.** A connection made during the switch waits a few seconds (`status.rollover.gapMs` says how long) and then
@@ -50,20 +50,24 @@ no failure counted) and tried again.
 **Unlogged tables** are in no log, so they come up empty after a rollover, as after any restart. A rollover the platform starts by
 itself therefore does not run on a database whose unlogged tables hold rows: it waits for the database's next sleep, the restart
 hours or a person, and `status.rollover` says why. `peat rollover <db>` on such a database says so and goes ahead only with
-`--unlogged`; the status then says how many tables came up empty.
+`--unlogged`; the status then says how many tables came up empty. The check does not wait for a table that is locked: it waits 2
+seconds for a lock and 10 seconds for a statement, and when it cannot be made the rollover is put off (no failure counted) and the
+old compute is not touched.
 
 ## When it starts
 
 - **You ask for it:** `peat rollover <db>`, or set `spec.requests.rollover` of the Database to a new value. It goes at once, at any
-  hour. It clears the failures counted against the database, and the stop below.
+  hour. It is not held by the put-off an earlier rollover left. It clears the failures counted against the database, and the stop
+  below, only when it ends well: a request that is put off (no room, a long transaction, unlogged rows) clears nothing.
 - **Its size is in a higher step than its compute runs in**, because you gave it a larger fixed size or a higher range: your resize
   goes at once, at any hour, too. The new compute has the higher step's buffer and connection limit. A size that no machine can
   hold does not count (the compute runs in the highest step a machine can place, and that is the step it is judged against), growth
   by autoscale never starts one (a database that grows by itself keeps its step until it next starts), and a lower size never does.
 - **Its compute is older than the platform:** a new compute image, or new settings that a start fixes (the steps, the cache rules).
   Inside `upgrades.restartHours` when you set them, else a day (`computes.rollover.staleAfter`) after the platform first saw it. It
-  never switches inside `upgrades.quietHours`: one that is preparing when they begin waits for them to end. A compute made by a
-  release before the rollover is rolled the same way. A plain upgrade replaces no running compute at once.
+  never switches inside `upgrades.quietHours`: one that is preparing when they begin is put off and its standby is removed (it
+  is not kept running for hours), and it is tried again after they end. A compute made by a release before the rollover is rolled
+  the same way. A plain upgrade replaces no running compute at once.
 
 Automatic rollovers (the last two) happen at most once an hour for a database, counted from the end of the last automatic one; a
 person's own rollover does not hold your resize's.
@@ -83,17 +87,28 @@ A rollover does not start, or waits, when:
 
 ## When it stops
 
+Only a failure of the **switch** counts: the door was shut, the old compute was asked to stop, and the standby did not take over. A
+check that could not be made, a standby that was not made, no room, a long transaction, a standby that could not catch up and quiet
+hours beginning are put-offs: they count against nothing, because a tenant can bring each of them about and none of them cuts a
+session.
+
 - A database whose automatic rollovers failed `computes.rollover.failuresPerDay` (3) times in a day stops starting them by itself,
-  and says so in `status.rollover` (`phase: stopped`). The stop does not age out: a person clears it by asking for a rollover
-  (`peat rollover <db>`), which also runs it.
-- When the last three databases to try an automatic rollover (a release's or a resize's) have all failed, with none ending well
-  since, **every** automatic rollover on the platform stops and the Platform's `status.rollover` says so. Three is the least that is
-  a pattern and not one database's own trouble (a release that rolls badly), and stopping costs little: a stale compute takes the
-  new settings at its next sleep or in the restart hours, as before. A person clears it by asking for a rollover that ends well
-  (`peat rollover <db>` on any database).
+  and says so in `status.rollover` (`phase: stopped`, `stoppedAt`) and in an event on the Database. The stop does not age out. A
+  person asks for a rollover (`peat rollover <db>`), which also runs it, and **it clears the stop only when it ends well**: a
+  request that is merely put off leaves it.
+- When the switch of an automatic rollover (a release's or a resize's) has failed on three different databases, **every**
+  automatic rollover on the platform stops and the Platform's `status.rollover` says so. Three is the least that is a pattern and
+  not one database's own trouble (a release that rolls badly), and stopping costs little: a stale compute takes the new settings at
+  its next sleep or in the restart hours, as before. A rollover that ends well, a person's included, does not clear it, because
+  the person could be the tenant who caused it. **Only the platform operator clears it**, by setting the Platform's
+  `computes.rollover.resumeAfter` to the time now: failures before that time are not counted. (A person's own request still
+  runs while the platform is stopped.)
 - The owner of a database can opt it out of automatic rollovers, for a database that must not be touched this way:
   `spec.rollover.automatic: false`. It is then replaced at its next sleep or in the restart hours as before, and a person's
   request still rolls it.
+
+A rollover that fails, and a database that stops, raise an event on the Database (`kubectl describe database <name>`), so that
+you find out without reading its status.
 
 ## When it fails
 
@@ -101,7 +116,7 @@ A rollover does not start, or waits, when:
 standby is removed, the compute's Deployment is put back as it was, and the old compute keeps serving. A lost or replaced old pod
 (a machine lost while the standby was being made) ends the rollover at once the same way, so that the database is never left with
 only a replica. Once the old compute was asked to stop, the way back is the cold one described above: the database answers again
-within a cold start, with every acknowledged commit in it. What fails after the status says `done` is told and never undone: the
+within a cold start (a fresh compute started at once), with every acknowledged commit in it. What fails after the status says `done` is told and never undone: the
 promoted compute serves, and nothing takes it down.
 
 If the control layer itself restarts in the middle, the one that takes over reads the status. Before the ask it puts the rollover
@@ -116,6 +131,6 @@ connections as its primary).
 
 ## Settings
 
-`computes.rollover` on the Platform: `enabled`, `longTransaction`, `wait`, `putOff`, `failuresPerDay`, `staleAfter`. With
+`computes.rollover` on the Platform: `enabled`, `longTransaction`, `wait`, `putOff`, `failuresPerDay`, `staleAfter`, `resumeAfter`. With
 `enabled: false` nothing starts by itself and `peat rollover` still works. `spec.rollover.automatic: false` on a Database opts it out;
 see [Settings](settings.md).

@@ -367,6 +367,7 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'ROLLOVER_PUT_OFF', value: s.computes.rollover.putOff },
     { name: 'ROLLOVER_FAILURES_PER_DAY', value: String(s.computes.rollover.failuresPerDay) },
     { name: 'ROLLOVER_STALE_AFTER', value: s.computes.rollover.staleAfter },
+    ...(s.computes.rollover.resumeAfter !== undefined ? [{ name: 'ROLLOVER_RESUME_AFTER', value: s.computes.rollover.resumeAfter }] : []),
     { name: 'QUIET_HOURS', value: JSON.stringify(s.upgrades.quietHours) },
     // a compute waits 10 s, not Neon's 150 s, on a pageserver that stopped answering, and a dial to a machine that lost power gives up after 5 s
     { name: 'PS_RESPONSE_DISCONNECT_MS', value: '10000' },
@@ -434,7 +435,7 @@ export function controlAccount(r: Resolved): Manifest[] {
     ...role(r, n.gatewayNamespace, [rule([''], ['pods'], ['get', 'list', 'delete'])]),
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(r, `${CONTROL_ACCOUNT}-nodes`), rules: [rule([''], ['nodes'], ['get', 'list', 'patch'])] },
     // the databases' records: the Database objects of every namespace, their status and their finalizer (the API makes one in the database namespace, or the namespace it is asked for)
-    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(r, `${CONTROL_ACCOUNT}-databases`), rules: [rule([GROUP], ['databases'], ['get', 'list', 'watch', 'create', 'patch', 'update', 'delete']), rule([GROUP], ['databases/status'], ['get', 'patch', 'update'])] },
+    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(r, `${CONTROL_ACCOUNT}-databases`), rules: [rule([GROUP], ['databases'], ['get', 'list', 'watch', 'create', 'patch', 'update', 'delete']), rule([GROUP], ['databases/status'], ['get', 'patch', 'update']), rule([''], ['events'], ['create'])] },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRoleBinding', metadata: meta(r, `${CONTROL_ACCOUNT}-databases`), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: `${CONTROL_ACCOUNT}-databases` }, subjects: [{ kind: 'ServiceAccount', name: CONTROL_ACCOUNT, namespace: n.namespace }] },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRoleBinding', metadata: meta(r, `${CONTROL_ACCOUNT}-nodes`), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: `${CONTROL_ACCOUNT}-nodes` }, subjects: [{ kind: 'ServiceAccount', name: CONTROL_ACCOUNT, namespace: n.namespace }] },
   ]

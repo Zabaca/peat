@@ -451,8 +451,8 @@ describe('a rollover\'s exec, granted while it runs', () => {
 
 describe('the Platform\'s status says when every automatic rollover is stopped', () => {
   const failed = (name: string, min: number) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {},
-    status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 18, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 }, rollover: { phase: 'failed', kind: 'release', endedAt: new Date(Date.now() - min * 60_000).toISOString() } } })
-  test('the last three databases to try an automatic rollover all failed: stopped, with their names; a rollover that ended well after them clears it', async () => {
+    status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 18, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 }, rollover: { phase: 'failed', kind: 'release', endedAt: new Date(Date.now() - min * 60_000).toISOString(), switchFailedAt: new Date(Date.now() - min * 60_000).toISOString() } } })
+  test('the switch of an automatic rollover failed on three databases: stopped, with their names; no rollover that ends well clears it, only the Platform\'s computes.rollover.resumeAfter does', async () => {
     k.put(platform())
     await reconcile(k)
     expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toBeUndefined()
@@ -461,9 +461,20 @@ describe('the Platform\'s status says when every automatic rollover is stopped',
     const said = (k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover
     expect(said).toMatchObject({ stopped: true, databases: ['a', 'b', 'c'] })
     expect(said.message).toContain('every automatic rollover is stopped')
+    expect(said.message).toContain('computes.rollover.resumeAfter')
+    // a rollover that ended well after them, on another database or on one of theirs, does not clear it
     const ok = failed('d', 0)
     ;(ok.status.rollover as any).phase = 'done'
+    delete (ok.status.rollover as any).switchFailedAt
     k.put(ok)
+    const a = failed('a', 3)
+    ;(a.status.rollover as any).phase = 'done'
+    k.put(a)
+    await reconcile(k)
+    expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toMatchObject({ stopped: true })
+    // the operator clears it: the failures before the time it names are not counted
+    const p = k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat') as any
+    k.put({ ...p, spec: { ...p.spec, computes: { ...(p.spec.computes ?? {}), rollover: { resumeAfter: new Date().toISOString() } } } })
     await reconcile(k)
     expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toBeUndefined()
   })

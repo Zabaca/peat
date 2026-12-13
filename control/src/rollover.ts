@@ -49,12 +49,16 @@ export interface RolloverStatus {
   startedAt?: string
   switchedAt?: string
   putOffUntil?: string
-  /** Failures in the last day (a person's request clears them). */
+  /** Failures of the switch in the last day (only a rollover that ends well clears them: a person's request that is merely put off does not). */
   failures?: number
   failuresSince?: string
+  /** Set when the database's own automatic rollovers were stopped by its failures; kept until a rollover of it ends well (a person's request that is put off does not clear it, and nothing ages it out). */
+  stoppedAt?: string
+  /** When the switch of an automatic rollover of this database last failed. Kept through later rollovers that end well, so the platform's stop cannot be undone by one: only the platform operator clears that stop. */
+  switchFailedAt?: string
   /** The id of the last rollover that ended with the standby serving: a standby pod of this id starts as the primary when it is started again. */
   completed?: string
-  /** When the last rollover ended (done or failed): the hour between two automatic rollovers of a database, and the platform-wide stop, read from it. */
+  /** When the last rollover ended (done or failed): the hour between two automatic rollovers of a database, read from it. */
   endedAt?: string
   /** Set just before the old compute is asked to stop: from then on a layer that finds the rollover cannot take the old compute for a writer. */
   terminateAskedAt?: string
@@ -80,8 +84,10 @@ export interface RolloverSettings {
   failuresPerDay: number
   /** Without restart hours, how long a compute that runs an old release or old settings is left before it is rolled. */
   staleAfterMs: number
+  /** The platform operator's clearing of the platform-wide stop: failures of a switch before this time (ms since the epoch; 0 for never) are not counted. */
+  resumeAfter: number
 }
-export const DEFAULT_ROLLOVER_SETTINGS: RolloverSettings = { enabled: true, longTransactionMs: 5000, waitMs: 120_000, putOffMs: 900_000, failuresPerDay: 3, staleAfterMs: 86_400_000 }
+export const DEFAULT_ROLLOVER_SETTINGS: RolloverSettings = { enabled: true, longTransactionMs: 5000, waitMs: 120_000, putOffMs: 900_000, failuresPerDay: 3, staleAfterMs: 86_400_000, resumeAfter: 0 }
 export const rolloverSettingsOf = (env: Record<string, string | undefined>): RolloverSettings => {
   const n = (k: string, f: number) => { const v = Number(env[k]); return env[k] && Number.isFinite(v) && v >= 0 ? v : f }
   const ms = (k: string, f: number) => { try { return env[k] ? durationMs(String(env[k])) : f } catch { return f } }
@@ -92,6 +98,7 @@ export const rolloverSettingsOf = (env: Record<string, string | undefined>): Rol
     putOffMs: ms('ROLLOVER_PUT_OFF', DEFAULT_ROLLOVER_SETTINGS.putOffMs),
     failuresPerDay: Math.max(1, Math.floor(n('ROLLOVER_FAILURES_PER_DAY', DEFAULT_ROLLOVER_SETTINGS.failuresPerDay))),
     staleAfterMs: ms('ROLLOVER_STALE_AFTER', DEFAULT_ROLLOVER_SETTINGS.staleAfterMs),
+    resumeAfter: Number.isFinite(Date.parse(String(env['ROLLOVER_RESUME_AFTER'] ?? ''))) ? Date.parse(String(env['ROLLOVER_RESUME_AFTER'])) : 0,
   }
 }
 
@@ -167,7 +174,7 @@ export interface RolloverFacts {
 }
 export type RolloverVerdict =
   | { kind: 'none' }
-  | { kind: 'start'; trigger: RolloverKind; why: string; resetFailures: boolean }
+  | { kind: 'start'; trigger: RolloverKind; why: string }
   | { kind: 'wait'; message: string; until?: number; staleSince?: number }
   | { kind: 'stopped'; message: string }
 
@@ -182,7 +189,7 @@ const windowText = (w: Window) => `${w.start} to ${w.end}${w.timeZone ? ` ${w.ti
 export const AUTOMATIC_EVERY_MS = 3_600_000
 /**
  * What a database that is awake and not being rolled does about a rollover now. Pure: the same facts give the same verdict.
- * A person's request is always taken, at any hour and on any day (it clears the failures, the stop and a put-off) but still waits for a free machine and for a moment with no long transaction;
+ * A person's request is always taken, at any hour and on any day (it ignores the put-off, and a rollover of it that ends well clears the failures and the stop; one that is only put off clears nothing) but still waits for a free machine and for a moment with no long transaction;
  * the owner's change of step is a person's resize and goes at once too; a stale compute is rolled inside the restart hours when the platform names some, and otherwise a day after it was first seen,
  * and never inside the quiet hours (one that is under way when they begin waits for them to end: control/rollover.ts). Three failures in a day stop a database's automatic rollovers until a person
  * asks for one; `platformStop` stops every database's. A database an automatic rollover ended well on less than an hour ago is not rolled again by itself.
@@ -195,8 +202,8 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
   const trigger: { kind: RolloverKind; why: string } | null = f.command ? { kind: 'command', why: 'asked for with requests.rollover' } : f.stepUp ? { kind: 'step', why: "the memory its owner asks for is above the step its compute runs in" } : f.stale ? { kind: 'release', why: f.stale } : null
   if (!trigger) return s?.staleSince && !f.stale ? { kind: 'wait', message: '' } : { kind: 'none' }
   if (!f.command) {
-    // until a person asks: the stop does not age out
-    if (s?.phase === 'stopped' || failuresToday(s, f.now) >= f.settings.failuresPerDay) return { kind: 'stopped', message: `stopped: ${failuresToday(s, f.now) || f.settings.failuresPerDay} rollovers failed in a day; it starts no more by itself until a person asks for one (peat rollover <name>)` }
+    // until a rollover of it ends well (a person's request asks for one; one that is only put off does not clear the stop): the stop does not age out
+    if (s?.stoppedAt || s?.phase === 'stopped' || failuresToday(s, f.now) >= f.settings.failuresPerDay) return { kind: 'stopped', message: `stopped: ${failuresToday(s, f.now) || f.settings.failuresPerDay} rollovers failed in a day; it starts no more by itself until a person asks for one (peat rollover <name>)` }
     if (f.platformStop) return { kind: 'wait', message: f.platformStop }
     // an automatic rollover that ended well an hour ago at most is not followed by another automatic one (a step it cannot reach, a stale mark that does not clear: no loop); a person's request is not one of those
     const done = s?.phase === 'done' && s.kind !== 'command' ? Date.parse(String(s.endedAt ?? '')) : NaN
@@ -215,26 +222,24 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
       if (!windowAt(f.restartHours, new Date(f.now))) return { kind: 'wait', message: `stale (${trigger.why}): rolled in the restart hours`, staleSince: first }
     } else if (f.now - first < f.settings.staleAfterMs) return { kind: 'wait', message: `stale (${trigger.why}): rolled ${Math.round(f.settings.staleAfterMs / 3_600_000)} h after it was first seen`, staleSince: first }
   }
-  return { kind: 'start', trigger: trigger.kind, why: trigger.why, resetFailures: f.command }
+  return { kind: 'start', trigger: trigger.kind, why: trigger.why }
 }
 
-/** How many databases in a row must have failed an automatic rollover, with none ending well between, for every automatic rollover on the platform to stop: one database failing is its own trouble, two may be chance, three is a pattern (a release that rolls badly), and the cost of stopping early is small (a stale compute takes the settings at its next sleep or in the restart hours, as before). */
+/** How many databases must have had the switch of an automatic rollover fail, since the platform operator last cleared it, for every automatic rollover on the platform to stop: one database failing is its own trouble, two may be chance, three is a pattern (a release that rolls badly), and the cost of stopping early is small (a stale compute takes the settings at its next sleep or in the restart hours, as before). */
 export const PLATFORM_STOP_AFTER = 3
+/** The Platform's field that clears the stop: set it to the time now (`computes.rollover.resumeAfter`), and failures before it are not counted. Named in the guide and in the stop's own message. */
+export const RESUME_FIELD = 'computes.rollover.resumeAfter'
 /**
- * Whether automatic rollovers are stopped for the whole platform: the databases' last rollovers, newest first, are failures of automatic kinds (a release's, an owner's step) on `after` different databases
- * before any rollover (a person's too) that ended well. It is read from the Databases' statuses, by every layer and by the operator for the Platform's status, so it needs no record of its own; a person clears it by
- * asking for a rollover (`peat rollover <name>`) that ends well.
+ * Whether automatic rollovers are stopped for the whole platform: the switch of an automatic rollover (a release's, an owner's step) failed on `after` different databases since `resumeAfter`. Only a failure of the
+ * switch itself counts (the old compute was asked to stop and the standby did not take over): a check that failed, a put-off, a standby that was not made, none of them, so that a tenant who makes a check
+ * fail on purpose cannot stop the platform. A rollover that ends well, a person's too, clears nothing: `switchFailedAt` of a database is kept, and only the platform operator clears the stop, by setting
+ * the Platform's `computes.rollover.resumeAfter`. It is read from the Databases' statuses, by every layer and by the operator for the Platform's status, so it needs no record of its own.
  */
-export function platformStop(databases: { metadata: { name: string }; status?: { rollover?: RolloverStatus } }[], after = PLATFORM_STOP_AFTER): { message: string; databases: string[] } | null {
-  const ended = databases.flatMap((o) => {
-    const r = o.status?.rollover, t = Date.parse(String(r?.endedAt ?? ''))
-    return (r?.phase === 'done' || r?.phase === 'failed' || r?.phase === 'stopped') && Number.isFinite(t) ? [{ name: o.metadata.name, t, ok: r.phase === 'done', automatic: r.kind !== 'command' }] : []
-  }).sort((a, b) => b.t - a.t)
-  const failed = new Set<string>()
-  for (const e of ended) { if (e.ok) break; if (e.automatic) failed.add(e.name) }
-  if (failed.size < after) return null
-  const names = [...failed].sort()
-  return { databases: names, message: `every automatic rollover is stopped: the last ${names.length} databases to try one failed (${names.slice(0, 5).join(', ')}) with none ending well since; a person asks for one (peat rollover <name>) that ends well to start them again` }
+export function platformStop(databases: { metadata: { name: string }; status?: { rollover?: RolloverStatus } }[], resumeAfter = 0, after = PLATFORM_STOP_AFTER): { message: string; databases: string[] } | null {
+  const failed = databases.filter((o) => { const t = Date.parse(String(o.status?.rollover?.switchFailedAt ?? '')); return Number.isFinite(t) && t > resumeAfter }).map((o) => o.metadata.name)
+  const names = [...new Set(failed)].sort()
+  if (names.length < after) return null
+  return { databases: names, message: `every automatic rollover is stopped: the switch of an automatic rollover failed on ${names.length} databases (${names.slice(0, 5).join(', ')}); only the platform operator starts them again, by setting the Platform's ${RESUME_FIELD} to the time now` }
 }
 
 /** The SQL that says whether the moment is quiet: how many client sessions there are, and the age in ms of the oldest open transaction (0 for none). One line: `sessions|oldest_ms`. */
@@ -243,10 +248,18 @@ export function quietFrom(out: string): { sessions: number; oldestMs: number } |
   const m = /^(\d+)\|(\d+)/.exec(out.trim().split('\n').pop() ?? '')
   return m ? { sessions: Number(m[1]), oldestMs: Number(m[2]) } : null
 }
-/** The databases of a compute a rollover looks into for unlogged tables (an owner may make others beside `app`). */
-export const DATABASES_SQL = "select datname from pg_database where datallowconn and not datistemplate order by 1"
-/** Per unlogged table of the database it runs in: `name|t` when it holds rows, `name|f` when not (psql's \gexec runs the generated queries; query_to_xml would need a build with libxml, which Postgres here is not). */
-export const UNLOGGED_SQL = "select format('select %L, exists(select 1 from %s)', c.oid::regclass::text, c.oid::regclass) from pg_class c where c.relpersistence = 'u' and c.relkind = 'r' and c.relnamespace not in (select oid from pg_namespace where nspname in ('pg_catalog', 'information_schema')) \\gexec"
+/** The databases of a compute a rollover looks into for unlogged tables (an owner may make others beside `app`), each name as hex, so that a name with a newline or any other character is read back as it is. */
+export const DATABASES_SQL = "select encode(convert_to(datname, 'UTF8'), 'hex') from pg_database where datallowconn and not datistemplate order by 1"
+export const databasesFrom = (out: string): string[] => out.split('\n').map((l) => l.trim()).filter((l) => /^([0-9a-f]{2})+$/.test(l)).map((l) => Buffer.from(l, 'hex').toString('utf8'))
+/**
+ * Per unlogged table of the database it runs in: `name|t` when it holds rows, `name|f` when not (psql's \gexec runs the generated queries; query_to_xml would need a build with libxml, which Postgres here is not).
+ * A table a tenant holds locked is not waited for: the lock wait ends after 2 s and the statement after 10 s, which fails the check (and a failed check puts the rollover off, it never rolls and counts nothing).
+ */
+export const UNLOGGED_SQL = "set lock_timeout = '2s'; set statement_timeout = '10s'; select format('select %L, exists(select 1 from %s)', c.oid::regclass::text, c.oid::regclass) from pg_class c where c.relpersistence = 'u' and c.relkind = 'r' and c.relnamespace not in (select oid from pg_namespace where nspname in ('pg_catalog', 'information_schema')) \\gexec"
+/** A database name as psql's connection string, so that a name with `=`, a quote, a space or a leading `postgresql://` is a name and never read as a connection string (psql reads a `-d` value that has `=` as one). */
+export const conninfoOf = (db: string): string => `dbname='${db.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+/** The command that runs psql as the local superuser in a compute container, the SQL on its standard input, in the database `db` (any name: it is passed as a connection string of its own). */
+export const psqlCommand = (db: string): string[] => ['psql', '-h', '127.0.0.1', '-U', 'cloud_admin', '-d', conninfoOf(db), '-X', '-At', '-v', 'ON_ERROR_STOP=1', '-f', '-']
 /** How many unlogged tables hold rows, from what `UNLOGGED_SQL` printed. Their rows are in no log, so any restart empties them and so does a rollover. */
 export const unloggedFrom = (out: string): number => out.split('\n').filter((l) => /\|t$/.test(l.trim())).length
 /** The word `peat rollover --unlogged` adds to the request: a person who knows that unlogged tables with rows come up empty and goes ahead. */
