@@ -1040,6 +1040,22 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     expect(statusOf('served').step.cap).toBeUndefined()
   })
 
+  test('a fixed-size database whose own request is as large in the step below is not stepped down for nothing: its compute is left as it is, as a wake leaves it', async () => {
+    const run = await import('../src/control/databases-run')
+    database('fixedbig', {}, undefined, { spec: { memory: { request: '4Gi', limit: '8Gi' } } })
+    await start('fixedbig')
+    const asked = podSpec('fixedbig').spec.containers[0].resources.requests.memory
+    expect(asked).toBe('4096Mi')
+    expect(stepMark('fixedbig').bottom).toBeGreaterThan(0)
+    pendingPod('fixedbig', 60, unschedulable)
+    const quiet = async (f: () => Promise<void>) => { const log = console.log; console.log = () => {}; try { await f() } finally { console.log = log } }
+    const before = api.calls.length
+    await quiet(() => run.stepDownStuck(api.all('pods').filter((p) => p.metadata.labels?.compute === 'fixedbig'), new Map([['fixedbig', api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'fixedbig')]])))
+    expect(podSpec('fixedbig').spec.containers[0].resources.requests.memory).toBe(asked)
+    expect(statusOf('fixedbig').step.cap).toBeUndefined()
+    expect(api.calls.slice(before).some((c) => c.startsWith('PATCH') && c.includes('/deployments/compute-fixedbig'))).toBe(false)
+  })
+
   test('a cap is cleared once the compute started with it is Ready, and not before', async () => {
     const run = await import('../src/control/databases-run')
     database('capwait', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '8Gi' } }, status: { step: { held: '5120Mi' } } })

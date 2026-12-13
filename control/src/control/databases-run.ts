@@ -325,7 +325,8 @@ export function stepDownStuck(pods: any[], objects: Map<string, any>): Promise<v
 async function stepDown(p: any, o: any): Promise<void> {
   const d = await getDb(String(o.metadata.name))
   if (!d) return
-  const lower = await lowerStep(d, [p], false)
+  // as the wake does: a step whose request is no smaller would not be placed either (a fixed size whose own request is larger than the step's), so it is not tried
+  const lower = await lowerStep(d, [p], true)
   if (!lower) return
   await patchDbStatus(o.metadata.namespace, o.metadata.name, { step: { cap: lower.cap } })
   await stopCompute(d.name, true, false)
