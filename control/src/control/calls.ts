@@ -37,6 +37,25 @@ export async function createDb(name: string, asked: unknown, namespace: string):
 }
 /** A make that cannot go on until a person acts: the loop writes it as Failed, not tried again in silence. */
 export class Refused extends Error {}
+/**
+ * The storage controller's own 409 (a shard split under way, another change of the tenant in its way) is asked again with a growing wait, not every pass: the wait doubles from `first` to `longest`
+ * and a timeline asked for `tries` times in vain is said to be given up on for now (`exhausted`: a reset or a restore ends refused, with the reason in its status; a make goes on at the longest
+ * wait, its status naming the try). A pass that comes before the wait is over asks nothing. What a test replaces: the clock and the waits.
+ */
+export const storageBusy = { now: () => Date.now(), first: 2000, longest: 60_000, tries: 8, asked: new Map<string, { n: number; next: number }>() }
+export class StorageBusy extends Error { constructor(message: string, readonly exhausted: boolean) { super(message) } }
+/** Whether this timeline may be asked for now: throws StorageBusy, with the time of the next ask, when its wait is not over. */
+const mayAsk = (key: string) => {
+  const was = storageBusy.asked.get(key)
+  if (was && storageBusy.now() < was.next) throw new StorageBusy(`the storage controller was busy (try ${Math.min(was.n, storageBusy.tries)} of ${storageBusy.tries}): the next ask is at ${new Date(was.next).toISOString()}`, false)
+}
+const busyAnswer = (key: string, said: string): StorageBusy => {
+  const n = (storageBusy.asked.get(key)?.n ?? 0) + 1
+  const wait = Math.min(storageBusy.first * 2 ** (n - 1), storageBusy.longest)
+  storageBusy.asked.set(key, { n, next: storageBusy.now() + wait })
+  const exhausted = n >= storageBusy.tries
+  return new StorageBusy(`the storage controller cannot make the timeline now (try ${Math.min(n, storageBusy.tries)} of ${storageBusy.tries}${exhausted ? ', given up for now' : `, asked again in ${Math.round(wait / 1000)} s`}): ${said}`, exhausted)
+}
 /** A timeline the storage is still making (an earlier ask of the same id is under way): not made, not refused. The caller asks again later, for the same timeline. */
 export class StillCreating extends Error {}
 /** The ports the records and the statuses hold (a claim is the other half: claimPort). */
@@ -88,6 +107,8 @@ export async function createBranchTimeline(parent: Db, timeline: string, at?: st
       }
     }
   }
+  const busyKey = `${parent.tenant}/${timeline}`
+  mayAsk(busyKey)
   const created = await storcon('POST', `/v1/tenant/${parent.tenant}/timeline`, { new_timeline_id: timeline, ancestor_timeline_id: ancestor, ...(lsn ? { ancestor_start_lsn: lsn } : {}), pg_version: parent.pg })
   const said = `${created.status} ${JSON.stringify(created.json).slice(0, 300)}`
   // a pageserver that is still making this timeline (an earlier ask whose answer was lost) says 429: nothing is refused and nothing is made yet
@@ -97,16 +118,17 @@ export async function createBranchTimeline(parent: Db, timeline: string, at?: st
     // history: below the branch point, or a log position that did not arrive within the pageserver's wait) and 409 (a timeline of this id exists), and for conflicts of its own. So a 409 does
     // not say the timeline exists: the pageserver is asked. A branch taken for made when it was not would be the timeline a database is switched to.
     const there = await fetch(`${await attachedPageserverApi(parent.tenant)}/v1/tenant/${parent.tenant}/timeline/${timeline}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(10_000) })
-    if (there.ok) return { lsn, ancestor, ...(kind ? { kind } : {}) }
+    if (there.ok) { storageBusy.asked.delete(busyKey); return { lsn, ancestor, ...(kind ? { kind } : {}) } }
     if (there.status !== 404) throw new Error(`create branch timeline: ${said}, and the pageserver did not say whether timeline ${timeline} exists: ${there.status} ${(await there.text()).slice(0, 200)}`)
     if (/\b429\b/.test(said.slice(4))) throw new StillCreating(`the storage is still making timeline ${timeline}: ${said}`)
     // a refusal is a pageserver's, passed on with its status in the text (`<node> 406 Not Acceptable: ...`). A 409 with none is the storage controller's own (a shard split under way, another
     // change of the tenant in its way): nothing is wrong with what was asked, and it is asked again
-    if (!/\b4\d\d [A-Z][a-z]/.test(said.slice(4))) throw new Error(`create branch timeline: the storage controller cannot make timeline ${timeline} now (asked again): ${said}`)
+    if (!/\b4\d\d [A-Z][a-z]/.test(said.slice(4))) throw busyAnswer(busyKey, said)
     throw new Refused(`the restore point is unavailable: ${said}`)
   }
   if (created.status >= 400 && created.status < 500) throw new Refused(`the restore point is unavailable: ${said}`)
   ok(created, 'create branch timeline')
+  storageBusy.asked.delete(busyKey)
   return { lsn, ancestor, ...(kind ? { kind } : {}) }
 }
 

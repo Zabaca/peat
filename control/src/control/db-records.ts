@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): its records: the Database objects, read and kept.
-import { type Db, DB_API, dbObjectPath, type Deps, fromStatus, save as saveRecord } from '../records'
+import { type Db, DB_API, dbObjectPath, type Deps, type Fence, fenceOut, fromStatus, save as saveRecord } from '../records'
 import { DB_DOMAIN, DB_NS, NS } from './config'
 import { kube, ok, scoped, storcon } from './cluster'
 import { attachedPageserverApi } from './calls'
@@ -32,8 +32,10 @@ export const getDb = async (name: string): Promise<Db | null> => (await dbObject
 export const listDbs = async (): Promise<Db[]> => (await dbObjects()).map(recordOf).filter((d): d is Db => d !== null)
 /** The database as its object says now, past every cache (a start reads it so that a database closed a moment ago is not woken). */
 export const freshDb = async (d: Db): Promise<Db | null> => recordOf(ok(await kube('GET', dbObjectPath(d.namespace, d.name)), `read ${d.name}`, [404]).json)
-/** Writes a database's record (its ConfigMap, then its object's status). */
-export const saveDb = async (d: Db, more: Record<string, unknown> = {}) => { await saveRecord(RECORDS, d, more); forgetDbs() }
+/** Writes a database's record (its ConfigMap, then its object's status). With a fence (records.ts), only on the versions of the two it read: a write another control layer fenced out is refused (`Fenced`). */
+export const saveDb = async (d: Db, more: Record<string, unknown> = {}, fence?: Fence) => { try { await saveRecord(RECORDS, d, more, fence) } finally { forgetDbs() } }
+/** Takes an operation's records from a control layer that may still be writing them: its next write on the versions it read is refused. */
+export const fenceDb = async (ns: string, name: string, why: string) => { try { await fenceOut(RECORDS, ns, name, why) } finally { forgetDbs() } }
 export const patchDbStatus = async (ns: string, name: string, status: Record<string, unknown>) => {
   await kube('PATCH', `${dbObjectPath(ns, name)}/status`, { status }, 'application/merge-patch+json')
   forgetDbs()

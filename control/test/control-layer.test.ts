@@ -2925,6 +2925,9 @@ describe('a reset to the parent and a restore in place', () => {
   let records: typeof import('../src/control/db-records')
   let database: typeof import('../src/control/database')
   let realIo: typeof import('../src/control/repoint-run')['repointIo']
+  let calls: typeof import('../src/control/calls')
+  /** The clock the storage controller's waits read: moved by hand. */
+  let clock = 0
   let ns = ''
   /** What the storage answers and what it was asked. `phases` is the database's phase as the storage saw it at each ask, `doorAtStop` as the compute's stop saw it. */
   const world = { createStatus: 201, createSays: 'the storage controller is away', exists: new Set<string>(), created: [] as any[], deleted: [] as string[], lsnOf: new Map<string, { kind: string; lsn?: string }>(), stops: [] as string[], starts: [] as any[], phases: [] as string[], doorAtStop: [] as string[], stopFails: false }
@@ -2953,12 +2956,16 @@ describe('a reset to the parent and a restore in place', () => {
     records = await import('../src/control/db-records')
     database = await import('../src/control/database')
     realIo = { ...repoint.repointIo }
+    calls = await import('../src/control/calls')
     ns = (await import('../src/control/config')).NS
   })
   beforeEach(async () => {
     api = new FakeKube()
     Object.assign(world, { createStatus: 201, createSays: 'the storage controller is away', exists: new Set(), created: [], deleted: [], lsnOf: new Map(), stops: [], starts: [], phases: [], doorAtStop: [], stopFails: false })
     Object.assign(repoint.repointIo, realIo)
+    clock = 1_800_000_000_000
+    calls.storageBusy.now = () => clock
+    calls.storageBusy.asked.clear()
     Object.assign(database.goneWait, { looks: 40, everyMs: 500 })
     await quietly(() => leader.leaderTick())
     expect(leader.isLeader).toBe(true)
@@ -3560,8 +3567,62 @@ describe('a reset to the parent and a restore in place', () => {
     expect(obj('orders-dev').status.answered?.reset).toBeUndefined()
     const asked = cm('repoint-orders-dev').data.newTimeline
     world.createStatus = 201
+    clock += 2000 // its wait is over
     await pass()
     expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: asked, answered: { reset: 'r1' }, repoint: { state: 'done' } })
+  })
+
+  test('the storage controller\'s own 409 is asked again with a growing wait, not every pass: a pass that comes sooner asks nothing, and the status says which try it is and when the next is', async () => {
+    family()
+    Object.assign(world, { createStatus: 409, createSays: 'Tenant is splitting shard' })
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    expect(world.phases).toHaveLength(1)
+    expect(obj('orders-dev').status.repoint.message).toContain('try 1 of 8, asked again in 2 s')
+    // passes inside the wait do not reach the storage controller, and say when the next ask is
+    for (let i = 0; i < 3; i++) { clock += 500; await pass() }
+    expect(world.phases).toHaveLength(1)
+    expect(obj('orders-dev').status.repoint).toMatchObject({ state: 'recoverable-failure' })
+    expect(obj('orders-dev').status.repoint.message).toContain('the next ask is at')
+    // the wait doubles, up to the longest
+    const waits: number[] = []
+    for (let try_ = 2; try_ <= 7; try_++) { clock += 61_000; await pass(); expect(world.phases).toHaveLength(try_); waits.push(Number(/asked again in (\d+) s/.exec(obj('orders-dev').status.repoint.message)![1]) * 1000) }
+    expect(waits).toEqual([4000, 8000, 16_000, 32_000, 60_000, 60_000].slice(0, waits.length))
+  })
+
+  test('after its last try the reset ends refused with the reason and the replacement removed, the database serving on its old timeline; a make made from a parent in the same trouble is asked again by the same waits and says which try it is', async () => {
+    family()
+    Object.assign(world, { createStatus: 409, createSays: 'Tenant is splitting shard' })
+    ask('orders-dev', { reset: 'r1' })
+    for (let i = 0; i < 8; i++) { await pass(); clock += 61_000 }
+    expect(world.phases).toHaveLength(8)
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', timeline: childTl, answered: { reset: 'r1' }, repoint: { state: 'refused' } })
+    expect(s.repoint.message).toContain('try 8 of 8, given up for now')
+    expect(s.repoint.message).toContain('ask again once its shards are settled')
+    expect(cm('repoint-orders-dev')).toBeUndefined()
+    // a new database made from the parent: its status names the try
+    put('orders-new', { parent: 'orders' }, {})
+    api.put({ ...obj('orders-new'), status: undefined })
+    await pass()
+    expect(obj('orders-new').status.message).toContain('try 1 of 8')
+    clock += 2001
+    await pass()
+    expect(obj('orders-new').status.message).toContain('try 2 of 8')
+  })
+
+  test('a database just made is not Ready: its record is written and it stays Creating, saying its login is being published, until the operator makes it Ready', async () => {
+    family()
+    put('orders-new', { parent: 'orders' }, {})
+    api.put({ ...obj('orders-new'), status: undefined })
+    await pass()
+    const s = obj('orders-new').status
+    expect(s).toMatchObject({ phase: 'Creating', message: 'made: its login is being published to its namespace', awake: false, tenant, record: { parent: 'orders', root: false } })
+    expect(s.loginSecret).toBeUndefined()
+    // the loop leaves it as it is (nothing to make, close or open), and a gateway still serves it (its record is written)
+    await pass()
+    expect(obj('orders-new').status).toMatchObject({ phase: 'Creating', message: 'made: its login is being published to its namespace' })
+    expect(records.recordOf(obj('orders-new'))).toMatchObject({ name: 'orders-new', closed: false })
   })
 
   // ---- the stored record and the status, written one after the other
@@ -3645,6 +3706,54 @@ describe('a reset to the parent and a restore in place', () => {
     expect(world.deleted).toEqual([made])
     expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, answered: { reset: 'r1' }, repoint: { request: 'r1', state: 'refused' } })
     expect(cm('db-orders-dev').data.timeline).toBe(childTl)
+  })
+
+  // the write of the record, when the new control layer's give-up comes between the old one's mark write and its record write (the one race the mark alone cannot close)
+  describe('a control layer past its write of the mark, and a new one that gives the operation up in the same moments', () => {
+    /** The old control layer's switch, with the new one's give-up (a newer request) run once, in full, just before the write `before` picks. */
+    const interleaved = async (before: (m: string, path: string, body: any) => boolean) => {
+      family({ awake: true })
+      api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+      const real = api.request.bind(api)
+      let fired = false
+      api.request = async (m: string, path: string, body?: unknown, ct?: string) => {
+        if (!fired && before(m, path, body)) {
+          fired = true
+          // another control layer took the lead and reads the mark as it is now (the old one's write of it is in)
+          expect(cm('repoint-orders-dev').data.switchAt).toBeDefined()
+          records.forgetDbs()
+          await runRepointQuietly('r2')
+        }
+        return real(m, path, body, ct)
+      }
+      ask('orders-dev', { reset: 'r1' })
+      await pass()
+      api.request = real
+      expect(fired).toBe(true)
+    }
+    const runRepointQuietly = (request: string) => quietly(() => repoint.runRepoint('shop', 'orders-dev', { kind: 'reset', request, source: 'orders' }))
+    const consistent = () => {
+      const made = world.created[0]?.new_timeline_id
+      expect(world.deleted).toEqual([made])
+      expect(obj('orders-dev').status.timeline).toBe(childTl)
+      expect(cm('db-orders-dev').data.timeline).toBe(childTl)
+      expect(cm('repoint-orders-dev')).toBeUndefined()
+    }
+    test('before its write of the stored record: the write is refused, the database stays on its old timeline in both places, and the replacement is removed', async () => {
+      await interleaved((m, path, body) => m === 'PUT' && path.endsWith('/configmaps/db-orders-dev') && body?.data?.timeline !== childTl)
+      consistent()
+    })
+    test('between its write of the stored record and of the status: the status write is refused and the stored record is put back, so the two never name a timeline that was removed', async () => {
+      await interleaved((m, path, body) => m === 'PATCH' && path.endsWith('/databases/orders-dev/status') && body?.status?.timeline && body.status.timeline !== childTl)
+      consistent()
+    })
+    test('and the database is not left shut: its answer is the refusal, and a newer request then runs on the old timeline', async () => {
+      await interleaved((m, path, body) => m === 'PATCH' && path.endsWith('/databases/orders-dev/status') && body?.status?.timeline && body.status.timeline !== childTl)
+      expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, answered: { reset: 'r1' }, repoint: { request: 'r1', state: 'refused' } })
+      await pass()
+      expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl })
+      expect(world.created).toHaveLength(1)
+    })
   })
 
   test('the mark is removed only as it was read: one another control layer wrote since stays, and the next request finds it ended and removes it', async () => {

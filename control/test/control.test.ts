@@ -1515,7 +1515,7 @@ describe('a database\'s Postgres version: 19 by default since 2026-11-26, 18 for
     expect(control).toContain('{ new_timeline_id: timeline, pg_version: pg }')
     expect(control).toContain("ancestor_timeline_id: ancestor, ...(lsn ? { ancestor_start_lsn: lsn } : {}), pg_version: parent.pg })") // a branch and a restore are of the parent's version
     // a 409 from the storage controller is not taken for a timeline that exists: the pageserver is asked (it answers 409 for every refusal a pageserver gives it)
-    expect(control).toContain("if (there.ok) return { lsn, ancestor, ...(kind ? { kind } : {}) }")
+    expect(control).toContain("if (there.ok) { storageBusy.asked.delete(busyKey); return { lsn, ancestor, ...(kind ? { kind } : {}) } }")
     expect(control).toContain("ok(created, 'create branch timeline')")
     expect(control).toContain('created: new Date().toISOString(), pg: parent.pg, closed: false }, ...point }')
     expect(control).toContain("pg_version: d.pg }), 'create the recovered timeline'")
