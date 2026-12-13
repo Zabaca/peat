@@ -44,6 +44,36 @@ spec:
   at: "2026-12-01T09:30:00Z"
 ```
 
+## Reset or restore in place
+
+```sh
+peat reset orders-dev --parent
+peat restore orders --in-place --at 2026-12-01T09:30:00Z
+```
+
+These replace the state behind an **existing** Database. Its Kubernetes object, name, address, port and login stay the same. Reset
+is for a child branch and uses its parent's current head; in-place restore uses only that Database's own history in this version.
+Neither operation merges changes.
+
+The control layer creates the replacement timeline first, quiesces the target, then switches its record. A failure before the switch
+leaves the old timeline serving; an interrupted switch resumes from a durable operation mark. The displaced timeline is retained
+according to the Platform's `databases.deleteHold`. A target with child databases is refused: delete its descendants first.
+
+As requests on an existing Database, set a new value to ask again:
+
+```yaml
+spec:
+  requests:
+    reset: 2026-12-11T12:00:00Z
+    # or:
+    restore:
+      id: 2026-12-11T12:00:00Z
+      source: orders
+      at: "2026-12-01T09:30:00Z"
+```
+
+`status.answered.reset` or `status.answered.restore` acknowledges the operation id; `status.repoint` describes its state.
+
 ## Deleting
 
 ```sh
@@ -58,3 +88,4 @@ removed after the Platform's `databases.deleteHold`, and `never` keeps it.
 - A branch or restore lives in the same namespace as its parent.
 - `parent` and `at` cannot be changed once the database is made.
 - A branch of a read replica is refused; branch its primary.
+- A reset is refused for a root; an in-place restore is refused for a read replica or a source other than itself.
