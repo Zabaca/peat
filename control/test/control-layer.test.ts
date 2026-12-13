@@ -2610,6 +2610,76 @@ describe('the warm rollover', () => {
       expect(step.heldAt).toBe(step.at)
       expect(mark.at).not.toBe(step.at)
     })
+    /** A step-up begun by one control layer and ended by another: the standby's pod, made by the first layer an hour ago (its mark's time), the status as `switching` leaves it, and this layer taking it over. */
+    const resumed = async (standbyAtMs: number) => {
+      const config = await import('../src/control/config')
+      await ranged()
+      const standbyAt = new Date(standbyAtMs).toISOString()
+      const standby = JSON.stringify({ at: standbyAt, bottom: 1024 ** 3, requestFloor: 0, top: 2 * 1024 ** 3 })
+      api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'machine-2', labels: { [config.PEAT_LABEL]: config.PEAT_LABEL_VALUE } }, status: { addresses: [{ type: 'InternalIP', address: '192.0.2.51' }], allocatable: { memory: '64Gi' } } })
+      api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-sb', namespace: cns, labels: { app: 'peat-compute', compute: 'orders', tenant, 'peat.zabaca.com/roll': 'r-bbbbbbbbbbbb' }, annotations: { 'peat.zabaca.com/memory-step': standby }, uid: 'uid-sb', creationTimestamp: standbyAt }, spec: { nodeName: 'machine-2', containers: [{ name: 'compute', resources: { limits: { memory: '1536Mi' } } }] }, status: { phase: 'Running', podIP: NEW_IP, conditions: [{ type: 'Ready', status: 'True' }] } })
+      const o = dbObj()
+      api.put({ ...o, status: { ...o.status, rollover: { id: 'r-bbbbbbbbbbbb', kind: 'step', phase: 'switching', oldPod: 'compute-orders-old', standbyPod: 'compute-orders-sb', terminateAskedAt: new Date(clock).toISOString(), growth: true, carriesHeld: true } } })
+      ;(await import('../src/control/db-records')).forgetDbs()
+      await quietly(() => roll.resumeRollover(dbObj()))
+      return { standbyAt, pod: podsNow().find((p) => p.metadata.name === 'compute-orders-sb')! }
+    }
+    test('a step-up ended by another control layer records its step under the standby\'s own mark time, so the standby\'s carried need is its own', async () => {
+      const { standbyAt, pod } = await resumed(Date.now() - 600_000)
+      expect(status()).toMatchObject({ phase: 'done' })
+      const step = dbObj().status.step
+      // the time the plan of the layer that ended it was made (now) is not what the status says: the standby's mark is
+      expect(step.at).toBe(standbyAt)
+      expect(step.heldAt).toBe(standbyAt)
+      expect(step).toMatchObject({ bottom: '1024Mi', top: '2048Mi', held: '1280Mi' })
+      expect(roll.heldNow(dbObj(), pod)).toBe(1280 * 2 ** 20)
+    })
+    test('a need measured by the size loop after a resumed step-up is recorded (it would be dropped if the status named another time than the standby\'s mark)', async () => {
+      const { standbyAt } = await resumed(Date.now() - 600_000)
+      expect(dbObj().status.step.at).toBe(standbyAt)
+      // 16 minutes of the loop's clock, a minute apart, at 1800 MiB of working memory (above the carried 1280Mi): the standby's limit is 1536Mi, so what it held is counted up to it
+      kubelet = async () => ({ node: { memory: { availableBytes: 0 } }, pods: [{ podRef: { name: 'compute-orders-sb', namespace: cns }, containers: [{ name: 'compute', memory: { workingSetBytes: 1500 * 2 ** 20 } }] }] })
+      const sizes = await import('../src/control/databases-run')
+      const real = Date.now
+      let t = real()
+      Date.now = () => t
+      try { for (let m = 0; m <= 16; m++) { await quietly(() => sizes.reconcileSizes()); t += 60_000 } } finally { Date.now = real; kubelet = async () => { throw new Error('no network in this test') } }
+      expect(dbObj().status.step).toMatchObject({ held: '1536Mi', heldAt: standbyAt })
+    })
+    test('a rollover never gives a running database a lower connection limit than its old compute had: a compute grown into 2 to 4 GiB (400 connections) that held 600Mi rolls into the first step with its 400, and a wake from sleep after it goes lower', async () => {
+      await ranged({ min: '512Mi', max: '8Gi' }, 600)
+      const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
+      api.put({ ...made, spec: { ...made.spec, containers: made.spec.containers.map((c: any) => ({ ...c, resources: { requests: c.resources?.requests, limits: { memory: '3Gi' } } })) } })
+      // the old compute runs in the 2 to 4 GiB step an upgrade rolled it into: 400 connections
+      const o = dbObj()
+      api.put({ ...o, status: { ...o.status, step: { ...o.status.step, bottom: '2048Mi', top: '4096Mi', maxConnections: 400 } } })
+      ;(await import('../src/control/db-records')).forgetDbs()
+      await start('command')
+      expect(status()).toMatchObject({ phase: 'done', kind: 'command' })
+      // the step is the first one (the memory is kept, the buffer is the first step's), the connection limit is not lowered
+      expect(JSON.parse(deployment().spec.template.metadata.annotations['peat.zabaca.com/memory-step'])).toMatchObject({ bottom: 0, top: 1024 ** 3 })
+      expect(stored().spec.cluster.postgresql_conf).toContain('max_connections=400\n')
+      expect(stored().spec.cluster.postgresql_conf).toContain('shared_buffers=128MB')
+      expect(dbObj().status.step).toMatchObject({ bottom: '0Mi', top: '1024Mi', maxConnections: 400, held: '600Mi' })
+      // a wake from sleep takes the step's own: nothing is connected then
+      expect((await compute.sizeFor({ namespace: 'peat-db', name: 'orders' })).maxConnections).toBe(100)
+    })
+    test('a resumed rollover keeps the connection limit of the compute it replaced too: the standby the first layer made had it', async () => {
+      await ranged({ min: '512Mi', max: '8Gi' }, 600)
+      const o = dbObj()
+      api.put({ ...o, status: { ...o.status, step: { ...o.status.step, maxConnections: 400 } } })
+      const config = await import('../src/control/config')
+      const standbyAt = new Date(Date.now() - 600_000).toISOString()
+      api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'machine-2', labels: { [config.PEAT_LABEL]: config.PEAT_LABEL_VALUE } }, status: { addresses: [{ type: 'InternalIP', address: '192.0.2.51' }], allocatable: { memory: '64Gi' } } })
+      api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-sb', namespace: cns, labels: { app: 'peat-compute', compute: 'orders', tenant, 'peat.zabaca.com/roll': 'r-bbbbbbbbbbbb' }, annotations: { 'peat.zabaca.com/memory-step': JSON.stringify({ at: standbyAt, bottom: 0, requestFloor: 0, top: 1024 ** 3 }) }, uid: 'uid-sb', creationTimestamp: standbyAt }, spec: { nodeName: 'machine-2', containers: [{ name: 'compute', resources: { limits: { memory: '1024Mi' } } }] }, status: { phase: 'Running', podIP: NEW_IP, conditions: [{ type: 'Ready', status: 'True' }] } })
+      const o2 = dbObj()
+      api.put({ ...o2, status: { ...o2.status, rollover: { id: 'r-bbbbbbbbbbbb', kind: 'command', phase: 'switching', oldPod: 'compute-orders-old', standbyPod: 'compute-orders-sb', terminateAskedAt: new Date(clock).toISOString(), carriesHeld: true } } })
+      ;(await import('../src/control/db-records')).forgetDbs()
+      await quietly(() => roll.resumeRollover(dbObj()))
+      expect(status()).toMatchObject({ phase: 'done' })
+      expect(dbObj().status.step).toMatchObject({ maxConnections: 400, at: standbyAt })
+      expect(stored().spec.cluster.postgresql_conf).toContain('max_connections=400\n')
+    })
     test('a drill database is stepped whatever the switch says: by its marked name and annotation, not by a name that only begins drill', async () => {
       const { ROLLOVER } = await import('../src/control/config')
       ROLLOVER.stepUp = false
