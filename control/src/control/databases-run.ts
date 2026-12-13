@@ -300,7 +300,8 @@ async function scaledMemory(p: any, o: any, scale: { min: number; max: number })
 // one that could not be started. Here for a pod that stays Pending for room, or never Ready, and was started in a step above the first: it is stopped and started again, in the step below (its
 // pod never served, so no session is lost). The cap is cleared once the compute started with it is Ready.
 export const STEP_DOWN_UNSCHEDULED_S = Number(process.env['STEP_DOWN_UNSCHEDULED_S'] ?? '30')
-export const STEP_DOWN_NOT_READY_S = Number(process.env['STEP_DOWN_NOT_READY_S'] ?? String(Math.floor(STUCK_S * 0.75)))
+// read when used, not at load: the modules import each other in a ring, and STUCK_S is not set yet when this one loads first
+export const stepDownNotReadyS = (): number => Number(process.env['STEP_DOWN_NOT_READY_S'] ?? String(Math.floor(STUCK_S * 0.75)))
 const steppingDown = new Set<string>()
 /** A pod whose Ready condition never turned: it is as old as it has been not Ready (a compute that served and lost Ready is not this case). */
 export const neverReady = (p: any, nowMs = Date.now()): boolean => !podReady(p) && (nowMs - Date.parse(String(p?.metadata?.creationTimestamp ?? ''))) / 1000 - notReadyFor(p, nowMs) < 15
@@ -310,7 +311,7 @@ export async function stepDownStuck(pods: any[], objects: Map<string, any>): Pro
     const uid = String(p.metadata.uid)
     if (steppingDown.has(uid) || stepIndexOf(markOf(p), STEP_SETTINGS) <= 0 || !neverReady(p)) continue
     const unplaced = placementVerdict(p).kind === 'refused'
-    if (notReadyFor(p) <= (unplaced ? STEP_DOWN_UNSCHEDULED_S : STEP_DOWN_NOT_READY_S)) continue
+    if (notReadyFor(p) <= (unplaced ? STEP_DOWN_UNSCHEDULED_S : stepDownNotReadyS())) continue
     const o = objects.get(String(p.metadata.labels?.compute))
     if (!o || o.metadata.deletionTimestamp || (o.status?.move?.state && !MOVE_STATES_DONE.includes(o.status.move.state))) continue
     steppingDown.add(uid)

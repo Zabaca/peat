@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_NAMES, GROUP, fromEnv, frontDoor, placement, toEnv } from '../src/names'
@@ -1504,4 +1505,15 @@ describe('a database\'s Postgres version: 19 by default since 2026-11-26, 18 for
   test('a Deployment carries its version as a label, so a later move of every compute to a new image can leave the other version\'s alone', () => {
     expect(control).toContain("'peat-pg': String(d.pg)")
   })
+})
+
+describe('the control layer loads as the image starts it', () => {
+  test('its modules import each other without reading a constant before it is set (a ring)', () => {
+    const keys = mkdtempSync(join(tmpdir(), 'peat-keys-'))
+    try {
+      writeFileSync(join(keys, 'auth_private_key.pem'), generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }))
+      const r = Bun.spawnSync(['bun', 'src/main.ts', 'control'], { cwd: join(import.meta.dir, '..'), env: { PATH: process.env['PATH'] ?? '', COMPUTE_IMAGE: 'x', KEY_DIR: keys, PORT: '0', KUBERNETES_SERVICE_HOST: '127.0.0.1', KUBERNETES_SERVICE_PORT: '1' }, timeout: 6000 })
+      expect(`${r.stdout}${r.stderr}`).not.toContain('before initialization')
+    } finally { rmSync(keys, { recursive: true, force: true }) }
+  }, 20000)
 })
