@@ -218,7 +218,7 @@ async function unloggedRows(pod: string): Promise<number> {
 /** A rollover that would empty unlogged tables does not run unless a person said so (`peat rollover --unlogged`): an automatic one waits for a sleep, the restart hours or a person; a person's is told why it did not run. */
 async function refuseUnlogged(c: Ctx): Promise<void> {
   // a check that cannot be made (a table a tenant holds locked, a database that does not answer) is not a reason to roll and not a failure: the rollover is put off
-  c.unlogged = await unloggedRows(c.old).catch((e) => { if (e instanceof NotLeading) throw e; throw new PutOff(`whether unlogged tables hold rows could not be read (${String((e as any)?.message ?? e).slice(0, 120)}): it is not rolled, and tried again after the put-off`) })
+  c.unlogged = await unloggedRows(c.old).catch((e) => { if (e instanceof NotLeading) throw e; throw new PutOff(`whether unlogged tables hold rows could not be read (${String((e as any)?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)}): it is not rolled, and tried again after the put-off`) })
   if (c.unlogged > 0 && !c.allowUnlogged) throw new PutOff(`${c.unlogged} unlogged table(s) hold rows, which a rollover empties as any restart does: ${c.trigger === 'command' ? 'ask again with peat rollover <name> --unlogged to go ahead' : 'it waits for a sleep, the restart hours or a person (peat rollover <name> --unlogged)'}`, c.unlogged)
 }
 
