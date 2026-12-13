@@ -1331,6 +1331,27 @@ describe('the warm rollover', () => {
     expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-ro').spec.replicas).toBe(0)
   })
 
+  test('a rollover that raised the connection limit and was finished by another control layer puts the awake replicas to sleep too', async () => {
+    const config = await import('../src/control/config')
+    database({ memory: { limit: '8Gi' } }, {}, { step: { maxConnections: 100 } })
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders-ro', namespace: 'peat-db' }, spec: { replicaOf: 'orders' }, status: { tenant, timeline, pgVersion: 19, awake: true, record: { mode: 'replica', root: false, parent: 'orders', from: 'orders', port: 15012 } } })
+    await awake()
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-ro', namespace: cns, labels: { 'peat-compute-deploy': 'true', compute: 'orders-ro' } }, spec: { replicas: 1, template: { metadata: { labels: {} }, spec: {} } } })
+    // the old compute's record (the start above wrote the 8 GiB compute's own): it ran with 100 connections, and the standby the first layer made has more
+    api.put({ ...dbObj(), status: { ...dbObj().status, step: { ...dbObj().status.step, maxConnections: 100 } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    const at = new Date(Date.now() - 600_000).toISOString()
+    api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'machine-2', labels: { [config.PEAT_LABEL]: config.PEAT_LABEL_VALUE } }, status: { addresses: [{ type: 'InternalIP', address: '192.0.2.51' }], allocatable: { memory: '64Gi' } } })
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-sb', namespace: cns, labels: { app: 'peat-compute', compute: 'orders', tenant, 'peat.zabaca.com/roll': 'r-bbbbbbbbbbbb' }, annotations: { 'peat.zabaca.com/memory-step': JSON.stringify({ at, bottom: 4 * 1024 ** 3, requestFloor: 0, top: 8 * 1024 ** 3 }) }, uid: 'uid-sb', creationTimestamp: at }, spec: { nodeName: 'machine-2', containers: [{ name: 'compute', resources: { limits: { memory: '8192Mi' } } }] }, status: { phase: 'Running', podIP: NEW_IP, conditions: [{ type: 'Ready', status: 'True' }] } })
+    const o = dbObj()
+    api.put({ ...o, status: { ...o.status, rollover: { id: 'r-bbbbbbbbbbbb', kind: 'command', phase: 'switching', oldPod: 'compute-orders-old', standbyPod: 'compute-orders-sb', terminateAskedAt: new Date(clock).toISOString() } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    await quietly(() => roll.resumeRollover(dbObj()))
+    expect(status().phase).toBe('done')
+    expect(dbObj().status.step.maxConnections).toBeGreaterThan(100)
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-ro').spec.replicas).toBe(0)
+  })
+
   test('the standby never runs: the rollover is put back after the wait, the Deployment is as it was, the old compute was never touched, and it counts toward the database\'s own stop only, never the platform\'s', async () => {
     database()
     await awake()
