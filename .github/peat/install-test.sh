@@ -500,6 +500,8 @@ k -n shop delete database orders-reset --timeout=120s >/dev/null
 dbobj orders-in-place ''
 phase_is orders-in-place Ready 120
 in_place_host=orders-in-place.peat-db.svc
+# the login is published by the operator, after the control layer has made the database: Ready does not say it is there yet
+t0=$(date +%s); until k -n shop get secret orders-in-place-login >/dev/null 2>&1; do [ "$(since "$t0")" -lt 60 ] || fail 'orders-in-place has no login'; sleep 2; done
 in_place_password=$(k -n shop get secret orders-in-place-login -o jsonpath='{.data.password}' | base64 -d)
 in_place() { PGPASSWORD="$in_place_password" psql "host=$2 hostaddr=127.0.0.1 port=15432 user=app dbname=app sslmode=verify-full sslrootcert=$work/shop-ca.crt connect_timeout=30" -XAtq -v ON_ERROR_STOP=1 -c "$1"; }
 t0=$(date +%s); until in_place 'select 1' "$in_place_host" >/dev/null 2>&1; do [ "$(since "$t0")" -lt 180 ] || fail 'orders-in-place did not answer'; sleep 3; done
