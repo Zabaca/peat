@@ -2930,7 +2930,7 @@ describe('a reset to the parent and a restore in place', () => {
   let clock = 0
   let ns = ''
   /** What the storage answers and what it was asked. `phases` is the database's phase as the storage saw it at each ask, `doorAtStop` as the compute's stop saw it. */
-  const world = { createStatus: 201, createSays: 'the storage controller is away', exists: new Set<string>(), created: [] as any[], deleted: [] as string[], lsnOf: new Map<string, { kind: string; lsn?: string }>(), stops: [] as string[], starts: [] as any[], phases: [] as string[], doorAtStop: [] as string[], stopFails: false }
+  const world = { createStatus: 201, createSays: 'the storage controller is away', exists: new Set<string>(), created: [] as any[], deleted: [] as string[], lsnOf: new Map<string, { kind: string; lsn?: string }>(), stops: [] as string[], starts: [] as any[], phases: [] as string[], doorAtStop: [] as string[], stopFails: false, stopThenFails: false }
   const obj = (name: string) => api.get(DB, 'databases', 'shop', name)
   const put = (name: string, spec: Record<string, unknown>, status: Record<string, unknown>) => api.put({ apiVersion: DB, kind: 'Database', metadata: { name, namespace: 'shop', finalizers: ['peat.zabaca.com/storage'] }, spec, status: { tenant, pgVersion: 19, createdAt: '2026-12-01T00:00:00.000Z', phase: 'Ready', awake: false, ...status } })
   const ask = (name: string, requests: Record<string, unknown>) => api.put({ ...obj(name), spec: { ...obj(name).spec, requests } })
@@ -2961,7 +2961,7 @@ describe('a reset to the parent and a restore in place', () => {
   })
   beforeEach(async () => {
     api = new FakeKube()
-    Object.assign(world, { createStatus: 201, createSays: 'the storage controller is away', exists: new Set(), created: [], deleted: [], lsnOf: new Map(), stops: [], starts: [], phases: [], doorAtStop: [], stopFails: false })
+    Object.assign(world, { createStatus: 201, createSays: 'the storage controller is away', exists: new Set(), created: [], deleted: [], lsnOf: new Map(), stops: [], starts: [], phases: [], doorAtStop: [], stopFails: false, stopThenFails: false })
     Object.assign(repoint.repointIo, realIo)
     clock = 1_800_000_000_000
     calls.storageBusy.now = () => clock
@@ -2989,7 +2989,7 @@ describe('a reset to the parent and a restore in place', () => {
     }) as unknown as typeof fetch
     const io = repoint.repointIo
     io.sleep = async () => {}
-    io.stop = async (name: string) => { world.stops.push(name); world.doorAtStop.push(String(obj(name).status.phase)); if (world.stopFails) throw new Error('the compute could not be stopped'); const dep = api.get('apps/v1', 'deployments', cns, `compute-${name}`); if (dep) api.put({ ...dep, spec: { ...dep.spec, replicas: 0 } }) }
+    io.stop = async (name: string) => { world.stops.push(name); world.doorAtStop.push(String(obj(name).status.phase)); if (world.stopFails) throw new Error('the compute could not be stopped'); const dep = api.get('apps/v1', 'deployments', cns, `compute-${name}`); if (dep) api.put({ ...dep, spec: { ...dep.spec, replicas: 0 } }); if (world.stopThenFails) throw new Error('the compute was stopped, and something after it failed') }
     io.start = async (d: any) => { world.starts.push(d); specFor(d.name, d.timeline); api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: `compute-${d.name}`, namespace: cns, labels: { 'peat-pg': String(d.pg) } }, spec: { replicas: 1 } }); return `compute-${d.name}` }
   })
 
@@ -3088,6 +3088,41 @@ describe('a reset to the parent and a restore in place', () => {
     expect(s).toMatchObject({ phase: 'Ready', answered: { reset: 'r2' }, repoint: { request: 'r2', state: 'done', fromTimeline: childTl } })
     expect(s.timeline).not.toBe(first)
     expect(held()).toEqual([`orders-dev@${childTl}`])
+  })
+
+  test('a switch that fails after its stop writes the database asleep with its failure: the status does not keep awake: true with no compute running', async () => {
+    family({ awake: true })
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+    world.stopThenFails = true
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    expect(world.stops).toEqual(['orders-dev'])
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(0)
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, awake: false, repoint: { request: 'r1', state: 'recoverable-failure' } })
+  })
+
+  test('a switch given up after its stop writes `awake` from the compute\'s Deployment in the give-up\'s own write: asleep when it is stopped, awake when something started it again', async () => {
+    for (const compute of [0, 1]) {
+      api = new FakeKube()
+      family({ awake: true })
+      api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+      world.stopThenFails = true
+      ask('orders-dev', { reset: 'r1' })
+      await pass()
+      world.stopThenFails = false
+      // a wake of the database, which the door (open again) allows, may have started it again before the give-up
+      const dep = api.get('apps/v1', 'deployments', cns, 'compute-orders-dev')
+      api.put({ ...dep, spec: { ...dep.spec, replicas: compute } })
+      ask('orders-dev', { reset: 'r2' })
+      const written: any[] = []
+      const real = api.request.bind(api)
+      api.request = async (m: string, path: string, body?: unknown, ct?: string) => { if (m === 'PATCH' && path.endsWith('/databases/orders-dev/status') && /given up/.test(String((body as any)?.status?.message ?? ''))) written.push(body); return real(m, path, body, ct) }
+      await pass()
+      api.request = real
+      expect(written).toHaveLength(1)
+      expect(written[0].status.awake).toBe(compute === 1)
+      expect(obj('orders-dev').status).toMatchObject({ answered: { reset: 'r1' }, repoint: { request: 'r1', state: 'refused' } })
+    }
   })
 
   test('a give-up that finds the switch was made says nothing of a give-up in the status: its claim is taken back and the operation is carried to its end', async () => {
