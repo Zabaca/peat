@@ -2148,6 +2148,20 @@ describe('the warm rollover', () => {
     expect(events().map((e) => e.reason)).toEqual(['RolloverFailed'])
   })
 
+  test('a rollover that ended after the databases were listed is not resumed from the old list (the second finish would write its record over the first)', async () => {
+    database()
+    await awake()
+    const db = await import('../src/control/db-records')
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { id: 'r-aaaaaaaaaaaa', phase: 'preparing', oldPod: 'compute-orders-old', pods: ['compute-orders-old'], nodes: ['machine-1'] } } })
+    db.forgetDbs()
+    await db.listDbs()
+    // the list now says the rollover is under way; the object says it is done
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { id: 'r-aaaaaaaaaaaa', phase: 'done', oldPod: 'compute-orders-old', completed: 'r-aaaaaaaaaaaa', message: 'rolled over: its cache was carried' } } })
+    await quietly(() => roll.reconcileRollovers())
+    await Promise.all([...roll.rolloversRunning.values()])
+    expect(status()).toMatchObject({ phase: 'done', message: 'rolled over: its cache was carried' })
+  })
+
   test('a layer that restarts: before the old compute was asked to stop the rollover is put back; after it, a standby that serves has the spec applied as the normal path applies it and is finished, and one that does not is replaced by a new compute made once every pod is gone', async () => {
     database()
     await awake()

@@ -3,7 +3,7 @@
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { exec, type ExecDeps } from '../exec'
-import { type Db } from '../records'
+import { type Db, dbObjectPath } from '../records'
 import { repointPending } from '../databases'
 import { markOf, planStart, type StartPlan, startedTop } from '../steps'
 import { autoscaleOf, mi, quantityBytes } from '../usage'
@@ -203,7 +203,12 @@ export async function reconcileRollovers(): Promise<void> {
     const handled = rolloverActive(r) || (ROLLOVER.enabled && rollable(o, pod, true))
     try { await watchDrain(o, r, pod, drainReason(nodes.get(String(pod?.spec?.nodeName)), pod?.spec?.tolerations), budgets, handled, drainIsRemoval(nodes.get(String(pod?.spec?.nodeName)), pod?.spec?.tolerations)) } catch (e) { console.log(`rollover ${key}: the drain: ${e}`) }
     if (rolloversRunning.has(key)) continue
-    if (rolloverActive(r)) { stopTold.delete(key); start(key, resumeRollover(o).catch((e) => console.log(`rollover ${key}: ${e}`))); continue }
+    if (rolloverActive(r)) {
+      // the list was read before this database's turn came: a rollover that ended in the meantime (its run left `rolloversRunning` after the list was read) is not one to resume, so the object is read again
+      const now = ok(await kube('GET', dbObjectPath(String(o.metadata.namespace), name)), `read ${name}`, [404]).json
+      if (!now || !rolloverActive(now.status?.rollover)) continue
+      stopTold.delete(key); start(key, resumeRollover(now).catch((e) => console.log(`rollover ${key}: ${e}`))); continue
+    }
     if (!rollable(o, pod)) { if (o.status?.step?.next) await noteStep(o, undefined, null).catch(() => undefined); continue }
     const v = verdictFor(o, pod, objects, io.now(), { placeable, stop, nodes })
     await noteStep(o, pod, v, placeable).catch((e) => console.log(`rollover ${key}: its step note: ${e}`))

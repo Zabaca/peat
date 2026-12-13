@@ -109,7 +109,7 @@ step it needs by a warm rollover too, outside the quiet hours and at most once a
 `peat show` and `status.step.next` say that it is coming, or what holds it. Stepping down never happens while it is awake: the next start takes the smaller step. The
 Database's `status.step` says the step it started in and why: its bottom and top, the buffer and connection limit, the cache's largest
 size, and `held`, the most it needed for 15 minutes in a row (the data it read counts for no more than the memory it had). `held` is kept
-through the next start and cleared once that compute is Ready (as is `cap`). The step is Peat's choice and is never written into the Database's spec.
+through the next start and cleared once that compute is Ready (as is `cap`); a warm rollover carries it to the compute that takes over, because a rollover goes on with the same awake period, so a database that stepped up and goes to sleep soon after wakes in the step it grew into. The step is Peat's choice and is never written into the Database's spec.
 
 ## When a size cannot be given
 
