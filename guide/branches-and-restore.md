@@ -44,6 +44,55 @@ spec:
   at: "2026-12-01T09:30:00Z"
 ```
 
+## Reset or restore in place
+
+```sh
+peat reset orders-dev --parent
+peat restore orders --in-place --at 2026-12-01T09:30:00Z
+```
+
+These replace the state behind an **existing** Database. Its Kubernetes object, name, address, port and login stay the same. Reset
+is for a child branch and uses its parent's current head; in-place restore uses only that Database's own history in this version.
+Neither operation merges changes.
+
+The control layer creates the replacement timeline first, and the database serves on while it does. Only then is the database shut
+(its phase reads `Resetting` or `Restoring`), its compute stopped and its record switched; a database that was awake is started
+again, and one that slept wakes at its next connection. Open sessions end at the switch. A failure before the switch leaves the old
+timeline serving, with the door open, and is tried again; an interrupted switch resumes from a durable operation mark. A target with
+child databases is refused: delete its descendants first.
+
+What becomes of the timeline it left:
+
+- After a reset it is kept for the Platform's `databases.deleteHold`, then removed.
+- After a restore it stays as the database's history: the restored timeline is made from it. Moments before the restore point stay
+  reachable, in place or with `peat restore <from> <db> --at`. What was written after the restore point is replaced: this version
+  keeps no named copy of it, and a time or log position after the point no longer leads to it. A timeline that a second restore
+  leaves beside the history is kept for the hold, then removed.
+
+Asking again while an operation is under way never leaves the database shut. One that is still preparing is given up (its request
+is answered as refused, saying so) and the new one starts; one whose switch has begun ends first, then the new one runs.
+
+A reset takes the parent's Postgres version with its data: after the parent has moved to a newer version, a reset child is on that
+version too. A child whose own `pgVersion` names another version is refused until it is changed or removed.
+
+A warm rollover of the database's compute ([rollover.md](rollover.md)) ends first: the switch waits for it, and no rollover
+starts on a database that is being reset or restored.
+
+As requests on an existing Database, set a new value to ask again:
+
+```yaml
+spec:
+  requests:
+    reset: 2026-12-11T12:00:00Z
+    # or:
+    restore:
+      id: 2026-12-11T12:00:00Z
+      source: orders
+      at: "2026-12-01T09:30:00Z"
+```
+
+`status.answered.reset` or `status.answered.restore` acknowledges the operation id; `status.repoint` describes its state.
+
 ## Deleting
 
 ```sh
@@ -58,3 +107,6 @@ removed after the Platform's `databases.deleteHold`, and `never` keeps it.
 - A branch or restore lives in the same namespace as its parent.
 - `parent` and `at` cannot be changed once the database is made.
 - A branch of a read replica is refused; branch its primary.
+- A reset is refused for a root; an in-place restore is refused for a read replica or a source other than itself.
+- An in-place restore to a moment before the database moved to a newer Postgres version is refused: that history is its old copy's, which can be restored into a new database.
+- A branch or a replica of a database that is being reset or restored is made once that has ended.

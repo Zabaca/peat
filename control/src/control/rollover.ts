@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { exec, type ExecDeps } from '../exec'
 import { type Db } from '../records'
+import { repointPending } from '../databases'
 import { markOf, planStart, type StartPlan, stepIndexOf } from '../steps'
 import { allowsUnlogged, beforeKey, DATABASES_SQL, databasesFrom, FAULT_ENV, faultFor, isStandbyPod, platformStop, psqlCommand, quietFrom, QUIET_SQL, ROLL_LABEL, type RolloverStatus, rolloverActive, rolloverVerdict, type RolloverVerdict, staleReason, standbyKey, UNLOGGED_SQL, unloggedFrom, withoutComments } from '../rollover'
 import { windowAt } from '../quiet-hours'
@@ -103,12 +104,14 @@ export function verdictFor(o: any, pod: any, objects: any[], now = io.now(), mor
   })
 }
 
-/** Whether a database is one a rollover is for: a primary that is awake and serving, not closed, not deleted, not stopping, not being moved. */
+/** Whether a database is one a rollover is for: a primary that is awake and serving, not closed, not deleted, not stopping, not being moved, reset or restored. */
 function rollable(o: any, pod: any): boolean {
   const d = recordOf(o)
   if (!d || d.mode !== 'primary' || d.closed || o.metadata.deletionTimestamp || isStopping(o)) return false
   const mv = o.status?.move?.state
   if (mv && !MOVE_DONE.includes(mv)) return false
+  // a reset or a restore in place is about to stop its compute and change its timeline: a standby made now would be of the timeline it leaves
+  if (repointPending(o.status?.repoint)) return false
   return !!pod && podReady(pod) && !!pod.status?.podIP && !pod.metadata.deletionTimestamp && !nodeStates.get(pod.spec?.nodeName)?.dead
 }
 

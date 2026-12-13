@@ -25,9 +25,16 @@ export const DB_NAME = /^[a-z][a-z0-9-]{0,30}$/
 
 export interface DbObject {
   metadata: { name: string; namespace: string; creationTimestamp?: string; deletionTimestamp?: string; finalizers?: string[]; annotations?: Record<string, string> }
-  spec?: { pgVersion?: number; parent?: string; at?: string; replicaOf?: string; closed?: boolean; requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string } }
-  status?: { tenant?: string; timeline?: string; pgVersion?: number; phase?: string; message?: string; awake?: boolean; answered?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string }; move?: MoveStatus }
+  spec?: { pgVersion?: number; parent?: string; at?: string; replicaOf?: string; closed?: boolean; requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: { id: string; source: string; at: string } } }
+  status?: { tenant?: string; timeline?: string; pgVersion?: number; phase?: string; message?: string; awake?: boolean; answered?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: string }; repoint?: RepointStatus; move?: MoveStatus }
 }
+
+/** A reset or a restore in place, as the status tells it (control/repoint-run.ts does it). */
+export interface RepointStatus { kind?: 'reset' | 'restore'; request?: string; state?: string }
+/** The reset or restore the status says is under way (begun and neither done nor refused), or null. While there is one, no other is begun and no rollover starts on the database. */
+export const repointPending = (r: RepointStatus | undefined | null): RepointStatus | null => r?.state && r.request && !['done', 'refused'].includes(r.state) ? r : null
+/** The value a request is answered by: itself, or the id of one that is a group (`requests.restore`). */
+export const requestId = (v: unknown): string => typeof v === 'string' ? v : typeof (v as { id?: unknown } | null)?.id === 'string' ? (v as { id: string }).id : ''
 
 export type Action =
   | { do: 'finalize' }
@@ -35,6 +42,10 @@ export type Action =
   | { do: 'rebuild' }
   | { do: 'move' }
   | { do: 'moveBack'; request: string }
+  | { do: 'reset'; request: string; source: string }
+  | { do: 'restore'; request: string; source: string; at: string }
+  | { do: 'refuseRequest'; request: string; kind: 'reset' | 'restore'; why: string }
+  | { do: 'settleRepoint' }
   | { do: 'delete'; holdData: boolean }
   | { do: 'close' }
   | { do: 'open' }
@@ -93,6 +104,8 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
       const p = others.find((x) => x.metadata.name === from && x.metadata.namespace === o.metadata.namespace)
       if (!p) return { do: 'wait', why: `no database ${from} in ${o.metadata.namespace} to make it from` }
       if (!made(p)) return { do: 'wait', why: `${from} is not made yet` }
+      // a branch or a replica made now would be of the timeline a reset or a restore in place is leaving
+      if (repointPending(p.status?.repoint)) return { do: 'wait', why: `${from} is being ${p.status?.repoint?.kind === 'reset' ? 'reset' : 'restored'} in place: made once that has ended` }
       // a replica's data is its primary's: a branch, a restore or a replica is made from the primary, never from a replica
       if (p.spec?.replicaOf) return { do: 'refuse', why: `${from} is a replica of ${p.spec.replicaOf}: make ${o.spec?.replicaOf ? 'a replica' : o.spec?.at ? 'a restore' : 'a branch'} of ${p.spec.replicaOf} instead` }
       if (o.spec?.pgVersion && p.status?.pgVersion && o.spec.pgVersion !== p.status.pgVersion) return { do: 'refuse', why: `a branch or a replica is of its parent's version (${p.status.pgVersion}), not ${o.spec.pgVersion}` }
@@ -108,9 +121,43 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
     if (o.spec?.parent) return { do: 'make', kind: 'branch', from: o.spec.parent, ...(o.spec.at ? { at: o.spec.at } : {}) }
     return { do: 'make', kind: 'root', ...(o.spec?.pgVersion ? { pg: o.spec.pgVersion } : {}) }
   }
+  const reset = o.spec?.requests?.reset
+  const restore = o.spec?.requests?.restore
+  // a reset or a restore under way is settled before anything else about the database is read: the same request goes on with it, and any other (a new value, the other kind, none) waits until the
+  // one under way has ended or been given up (runRepoint). Otherwise the newer request would wait behind the older one's mark for good, with the database shut
+  const pending = repointPending(o.status?.repoint)
+  if (pending) {
+    if (pending.kind === 'reset' && reset && reset === pending.request && o.spec?.parent && reset !== o.status?.answered?.reset) return { do: 'reset', request: reset, source: o.spec.parent }
+    if (pending.kind === 'restore' && restore && restore.id === pending.request && restore.id !== o.status?.answered?.restore) return { do: 'restore', request: restore.id, source: restore.source, at: restore.at }
+    return { do: 'settleRepoint' }
+  }
   // a move under way runs to its end first (it shuts and opens the door itself)
   const mv = moveAction(o, PG_VERSIONS)
   if (mv.do === 'resume') return { do: 'move' }
+  if (reset && restore && reset !== o.status?.answered?.reset && restore.id !== o.status?.answered?.restore) return { do: 'refuseRequest', request: reset, kind: 'reset', why: 'a reset and a restore cannot be requested at once' }
+  const descendants = others.filter((x) => (x.spec?.parent === name || x.spec?.replicaOf === name) && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp)
+  if (reset && reset !== o.status?.answered?.reset) {
+    if (!o.spec?.parent) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name} has no parent; only a child database can be reset` }
+    if (descendants.length) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name} has descendants (${descendants.map((x) => x.metadata.name).join(', ')}): delete them before the reset` }
+    if (mv.do !== 'none') return { do: 'refuseRequest', request: reset, kind: 'reset', why: 'a Postgres version move is in progress; try the reset after it finishes' }
+    const parent = others.find((x) => x.metadata.name === o.spec?.parent && x.metadata.namespace === o.metadata.namespace)
+    if (!parent || !made(parent)) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `its parent ${o.spec.parent} is not in ${o.metadata.namespace}` }
+    // a branch is of its parent's version: a reset from a parent that has moved to another version takes that version, and is not done behind a spec that names one
+    if (o.spec.pgVersion && parent.status?.pgVersion && o.spec.pgVersion !== parent.status.pgVersion) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name}'s spec names Postgres ${o.spec.pgVersion} and its parent ${o.spec.parent} is on ${parent.status.pgVersion}: a reset takes the parent's version, so set its pgVersion to ${parent.status.pgVersion} (or remove it) and ask again` }
+    return { do: 'reset', request: reset, source: o.spec.parent }
+  }
+  if (restore && restore.id !== o.status?.answered?.restore) {
+    if (restore.source !== name) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: 'in-place restore currently supports only the database\'s own history' }
+    if (o.spec?.replicaOf) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${name} is a replica; restore its primary instead` }
+    if (descendants.length) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${name} has descendants (${descendants.map((x) => x.metadata.name).join(', ')}): delete them before the restore` }
+    if (mv.do !== 'none') return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: 'a Postgres version move is in progress; try the restore after it finishes' }
+    // a moment before the database moved to a newer version is in its old copy's history, not its own (as for a restore into a new database, above)
+    const moved = o.status?.move
+    if (moved?.state === 'done' && !moved.rehearsal && moved.switchedAt && !/^[0-9A-F]+\/[0-9A-F]+$/i.test(restore.at) && Date.parse(restore.at) < Date.parse(moved.switchedAt)) {
+      return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${restore.at} is before ${name} moved to Postgres ${moved.to} (${moved.switchedAt}): that history is its old copy ${moved.oldDatabase ?? ''}'s, which can be restored into a new database` }
+    }
+    return { do: 'restore', request: restore.id, source: restore.source, at: restore.at }
+  }
   if (o.spec?.closed && (o.status?.phase !== 'Closed' || o.status?.awake)) return { do: 'close' }
   if (!o.spec?.closed && o.status?.phase === 'Closed') return { do: 'open' }
   const stop = o.spec?.requests?.stop
