@@ -500,6 +500,8 @@ k -n shop delete database orders-reset --timeout=120s >/dev/null
 dbobj orders-in-place ''
 phase_is orders-in-place Ready 120
 in_place_host=orders-in-place.peat-db.svc
+# the login is published by the operator, after the control layer has made the database: Ready does not say it is there yet
+t0=$(date +%s); until k -n shop get secret orders-in-place-login >/dev/null 2>&1; do [ "$(since "$t0")" -lt 60 ] || fail 'orders-in-place has no login'; sleep 2; done
 in_place_password=$(k -n shop get secret orders-in-place-login -o jsonpath='{.data.password}' | base64 -d)
 in_place() { PGPASSWORD="$in_place_password" psql "host=$2 hostaddr=127.0.0.1 port=15432 user=app dbname=app sslmode=verify-full sslrootcert=$work/shop-ca.crt connect_timeout=30" -XAtq -v ON_ERROR_STOP=1 -c "$1"; }
 t0=$(date +%s); until in_place 'select 1' "$in_place_host" >/dev/null 2>&1; do [ "$(since "$t0")" -lt 180 ] || fail 'orders-in-place did not answer'; sleep 3; done
@@ -543,7 +545,8 @@ echo "  orders-ro answered through the front door ${ro_first_s} s after it was R
 # up to the safekeepers' position at the wake)
 ro_stop() { curl -fsS -X POST "localhost:18080/db/$1/stop" >/dev/null || fail "$1 was not stopped"; t0=$(date +%s); while k -n peat-compute get pods -l "compute=$1" -o name 2>/dev/null | grep -q .; do [ "$(since "$t0")" -lt 120 ] || fail "$1 did not stop"; sleep 2; done; }
 ro_stop orders-ro
-[ "$(k -n shop get database orders-ro -o jsonpath='{.status.awake}')" = false ] || fail 'a stopped replica reads awake'
+# asleep is written by the control layer once it has seen the pods gone (its next look, half a second apart): the status is waited for, not read the moment the pods are gone
+t0=$(date +%s); until [ "$(k -n shop get database orders-ro -o jsonpath='{.status.awake}')" = false ]; do [ "$(since "$t0")" -lt 30 ] || fail 'a stopped replica reads awake 30 s after its pods were gone'; sleep 0.5; done
 shop 'insert into items values (3002)' "$shop_host"
 t0=$(date +%s)
 [ "$(shop 'select count(*) from items where id = 3002' "$ro")" = 1 ] || fail "the replica's first read after a wake does not see a row its primary wrote while it slept"

@@ -175,6 +175,12 @@ export async function writeSpec(d: Db, start: ComputeStart): Promise<void> {
   const cfg = await buildSpec(d, start)
   await apply(`/api/v1/namespaces/${CNS}/secrets`, `compute-${d.name}`, { apiVersion: 'v1', kind: 'Secret', metadata: { name: `compute-${d.name}`, namespace: CNS, labels: { 'peat-compute-spec': 'true' } }, stringData: { 'config.json': JSON.stringify(cfg) } })
 }
+/** The timeline the stored spec of a database's compute names (what its next pod is told to serve), or null when no spec is stored. */
+export async function storedTimeline(name: string): Promise<string | null> {
+  const stored = ok(await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${name}`), `read the spec of ${name}'s compute`, [404])
+  if (stored.status === 404) return null
+  return String(JSON.parse(Buffer.from(stored.json.data?.['config.json'] ?? '', 'base64').toString() || '{}').spec?.timeline_id ?? '')
+}
 /** Keep the stored spec's pageserver and safekeepers current without touching its login hash: for a compute about to be made again, or one that is not running while the storage moved. */
 export async function refreshSpec(d: Db): Promise<void> {
   const routing = await readRouting(d) // the storage reads are slow when a pageserver is lost, and a hook for this compute must not wait for them

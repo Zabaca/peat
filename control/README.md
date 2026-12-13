@@ -122,20 +122,32 @@ How it goes is `src/control/repoint-run.ts` (`runRepoint`), decided in `src/data
   record names the new timeline opens the door again. The stop is a close's and a move's (`stopCompute`, waited for until the pods are
   gone), not the stop through a door: that one joins a stop another pod began and stops nothing itself, so after a control layer that
   ended in the middle the record would be switched under a compute still running on the old timeline. A pod still there when the
-  stop's wait is over (a machine that is off) is an error, said: the record is not switched under it.
+  stop's wait is over is an error, said: the record is not switched under it. A pod told to go on a machine the control layer has
+  found dead (`nodeStates`, the watch's) counts as gone, for every stop that waits: nothing will ever say it went.
 - **The compute is looked at after the switch** (`startOnNew`). A wake that read the database before the door was shut can write its
   compute's spec and bring it up after the stop, and a start that finds the Deployment up keeps that spec. Whatever is up must be told
   the new timeline: one that is not is stopped and started once more; found a second time, the operation fails with the door shut and
-  is tried again. A start is also refused a record whose timeline the database has left since it was read (`StaleDb`).
+  is tried again. A start is also refused a record whose timeline the database has left since it was read (`StaleDb`), and reads the
+  database once more when its compute is up (`stillTheTimeline`): a slow start that outlived a whole reset, or one of a database that
+  was asleep (which the reset does not start, so has nothing to look at), finds the timeline changed, stops the compute it made and
+  is refused; one that only kept a spec already naming the new timeline leaves the compute alone.
 - **A mark is its request's own.** An operation under way is settled before another request is read (`settleRepoint`), and nothing
   but its own request goes on with a mark: a newer request, or a status written again from the record (`settleRebuilt`), ends it by
   what the record names. On the old timeline it is given up and its unused timeline removed, however far the mark says it got; on the
   new one its end is carried out. A mark left over is never the timeline a later request switches to (it was made when the mark was,
-  and every write since would be dropped). The mark is written only on the version it was read at.
+  and every write since would be dropped).
+- **Two control layers and one mark.** The mark is written and removed only on the version it was read at. A give-up claims it
+  first (`givenUp`, before anything is removed, so one that stopped half way is finished and never gone on with), and the switch
+  writes it once more just before the record (`switchAt`): of a control layer that lost the lead in the middle of its switch and the
+  one that took over and gave the operation up, only one goes on.
+- **The stored record and the status are two writes** (`saveDb`: the ConfigMap, then the status, which is the one read). A switch
+  whose second write failed is put back to one at once, and again at a give-up (`mendRecord`): left apart, a status written again
+  from the stored record would put the database on the replacement.
 - **A replacement still being made is waited for.** The storage controller answers 409 for every refusal a pageserver gives it (429
   still making the timeline, 406 a point the history does not hold, 409 a timeline that exists), so on a 409 the pageserver is asked
   whether the timeline is there: there, it is the one made; not there and still being made, the next pass asks again for the same
-  one; else it is a refusal. A refusal removes a replacement an earlier try may have made.
+  one; not there with a pageserver's refusal in the text, it is a refusal; not there with none (the controller's own conflict, a
+  shard split under way), it is asked again. A refusal removes a replacement an earlier try may have made.
 - **A reset takes the parent's version.** The record's `pg` becomes the source's, and the compute's Deployment is removed so the next
   start makes it for that version (as a move does); a child whose spec names another version is refused.
 - **A warm rollover ends first.** The switch waits for a rollover that is under way, and `rollable` leaves a database with a reset or

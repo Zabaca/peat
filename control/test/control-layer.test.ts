@@ -2676,13 +2676,12 @@ describe('a reset to the parent and a restore in place', () => {
   })
 
   // ---- the compute after the switch
-  test('a wake from before the door was shut that lands after the stop (the real start, held at its spec write until the stop is over): its compute, told the old timeline, is found and stopped before the reset is said done', async () => {
-    const platformNs = ns
-    family()
+  /** What a real start needs of the cluster and the storage: a machine, the database's certificate, its root's login, the safekeepers' answers. Answers what puts the storage's answers back. */
+  const computeWorld = () => {
     api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'machine-1' }, status: { addresses: [{ type: 'InternalIP', address: '192.0.2.50' }], allocatable: { memory: '64Gi' } } })
     const leaf = newLeaf(newCa(), ['orders-dev.peat-db.svc'])
     api.put({ apiVersion: 'v1', kind: 'Secret', type: 'kubernetes.io/tls', metadata: { name: 'tls-orders-dev', namespace: cns }, data: { 'tls.crt': Buffer.from(leaf.certPem).toString('base64'), 'tls.key': Buffer.from(leaf.keyPem).toString('base64') } })
-    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-orders-login', namespace: platformNs }, data: { password: Buffer.from('s3cret').toString('base64') } })
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-orders-login', namespace: ns }, data: { password: Buffer.from('s3cret').toString('base64') } })
     const storage = globalThis.fetch
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const u = String(url)
@@ -2690,26 +2689,43 @@ describe('a reset to the parent and a restore in place', () => {
       if (/\/v1\/tenant\/[0-9a-f]{32}\/timeline\/[0-9a-f]{32}$/.test(u) && u.includes('sk-1')) return new Response(JSON.stringify({ commit_lsn: '0/5000000' }))
       return storage(url, init)
     }) as unknown as typeof fetch
+    return () => { globalThis.fetch = storage }
+  }
+  /**
+   * A client's wake of orders-dev by the real start, begun now (it reads the database as it is now) and held at one of its own steps until let go: where it first writes its compute's spec,
+   * or earlier, where it reads the database's certificate (everything it writes is then still to come). Only that one request is held: the reset's own start goes through.
+   */
+  const heldWake = async (at: 'its spec write' | 'its certificate read') => {
+    const real = api.request.bind(api)
+    let open = () => {}
+    const gate = new Promise<void>((res) => { open = res })
+    let reached = false
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => {
+      const here = at === 'its spec write' ? m !== 'GET' && path.includes('/secrets') && (path + JSON.stringify(body ?? '')).includes('compute-orders-dev') : m === 'GET' && path.endsWith('/secrets/tls-orders-dev')
+      if (!reached && here) { reached = true; await gate }
+      return real(m, path, body, ct)
+    }
+    const wake = quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    wake.catch(() => {}) // looked at by the test, when it has let it go
+    for (let i = 0; i < 2000 && !reached; i++) await new Promise((res) => setTimeout(res, 1))
+    expect(reached).toBe(true)
+    return { wake, letGo: () => open() }
+  }
+
+  test('a wake from before the door was shut that lands after the stop (the real start, held at its spec write until the stop is over): its compute, told the old timeline, is found and stopped before the reset is said done', async () => {
+    family()
+    const putBack = computeWorld()
     await pass() // the records are written from the statuses
     // asleep, as a wake from sleep finds it
     await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
     await quietly(() => database.stopCompute('orders-dev', true))
     expect(servedBy('orders-dev')).toBe(childTl)
     // a client wakes it: the start reads the database (open, on its old timeline) and is held where it writes its compute's spec
-    const real = api.request.bind(api)
-    let let_go = () => {}
-    const held_back = new Promise<void>((res) => { let_go = res })
-    let holding = true, reached = false
-    api.request = async (m: string, path: string, body?: unknown, ct?: string) => {
-      if (holding && m !== 'GET' && path.includes('/secrets') && JSON.stringify(body ?? '').includes('compute-orders-dev')) { reached = true; await held_back }
-      return real(m, path, body, ct)
-    }
-    const wake = quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
-    for (let i = 0; i < 2000 && !reached; i++) await new Promise((res) => setTimeout(res, 1))
-    expect(reached).toBe(true)
+    const { wake, letGo } = await heldWake('its spec write')
+    let holding = true
     // the reset's own stop and start are the real ones; when the stop is over the wake's writes land
     repoint.repointIo.start = realIo.start
-    repoint.repointIo.stop = async (name: string) => { world.stops.push(name); await realIo.stop(name); if (holding) { holding = false; let_go(); await wake } }
+    repoint.repointIo.stop = async (name: string) => { world.stops.push(name); await realIo.stop(name); if (holding) { holding = false; letGo(); await wake } }
     ask('orders-dev', { reset: 'r1' })
     await pass()
     const s = obj('orders-dev').status
@@ -2721,7 +2737,72 @@ describe('a reset to the parent and a restore in place', () => {
     expect(s.awake).toBe(false)
     await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
     expect(servedBy('orders-dev')).toBe(s.timeline)
-    globalThis.fetch = storage
+    putBack()
+  })
+
+  test('a slow wake of a database that was asleep, landing after the whole reset is over (the real start, held at its spec write): the start reads the database again once its compute is up, stops the compute it made for the old timeline and is refused', async () => {
+    family()
+    const putBack = computeWorld()
+    await pass()
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    await quietly(() => database.stopCompute('orders-dev', true))
+    const { wake, letGo } = await heldWake('its spec write')
+    repoint.repointIo.start = realIo.start
+    repoint.repointIo.stop = realIo.stop
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const s = obj('orders-dev').status
+    // the reset found nothing up and started nothing: it was asleep, and no look of the reset's own can see what comes after it
+    expect(s).toMatchObject({ phase: 'Ready', awake: false, answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(0)
+    letGo()
+    await expect(wake).rejects.toBeInstanceOf(database.StaleDb)
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(0)
+    // the client's next try reads the database as it is
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    expect(servedBy('orders-dev')).toBe(s.timeline)
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(1)
+    putBack()
+  })
+
+  test('a slow wake of a database the reset started again, whose write of the spec (read before the reset, the old timeline in it) lands over the new one: the compute is stopped and the wake refused, not left to start on the old timeline next time', async () => {
+    family()
+    const putBack = computeWorld()
+    await pass()
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    const { wake, letGo } = await heldWake('its spec write')
+    repoint.repointIo.start = realIo.start
+    repoint.repointIo.stop = realIo.stop
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', awake: true, answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(servedBy('orders-dev')).toBe(s.timeline)
+    letGo()
+    await expect(wake).rejects.toBeInstanceOf(database.StaleDb)
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(0)
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    expect(servedBy('orders-dev')).toBe(s.timeline)
+    putBack()
+  })
+
+  test('a slow wake that wrote nothing of the old timeline (held before its first write; it finds the reset\'s compute up and keeps its spec) leaves that compute alone: a healthy database is not stopped', async () => {
+    family()
+    const putBack = computeWorld()
+    await pass()
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    const { wake, letGo } = await heldWake('its certificate read')
+    repoint.repointIo.start = realIo.start
+    repoint.repointIo.stop = realIo.stop
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', awake: true, answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    letGo()
+    await wake
+    expect(servedBy('orders-dev')).toBe(s.timeline)
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(1)
+    putBack()
   })
 
   test('a start that takes up a compute told the old timeline (the spec a late wake wrote is kept by a start that finds the Deployment up) is corrected: stopped, started again, and done only once the spec names the new timeline', async () => {
@@ -2846,5 +2927,146 @@ describe('a reset to the parent and a restore in place', () => {
     expect(obj('orders').status).toMatchObject({ phase: 'Ready', timeline: parentTl, answered: { restore: 'r1' }, repoint: { state: 'refused' } })
     expect(world.deleted).toEqual([made])
     expect(cm('repoint-orders')).toBeUndefined()
+  })
+
+  test('a 409 of the storage controller\'s own (no pageserver\'s status in it: a shard split under way) with no timeline there is asked again, not a refusal', async () => {
+    family()
+    Object.assign(world, { createStatus: 409, createSays: 'Tenant is splitting shard' })
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, repoint: { request: 'r1', state: 'recoverable-failure' } })
+    expect(obj('orders-dev').status.answered?.reset).toBeUndefined()
+    const asked = cm('repoint-orders-dev').data.newTimeline
+    world.createStatus = 201
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: asked, answered: { reset: 'r1' }, repoint: { state: 'done' } })
+  })
+
+  // ---- the stored record and the status, written one after the other
+  test('a switch whose stored record was written and whose status was not: the stored record is written again from the status at once, so the two never stay apart', async () => {
+    family()
+    await pass()
+    const real = api.request.bind(api)
+    let failed = 0
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => m === 'PATCH' && path.endsWith('/databases/orders-dev/status') && (body as any)?.status?.timeline && (body as any).status.timeline !== childTl && failed++ === 0 ? { status: 500, json: { message: 'the API server is away' } } : real(m, path, body, ct)
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    expect(failed).toBe(1)
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, repoint: { state: 'recoverable-failure' } })
+    expect(cm('db-orders-dev').data.timeline).toBe(childTl)
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(cm('db-orders-dev').data.timeline).toBe(s.timeline)
+  })
+
+  test('given up with the stored record on the replacement and the status on the old timeline (the split, left as it was): the stored record is written again from the status and the replacement removed, so a status written again from the record does not put the database on it', async () => {
+    await leftAt('switching', 'old')
+    api.put({ ...cm('db-orders-dev'), data: { ...cm('db-orders-dev').data, timeline: staleTl } })
+    api.put({ ...obj('orders-dev'), status: { ...obj('orders-dev').status, answered: { reset: 'r1' } } })
+    ask('orders-dev', { reset: 'r2' })
+    // one pass, by hand: the give-up of r1 and nothing after it (the next pass would run r2 and write the record anyway)
+    records.forgetDbs()
+    await quietly(() => repoint.runRepoint('shop', 'orders-dev', { kind: 'reset', request: 'r2', source: 'orders' }))
+    expect(cm('repoint-orders-dev')).toBeUndefined()
+    expect(cm('db-orders-dev').data.timeline).toBe(childTl)
+    expect(world.deleted).toEqual([staleTl])
+    // the status is lost and written again from the stored record
+    api.put({ ...obj('orders-dev'), status: undefined })
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl })
+    expect(world.created).toEqual([])
+  })
+
+  // ---- two control layers and one mark
+  test('a give-up claims the mark first, on the version it was read at: when another control layer wrote the mark since, nothing is removed and the next pass reads again', async () => {
+    family()
+    world.createStatus = 500
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const first = cm('repoint-orders-dev').data.newTimeline
+    world.exists.add(first)
+    const real = api.request.bind(api)
+    let touched = false
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => {
+      if (m === 'PATCH' && path.endsWith('/configmaps/repoint-orders-dev') && (body as any)?.data?.givenUp && !touched) { touched = true; api.put({ ...cm('repoint-orders-dev'), data: { ...cm('repoint-orders-dev').data, startedAt: 'written by another' } }) }
+      return real(m, path, body, ct)
+    }
+    world.createStatus = 201
+    ask('orders-dev', { reset: 'r2' })
+    await pass()
+    expect(touched).toBe(true)
+    expect(world.deleted).toEqual([])
+    expect(cm('repoint-orders-dev').data).toMatchObject({ request: 'r1', newTimeline: first })
+    expect(cm('repoint-orders-dev').data.givenUp).toBeUndefined()
+    for (let i = 0; i < 3; i++) await pass()
+    expect(world.deleted).toEqual([first])
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', answered: { reset: 'r2' }, repoint: { request: 'r2', state: 'done' } })
+  })
+
+  test('a control layer that lost the lead in the middle of its switch does not switch the record after the new one gave the operation up: its write of the mark, just before the record, is refused, and the give-up is finished', async () => {
+    family({ awake: true })
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+    await pass()
+    const stop = repoint.repointIo.stop
+    let taken = false
+    // while this one stops the compute, another takes the lead and claims the mark for a give-up
+    repoint.repointIo.stop = async (name: string) => { await stop(name); if (!taken) { taken = true; api.put({ ...cm('repoint-orders-dev'), data: { ...cm('repoint-orders-dev').data, givenUp: 'a later request took its place before the database was switched', quiet: 'false' } }) } }
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const made = cm('repoint-orders-dev').data.newTimeline
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, repoint: { request: 'r1', state: 'recoverable-failure' } })
+    expect(cm('db-orders-dev').data.timeline).toBe(childTl)
+    // the give-up is finished by the next pass, whatever is asked: the mark's operation is never gone on with
+    await pass()
+    expect(cm('repoint-orders-dev')).toBeUndefined()
+    expect(world.deleted).toEqual([made])
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, answered: { reset: 'r1' }, repoint: { request: 'r1', state: 'refused' } })
+    expect(cm('db-orders-dev').data.timeline).toBe(childTl)
+  })
+
+  test('the mark is removed only as it was read: one another control layer wrote since stays, and the next request finds it ended and removes it', async () => {
+    family()
+    const real = api.request.bind(api)
+    let touched = false
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => {
+      if (m === 'DELETE' && path.endsWith('/configmaps/repoint-orders-dev') && !touched) { touched = true; api.put({ ...cm('repoint-orders-dev'), data: { ...cm('repoint-orders-dev').data, startedAt: 'written by another' } }) }
+      return real(m, path, body, ct)
+    }
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(cm('repoint-orders-dev').data.startedAt).toBe('written by another')
+    const first = obj('orders-dev').status.timeline
+    ask('orders-dev', { reset: 'r2' })
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', answered: { reset: 'r2' }, repoint: { request: 'r2', state: 'done', fromTimeline: first } })
+    expect(cm('repoint-orders-dev')).toBeUndefined()
+  })
+
+  // ---- a pod that will never go
+  test('a compute pod told to go on a machine the control layer has found dead counts as gone: the switch is made, and the database is not shut and stopped again on every pass', async () => {
+    const { nodeStates } = await import('../src/control/watch')
+    family({ awake: true })
+    Object.assign(database.goneWait, { looks: 3, everyMs: 1 })
+    repoint.repointIo.stop = realIo.stop
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-dev-x', namespace: cns, labels: { app: 'peat-compute', compute: 'orders-dev' }, deletionTimestamp: '2026-12-01T00:00:00Z' }, spec: { nodeName: 'machine-9' }, status: { phase: 'Running' } })
+    api.forced.set(`DELETE /api/v1/namespaces/${cns}/pods/compute-orders-dev-x`, { status: 200, json: {} }) // told to go, and its machine never says it went
+    nodeStates.set('machine-9', { name: 'machine-9', ip: '192.0.2.59', fails: 3, oks: 0, dead: true })
+    try {
+      ask('orders-dev', { reset: 'r1' })
+      await pass()
+      const s = obj('orders-dev').status
+      expect(s).toMatchObject({ phase: 'Ready', answered: { reset: 'r1' }, repoint: { state: 'done' } })
+      expect(s.timeline).not.toBe(childTl)
+      // the same pod on a machine that answers is not gone: the switch is not made under it
+      nodeStates.get('machine-9')!.dead = false
+      ask('orders-dev', { reset: 'r2' })
+      await pass()
+      expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: s.timeline, repoint: { request: 'r2', state: 'recoverable-failure' } })
+      expect(obj('orders-dev').status.message).toContain('had not gone')
+    } finally { nodeStates.delete('machine-9'); api.forced.clear() }
   })
 })

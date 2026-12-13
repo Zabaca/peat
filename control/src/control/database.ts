@@ -6,9 +6,9 @@ import { type Db, dbObjectPath } from '../records'
 import { computeImageFor, startVerdict, within } from '../storage-spec'
 import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR, STEP_SETTINGS } from './config'
 import { apply, kube, ok } from './cluster'
-import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus } from './db-records'
-import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, sizeFor, startOf, writeSpec } from './compute'
-import { bump } from './watch'
+import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus, recordOf } from './db-records'
+import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, sizeFor, startOf, storedTimeline, writeSpec } from './compute'
+import { bump, nodeStates } from './watch'
 import { isLeader, ME } from './leader'
 import { forgetAddrs, forgetClusters } from './gateway-view'
 import { MOVE_TARGET_LABEL } from '../move'
@@ -135,9 +135,25 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
     }), `create deployment compute-${d.name}`)
     await recordStep(d, size)
   }
+  await stillTheTimeline(d)
   markAwake(d, true)
   if (d.mode === 'replica') void replicaCatchup(d, wake).catch((e) => console.log(`replica ${d.name}: the catch-up look: ${e}`))
   return `compute-${d.name}`
+}
+/**
+ * The start's last look, once its compute is up: the database is read again, past every cache. The read before the start (the closed check above) is seconds old by now when the start was slow
+ * (a spec built while a pageserver is away, a machine with no room), and a reset, a restore in place or a recovery may have moved the database to another timeline meanwhile, its own stop
+ * and its own look at the compute already over. What this start wrote then names the timeline the database left, and what its compute writes would be lost at its next start. So: the stored
+ * spec still names the database's timeline (this start found the compute up and only kept it so): nothing to do. Else the compute is stopped and the start is refused (`StaleDb`); the next
+ * one reads the database as it is. The timeline alone is compared: a move and a reset start a compute on purpose while the database reads closed. A name with no Database (a move's target) is not looked at.
+ */
+async function stillTheTimeline(d: Db): Promise<void> {
+  const read = ok(await kube('GET', dbObjectPath(d.namespace, d.name)), `read ${d.name} again`, [404])
+  const now = read.status === 200 ? recordOf(read.json) : null
+  if (!now || now.timeline === d.timeline) return
+  if (now.pg === d.pg && (await storedTimeline(d.name)) === now.timeline) return
+  await stopCompute(d.name)
+  throw new StaleDb(`${d.name} moved to timeline ${now.timeline} while its compute was being started on ${d.timeline}: that compute is stopped, and the next start is on the timeline it names now`)
 }
 /**
  * A start that says whether the machines had room (the wake path's route, `POST /db/<name>/start`). The look is bounded by the request's own clock: the gateway calls this with a 10 s limit, so the look ends at
@@ -247,12 +263,17 @@ export async function stopCompute(name: string, waitGone = false, markAsleep = t
 /** How long a stop waits for the compute's pods to be gone: 40 looks, half a second apart (a test shortens it). */
 export const goneWait = { looks: 40, everyMs: 500 }
 /**
- * Waits until the database's compute pods are gone (at most 20 s), and answers whether they are. A pod on a machine that is off stays `Terminating` for as long as the machine is, so the wait
- * ends with it still there: what that means is the caller's (a delete goes on; a reset or a restore in place does not switch the timeline under it).
+ * Waits until the database's compute pods are gone (at most 20 s), and answers whether they are. A pod on a machine that is off stays `Terminating` for as long as the machine is: one on a
+ * machine this control layer has found dead counts as gone (else a reset or a restore in place would shut the database, stop its woken compute and wait out the 20 s on every pass until a
+ * person removed the pod). A pod still there on a machine that answers ends the wait with it there: what that means is the caller's (a delete goes on; a reset or a restore in place does not
+ * switch the timeline under it).
  */
 async function computeGone(name: string): Promise<boolean> {
   for (let i = 0; i < goneWait.looks; i++) {
-    const left = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods').json.items as any[]
+    const pods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods').json.items as any[]
+    // a pod told to go on a machine this control layer has found dead (its kubelet answers no probe: `nodeStates`, the watch's) is gone: nothing will ever say so, and the compute reconciler
+    // already treats such a pod as gone and replaces it
+    const left = pods.filter((p) => !(p.metadata?.deletionTimestamp && p.spec?.nodeName && nodeStates.get(p.spec.nodeName)?.dead))
     if (left.length === 0) return true
     await new Promise((res) => setTimeout(res, goneWait.everyMs))
   }

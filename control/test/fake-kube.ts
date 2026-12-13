@@ -149,6 +149,9 @@ export class FakeKube implements Kube {
       // a delete with a UID precondition removes only that very object
       const want = (parsed as any)?.preconditions?.uid
       if (want && want !== live.metadata.uid) return { status: 409, json: { message: 'the UID in the precondition does not match' } }
+      // and one with a resourceVersion precondition only that version of it
+      const version = (parsed as any)?.preconditions?.resourceVersion
+      if (version && version !== live.metadata.resourceVersion) return { status: 409, json: { message: 'the ResourceVersion in the precondition does not match' } }
       this.objects.delete(k)
       return { status: 200, json: {} }
     }
