@@ -3647,6 +3647,17 @@ describe('the pooled address, on the control layer\'s side', () => {
     expect(pooled.metadata.labels['peat-pooled']).toBe('true')
   })
 
+  test('a replica has no pooled address: no name, no certificate, and the pooler is told so', async () => {
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders-r', namespace: dbNs }, spec: { replicaOf: 'orders' }, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'replica', root: false, parent: 'orders', from: 'orders', port: 15002 } } })
+    await database.applyNames('orders-r', true)
+    expect(api.get('v1', 'services', dbNs, 'orders-r')).toBeDefined()
+    expect(api.get('v1', 'services', dbNs, `orders-r${pooledSuffix}`)).toBeUndefined()
+    await database.reconcilePooledNames()
+    expect(api.get('v1', 'services', dbNs, `orders-r${pooledSuffix}`)).toBeUndefined()
+    expect(await pooling.pooledCert('orders-r')).toBeNull()
+    expect(await pooling.readyForPooling('orders-r')).toMatchObject({ ok: false, status: 409 })
+  })
+
   test('every minute the pooled names are brought to the databases there are: one made for a database without it, one removed whose database is gone', async () => {
     orders()
     api.put({ apiVersion: 'v1', kind: 'Service', metadata: { name: `gone${pooledSuffix}`, namespace: dbNs, labels: { 'peat-pooled': 'true' } }, spec: { type: 'ExternalName', externalName: 'x.example.svc' } })

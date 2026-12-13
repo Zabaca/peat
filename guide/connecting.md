@@ -88,7 +88,7 @@ A connection to it ends its encryption at the front door and goes through a PgBo
 What it costs: **no state survives between transactions.** Session settings (`SET` outside a transaction), temporary tables, session-level advisory locks, `LISTEN`/`NOTIFY`, `WITH HOLD` cursors and anything else kept
 by a connection are not safe on it, as with any PgBouncer in transaction mode. Prepared statements made with the protocol (what most drivers use) are kept. It reaches the database `app`, as every login does; use
 the direct name for a tool that needs the rest (a migration tool that takes a lock for its whole run, `pg_dump`, logical replication). The pooled address is offered when the platform signs its own certificates
-(not with `certificates.issuer`) and `gateways.pooler.enabled` is not `false`.
+(not with `certificates.issuer`) and `gateways.pooler.enabled` is not `false`. A [replica](replicas.md) has no pooled address.
 
 A pooled database still sleeps and wakes: the pooler closes a connection it has not used for a minute, so a database whose clients are quiet has no session at the front door and sleeps at its idle time;
 the next query of a pooled client wakes it, as a connection to the direct name does (the first query waits while the compute starts).

@@ -119,7 +119,7 @@ export async function makeReplica(from: string, name: string, namespace: string)
   // a replica is a second compute on the parent's own timeline: same tenant and timeline, read only; reached like any database, through the
   // front door by its own name (its own route port and name Service), and woken and put to sleep by the gateways as a primary is
   const port = await claimPort(RECORDS, name, parent.timeline, PORT_BASE, await usedPorts())
-  await applyNames(name)
+  await applyNames(name, true)
   return { name, namespace, tenant: parent.tenant, timeline: parent.timeline, parent: root, from, root: false, mode: 'replica', port, created: new Date().toISOString(), pg: parent.pg, closed: false }
 }
 

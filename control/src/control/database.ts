@@ -73,16 +73,16 @@ export const pooledNameService = (name: string) => ({
   metadata: { name: `${name}${POOLED_SUFFIX}`, namespace: DB_NS, labels: { 'peat-route': 'true', 'peat-pooled': 'true' } },
   spec: { type: 'ExternalName', externalName: FRONT_DOOR },
 })
-/** A database's two names made (the pooled one only where the platform offers the pooled address). */
-export async function applyNames(name: string): Promise<void> {
+/** A database's names made: its own, and the pooled one where the platform offers the pooled address (a replica has none: its lookup is its primary's, which it has only once the primary was readied). */
+export async function applyNames(name: string, replica = false): Promise<void> {
   await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
-  if (poolingOffered()) await apply(`/api/v1/namespaces/${DB_NS}/services`, `${name}${POOLED_SUFFIX}`, pooledNameService(name))
+  if (!replica && poolingOffered()) await apply(`/api/v1/namespaces/${DB_NS}/services`, `${name}${POOLED_SUFFIX}`, pooledNameService(name))
 }
 /** Every database has its pooled name: the acting layer, every minute (a database made before the pooled address, or a name that was removed). Names whose database is gone are removed. */
 export async function reconcilePooledNames(): Promise<void> {
   if (!isLeader || !poolingOffered()) return
   const have = ok(await kube('GET', `/api/v1/namespaces/${DB_NS}/services?labelSelector=${encodeURIComponent('peat-pooled=true')}`), 'list the pooled names').json.items as any[]
-  const names = new Set((await listDbs()).filter((d) => d.port && !d.closed).map((d) => d.name))
+  const names = new Set((await listDbs()).filter((d) => d.port && !d.closed && d.mode !== 'replica').map((d) => d.name))
   const present = new Set(have.map((x) => String(x.metadata.name)))
   for (const n of names) if (!present.has(`${n}${POOLED_SUFFIX}`)) await apply(`/api/v1/namespaces/${DB_NS}/services`, `${n}${POOLED_SUFFIX}`, pooledNameService(n)).catch((e) => console.log(`pooled name of ${n}: ${e}`))
   for (const x of have) { const n = String(x.metadata.name).slice(0, -POOLED_SUFFIX.length); if (!names.has(n)) await kube('DELETE', `/api/v1/namespaces/${DB_NS}/services/${x.metadata.name}`).catch(() => undefined) }

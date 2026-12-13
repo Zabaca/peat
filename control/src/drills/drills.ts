@@ -4,7 +4,7 @@
 // is an index-only scan the compute keeps in memory and never asks the pageserver), "the store unreachable" is a NetworkPolicy taken off
 // the storage pods' egress (the store itself is never touched), a machine cut is the installer's own command (as a power cut does) and is
 // started again by the guard's undo log, and a lost safekeeper is replaced by the control layer's own automation (`/sk-replace`).
-import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, READER_SQL, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, median, pgbenchTps, settled, type Ctx } from './lib'
+import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, READER_SQL, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, loop, median, pgbenchTps, settled, type Ctx } from './lib'
 import { RESTORED_CLUSTER } from './guard'
 
 /** `memMb` and `buffers` are the buffers drill's: the database's memory in MB (4096) and the buffer sizes in MB it is measured at (128, a quarter and a half of the memory; the first is the one the others are compared with). */
@@ -878,16 +878,20 @@ const rolloverDrills: DrillSpec[] = [
       await c.sql(D, 'create table if not exists filler (id int primary key, payload text)')
       await c.sql(D, `insert into filler select g, left(repeat(md5(g::text), ${Math.ceil(FILLER_BYTES / 32)}), ${FILLER_BYTES}) from generate_series(1, ${FILLER_ROWS}) g on conflict do nothing`, 300)
       await c.sql(D, `create table if not exists cache_rows as select g as id, md5(g::text) as a, md5((g + 1)::text) as b from generate_series(1, ${CACHE_ROWS}) g`, 600)
+      await c.sql(D, 'create table if not exists pooled_rows (n bigserial primary key, ts timestamptz default now())')
       await c.sql(D, 'create unlogged table if not exists scratch (id int)'); await c.sql(D, 'insert into scratch select g from generate_series(1, 1000) g')
       const node = clientMachine(await gather(c, D))
       c.sqlClientOn(node)
       const computePods = async () => (await c.pods(ns, sel)).map((p) => p.name).sort().join(',')
       const serving = async (what: string) => c.record(`${what}: the database answers and its compute is Ready`, (await c.sqlRetry(D, 'select 1', 120)) === null ? 'NO' : 'yes', `pods: ${await computePods().catch(() => '')}`)
       /** One phase under load: a writer, a reader and three open sessions through the front door, `act` while they run, then what the writer, the reader and the sessions saw. */
-      const underLoad = async (label: string, act: () => Promise<void>, settle = 20) => {
+      const underLoad = async (label: string, act: () => Promise<void>, settle = 20, pooled = false) => {
         await clientsGone(c)
         await c.startWriter(node, D); await c.startReader(node, D)
         for (const n of [1, 2, 3]) await c.startClientPod(`drill-session-${n}`, node, D, SESSION_COMMAND)
+        // clients of the pooled address beside them: a writer (a new connection a second) and a session that stays open, each on the database's `-pooled` name
+        const poolEnv = { PGHOST: `${D}-pooled.${c.g.names.dbNamespace}.svc` }
+        if (pooled) { await c.startClientPod('drill-pooled-writer', node, D, loop('pooled writer', 'insert into pooled_rows default values returning n, ts', 40), poolEnv); await c.startClientPod('drill-pooled-session', node, D, SESSION_COMMAND, poolEnv) }
         await c.sleep(15)
         const at = await c.clientClock()
         await act()
@@ -895,6 +899,12 @@ const rolloverDrills: DrillSpec[] = [
         const wlog = await c.clientLog('drill-writer'), rlog = await c.clientLog('drill-reader')
         const slogs = await Promise.all([1, 2, 3].map((n) => c.clientLog(`drill-session-${n}`).catch(() => '')))
         const rows = await c.sqlRetry(D, 'select n from proof_rows order by n', 300)
+        if (pooled) {
+          const pw = analyzeWriter(await c.clientLog('drill-pooled-writer').catch(() => ''), (await c.sqlRetry(D, 'select n from pooled_rows order by n', 300)) ?? '', at)
+          const ps = await c.clientLog('drill-pooled-session').catch(() => '')
+          c.record(`${label}: pooled address, writer: longest gap between acknowledged commits (s), errors, acknowledged rows missing`, `${pw.longestGapS}; ${pw.errsFromFault}; ${ackedRowsResult(pw, (await c.sqlRetry(D, 'select n from pooled_rows order by n', 300)) ?? '').value}`, JSON.stringify(pw.errMessages))
+          c.record(`${label}: pooled address, the session that stays open: ended by the switch`, sessionsEnded([ps]) === 0 ? 'no' : 'YES', 'a pooled session is held through the switch, not cut')
+        }
         const w = analyzeWriter(wlog, rows ?? '', at), r = analyzeReader(rlog, at)
         const acked = ackedRowsResult(w, rows)
         c.record(`${label}: acknowledged commits before it / acknowledged rows missing at the end`, acked.value, `${acked.note}${acked.note ? '; ' : ''}${w.ackedTotal} acknowledged in all`.trim())
@@ -908,7 +918,7 @@ const rolloverDrills: DrillSpec[] = [
       const hot = await timedRead(c, node, D, 'hot')
       const before = await computePods()
       let first: any
-      await underLoad('rollover', async () => { first = await rollOnce(c, D, null, 240) })
+      await underLoad('rollover', async () => { first = await rollOnce(c, D, null, 240) }, 20, true)
       c.record('rollover: how it ended, seconds it took', `${first.status?.phase ?? 'no status'}; ${first.seconds ?? 'NOT within 240 s'}`, said(first.status))
       c.record('rollover: how long no compute accepted a connection (ms), sessions cut, cache carried', `${first.status?.gapMs ?? 'unread'}; ${first.status?.sessionsCut ?? 'unread'}; ${first.status?.cache ?? 'unread'}`)
       c.record('rollover: the compute pod before / after', `${before} / ${await computePods()}`, 'a different pod: the old compute was replaced')

@@ -45,7 +45,7 @@ export async function reconcileDatabases() {
     if (s && s.mode === 'replica' && !s.port && !o.metadata.deletionTimestamp && recs.has(name)) {
       await (async () => {
         const port = await claimPort(RECORDS, name, s.timeline, PORT_BASE, await usedPorts())
-        await applyNames(name)
+        await applyNames(name, true)
         await saveDb({ ...s, port })
         console.log(`database: ${key}: a replica given its route (port ${port})`)
       })().catch((e) => console.log(`database ${key}: give the replica its route: ${e}`))

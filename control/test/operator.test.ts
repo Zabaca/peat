@@ -606,6 +606,11 @@ describe('what a client of a database needs, in its own namespace', () => {
     expect(decode(login, 'pooledHost')).toBe('orders-pooled.db.example.com')
     expect(decode(login, 'pooledServiceHost')).toBe('orders-pooled.peat-db.svc')
     expect(decode(login, 'pooledUrl')).toBe('postgresql://app:s3cret%20word@orders-pooled.db.example.com:5432/app?sslmode=verify-full')
+    // a replica has none (its lookup is its primary's)
+    k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders-r', namespace: 'shop' }, spec: { replicaOf: 'orders' }, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'replica', root: false, parent: 'orders', port: 15011 } } })
+    await reconcile(k)
+    expect(k.get('v1', 'secrets', 'shop', 'orders-r-login').data.pooledUrl).toBeUndefined()
+    expect(decode(k.get('v1', 'secrets', 'shop', 'orders-r-login'), 'host')).toBe('orders-r.db.example.com')
     // the pooler off: the login names no pooled address
     k.put(platform({ gateways: { domain: 'db.example.com', pooler: { enabled: false } } }))
     await reconcile(k)

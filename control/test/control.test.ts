@@ -217,7 +217,7 @@ describe('a read replica, reached as any database', () => {
   test('it has its own route port and name Service; the routes, the route lookup and the Clusters the gateways wake and put to sleep include it', () => {
     const replica = control.slice(control.indexOf('async function makeReplica'), control.indexOf('// A deleted database'))
     expect(replica).toContain('const port = await claimPort(RECORDS, name, parent.timeline, PORT_BASE, await usedPorts())')
-    expect(replica).toContain('await applyNames(name)')
+    expect(replica).toContain('await applyNames(name, true)')
     expect(replica).not.toContain('port: 0')
     expect(control).toContain('const rows = (async () => (await listDbs()).filter((d) => d.port && !d.closed).map((d) =>')
     expect(control).toContain("return d && d.port && !d.closed ? json({ port: d.port })")

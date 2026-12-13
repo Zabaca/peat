@@ -43,7 +43,7 @@ const certs = new Map<string, { cert: string; key: string; notAfter: number }>()
 /** The certificate and key of a database's pooled names, or null when it is no database. Kept in memory, made again 30 days before it ends. */
 export async function pooledCert(database: string): Promise<{ cert: string; key: string } | null> {
   const d = await getDb(database)
-  if (!d || d.closed) return null
+  if (!d || d.closed || d.mode === 'replica') return null
   if (!poolingOffered()) return null
   const hit = certs.get(database)
   if (hit && hit.notAfter - Date.now() > 30 * 86_400_000) return { cert: hit.cert, key: hit.key }
@@ -101,6 +101,7 @@ export async function readyForPooling(name: string, deadlineMs = 120_000): Promi
   const d = await getDb(name)
   if (!d || !d.port) return { ok: false, status: 404, error: `no database ${name}` }
   if (d.closed) return { ok: false, status: 409, error: `${name} is closed` }
+  if (d.mode === 'replica') return { ok: false, status: 409, error: `${name} is a replica: it has no pooled address (use its direct name)` }
   const t0 = Date.now()
   let pod = await livePod(name)
   if (!pod) { const r = await startPlaced(d, t0); if ('refused' in r) return { ok: false, status: 503, error: `${name} cannot start: ${r.refused}` } }
@@ -111,8 +112,7 @@ export async function readyForPooling(name: string, deadlineMs = 120_000): Promi
     pod = null
   }
   if (!pod) return { ok: false, status: 504, error: `${name}'s compute was not Ready in ${Math.round(deadlineMs / 1000)} s` }
-  // a replica cannot make anything: it has what its primary had
-  if (d.mode !== 'replica' && madeFor.get(name) !== pod.metadata.name) {
+  if (madeFor.get(name) !== pod.metadata.name) {
     try {
       await ensureLookup(d, String(pod.status.podIP), (await poolerLogin()).password)
       madeFor.set(name, String(pod.metadata.name))
