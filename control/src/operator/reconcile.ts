@@ -18,7 +18,7 @@ import { piecesOf, podReady, runStep, safekeeperMisplaced, safekeeperPlacementOp
 import { differences } from './differences'
 import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
 import { moveExecPods, moveExecRole } from '../move'
-import { rolloverExecPods } from '../rollover'
+import { platformStop, rolloverExecPods } from '../rollover'
 import { quantityBytes } from '../usage'
 
 export const FIELD_MANAGER = OPERATOR
@@ -562,7 +562,9 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const ps = await pieces(k, r, rendered)
   const notReady = ps.filter((x) => !x.ready)
   const counts = { applied: applied.length, pruned, refused }
-  const more = { pieces: ps, survives: r.survives, ...(upgrade ? { upgrade } : {}) }
+  // every automatic rollover stopped for the platform (rollover.ts: platformStop) is said here, where a person looks first
+  const rolloversStopped = platformStop(pub.dbs)
+  const more = { pieces: ps, survives: r.survives, rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}) }
   // while an upgrade is under way no one release is what every piece runs: status.release is cleared until it ends (the upgrade holds both ends)
   const midway = live ? { release: null, images: null } : {}
   // a change of settings reads as one: it has one release at both ends, and no way back of its own

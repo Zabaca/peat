@@ -449,6 +449,26 @@ describe('a rollover\'s exec, granted while it runs', () => {
   })
 })
 
+describe('the Platform\'s status says when every automatic rollover is stopped', () => {
+  const failed = (name: string, min: number) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {},
+    status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 18, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 }, rollover: { phase: 'failed', kind: 'release', endedAt: new Date(Date.now() - min * 60_000).toISOString() } } })
+  test('the last three databases to try an automatic rollover all failed: stopped, with their names; a rollover that ended well after them clears it', async () => {
+    k.put(platform())
+    await reconcile(k)
+    expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toBeUndefined()
+    for (const [n, min] of [['a', 3], ['b', 2], ['c', 1]] as const) k.put(failed(n, min))
+    await reconcile(k)
+    const said = (k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover
+    expect(said).toMatchObject({ stopped: true, databases: ['a', 'b', 'c'] })
+    expect(said.message).toContain('every automatic rollover is stopped')
+    const ok = failed('d', 0)
+    ;(ok.status.rollover as any).phase = 'done'
+    k.put(ok)
+    await reconcile(k)
+    expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toBeUndefined()
+  })
+})
+
 describe('what a client of a database needs, in its own namespace', () => {
   test('the authority\'s certificate in every namespace that holds a Database, each made database\'s login (a branch uses its root\'s), named in its status; removed with the database', async () => {
     k.put(platform({ gateways: { domain: 'db.example.com' } }))

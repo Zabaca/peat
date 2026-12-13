@@ -317,6 +317,8 @@ export function stepDownStuck(pods: any[], objects: Map<string, any>): Promise<v
     if (steppingDown.has(uid) || stepIndexOf(markOf(p), STEP_SETTINGS) <= 0 || !neverReady(p) || !refusedForMemory(p) || notReadyFor(p) <= STEP_DOWN_UNSCHEDULED_S) continue
     const o = objects.get(String(p.metadata.labels?.compute))
     if (!o || o.metadata.deletionTimestamp || (o.status?.move?.state && !MOVE_STATES_DONE.includes(o.status.move.state))) continue
+    // a rollover's standby is not a start that failed to place: it is the rollover's to judge (a standby with no room is put off there), and a step down would stop the compute that serves
+    if (rolloverOwns(p, o.status?.rollover)) continue
     steppingDown.add(uid)
     work.push(stepDown(p, o).catch((e) => console.log(`database ${o.metadata.namespace}/${o.metadata.name}: its step down: ${e}`)))
   }

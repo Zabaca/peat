@@ -158,19 +158,29 @@ is `guide/rollover.md`; this is how it keeps one writer.
 - **The standby** is a Replica-mode spec on the primary's timeline (it streams from the safekeepers), in its own key of the Secret (`standby-<id>.json`): the hooks and the cache
   follower write only `config.json`, so a primary is never handed it. A pod of a `ROLL` template asks `GET /compute/standby?name=&roll=` before it starts compute_ctl and is
   answered `standby` (its own file), `primary` (only when `status.rollover.completed` is its id) or `hold` (it waits): a restarted standby never becomes a primary by itself.
-- **The switch.** It waits for a quiet moment (no transaction older than `computes.rollover.longTransaction`, the standby within 8 MiB of the old compute's log), then shuts the
-  door (`computeAddrs` gives no address for the database, the hooks answer 503 and `/compute/current` says no to the old pod), asks the old compute_ctl to `/terminate` (Postgres shuts down
-  fast, then the safekeepers elect at a higher term, which fences it for good, and the flushed position is returned), and `/promote`s the standby at that position. compute_ctl's
-  promotion ends in a reconfigure step that has panicked in every build tried (it blocks on the runtime it runs in) after Postgres has been promoted and elected: the standby is then
-  asked whether it is a writable primary, and when it is, the spec is applied with `/configure`. The new compute is the database's once it is Ready; `config.json` then holds its spec.
-- **Failure.** Before `/terminate` the template and strategy are put back, the standby deleted, the old compute serves. After it, the standby is deleted, the template put back and the old
-  pod deleted, so that the Deployment makes the next compute from the stored spec (today's replacement). A control layer that restarts reads `status.rollover.phase`: `preparing` is put back;
-  `switching` is put back when the old compute still runs, finished when the standby is Ready, else the cold path.
-- **Guards** are one pure function, `rolloverVerdict`: the setting, a person's request, the failures of the day, the put-off, the quiet hours, one rollover per machine, and the release
-  trigger's wait. The step trigger compares the owner's floor step (never an autoscale's growth) with the step the pod's mark says.
-- **The start path** reads where the tenant is attached from the pageservers (`observedNode`), not the storage controller's intent, which differs while a storage migration is in flight.
-- **Drills** may inject a fault into a rollover of their own database: the annotation `peat.zabaca.com/drill-rollover-fault` (`standby-stuck`, `promote`, `crash-preparing`,
-  `crash-after-terminate`), honoured only on a database named `drill*`.
+- **The switch.** It waits for a quiet moment (no transaction older than `computes.rollover.longTransaction`, the standby within 8 MiB of the old compute's log; a stale compute's rollover also
+  waits out any quiet hours), then shuts the door (`computeAddrs` gives no address for the database, the hooks answer 503 and `/compute/current` says no to the old pod), waits the settle, and
+  measures the standby's lag again (at most 10 s to come within 8 MiB, else the rollover is put off with the old compute untouched). Then it writes `status.rollover.terminateAskedAt`, and asks the
+  old compute_ctl to `/terminate` (Postgres shuts down fast, then the safekeepers elect at a higher term, which fences it for good, and the flushed position is returned). **Only a 200 or 201 that
+  carries that position lets the standby be promoted** (`/promote` at that position); anything else takes the cold way below. compute_ctl's promotion ends in a reconfigure step that has
+  panicked in every build tried (it blocks on the runtime it runs in) after Postgres has been promoted and elected: the standby is then asked whether it is a writable primary, and when it is,
+  the spec is applied with `/configure`. The new compute is the database's once it is Ready; `config.json` then holds its spec. Every step is behind `leading()`: a pod that lost the lease stops
+  there and writes nothing; the acting pod goes on from the status.
+- **Failure.** Before `terminateAskedAt` the template and strategy are put back, the standby deleted, the old compute serves (a lost old pod or a Deployment stopped meanwhile ends it the same way,
+  so no replica is made from the rollover's template with no writer). From it, the cold way: the Deployment is scaled to none, every pod of the database (the old, the standby, promoted or not) is
+  deleted and waited for until none is left, the template and strategy are put back, and `startCompute` makes the next compute from a fresh spec, as any wake does. When the pods cannot be confirmed
+  gone in `ROLLOVER_GONE_WAIT_MS` no compute is made: the database is left stopped and starts at its next connection. What fails after the status says `done` is logged, never undone. A control layer
+  that restarts reads `status.rollover`: `preparing` is put back; `switching` without `terminateAskedAt` is put back; with it, a Ready standby (writable primary) has its spec applied by `/configure`
+  and is finished, else the cold way. The standby that the scheduler cannot place for 30 s (`ROLLOVER_UNPLACED_MS`) puts the rollover off with no failure; the size loop's step down skips it.
+- **Guards** are one pure function, `rolloverVerdict`: the setting, a person's request, the owner's opt-out (`spec.rollover.automatic: false`), the stop (three failures in a day, kept in
+  `phase: stopped` until a person asks; `platformStop`: the last three databases to try an automatic rollover all failed, shown in the Platform's `status.rollover`), the put-off, one
+  automatic rollover an hour, the quiet hours (a stale compute's alone), one rollover per machine (the standby's machine is in the status as soon as the scheduler names it), and the release
+  trigger's wait. The step trigger compares the owner's floor step (never an autoscale's growth) with the step the pod's mark says, both as a start would take them (`ownersStepIndex`: a step no
+  machine can place, or one a start was capped below, is not the owner's). A database with unlogged tables that hold rows is left to a sleep, the restart hours or a person (`peat rollover --unlogged`).
+- **The start path** reads where the tenant is attached from the pageservers (`observedNode`: every node the controller names, asked at once, serving only when the pageserver says the tenant is
+  Active and attached), not the storage controller's intent, which differs while a storage migration is in flight.
+- **Drills** may inject a fault into a rollover of their own database: the control layer's own environment variable `ROLLOVER_DRILL_FAULT` (`<database>=<fault>`, set on its Deployment by the drills'
+  guard and put back by its undo log; `standby-stuck`, `promote`, `crash-preparing`, `crash-after-terminate`), honoured only for a database named `drill*`. Nothing in a Database object turns a fault on.
 
 ## Install on a real cluster
 

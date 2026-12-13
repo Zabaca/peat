@@ -847,9 +847,9 @@ async function timedRead(c: Ctx, node: string, db: string, name: string, sql = C
   return ms
 }
 /** A rollover asked for, with a fault or none, and what the database says when it ends: its status, and the seconds it took. */
-async function rollOnce(c: Ctx, db: string, fault: string | null, maxSeconds: number): Promise<{ status: any; seconds: number | null }> {
+async function rollOnce(c: Ctx, db: string, fault: string | null, maxSeconds: number, unlogged = true): Promise<{ status: any; seconds: number | null }> {
   const t0 = c.g.now()
-  const at = await c.g.requestDrillRollover(db, fault)
+  const at = await c.g.requestDrillRollover(db, fault, unlogged)
   while (c.g.now() - t0 < maxSeconds * 1000) {
     const r = await c.g.drillRollover(db).catch(() => null)
     if (r && r.answered === at && r.rollover && TERMINAL_PHASES.includes(r.rollover.phase)) return { status: r.rollover, seconds: Math.round((c.g.now() - t0) / 100) / 10 }
@@ -914,6 +914,11 @@ const rolloverDrills: DrillSpec[] = [
       const after = await timedRead(c, node, D, 'after')
       c.record('the first full read of the 580 MB cache table (ms): before the rollover (warm) / right after it', `${hot} / ${after}`)
       c.record('an unlogged table of 1000 rows: rows after the rollover', (await c.sql(D, 'select count(*) from scratch')).trim(), 'its rows are in no log, so it comes up empty after a rollover as after any restart, and the status says so')
+      // a person's rollover of a database whose unlogged table holds rows needs `--unlogged`: asked without it, it is declined and the compute is left as it is
+      await c.sql(D, 'insert into scratch select g from generate_series(1, 10) g')
+      const podBeforeDeclined = await computePods()
+      const declined = await rollOnce(c, D, null, 120, false)
+      c.record('a rollover asked for without --unlogged while an unlogged table holds rows: how it ended, the compute pod after', `${declined.status?.phase ?? 'no status'}; ${await computePods() === podBeforeDeclined ? 'unchanged' : 'CHANGED'}`, said(declined.status))
       await restartCompute(c, D)
       const cold = await timedRead(c, node, D, 'cold')
       c.record('the first full read of the 580 MB cache table (ms) on a compute started cold, as every replacement did before', String(cold))

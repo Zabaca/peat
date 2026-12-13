@@ -839,19 +839,27 @@ describe('the numbers the buffer measurement reads', () => {
     const asked = g.actions.find((a) => a.what === 'rollover of drill-roll with the fault promote')!
     expect(asked.argv!.slice(0, 5)).toEqual(['kubectl', '-n', DEFAULT_NAMES.dbNamespace, 'patch', 'databases.peat.zabaca.com'])
     const patch = JSON.parse(asked.argv![asked.argv!.indexOf('-p') + 1]!)
-    expect(patch.metadata.annotations['peat.zabaca.com/drill-rollover-fault']).toBe('promote')
+    // the fault is on the control layer's own environment, never on the database's object (an owner can write that): the request carries none
+    expect(patch.metadata).toBeUndefined()
     expect(typeof patch.spec.requests.rollover).toBe('string')
-    // with no fault the annotation is cleared (null deletes it in a merge patch)
+    expect(g.actions.some((a) => a.what === 'patch env ROLLOVER_DRILL_FAULT of peat/deployment/peat-control')).toBe(true)
+    // with no fault the environment is put back at once (the value is empty: no fault)
+    const before = g.actions.length
     await g.requestDrillRollover('drill-roll', null)
+    expect(g.actions.slice(before).some((a) => a.what.startsWith('patch env ROLLOVER_DRILL_FAULT'))).toBe(true)
     const plain = JSON.parse(g.actions.filter((a) => a.what === 'rollover of drill-roll')[0]!.argv!.slice(-1)[0]!)
-    expect(plain.metadata.annotations['peat.zabaca.com/drill-rollover-fault']).toBeNull()
+    expect(plain.metadata).toBeUndefined()
+    // a drill's database holds an unlogged table: the request carries the word `peat rollover --unlogged` adds, unless the drill asks without it
+    expect(plain.spec.requests.rollover).toMatch(/ unlogged$/)
+    await g.requestDrillRollover('drill-roll', null, false)
+    expect(JSON.parse(g.actions.filter((a) => a.what === 'rollover of drill-roll').at(-1)!.argv!.slice(-1)[0]!).spec.requests.rollover).not.toMatch(/unlogged/)
     for (const [db, fault] of [['orders', null], ['tenant-one', 'promote'], ['drill-x', 'rm -rf'], ['drill-x', 'crash']] as const) await expect(g.requestDrillRollover(db, fault), `${db} ${fault}`).rejects.toBeInstanceOf(Refusal)
     await expect(g.drillRollover('orders')).rejects.toBeInstanceOf(Refusal)
     const drill = DRILLS.find((d) => d.name === 'rollover')!
     const run = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
     await drill.run(new FakeCtx(run, 'rollover', 1), {} as any)
     const asks = run.actions.filter((a) => /^rollover of /.test(a.what)).map((a) => a.what)
-    expect(asks).toEqual(['rollover of drill-roll', 'rollover of drill-roll with the fault standby-stuck', 'rollover of drill-roll with the fault promote', 'rollover of drill-roll with the fault crash-preparing', 'rollover of drill-roll with the fault crash-after-terminate', 'rollover of drill-roll', 'rollover of drill-roll', 'rollover of drill-roll2'])
+    expect(asks).toEqual(['rollover of drill-roll', 'rollover of drill-roll', 'rollover of drill-roll with the fault standby-stuck', 'rollover of drill-roll with the fault promote', 'rollover of drill-roll with the fault crash-preparing', 'rollover of drill-roll with the fault crash-after-terminate', 'rollover of drill-roll', 'rollover of drill-roll', 'rollover of drill-roll2'])
     // the step phase: the owner's memory raised to a fixed 2 GiB, which is in the step above the first
     expect(run.actions.some((a) => /^set drill-roll: memory 2048Mi/.test(a.what))).toBe(true)
   })

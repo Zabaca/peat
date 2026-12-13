@@ -15,7 +15,7 @@
 // The program is this file, which answers the calls and starts the loops, and the files of src/control/, one per part of the work.
 import { callerVerdict, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
 import { copyRecords, type Db, DB_API, dbObjectPath, HELD_SELECTOR, purgeHeld } from './records'
-import { DB_NAME, DRILL, isDrill } from './databases'
+import { DB_NAME, DRILL } from './databases'
 import { GROUP } from './names'
 import { CNS, DB_NS, GW_NS, KEEPER_MACHINES, NS, SK_MAX_ID, SK_SUFFIX } from './control/config'
 import { hookTokenOk, kube, ok, scoped, storcon } from './control/cluster'
@@ -32,7 +32,7 @@ import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from
 import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
 import { repoint, resafekeepers, HookRetry } from './control/hooks'
 import { reconcileRollovers } from './control/rollover'
-import { currentDuringRollover, FAULT_ANNOTATION, ROLL_ID, rolloverActive, standbyAnswer } from './rollover'
+import { currentDuringRollover, FAULT_ENV, faultFor, ROLL_ID, rolloverActive, standbyAnswer } from './rollover'
 
 // ---- who may call what
 // The API has no login (the network policy names its callers, and a `kubectl exec` or port-forward is the admin's). So a caller is held to the routes it uses, by the class its pod address says it is: the gateways (which accept
@@ -239,7 +239,7 @@ Bun.serve({
         const name = url.searchParams.get('name') ?? '', roll = url.searchParams.get('roll') ?? ''
         if (!DB_NAME.test(name) || !ROLL_ID.test(roll)) return json({ as: 'hold' })
         const o = (await dbObjects()).find((x) => x.metadata.name === name)
-        return new Response(JSON.stringify({ as: standbyAnswer(roll, o?.status?.rollover, o && isDrill(o) ? o.metadata.annotations?.[FAULT_ANNOTATION] : undefined) }) + '\n', { headers: { 'content-type': 'application/json' } })
+        return new Response(JSON.stringify({ as: standbyAnswer(roll, o?.status?.rollover, faultFor(process.env[FAULT_ENV], name)) }) + '\n', { headers: { 'content-type': 'application/json' } })
       }
       if (req.method === 'POST' && path === '/compute/grow') {
         // a compute whose size is left to its use asks for room (its own watcher saw it hold three quarters of its limit)

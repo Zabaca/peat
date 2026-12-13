@@ -107,21 +107,28 @@ export async function attachedNode(tenant: string): Promise<number> {
   return r.json.shards[0].node_attached as number
 }
 
+/** A pageserver's answer about a tenant is waited for as long as the pageserver itself waits for the tenant to activate (5 s, `ACTIVE_TENANT_TIMEOUT` of its status handler) and a moment more: a shorter wait read a node that was still activating as not serving. */
+export const OBSERVE_WAIT_MS = 5500
 /**
  * The pageserver a compute should be pointed at now: the one that SERVES the tenant. `attachedNode` is the storage controller's intent, and in a live migration that is the destination, which may not
  * serve the tenant yet (it is still downloading). A compute started or promoted against it would wait on a pageserver that answers nothing. So each node the controller names for the tenant (the intended
- * one first, then its secondaries) is asked whether it holds the tenant attached (the tenant's status answers only for an attached shard), and the first that does is the one; when none answers, the intent, as before.
+ * one first, then its secondaries) is asked at once whether it holds the tenant active and attached (the tenant's status answers only for an attached shard, and says its state), and the first of them in that order that does is the one; when none does, the intent, as before.
  */
 export async function observedNode(tenant: string): Promise<number> {
   const r = ok(await storcon('GET', `/control/v1/tenant/${tenant}`), 'describe tenant')
   const shard = r.json.shards[0]
   const intent = shard.node_attached as number
   const named = [...new Set([intent, ...((shard.node_secondary ?? []) as number[])].filter((n) => Number.isInteger(n)))]
-  for (const n of named) {
-    const got = await fetch(`http://${pageserverHost(n)}:9898/v1/tenant/${tenant}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(3000) }).catch(() => null)
-    if (got?.ok) return n
-  }
-  return intent
+  // every node is asked at once (a restarted pageserver that is still activating its tenants holds its answer for up to the wait, and asking one after another added that to every start for each node before it), and
+  // a node counts as serving only when it says so: the tenant active and attached (a 200 is also what a tenant still attaching answers, once the pageserver's own wait ends)
+  const serving = await Promise.all(named.map(async (n) => {
+    const got = await fetch(`http://${pageserverHost(n)}:9898/v1/tenant/${tenant}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(OBSERVE_WAIT_MS) }).catch(() => null)
+    if (!got?.ok) return false
+    const j: any = await got.json().catch(() => null)
+    return j?.state?.slug === 'Active' && j?.attachment_status?.slug === 'attached'
+  }))
+  const i = serving.indexOf(true)
+  return i >= 0 ? named[i]! : intent
 }
 
 /** The safekeepers' own answer about a timeline: its members and membership generation (the controller creates the timeline on them; the compute must carry the same two facts). */

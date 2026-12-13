@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  currentDuringRollover, DEFAULT_ROLLOVER_SETTINGS, failuresToday, isStandbyPod, quietFrom, ROLL_LABEL, type RolloverFacts, rolloverExecPods, rolloverOwns, rolloverSettingsOf, type RolloverStatus,
+  allowsUnlogged, AUTOMATIC_EVERY_MS, unloggedFrom, currentDuringRollover, DEFAULT_ROLLOVER_SETTINGS, failuresToday, faultFor, isStandbyPod, platformStop, quietFrom, ROLL_LABEL, rolloverHandles, type RolloverFacts, rolloverExecPods, rolloverOwns, rolloverSettingsOf, type RolloverStatus,
   rolloverVerdict, SETTINGS_ANNOTATION, settingsStamp, staleReason, standbyAnswer, withoutComments,
 } from '../src/rollover'
 
@@ -68,13 +68,14 @@ describe('when a rollover starts, and what stops it', () => {
   test('the owner\'s larger size starts one when the guards allow', () => {
     expect(rolloverVerdict(facts({ stepUp: true }))).toMatchObject({ kind: 'start', trigger: 'step' })
   })
-  test('never inside the quiet hours: a request waits for their end, saying so', () => {
+  test('the quiet hours hold the platform\'s own doing (a stale compute) and nothing a person asked for: a request and an owner\'s resize go at once, whatever the hour', () => {
     const quiet = [{ start: '11:00', end: '13:00' }]
-    const v = rolloverVerdict(facts({ command: true, quiet }))
+    expect(rolloverVerdict(facts({ command: true, quiet }))).toMatchObject({ kind: 'start', trigger: 'command' })
+    expect(rolloverVerdict(facts({ stepUp: true, quiet }))).toMatchObject({ kind: 'start', trigger: 'step' })
+    const v = rolloverVerdict(facts({ stale: 'its image is old', quiet, restartHours: quiet }))
     expect(v).toMatchObject({ kind: 'wait' })
     expect((v as any).message).toContain('quiet hours (11:00 to 13:00 UTC)')
-    expect(rolloverVerdict(facts({ stepUp: true, quiet }))).toMatchObject({ kind: 'wait' })
-    expect(rolloverVerdict(facts({ stepUp: true, quiet: [{ start: '01:00', end: '02:00' }] }))).toMatchObject({ kind: 'start' })
+    expect(rolloverVerdict(facts({ stale: 'its image is old', quiet: [{ start: '01:00', end: '02:00' }], restartHours: [{ start: '11:00', end: '13:00' }] }))).toMatchObject({ kind: 'start', trigger: 'release' })
   })
   test('one rollover on a machine at a time', () => {
     const v = rolloverVerdict(facts({ command: true, busyNodes: new Set(['machine-1']) }))
@@ -82,16 +83,76 @@ describe('when a rollover starts, and what stops it', () => {
     expect((v as any).message).toContain('machine-1')
     expect(rolloverVerdict(facts({ command: true, busyNodes: new Set(['machine-2']) }))).toMatchObject({ kind: 'start' })
   })
-  test('three failures in a day stop the automatic ones and ask a person; a day later they count no more', () => {
+  test('three failures in a day stop a database\'s automatic rollovers until a person asks: the stop does not age out', () => {
     const failed = (ago: number): RolloverStatus => ({ phase: 'failed', failures: 3, failuresSince: new Date(NOW - ago).toISOString() })
     const v = rolloverVerdict(facts({ stepUp: true, status: failed(3_600_000) }))
     expect(v).toMatchObject({ kind: 'stopped' })
-    expect((v as any).message).toContain('requests.rollover')
+    expect((v as any).message).toContain('until a person asks')
     expect(rolloverVerdict(facts({ stale: 'old', status: failed(3_600_000) }))).toMatchObject({ kind: 'stopped' })
-    expect(rolloverVerdict(facts({ stepUp: true, status: failed(25 * 3_600_000) }))).toMatchObject({ kind: 'start' })
+    // a day later the count has aged out, but the stop is the status's own and stays
+    expect(rolloverVerdict(facts({ stepUp: true, status: { phase: 'stopped', message: 'stopped: 3 rollovers failed', failures: 3, failuresSince: new Date(NOW - 25 * 3_600_000).toISOString() } }))).toMatchObject({ kind: 'stopped' })
+    // a person's request is taken, and starts it again
+    expect(rolloverVerdict(facts({ command: true, status: { phase: 'stopped' } }))).toMatchObject({ kind: 'start', resetFailures: true })
     expect(failuresToday(failed(3_600_000), NOW)).toBe(3)
     expect(failuresToday(failed(25 * 3_600_000), NOW)).toBe(0)
     expect(failuresToday({ failures: 2 }, NOW)).toBe(0)
+  })
+  test('every automatic rollover on the platform stops when the last three databases to try one all failed, and a person\'s success starts them again', () => {
+    const at = (min: number) => new Date(NOW - min * 60_000).toISOString()
+    const db = (name: string, r: RolloverStatus) => ({ metadata: { name }, status: { rollover: r } })
+    const failed = (name: string, min: number, kind: 'release' | 'step' | 'command' = 'release') => db(name, { phase: 'failed', kind, endedAt: at(min) })
+    expect(platformStop([failed('a', 3), failed('b', 2), failed('c', 1)])).toMatchObject({ databases: ['a', 'b', 'c'] })
+    expect(platformStop([failed('a', 3), failed('b', 2)])).toBeNull()
+    // the same database failing again is one database
+    expect(platformStop([failed('a', 3), db('a', { phase: 'failed', kind: 'release', endedAt: at(1) }), failed('b', 2)])).toBeNull()
+    // one that ended well after them breaks the run, whoever asked for it
+    expect(platformStop([failed('a', 4), failed('b', 3), failed('c', 2), db('d', { phase: 'done', kind: 'command', endedAt: at(1) })])).toBeNull()
+    // one that ended well before them does not
+    expect(platformStop([db('d', { phase: 'done', kind: 'release', endedAt: at(9) }), failed('a', 4), failed('b', 3), failed('c', 2)])).not.toBeNull()
+    // a person's own failed request is not an automatic one; a database that stopped after its third failure still counts as failed
+    expect(platformStop([failed('a', 3, 'command'), failed('b', 2), failed('c', 1)])).toBeNull()
+    expect(platformStop([db('a', { phase: 'stopped', kind: 'release', endedAt: at(3) }), failed('b', 2), failed('c', 1)])).not.toBeNull()
+    // it holds every automatic start; a person's goes on
+    const stop = platformStop([failed('a', 3), failed('b', 2), failed('c', 1)])!.message
+    expect(rolloverVerdict(facts({ stepUp: true, platformStop: stop }))).toMatchObject({ kind: 'wait', message: stop })
+    expect(rolloverVerdict(facts({ command: true, platformStop: stop }))).toMatchObject({ kind: 'start' })
+  })
+  test('an owner can opt a database out of automatic rollovers, and a database rolled in the last hour is not rolled again by itself', () => {
+    expect(rolloverVerdict(facts({ stepUp: true, optOut: true }))).toEqual({ kind: 'none' })
+    expect(rolloverVerdict(facts({ stale: 'old', optOut: true }))).toEqual({ kind: 'none' })
+    expect(rolloverVerdict(facts({ command: true, optOut: true }))).toMatchObject({ kind: 'start' })
+    const done = (ago: number, kind: 'step' | 'command' = 'step'): RolloverStatus => ({ phase: 'done', kind, endedAt: new Date(NOW - ago).toISOString() })
+    expect(rolloverVerdict(facts({ stepUp: true, status: done(AUTOMATIC_EVERY_MS - 60_000) }))).toEqual({ kind: 'none' })
+    expect(rolloverVerdict(facts({ stepUp: true, status: done(AUTOMATIC_EVERY_MS + 60_000) }))).toMatchObject({ kind: 'start' })
+    expect(rolloverVerdict(facts({ command: true, status: done(1000) }))).toMatchObject({ kind: 'start' })
+    // a person's own rollover an hour ago at most does not hold the one the owner's resize starts
+    expect(rolloverVerdict(facts({ stepUp: true, status: done(60_000, 'command') }))).toMatchObject({ kind: 'start', trigger: 'step' })
+    expect(rolloverHandles({ spec: { rollover: { automatic: false } } })).toBe(false)
+    expect(rolloverHandles({ status: { rollover: { unlogged: 2 } } })).toBe(false)
+    expect(rolloverHandles({ spec: {}, status: {} })).toBe(true)
+  })
+  test('a failed or put-off stale compute is tried again after the put-off, not a day after it was first seen again', () => {
+    const first = new Date(NOW - 26 * 3_600_000).toISOString()
+    const putOff = (until: number): RolloverStatus => ({ phase: 'waiting', message: 'put off: no room', staleSince: first, putOffUntil: new Date(until).toISOString() })
+    expect(rolloverVerdict(facts({ stale: 'old', status: putOff(NOW + 600_000) }))).toMatchObject({ kind: 'wait', until: NOW + 600_000 })
+    expect(rolloverVerdict(facts({ stale: 'old', status: putOff(NOW - 1) }))).toMatchObject({ kind: 'start', trigger: 'release' })
+  })
+  test('a drill\'s fault is read from the control layer\'s own setting, for a database of that name that begins drill, and a fault that is not listed is none', () => {
+    expect(faultFor('drill-roll=promote', 'drill-roll')).toBe('promote')
+    expect(faultFor('drill-roll=promote', 'drill-other')).toBeUndefined()
+    expect(faultFor('orders=promote', 'orders')).toBeUndefined()
+    expect(faultFor('drill-roll=exit', 'drill-roll')).toBeUndefined()
+    expect(faultFor('', 'drill-roll')).toBeUndefined()
+    expect(faultFor(undefined, 'drill-roll')).toBeUndefined()
+  })
+  test('the unlogged tables that hold rows are the lines of the query that end in t', () => {
+    expect(unloggedFrom('public.a|t\npublic.b|f\n"my table"|t\n')).toBe(2)
+    expect(unloggedFrom('')).toBe(0)
+  })
+  test('a person says to go ahead with unlogged tables by a word after the request', () => {
+    expect(allowsUnlogged('2026-12-12T12:00:00.000Z unlogged')).toBe(true)
+    expect(allowsUnlogged('2026-12-12T12:00:00.000Z')).toBe(false)
+    expect(allowsUnlogged(undefined)).toBe(false)
   })
   test('a put-off rollover waits for its time; a person\'s request does not', () => {
     const status: RolloverStatus = { phase: 'waiting', message: 'put off: a transaction has been open for 30 s', putOffUntil: new Date(NOW + 600_000).toISOString() }

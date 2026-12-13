@@ -84,6 +84,18 @@ describe('keeping them', () => {
     expect(lines.at(-1)).toContain('the rollover did not happen: failed, put back: the standby was not promoted')
     expect(await peat('rollover')).toBe(1)
   })
+  test('rollover on a database with unlogged tables that hold rows says why and goes ahead only with --unlogged, which is the word after the request', async () => {
+    made('orders')
+    const o = () => k.get(DB, 'databases', 'shop', 'orders')
+    setTimeout(() => { o().status.answered = { rollover: o().spec.requests.rollover }; o().status.rollover = { phase: 'waiting', message: '3 unlogged table(s) hold rows, which a rollover empties as any restart does: ask again with peat rollover <name> --unlogged to go ahead' } }, 20)
+    expect(await peat('rollover', 'orders')).toBe(1)
+    expect(o().spec.requests.rollover).toBe('2026-12-01T12:00:00.000Z')
+    expect(lines.at(-1)).toContain('--unlogged')
+    o().status.answered = {}; o().status.rollover = undefined
+    setTimeout(() => { o().status.answered = { rollover: o().spec.requests.rollover }; o().status.rollover = { phase: 'done', message: 'rolled over' } }, 20)
+    expect(await peat('rollover', 'orders', '--unlogged')).toBe(0)
+    expect(o().spec.requests.rollover).toBe('2026-12-01T12:00:00.000Z unlogged')
+  })
   test('close and open change the spec and wait for the phase', async () => {
     made('orders')
     setTimeout(() => { k.get(DB, 'databases', 'shop', 'orders').status.phase = 'Closed' }, 20)

@@ -10,7 +10,7 @@
 //   peat restore <from> <db> --at <time | log position>    <from> as it was at a moment, as a new database (<from> is untouched)
 //   peat replica <of> <db>                                 a read replica of <of>
 //   peat stop <db>                                         put it to sleep now (the next connection wakes it)
-//   peat rollover <db>                                     replace its running compute by a warm one now (no restart: the cache is carried, only a moment's writes wait)
+//   peat rollover <db> [--unlogged]                        replace its running compute by a warm one now, at any hour (no restart: the cache is carried, only a moment's writes wait); --unlogged goes ahead with unlogged tables that hold rows, which come up empty
 //   peat resize <db> --memory <size> [--request <size>]    the memory its compute may use (and asks for): a running compute takes it without a restart
 //   peat resize <db> --min <size> --max <size>             its size left to its use, between the two (it grows under load and shrinks when quiet)
 //   peat close <db> | peat open <db>                       refuse every connection until it is opened
@@ -26,6 +26,7 @@
 // one holds that name), --kubeconfig (a list joined by ':' is read as kubectl reads it), --context, --no-wait, --timeout <seconds> (180).
 import { API_VERSION } from '../api/v1alpha1'
 import { DB_NAME } from '../databases'
+import { UNLOGGED_WORD } from '../rollover'
 import { fromKubeconfig, ok, type Kube } from '../kube'
 
 export interface Out { line(s: string): void }
@@ -60,7 +61,7 @@ export function parsePg(v: string | undefined): 18 | 19 {
 export function parseArgs(argv: string[]): { words: string[]; opts: Record<string, string | true> } {
   const words: string[] = [], opts: Record<string, string | true> = {}
   const takes = new Set(['n', 'namespace', 'kubeconfig', 'context', 'timeout', 'pg', 'at', 'verify', 'memory', 'request', 'min', 'max'])
-  const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'help', 'h'])
+  const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'unlogged', 'help', 'h'])
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
     // -n<value> run together, as kubectl takes it
@@ -194,7 +195,8 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
       }
       case 'rollover': {
         const o = await find(checkName(a))
-        const request = new Date((deps.now ?? Date.now)()).toISOString()
+        // a database with unlogged tables that hold rows is rolled only with --unlogged: their rows are in no log and come up empty (the control layer says so when it does not go ahead)
+        const request = `${new Date((deps.now ?? Date.now)()).toISOString()}${opts['unlogged'] ? UNLOGGED_WORD : ''}`
         await patch(o, { spec: { requests: { rollover: request } } })
         out.line(`${o.metadata.namespace}/${o.metadata.name}: asked for a rollover`)
         if (!wait) return 0
@@ -209,7 +211,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
           const msg = ro?.message ?? ''
           if (msg && msg !== last && (mine || ro?.phase === 'waiting' || ro?.phase === 'stopped')) { out.line(`  ${msg}`); last = msg }
           if (mine && ro?.phase === 'done') { out.line(`${o.metadata.namespace}/${o.metadata.name}: rolled over${ro.gapMs !== undefined ? `; writes waited about ${Math.round(ro.gapMs / 100) / 10} s` : ''}${ro.sessionsCut !== undefined ? `; ${ro.sessionsCut} session(s) were open` : ''}`); return 0 }
-          if (mine && (ro?.phase === 'failed' || ro?.phase === 'waiting')) throw new Refused(`${o.metadata.name}: the rollover did not happen: ${ro.message}${/was stopped/.test(String(ro.message)) ? '' : '; the compute it has serves as before'}`)
+          if (mine && (ro?.phase === 'failed' || ro?.phase === 'waiting')) throw new Refused(`${o.metadata.name}: the rollover did not happen: ${ro.message}${/was stopped|asked to stop/.test(String(ro.message)) ? '' : '; the compute it has serves as before'}`)
           if (Date.now() > until) throw new Refused(`${o.metadata.name}: no rollover in ${w.timeoutS} s${msg ? `: ${msg}` : ''}`)
           await new Promise((res) => setTimeout(res, w.everyMs))
         }
@@ -365,7 +367,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
 const HELP = [
   'peat: a platform\'s databases, through your own Kubernetes login',
   '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>',
-  '  peat replica <of> <db>', '  peat stop <db>', '  peat rollover <db>', '  peat resize <db> --memory <size> [--request <size>] | --min <size> --max <size>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
+  '  peat replica <of> <db>', '  peat stop <db>', '  peat rollover <db> [--unlogged]', '  peat resize <db> --memory <size> [--request <size>] | --min <size> --max <size>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
   'options: -n/--namespace (default: the kubeconfig context\'s), -A (look a database up in every namespace), --kubeconfig, --context, --no-wait, --timeout <seconds>',
 ]
 
