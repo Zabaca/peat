@@ -11,7 +11,7 @@ In this order:
 
 1. **Delete every database** while the platform still runs: `peat delete <db> --yes`, or delete the `Database` objects. Each compute
    goes at once.
-2. **Delete the four namespaces:** `kubectl delete namespace peat peat-compute peat-gateway peat-db`. The pieces stop.
+2. **Delete the four namespaces:** `kubectl delete namespace peat peat-compute peat-gateway peat-db`. The pieces stop. The disruption budgets of the computes (`peat-compute-budget=true`, in the compute namespace) go with it, and a budget goes with its database's compute before that.
 3. **Remove the data on the machines,** if it should go: the directories the Platform's `hostPath` settings name, `/var/lib/peat` by
    default.
 4. **Empty the bucket,** if the data should go. Peat never deletes your bucket.

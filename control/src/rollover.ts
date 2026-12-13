@@ -178,12 +178,14 @@ export interface RolloverFacts {
   platformStop?: string | null
   /** Why the machine the compute is on is being emptied (cordoned, or tainted so that the compute must go), or null. */
   drain?: string | null
+  /** The drain is a removal tool's (the machine carries a taint such a tool puts on it): the machine is going, and a drain that waited out its time may end a long transaction and empty unlogged tables. A cordon alone is not: nothing says an eviction is coming. */
+  drainRemoval?: boolean
   /** The compute asked for a size its machine cannot hold (the kubelet's resize is Infeasible there), or null. */
   resizeStuck?: string | null
 }
 export type RolloverVerdict =
   | { kind: 'none' }
-  | { kind: 'start'; trigger: RolloverKind; why: string }
+  | { kind: 'start'; trigger: RolloverKind; why: string; /** A drain that has waited as long as it will may end a long transaction and empty unlogged tables (the machine is being removed). */ force?: boolean }
   | { kind: 'wait'; message: string; until?: number; staleSince?: number }
   | { kind: 'stopped'; message: string }
 
@@ -223,7 +225,9 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
   }
   if (!f.command) {
     const putOff = Date.parse(String(s?.putOffUntil ?? ''))
-    if (Number.isFinite(putOff) && putOff > f.now) return { kind: 'wait', message: String(s?.message ?? 'put off'), until: putOff }
+    // a drain has its own clock (the wait of the drain): a put-off another kind of rollover left (a release's 15 minutes) does not hold it, only one a drain's own rollover left (a minute at most)
+    const holds = trigger.kind !== 'drain' || s?.kind === 'drain'
+    if (holds && Number.isFinite(putOff) && putOff > f.now) return { kind: 'wait', message: String(s?.message ?? 'put off'), until: putOff }
   }
   // the quiet hours hold the platform's own doing (a stale compute); a person's request and a person's resize go at once
   const quiet = trigger.kind === 'release' ? windowAt(f.quiet, new Date(f.now)) : null
@@ -236,7 +240,7 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
       if (!windowAt(f.restartHours, new Date(f.now))) return { kind: 'wait', message: `stale (${trigger.why}): rolled in the restart hours`, staleSince: first }
     } else if (f.now - first < f.settings.staleAfterMs) return { kind: 'wait', message: `stale (${trigger.why}): rolled ${Math.round(f.settings.staleAfterMs / 3_600_000)} h after it was first seen`, staleSince: first }
   }
-  return { kind: 'start', trigger: trigger.kind, why: trigger.why }
+  return { kind: 'start', trigger: trigger.kind, why: trigger.why, ...(trigger.kind === 'drain' && f.drainRemoval ? { force: true } : {}) }
 }
 
 /** How many databases must have had the switch of an automatic rollover fail, within the window below and since the platform operator last cleared it, for every automatic rollover on the platform to stop: one database failing is its own trouble, two may be chance, three is a pattern (a release that rolls badly), and the cost of stopping early is small (a stale compute takes the settings at its next sleep or in the restart hours, as before). */
@@ -263,7 +267,11 @@ export function platformStop(databases: { metadata: { name: string }; status?: {
 }
 
 /** The taints that tools put on a machine they are about to empty (the cluster autoscaler's, Karpenter's): they come before the evictions, which the disruption budget holds. Any other taint is a person's way of saying "nothing new here", and the computes on the machine stay. */
-export const REMOVAL_TAINTS = ['ToBeDeletedByClusterAutoscaler', 'karpenter.sh/disrupted', 'node.kubernetes.io/unschedulable']
+/** The label of a disruption budget the control layer made for a compute: what a person deletes by to lift a drain's wait (guide/rollover.md). */
+export const BUDGET_LABEL = 'peat-compute-budget'
+/** The taint Kubernetes itself puts on a cordoned machine: a cordon, not a removal tool's doing. */
+export const CORDON_TAINT = 'node.kubernetes.io/unschedulable'
+export const REMOVAL_TAINTS = ['ToBeDeletedByClusterAutoscaler', 'karpenter.sh/disrupted', CORDON_TAINT]
 /**
  * Why a machine is being emptied, for a compute that runs on it, or null: the machine is cordoned (`kubectl cordon`, which `kubectl drain` does first), or it carries a taint a tool puts on a machine it is about to remove (REMOVAL_TAINTS) that the compute
  * does not tolerate. The conditions Kubernetes puts on a machine itself (not ready, unreachable, pressure) and the platform's own dead-machine taint are not a drain: the reconciler replaces a compute on a dead machine at once. A NoExecute taint
@@ -275,6 +283,10 @@ export function drainReason(node: { metadata?: { name?: string }; spec?: { unsch
   if (node.spec?.unschedulable) return `its machine ${name} is cordoned (being emptied)`
   const t = (node.spec?.taints ?? []).find((x) => x.effect === 'NoSchedule' && REMOVAL_TAINTS.includes(x.key) && !tolerations.some((o) => (o.operator === 'Exists' && !o.key) || (o.key === x.key && (!o.effect || o.effect === x.effect))))
   return t ? `its machine ${name} is tainted ${t.key} (being removed)` : null
+}
+/** Whether the drain is a removal tool's: the machine carries one of its taints that the compute does not tolerate (the removal tools' taints, not the one Kubernetes puts on a cordoned machine itself). A cordon alone, which is also what `kubectl drain` starts with, is not told apart from a cordon by a person who evicts nothing. */
+export function drainIsRemoval(node: Parameters<typeof drainReason>[0], tolerations: Parameters<typeof drainReason>[1]): boolean {
+  return !!node && (node.spec?.taints ?? []).some((x) => x.effect === 'NoSchedule' && REMOVAL_TAINTS.includes(x.key) && x.key !== CORDON_TAINT && !(tolerations ?? []).some((o) => (o.operator === 'Exists' && !o.key) || (o.key === x.key && (!o.effect || o.effect === x.effect))))
 }
 /** Why a running compute's resize does not fit its machine, or null: the kubelet says the new size is Infeasible there (it needs more than the machine has), which no wait mends. */
 export function resizeStuckReason(pod: any): string | null {

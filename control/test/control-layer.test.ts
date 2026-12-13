@@ -1218,7 +1218,7 @@ describe('the warm rollover', () => {
     const pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
     return roll.verdictFor({ ...o, spec: { ...o.spec, ...extra } }, pod, [o], clock, { nodes: new Map(api.all('nodes').map((n) => [n.metadata.name, n])) })
   }
-  const start = async (trigger: 'command' | 'step' | 'release' = 'command') => {
+  const start = async (trigger: 'command' | 'step' | 'release' | 'resize' = 'command') => {
     const o = dbObj()
     const pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
     if (trigger === 'command') api.put({ ...o, spec: { ...o.spec, requests: { rollover: 'asked-1' } } })
@@ -1643,7 +1643,9 @@ describe('the warm rollover', () => {
     await tick()
     expect(budgets()).toHaveLength(0)
     expect(events().filter((e) => e.reason === 'DrainGoesOn')).toHaveLength(1)
-    expect(events().find((e) => e.reason === 'DrainGoesOn')!.message).toContain('goes on now')
+    expect(events().find((e) => e.reason === 'DrainGoesOn')!.message).toContain('its disruption budget is lifted')
+    // a cordon alone: nothing says an eviction is coming, and the words say what an eviction would do, not that one is going on
+    expect(events().find((e) => e.reason === 'DrainGoesOn')!.message).toContain('a cordon with no eviction leaves it where it is')
     // not made again while the drain is still there
     await tick()
     expect(budgets()).toHaveLength(0)
@@ -1655,22 +1657,100 @@ describe('the warm rollover', () => {
     expect(status().drainSince).toBeUndefined()
   })
 
-  test('a drain that has waited its time ends a long transaction: the rollover that was put off for one goes on, ending it', async () => {
+  const removalTaint = { key: 'ToBeDeletedByClusterAutoscaler', value: '1', effect: 'NoSchedule' }
+  test('a drain of a machine that is being removed, past its wait, ends a long transaction: the rollover that was put off for one goes on, ending it, and an event on the Database says so', async () => {
     database()
     await awake()
-    await machine('machine-1', { unschedulable: true })
+    await machine('machine-1', { unschedulable: true, taints: [removalTaint] })
     world.quiet = '3|60000'
     await tick()
     // a transaction open for a minute: put off, as for any rollover, and the drain keeps waiting
     expect(status()).toMatchObject({ phase: 'waiting', kind: 'drain' })
     expect(status().message).toContain('a transaction has been open for 60 s')
     expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+    expect(events().filter((e) => e.reason === 'DrainForced')).toHaveLength(0)
     // past the wait it goes on: the transaction is ended by the switch (the old compute is stopped)
     clock = Date.parse(status().drainSince) + 10 * 60_000 + 1000
     api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { ...dbObj().status.rollover, putOffUntil: null } } })
     await tick()
     expect(status().phase).toBe('done')
     expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(true)
+    const forced = events().filter((e) => e.reason === 'DrainForced')
+    expect(forced).toHaveLength(1)
+    expect(forced[0]!.message).toContain('a transaction open for 60 s was ended')
+  })
+
+  test('a plain cordon is never forced: after the drain wait the long transaction is still waited for, the budget is lifted, and nothing is cut', async () => {
+    database()
+    await awake()
+    await machine('machine-1', { unschedulable: true, taints: [{ key: 'node.kubernetes.io/unschedulable', effect: 'NoSchedule' }] })
+    world.quiet = '3|60000'
+    await tick()
+    expect(status()).toMatchObject({ phase: 'waiting', kind: 'drain' })
+    clock = Date.parse(status().drainSince) + 10 * 60_000 + 1000
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { ...dbObj().status.rollover, putOffUntil: null } } })
+    await tick()
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('a transaction has been open for 60 s')
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+    expect(events().filter((e) => e.reason === 'DrainForced')).toHaveLength(0)
+    // the budget is lifted all the same: it holds an eviction, and nobody has been seen to evict
+    expect(budgets()).toHaveLength(0)
+  })
+
+  test('a drain with rollovers switched off for the platform makes no budget: nothing would roll the compute, and a drain would wait for nothing', async () => {
+    database()
+    await awake()
+    await machine('machine-1')
+    await tick()
+    expect(budgets()).toHaveLength(1)
+    await machine('machine-1', { unschedulable: true })
+    const { ROLLOVER } = await import('../src/control/config')
+    const real = ROLLOVER.enabled
+    ROLLOVER.enabled = false
+    try { await tick() } finally { ROLLOVER.enabled = real }
+    expect(budgets()).toHaveLength(0)
+    expect(status()?.kind).toBeUndefined()
+    expect(ctlCalls).toEqual([])
+  })
+
+  test('a compute the rollover does not handle has no budget either, and one made while it was handled is taken back: a replica, a database being moved, a closed one, one with a reset or a restore pending, a compute that is not Ready', async () => {
+    database()
+    await awake()
+    await machine('machine-1')
+    await tick()
+    expect(budgets()).toHaveLength(1)
+    const o = dbObj()
+    const cases: [string, Record<string, unknown>][] = [
+      ['moving', { move: { state: 'copying' } }],
+      ['repoint pending', { repoint: { state: 'switching', request: 'r-1', kind: 'reset' } }],
+    ]
+    for (const [name, status2] of cases) {
+      api.put({ ...o, status: { ...o.status, ...status2 } })
+      await tick()
+      expect(budgets(), name).toHaveLength(0)
+      api.put({ ...o })
+      await tick()
+      expect(budgets(), `${name} over`).toHaveLength(1)
+    }
+    // closed
+    api.put({ ...o, status: { ...o.status, phase: 'Closed' } })
+    await tick()
+    expect(budgets(), 'closed').toHaveLength(0)
+    api.put({ ...o })
+    // not Ready
+    const pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
+    api.put({ ...pod, status: { ...pod.status, conditions: [{ type: 'Ready', status: 'False' }] } })
+    await tick()
+    expect(budgets(), 'not ready').toHaveLength(0)
+  })
+
+  test('a budget is owned by the compute\'s Deployment, so that it goes with the compute (a namespace taken away, a database deleted)', async () => {
+    database()
+    await awake()
+    await machine('machine-1')
+    await tick()
+    expect(budgets()[0].metadata.ownerReferences).toEqual([expect.objectContaining({ kind: 'Deployment', name: 'compute-orders' })])
   })
 
   test('a drain of a machine with a sleeping database on it starts nothing, makes no budget and writes nothing to its status', async () => {
@@ -1738,6 +1818,75 @@ describe('the warm rollover', () => {
     expect(status().phase).toBe('waiting')
     expect(status().message).toContain('its compute was stopped')
     expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+    expect(deployment().spec.replicas).toBe(0)
+  })
+
+  // the watch's own reads: an API server that answers 5xx, 429 or nothing says nothing of the compute, and is never taken for a stop
+  for (const [what, answer] of [['a 500', () => Promise.resolve({ status: 500, json: { message: 'etcd is away' } })], ['a 429', () => Promise.resolve({ status: 429, json: { message: 'too many requests' } })], ['no answer at all', () => Promise.reject(new Error('connection reset'))]] as const) {
+    test(`an API server that gives ${what} while the old compute is asked to stop does not end the rollover, and counts nothing: the database stays awake on its new compute`, async () => {
+      database()
+      await awake()
+      roll.io.watchMs = 10
+      const request = api.request.bind(api)
+      let failing = false, reads = 0
+      api.request = (m: string, path: string, body?: unknown, ct?: string) => {
+        if (failing && m === 'GET' && path.endsWith('/deployments/compute-orders')) { reads++; return answer() as any }
+        return request(m, path, body, ct)
+      }
+      const real = roll.io.ctl
+      roll.io.ctl = async (ip, method, path, body, t) => {
+        if (path !== '/terminate') return real(ip, method, path, body, t)
+        failing = true
+        await new Promise((r) => setTimeout(r, 120))
+        failing = false
+        return real(ip, method, path, body, t)
+      }
+      await start('step')
+      expect(reads).toBeGreaterThan(2)
+      expect(status().phase).toBe('done')
+      expect(status().failures).toBeUndefined()
+      expect(status().switchFailedAt).toBeUndefined()
+      expect(deployment().spec.replicas).toBe(1)
+      expect(podsNow().length).toBeGreaterThan(0)
+    })
+  }
+
+  test('a read that fails is not called a stop: where the rollover itself asks whether its compute is still wanted, it is put off with a message that says the read failed, and nothing is counted', async () => {
+    database()
+    await awake()
+    const request = api.request.bind(api)
+    let failNow = false
+    api.request = (m: string, path: string, body?: unknown, ct?: string) => (failNow && m === 'GET' && path.endsWith('/deployments/compute-orders') ? Promise.resolve({ status: 503, json: {} } as any) : request(m, path, body, ct))
+    const sleep = roll.io.sleep
+    roll.io.sleep = async (ms) => { await sleep(ms); failNow = true }
+    await start('step')
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('could not be read')
+    expect(status().message).not.toContain('stopped')
+    expect(status().failures).toBeUndefined()
+    expect(status().switchFailedAt).toBeUndefined()
+  })
+
+  test('a stop while the standby is being promoted ends the rollover at once: the door opens, no compute is made for it, and nothing is counted against the database or the platform', async () => {
+    database()
+    await awake()
+    roll.io.watchMs = 20
+    const real = roll.io.ctl
+    roll.io.ctl = async (ip, method, path, body, t) => {
+      if (path !== '/promote') return real(ip, method, path, body, t)
+      ctlCalls.push({ ip, method, path, body })
+      stopsSoon()
+      return new Promise(() => {})
+    }
+    const t0 = Date.now()
+    await start('step')
+    expect(Date.now() - t0).toBeLessThan(5000)
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(true)
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('its compute was stopped')
+    expect(status().message).not.toContain('a new one is started')
+    expect(status().failures).toBeUndefined()
+    expect(status().switchFailedAt).toBeUndefined()
     expect(deployment().spec.replicas).toBe(0)
   })
 
@@ -2147,6 +2296,18 @@ describe('the warm rollover', () => {
     expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
   })
 
+  test('a resize that no machine can hold is not tried again every put-off for ever: it counts toward the database\'s own stop, with an event, and never toward the platform\'s', async () => {
+    database()
+    await awake()
+    world.standbyPending = true
+    await start('resize')
+    expect(status()).toMatchObject({ phase: 'failed', failures: 1 })
+    expect(status().message).toContain('no machine has room for the standby')
+    expect(status().message).toContain("counts toward this database's own stop")
+    expect(status().switchFailedAt).toBeUndefined()
+    expect(events().filter((e) => e.reason === 'RolloverFailed')).toHaveLength(1)
+  })
+
   test('the standby\'s machine is in the status as soon as it is chosen, while the standby is not yet running, so that no other rollover passes the one-a-machine check for it', async () => {
     database()
     await awake()
@@ -2218,6 +2379,37 @@ describe('the warm rollover', () => {
     expect(await verdict()).toEqual({ kind: 'none' })
     expect(await verdict({ memory: { limit: '5Gi' } })).toMatchObject({ kind: 'start', trigger: 'step' })
     expect(await verdict({ memory: { limit: '4Gi' } })).toEqual({ kind: 'none' })
+  })
+
+  test('a compute with no step mark (made by a release older than the memory steps) is never rolled for a step, whatever its owner\'s size: it is left to the stale path, and the rollover it then has makes its mark', async () => {
+    const config = await import('../src/control/config')
+    const { STEP_ANNOTATION } = await import('../src/steps')
+    for (const memory of [{ limit: '2Gi' }, { limit: '4Gi' }, { limit: '8Gi' }]) {
+      api = new FakeKube()
+      ;(await import('../src/control/db-records')).forgetDbs()
+      database({ memory })
+      await awake()
+      const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
+      const { [STEP_ANNOTATION]: _mark, ...rest } = made.metadata.annotations ?? {}
+      // the compute as the older release made it: no mark; its image and settings are the platform's now, as they are after the upgrade has carried them
+      api.put({ ...made, metadata: { ...made.metadata, annotations: { ...rest, [rollover.SETTINGS_ANNOTATION]: config.COMPUTE_SETTINGS_STAMP } } })
+      expect(await verdict(), JSON.stringify(memory)).toEqual({ kind: 'none' })
+      await quietly(() => roll.reconcileRollovers())
+      await Promise.all(roll.rolloversRunning.values())
+      expect(dbObj().status.rollover, JSON.stringify(memory)).toBeUndefined()
+      expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    }
+    // one that is also stale (its settings were not recorded) is the release path's: it waits for the restart hours, and is not a step
+    api = new FakeKube()
+    ;(await import('../src/control/db-records')).forgetDbs()
+    database({ memory: { limit: '4Gi' } })
+    await awake()
+    const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
+    const { [STEP_ANNOTATION]: _m, [rollover.SETTINGS_ANNOTATION]: _s, ...rest } = made.metadata.annotations ?? {}
+    api.put({ ...made, metadata: { ...made.metadata, annotations: rest } })
+    const v = await verdict()
+    expect(v.kind).toBe('wait')
+    expect(String((v as any).message)).toContain('stale')
   })
 
   test('a larger size no machine can place is not the owner\'s step: the compute started in the step that fits is in it, and no rollover starts for the step above, not once and not again', async () => {

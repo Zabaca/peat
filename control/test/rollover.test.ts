@@ -148,7 +148,10 @@ describe('when a rollover starts, and what stops it', () => {
     // without the drain the same facts do not start anything by themselves
     expect(rolloverVerdict(facts({ stepUp: true, status: stopped }))).toMatchObject({ kind: 'stopped' })
     // a put-off waits for its time, as for every automatic rollover (a drain is tried again after a minute), and one rollover on a machine at a time still holds
-    expect(rolloverVerdict(facts({ drain, status: { phase: 'waiting', putOffUntil: new Date(NOW + 30_000).toISOString(), message: 'put off: no room' } }))).toMatchObject({ kind: 'wait', message: 'put off: no room' })
+    expect(rolloverVerdict(facts({ drain, status: { phase: 'waiting', kind: 'drain', putOffUntil: new Date(NOW + 30_000).toISOString(), message: 'put off: no room' } }))).toMatchObject({ kind: 'wait', message: 'put off: no room' })
+    // a put-off that another kind of rollover left (a release's, 15 minutes) is not the drain's own: it would hold the drain past its wait, and the compute would be evicted cold
+    expect(rolloverVerdict(facts({ drain, status: { phase: 'waiting', kind: 'release', putOffUntil: new Date(NOW + 900_000).toISOString(), message: 'put off: a long transaction' } }))).toMatchObject({ kind: 'start', trigger: 'drain' })
+    expect(rolloverVerdict(facts({ stepUp: true, status: { phase: 'waiting', kind: 'release', putOffUntil: new Date(NOW + 900_000).toISOString(), message: 'put off' } }))).toMatchObject({ kind: 'wait' })
     expect(rolloverVerdict(facts({ drain, busyNodes: new Set(['machine-1']) }))).toMatchObject({ kind: 'wait' })
     // a person's request beside a drain is the request
     expect(rolloverVerdict(facts({ drain, command: true }))).toMatchObject({ kind: 'start', trigger: 'command' })

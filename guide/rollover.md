@@ -62,7 +62,9 @@ old compute is not touched.
 - **Its size is in a higher step than its compute runs in**, because you gave it a larger fixed size or a higher range: your resize
   goes at once, at any hour, too. The new compute has the higher step's buffer and connection limit. A size that no machine can
   hold does not count (the compute runs in the highest step a machine can place, and that is the step it is judged against), growth
-  by autoscale never starts one (a database that grows by itself keeps its step until it next starts), and a lower size never does.
+  by autoscale never starts one (a database that grows by itself keeps its step until it next starts), and a lower size never does. A compute
+  with no step recorded (made by a release older than the memory steps) is never rolled for one: it is stale, and the restart hours replace
+  it (and the new compute records its step). An upgrade therefore replaces no database at once.
 - **Its machine is being emptied** (a drain): the machine its compute runs on is cordoned (`kubectl drain` does that first) or
   carries a taint that a tool puts on a machine it is about to remove (the cluster autoscaler's, Karpenter's). The compute rolls
   to another machine at once, at any hour, and the drain goes on once the old pod is gone. See [Drains](#drains) below.
@@ -80,32 +82,51 @@ person's own rollover does not hold your resize's.
 
 ## Drains
 
-Each awake compute has a **disruption budget** (a `PodDisruptionBudget` named `compute-<db>`, one pod always available) that
-refuses its eviction, so `kubectl drain <machine>` waits at the compute instead of cutting it. The control layer sees the machine
-cordoned, rolls the compute warm to another machine, and the drain goes on by itself when the old pod is gone. A drain is a
-person's doing: it is not held by the owner's opt-out, by the quiet hours, by the stops below, or by the hour between two
-automatic rollovers. A sleeping database has no compute, so a drain of its machine starts nothing and the budget is not in the
-way.
+Each awake compute that a rollover handles has a **disruption budget** (a `PodDisruptionBudget` named `compute-<db>`, one pod always
+available, labelled `peat-compute-budget=true`) that refuses its eviction, so `kubectl drain <machine>` waits at the compute instead of
+cutting it. The control layer sees the machine cordoned, rolls the compute warm to another machine, and the drain goes on by itself when
+the old pod is gone. A drain is a person's doing: it is not held by the owner's opt-out, by the quiet hours, by the stops below, by the hour
+between two automatic rollovers, or by the put-off another kind of rollover left (a release's 15 minutes); only a drain's own put-off holds it
+(a minute at most).
 
-A drain is **never held for ever**. If the compute is still on the machine `computes.rollover.drainWait` (10 minutes) after the
-machine was first seen emptied (`status.rollover.drainSince`), the budget is lifted and the drain evicts the compute as it would
-any pod: its sessions are cut and it starts again, cold, on another machine. An event on the Database (`DrainGoesOn`) says so. A
-rollover that is under way at that moment is let finish first (lifting the budget in the middle of the switch would evict the old
-compute while the standby is promoted), and at twice the wait the budget is lifted whatever the rollover does. Meanwhile:
+**What a drain does to each kind of compute:**
 
-- a rollover that cannot run (no machine has room for the standby, a transaction is open, unlogged tables hold rows) is put off
-  and `status.rollover.message` says why and until when the drain waits; for a drain it is tried again within a minute, not after
-  15 minutes;
-- once the drain has waited its 10 minutes a long transaction no longer holds the rollover, and neither do unlogged tables: the
-  compute is going anyway, and the rollover ends the transaction at the switch where the eviction would have ended the whole
-  compute;
-- one rollover at a time on a machine still holds, so a machine with many awake databases is emptied one database after
-  another; those not rolled when the wait ends are evicted as above.
+| The compute | A drain of its machine |
+|---|---|
+| An awake primary the rollover handles (including one whose owner opted out of automatic rollovers, and one holding unlogged rows) | Held by the budget; rolled warm to another machine, as above. |
+| Any compute, with rollovers switched off for the platform (`computes.rollover.enabled: false`) | No budget is made (and one made earlier is taken back): nothing would roll it, so the drain evicts it at once, cold. A rollover a person asked for that is under way is let finish. |
+| A replica | No budget: a replica is restarted, never rolled, so the drain evicts it and it wakes again on another machine. |
+| A database being moved, a closed one, one with a reset or a restore pending, one that is stopping, a compute that is not Ready | No budget: the drain evicts it. A move, a reset or a restore in place that was under way finds its compute gone and goes on or is put right as after any restart of it. |
+| A sleeping database | No compute: a drain of its machine starts nothing. |
 
-What a drain does not cover: a taint with the effect `NoExecute` (Kubernetes ends the pods that do not tolerate it at once,
-with no budget to wait for, so no rollover can be ready before it), and taints that people put for their own reasons
-(`NoSchedule` means "nothing new here", and the computes stay). Cordon first (`kubectl cordon`, which `kubectl drain` does), or
-use a taint a removal tool puts, to have the computes rolled.
+A drain is **never held for ever**. If the compute is still on the machine `computes.rollover.drainWait` (10 minutes) after the machine was
+first seen emptied (`status.rollover.drainSince`), the budget is lifted and the drain evicts the compute as it would any pod: its sessions
+are cut and it starts again, cold, on another machine. An event on the Database (`DrainGoesOn`) says so, and says what the lifting means: a
+drain that evicts cuts the sessions; a cordon alone evicts nothing and the compute stays where it is. A rollover that is under way at that
+moment is let finish first (lifting the budget in the middle of the switch would evict the old compute while the standby is promoted), and at
+twice the wait the budget is lifted whatever the rollover does. Meanwhile:
+
+- a rollover that cannot run (no machine has room for the standby, a transaction is open, unlogged tables hold rows) is put off and
+  `status.rollover.message` says why and until when the drain waits; for a drain it is tried again within a minute, not after 15 minutes;
+- **a cordon is never forced.** Peat cannot tell a person who cordons a machine and evicts nothing from `kubectl drain`, which cordons first
+  and then asks for evictions: the Kubernetes API does not record a refused eviction anywhere the control layer can read. So the safe
+  reading holds: a rollover of a drain that only cordoned waits for a long transaction (two minutes, then it is put off and tried again) and
+  does not empty unlogged tables, whatever the time. Only a machine that a removal tool has marked (the cluster autoscaler's
+  `ToBeDeletedByClusterAutoscaler` taint, Karpenter's `karpenter.sh/disrupted`) is going for certain: there, once the drain has waited its 10
+  minutes, a long transaction no longer holds the rollover and neither do unlogged tables (the compute is going anyway, and the rollover
+  ends the transaction at the switch where the eviction would have ended the whole compute). An event on the Database (`DrainForced`) says
+  when a rollover did that: the transaction it ended, the unlogged tables it emptied. A `kubectl drain` of a machine with a long
+  transaction therefore ends, after the wait, with the budget lifted and the eviction cutting the compute cold, as any eviction does;
+- one rollover at a time on a machine still holds, so a machine with many awake databases is emptied one database after another; those
+  not rolled when the wait ends are evicted as above.
+
+**When the control layer is down,** nothing rolls the computes and nothing lifts the budgets, and a drain would wait for ever. The operator
+takes the budgets back when no control layer has renewed its lease (`peat-control-leader`) for 3 minutes; the control layer makes them again
+when it acts. To end the wait by hand, delete them: `kubectl -n peat-compute delete poddisruptionbudget -l peat-compute-budget=true`. A budget is
+owned by its compute's Deployment, so it goes with the compute, and with the compute namespace when a platform is [removed](removing.md).
+
+Not tried: the cluster autoscaler. Its removal taint is read as above, but no autoscaler has been run against Peat, and this guide does not
+name it as supported.
 
 The budget is made by the control layer and needs the permission to make it: an installation made before this change needs its
 install file applied again (see [Upgrading](upgrading.md)).
@@ -124,7 +145,8 @@ A rollover does not start, or waits, when:
 - the standby cannot catch up with the writes (above): put off, no failure counted.
 - the database is stopped meanwhile (`peat stop`, the gateways' idle sleep), at any moment, the door shut or not: the rollover ends at once (it
   does not wait out its calls to pods the stop removed), the door opens, and no compute is made for it; the next connection wakes the
-  database as after any stop. No failure is counted.
+  database as after any stop. No failure is counted. A stop is seen as the compute's Deployment gone or asking for no pod; an API server
+  that answers an error, or not at all, is never taken for one (the calls go on, or the rollover is put off, and nothing is counted).
 
 ## When it stops
 
@@ -134,7 +156,9 @@ Two kinds of failure count, and each counts against a different thing.
   against the database and, when the rollover was automatic, against the platform.
 - A **standby that never ran** (an image that cannot be pulled, a compute that crashes at its start, nothing running in 5
   minutes): no session was cut and the old compute was not touched, so it is not a failure of the switch, but a database that
-  does it every 15 minutes for ever is a fault to look at. It counts against **that database only**, never against the platform.
+  does it every 15 minutes for ever is a fault to look at. It counts against **that database only**, never against the platform. So does a
+  **resize that no machine can hold** (the standby the larger size needs is placed nowhere for 30 seconds): waiting does not mend it, so
+  after `failuresPerDay` tries the database starts no more rollovers by itself, and an event (`RolloverFailed`) says why each time.
 
 A check that could not be made, no room, a long transaction, a standby that could not catch up and quiet hours beginning are
 put-offs: they count against nothing, because a tenant can bring each of them about and none of them cuts a session.
