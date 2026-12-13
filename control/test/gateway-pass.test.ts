@@ -503,3 +503,75 @@ describe('the routes are the Services, read while it runs', () => {
     expect(gateway.metrics()).not.toContain('database="')
   })
 })
+
+describe('a caller handed over by the front door, inside the process', () => {
+  const SSL_REQUEST = Buffer.from([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
+  // The door's own side: a listener whose accepted sockets it hands to the gateway, as the door does after it has answered `S` and read the ClientHello.
+  const door = async (adopt: (socket: import('node:net').Socket) => boolean, after: Buffer) => {
+    const server = createServer((socket) => {
+      socket.on('error', () => {})
+      if (!adopt(socket)) socket.destroy()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    cleanups.push(() => void server.close())
+    return { port: (server.address() as { port: number }).port, after }
+  }
+
+  test('the database is sent the SSLRequest, its `S` is not passed on, the ClientHello follows it, and then the bytes pass both ways', async () => {
+    const { db, gateway, port } = await setup()
+    const heard: Buffer[] = []
+    // a database that takes TLS: it answers the SSLRequest with S, and only then reads on; what follows it is echoed back
+    await db.listen((socket) => {
+      socket.once('data', (d) => {
+        heard.push(Buffer.from(d))
+        socket.write('S')
+        socket.on('data', (more) => {
+          heard.push(Buffer.from(more))
+          socket.write(more)
+        })
+      })
+    })
+    const hello = Buffer.from('CLIENTHELLO')
+    const d = await door((socket) => gateway.adopt(port, socket, { request: SSL_REQUEST, after: hello }), hello)
+    const c = new Client(d.port)
+    cleanups.push(() => c.destroy())
+    await c.connected()
+    // the door has told the caller `S` itself, so the first thing it hears is the database's echo of its ClientHello, and nothing before it
+    expect((await c.hears(hello.length)).toString()).toBe('CLIENTHELLO')
+    c.write('more bytes')
+    expect((await c.hears(hello.length + 10)).toString()).toBe('CLIENTHELLOmore bytes')
+    expect(heard[0]!.equals(SSL_REQUEST)).toBe(true)
+    expect(Buffer.concat(heard.slice(1)).toString()).toBe('CLIENTHELLOmore bytes')
+    expect(sample(gateway, 'pg_gateway_sessions_open')).toBe(1)
+  })
+
+  test('a database that does not take TLS ends the caller, as the door did when it read the answer itself', async () => {
+    const { db, gateway, port } = await setup()
+    await db.listen((socket) => socket.once('data', () => socket.write('N')))
+    const d = await door((socket) => gateway.adopt(port, socket, { request: SSL_REQUEST, after: Buffer.from('CLIENTHELLO') }), Buffer.alloc(0))
+    const c = new Client(d.port)
+    cleanups.push(() => c.destroy())
+    await c.isClosed()
+    expect(c.length).toBe(0)
+  })
+
+  test('a port with no route is not taken: the caller stays the door\'s', async () => {
+    const { gateway, client } = await setup()
+    const c = client()
+    await c.connected()
+    const fake = {} as import('node:net').Socket
+    expect(gateway.adopt(1, fake, { request: SSL_REQUEST, after: Buffer.alloc(0) })).toBe(false)
+  })
+
+  test('a database asleep is woken for a handed-over caller, which is then passed as any other', async () => {
+    const { api, db, gateway, port } = await setup()
+    api.clusters.set(DB, asleep(true))
+    api.onWake = () => void sleep(200).then(() => db.listen((socket) => socket.once('data', () => (socket.write('S'), socket.pipe(socket)))))
+    const hello = Buffer.from('CLIENTHELLO')
+    const d = await door((socket) => gateway.adopt(port, socket, { request: SSL_REQUEST, after: hello }), hello)
+    const c = new Client(d.port)
+    cleanups.push(() => c.destroy())
+    expect((await c.hears(hello.length, 10_000)).toString()).toBe('CLIENTHELLO')
+    expect(wakes(gateway, 'woken')).toBe(1)
+  })
+})
