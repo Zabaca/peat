@@ -36,6 +36,8 @@ export async function createDb(name: string, asked: unknown, namespace: string):
 }
 /** A make that cannot go on until a person acts: the loop writes it as Failed, not tried again in silence. */
 export class Refused extends Error {}
+/** A timeline the storage is still making (an earlier ask of the same id is under way): not made, not refused. The caller asks again later, for the same timeline. */
+export class StillCreating extends Error {}
 /** The ports the records and the statuses hold (a claim is the other half: claimPort). */
 export const usedPorts = async () => new Set([...(await readRecords(RECORDS)).values()].map((r) => r.db.port).concat((await listDbs()).map((d) => d.port)))
 
@@ -86,8 +88,21 @@ export async function createBranchTimeline(parent: Db, timeline: string, at?: st
     }
   }
   const created = await storcon('POST', `/v1/tenant/${parent.tenant}/timeline`, { new_timeline_id: timeline, ancestor_timeline_id: ancestor, ...(lsn ? { ancestor_start_lsn: lsn } : {}), pg_version: parent.pg })
-  if (created.status >= 400 && created.status < 500 && created.status !== 409) throw new Refused(`the restore point is unavailable: ${created.status} ${JSON.stringify(created.json).slice(0, 300)}`)
-  ok(created, 'create branch timeline', [409])
+  const said = `${created.status} ${JSON.stringify(created.json).slice(0, 300)}`
+  // a pageserver that is still making this timeline (an earlier ask whose answer was lost) says 429: nothing is refused and nothing is made yet
+  if (created.status === 429) throw new StillCreating(`the storage is still making timeline ${timeline}: ${said}`)
+  if (created.status === 409) {
+    // The storage controller answers 409 for every refusal a pageserver gives it, with the pageserver's own status in the text: 429 (still making this timeline), 406 (the point is not in the
+    // history: below the branch point, or a log position that did not arrive within the pageserver's wait) and 409 (a timeline of this id exists). So a 409 does not say the timeline exists:
+    // the pageserver is asked. A branch taken for made when it was not would be the timeline a database is switched to.
+    const there = await fetch(`${await attachedPageserverApi(parent.tenant)}/v1/tenant/${parent.tenant}/timeline/${timeline}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(10_000) })
+    if (there.ok) return { lsn, ancestor, ...(kind ? { kind } : {}) }
+    if (there.status !== 404) throw new Error(`create branch timeline: ${said}, and the pageserver did not say whether timeline ${timeline} exists: ${there.status} ${(await there.text()).slice(0, 200)}`)
+    if (/\b429\b/.test(said.slice(4))) throw new StillCreating(`the storage is still making timeline ${timeline}: ${said}`)
+    throw new Refused(`the restore point is unavailable: ${said}`)
+  }
+  if (created.status >= 400 && created.status < 500) throw new Refused(`the restore point is unavailable: ${said}`)
+  ok(created, 'create branch timeline')
   return { lsn, ancestor, ...(kind ? { kind } : {}) }
 }
 

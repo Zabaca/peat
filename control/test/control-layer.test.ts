@@ -2076,14 +2076,19 @@ describe('a reset to the parent and a restore in place', () => {
   let run: typeof import('../src/control/databases-run')
   let repoint: typeof import('../src/control/repoint-run')
   let records: typeof import('../src/control/db-records')
+  let database: typeof import('../src/control/database')
+  let realIo: typeof import('../src/control/repoint-run')['repointIo']
   let ns = ''
   /** What the storage answers and what it was asked. `phases` is the database's phase as the storage saw it at each ask, `doorAtStop` as the compute's stop saw it. */
-  const world = { createStatus: 201, created: [] as any[], deleted: [] as string[], lsnOf: new Map<string, { kind: string; lsn?: string }>(), stops: [] as string[], starts: [] as any[], phases: [] as string[], doorAtStop: [] as string[], stopFails: false }
+  const world = { createStatus: 201, createSays: 'the storage controller is away', exists: new Set<string>(), created: [] as any[], deleted: [] as string[], lsnOf: new Map<string, { kind: string; lsn?: string }>(), stops: [] as string[], starts: [] as any[], phases: [] as string[], doorAtStop: [] as string[], stopFails: false }
   const obj = (name: string) => api.get(DB, 'databases', 'shop', name)
   const put = (name: string, spec: Record<string, unknown>, status: Record<string, unknown>) => api.put({ apiVersion: DB, kind: 'Database', metadata: { name, namespace: 'shop', finalizers: ['peat.zabaca.com/storage'] }, spec, status: { tenant, pgVersion: 19, createdAt: '2026-12-01T00:00:00.000Z', phase: 'Ready', awake: false, ...status } })
   const ask = (name: string, requests: Record<string, unknown>) => api.put({ ...obj(name), spec: { ...obj(name).spec, requests } })
   const cm = (name: string) => api.get('v1', 'configmaps', ns, name)
   const held = () => api.all('configmaps').filter((c) => c.metadata.labels?.['peat-held'] === 'true').map((c) => `${c.data.name}@${c.data.timeline}`)
+  /** A compute's stored spec, as a start writes it: the timeline it is told to serve. */
+  const specFor = (name: string, timeline: string) => api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `compute-${name}`, namespace: cns }, data: { 'config.json': Buffer.from(JSON.stringify({ spec: { timeline_id: timeline } })).toString('base64') } })
+  const servedBy = (name: string): string => JSON.parse(Buffer.from(api.get('v1', 'secrets', cns, `compute-${name}`).data['config.json'], 'base64').toString()).spec.timeline_id
   const quietly = async <T>(f: () => Promise<T>): Promise<T> => { const log = console.log; console.log = () => {}; try { return await f() } finally { console.log = log } }
   /** One pass of the database loop, and what it started in the background run to its end. */
   const pass = async () => {
@@ -2099,11 +2104,15 @@ describe('a reset to the parent and a restore in place', () => {
     run = await import('../src/control/databases-run')
     repoint = await import('../src/control/repoint-run')
     records = await import('../src/control/db-records')
+    database = await import('../src/control/database')
+    realIo = { ...repoint.repointIo }
     ns = (await import('../src/control/config')).NS
   })
   beforeEach(async () => {
     api = new FakeKube()
-    Object.assign(world, { createStatus: 201, created: [], deleted: [], lsnOf: new Map(), stops: [], starts: [], phases: [], doorAtStop: [], stopFails: false })
+    Object.assign(world, { createStatus: 201, createSays: 'the storage controller is away', exists: new Set(), created: [], deleted: [], lsnOf: new Map(), stops: [], starts: [], phases: [], doorAtStop: [], stopFails: false })
+    Object.assign(repoint.repointIo, realIo)
+    Object.assign(database.goneWait, { looks: 40, everyMs: 500 })
     await quietly(() => leader.leaderTick())
     expect(leader.isLeader).toBe(true)
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -2114,18 +2123,20 @@ describe('a reset to the parent and a restore in place', () => {
       if (lookup) return answer(200, world.lsnOf.get(lookup[1]!) ?? { kind: 'past' })
       if (method === 'POST' && u.endsWith(`/v1/tenant/${tenant}/timeline`)) {
         world.phases.push(String(obj('orders-dev')?.status?.phase ?? obj('orders')?.status?.phase))
-        if (world.createStatus >= 300) return answer(world.createStatus, { msg: 'the storage controller is away' })
+        if (world.createStatus >= 300) return answer(world.createStatus, { msg: world.createSays })
         world.created.push(JSON.parse(String(init?.body)))
         return answer(201, {})
       }
       const gone = /\/v1\/tenant\/[0-9a-f]{32}\/timeline\/([0-9a-f]{32})$/.exec(u)
-      if (method === 'DELETE' && gone) { world.deleted.push(gone[1]!); return answer(202, {}) }
+      if (method === 'DELETE' && gone) { world.deleted.push(gone[1]!); world.exists.delete(gone[1]!); return answer(202, {}) }
+      // the pageserver's own word on whether a timeline exists
+      if (method === 'GET' && gone && u.includes(':9898/')) return world.exists.has(gone[1]!) || world.created.some((c) => c.new_timeline_id === gone[1]) ? answer(200, { timeline_id: gone[1] }) : answer(404, { msg: 'not found' })
       throw new Error(`no answer in this test for ${method} ${u}`)
     }) as unknown as typeof fetch
     const io = repoint.repointIo
     io.sleep = async () => {}
     io.stop = async (name: string) => { world.stops.push(name); world.doorAtStop.push(String(obj(name).status.phase)); if (world.stopFails) throw new Error('the compute could not be stopped'); const dep = api.get('apps/v1', 'deployments', cns, `compute-${name}`); if (dep) api.put({ ...dep, spec: { ...dep.spec, replicas: 0 } }) }
-    io.start = async (d: any) => { world.starts.push(d); api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: `compute-${d.name}`, namespace: cns, labels: { 'peat-pg': String(d.pg) } }, spec: { replicas: 1 } }); return `compute-${d.name}` }
+    io.start = async (d: any) => { world.starts.push(d); specFor(d.name, d.timeline); api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: `compute-${d.name}`, namespace: cns, labels: { 'peat-pg': String(d.pg) } }, spec: { replicas: 1 } }); return `compute-${d.name}` }
   })
 
   test('a reset: the child names a new timeline made from its parent\'s head and keeps its tenant, port and name; it is shut only for the switch; the timeline it left is held; a compute that served serves again', async () => {
@@ -2185,7 +2196,7 @@ describe('a reset to the parent and a restore in place', () => {
     expect(world.stops).toEqual([])
   })
 
-  test('a request asked after the switch began waits: the one under way is carried to its end first, then the newer one runs', async () => {
+  test('a request asked after the switch began and before the record was switched takes its place too: nothing of the database had changed, so the first is given up, never gone on with by the newer one', async () => {
     family()
     world.stopFails = true
     ask('orders-dev', { reset: 'r1' })
@@ -2196,6 +2207,27 @@ describe('a reset to the parent and a restore in place', () => {
     const first = cm('repoint-orders-dev').data.newTimeline
     ask('orders-dev', { reset: 'r2' })
     world.stopFails = false
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, answered: { reset: 'r1' }, repoint: { request: 'r1', state: 'refused' } })
+    expect(world.deleted).toEqual([first])
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', answered: { reset: 'r2' }, repoint: { request: 'r2', state: 'done', fromTimeline: childTl } })
+    expect(s.timeline).not.toBe(first)
+    expect(held()).toEqual([`orders-dev@${childTl}`])
+  })
+
+  test('a request asked once the record names the new timeline waits: the one under way is carried to its end first (the timeline it left held, its compute, its answer), then the newer one runs', async () => {
+    family({ awake: true })
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+    const start = repoint.repointIo.start
+    repoint.repointIo.start = async () => { throw new Error('no machine has room') }
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const first = cm('repoint-orders-dev').data.newTimeline
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Resetting', timeline: first, repoint: { request: 'r1', state: 'recoverable-failure' } })
+    repoint.repointIo.start = start
+    ask('orders-dev', { reset: 'r2' })
     await pass()
     expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: first, answered: { reset: 'r1' }, repoint: { request: 'r1', state: 'done' } })
     await pass()
@@ -2339,5 +2371,255 @@ describe('a reset to the parent and a restore in place', () => {
     expect(world.deleted).toEqual([made])
     expect(cm('repoint-orders-dev')).toBeUndefined()
     expect(held()).toEqual([`orders-dev@${childTl}`])
+  })
+
+  // ---- a mark is its request's own
+  const staleTl = '9'.repeat(32)
+  /** A reset `r1` of orders-dev as an earlier control layer left it: its mark at a stage, and the record on the old timeline or already on the replacement. */
+  const leftAt = async (phase: 'preparing' | 'switching' | 'switched' | 'retained', recordOn: 'old' | 'new') => {
+    family()
+    await pass() // the records are written from the statuses
+    const old = records.recordOf(obj('orders-dev'))!
+    api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'repoint-orders-dev', namespace: ns }, data: { kind: 'reset', request: 'r1', source: 'orders', at: '', oldTimeline: childTl, newTimeline: staleTl, oldRecord: JSON.stringify(old), awake: 'false', phase, startedAt: '2026-12-01T00:00:00.000Z', ...(phase === 'preparing' ? {} : { ancestor: parentTl, pg: '19' }) } })
+    world.exists.add(staleTl)
+    if (recordOn === 'new') {
+      api.put({ ...obj('orders-dev'), status: { ...obj('orders-dev').status, timeline: staleTl } })
+      api.put({ ...cm('db-orders-dev'), data: { ...cm('db-orders-dev').data, timeline: staleTl } })
+    }
+    api.put({ ...obj('orders-dev'), spec: { ...obj('orders-dev').spec, requests: { reset: 'r1' } } })
+    records.forgetDbs()
+  }
+  const STAGES = [['preparing', 'old'], ['switching', 'old'], ['switching', 'new'], ['switched', 'new'], ['retained', 'new']] as const
+  for (const [phase, recordOn] of STAGES) {
+    test(`a status written again from the record while a reset's mark is at ${phase} (the record on the ${recordOn} timeline) ends the reset there, and a later request never switches the database to the mark's timeline`, async () => {
+      await leftAt(phase, recordOn)
+      api.put({ ...obj('orders-dev'), status: undefined })
+      await pass()
+      // ended by what the record names: given up on the old timeline (its replacement removed), finished on the new one (the timeline it left held)
+      expect(cm('repoint-orders-dev')).toBeUndefined()
+      expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: recordOn === 'old' ? childTl : staleTl, answered: { reset: 'r1' }, repoint: { request: 'r1', state: recordOn === 'old' ? 'refused' : 'done' } })
+      expect(world.deleted).toEqual(recordOn === 'old' ? [staleTl] : [])
+      // (a mark at `retained` says the timeline it left was held already: this test's world holds no such hold)
+      const heldByIt = recordOn === 'new' && phase !== 'retained' ? [`orders-dev@${childTl}`] : []
+      expect(held()).toEqual(heldByIt)
+      expect(world.stops).toEqual([])
+      // days later, writes later: a new reset is made from its parent's head as it is then
+      const before = obj('orders-dev').status.timeline
+      ask('orders-dev', { reset: 'r2' })
+      await pass()
+      await pass()
+      const s = obj('orders-dev').status
+      expect(s).toMatchObject({ phase: 'Ready', answered: { reset: 'r2' }, repoint: { request: 'r2', state: 'done', fromTimeline: before } })
+      expect(world.created.map((c) => c.new_timeline_id)).toEqual([s.timeline])
+      expect(s.timeline).not.toBe(staleTl)
+      expect(held().sort()).toEqual([...heldByIt, `orders-dev@${before}`].sort())
+    })
+  }
+
+  test('a mark left at its switch by a status rebuilt before this version (the request reads answered, nothing under way) is not gone on with by the next request: it is given up, and the database never names its timeline', async () => {
+    await leftAt('switching', 'old')
+    api.put({ ...obj('orders-dev'), status: { ...obj('orders-dev').status, answered: { reset: 'r1' } } })
+    await pass()
+    expect(cm('repoint-orders-dev').data.newTimeline).toBe(staleTl) // nothing reads a mark while nothing is asked
+    const seen: string[] = []
+    const real = api.request.bind(api)
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => { const r = await real(m, path, body, ct); const t = obj('orders-dev')?.status?.timeline; if (t && seen.at(-1) !== t) seen.push(t); return r }
+    ask('orders-dev', { reset: 'r2' })
+    for (let i = 0; i < 3; i++) await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', answered: { reset: 'r2' }, repoint: { request: 'r2', state: 'done', fromTimeline: childTl } })
+    expect(seen).toEqual([childTl, s.timeline])
+    expect(world.deleted).toEqual([staleTl])
+    expect(held()).toEqual([`orders-dev@${childTl}`])
+  })
+
+  test('the mark is written only on the version this control layer read: one another control layer wrote since (a leader change in the middle) stops the operation there, and the next pass reads it again', async () => {
+    family()
+    const real = api.request.bind(api)
+    let touched = false
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => {
+      if (m === 'PATCH' && path.endsWith('/configmaps/repoint-orders-dev') && !touched) { touched = true; api.put({ ...cm('repoint-orders-dev'), data: { ...cm('repoint-orders-dev').data, startedAt: 'written by another' } }) }
+      return real(m, path, body, ct)
+    }
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    expect(cm('repoint-orders-dev').data).toMatchObject({ phase: 'preparing', startedAt: 'written by another' })
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, repoint: { state: 'recoverable-failure' } })
+    expect(world.stops).toEqual([])
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', answered: { reset: 'r1' }, repoint: { state: 'done' } })
+  })
+
+  // ---- the compute after the switch
+  test('a wake from before the door was shut that lands after the stop (the real start, held at its spec write until the stop is over): its compute, told the old timeline, is found and stopped before the reset is said done', async () => {
+    const platformNs = ns
+    family()
+    api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'machine-1' }, status: { addresses: [{ type: 'InternalIP', address: '192.0.2.50' }], allocatable: { memory: '64Gi' } } })
+    const leaf = newLeaf(newCa(), ['orders-dev.peat-db.svc'])
+    api.put({ apiVersion: 'v1', kind: 'Secret', type: 'kubernetes.io/tls', metadata: { name: 'tls-orders-dev', namespace: cns }, data: { 'tls.crt': Buffer.from(leaf.certPem).toString('base64'), 'tls.key': Buffer.from(leaf.keyPem).toString('base64') } })
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-orders-login', namespace: platformNs }, data: { password: Buffer.from('s3cret').toString('base64') } })
+    const storage = globalThis.fetch
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url)
+      if (/\/v1\/tenant\/[0-9a-f]{32}\/timeline\/[0-9a-f]{32}$/.test(u) && u.includes('safekeeper-w1-0')) return new Response(JSON.stringify({ mconf: { members: [{ host: 'sk-1', pg_port: 5454 }], generation: 1 } }))
+      if (/\/v1\/tenant\/[0-9a-f]{32}\/timeline\/[0-9a-f]{32}$/.test(u) && u.includes('sk-1')) return new Response(JSON.stringify({ commit_lsn: '0/5000000' }))
+      return storage(url, init)
+    }) as unknown as typeof fetch
+    await pass() // the records are written from the statuses
+    // asleep, as a wake from sleep finds it
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    await quietly(() => database.stopCompute('orders-dev', true))
+    expect(servedBy('orders-dev')).toBe(childTl)
+    // a client wakes it: the start reads the database (open, on its old timeline) and is held where it writes its compute's spec
+    const real = api.request.bind(api)
+    let let_go = () => {}
+    const held_back = new Promise<void>((res) => { let_go = res })
+    let holding = true, reached = false
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => {
+      if (holding && m !== 'GET' && path.includes('/secrets') && JSON.stringify(body ?? '').includes('compute-orders-dev')) { reached = true; await held_back }
+      return real(m, path, body, ct)
+    }
+    const wake = quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    for (let i = 0; i < 2000 && !reached; i++) await new Promise((res) => setTimeout(res, 1))
+    expect(reached).toBe(true)
+    // the reset's own stop and start are the real ones; when the stop is over the wake's writes land
+    repoint.repointIo.start = realIo.start
+    repoint.repointIo.stop = async (name: string) => { world.stops.push(name); await realIo.stop(name); if (holding) { holding = false; let_go(); await wake } }
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(s.timeline).not.toBe(childTl)
+    // nothing is up on the timeline the database left: the wake's compute was stopped (a second stop), and the next wake writes the spec for the new one
+    expect(world.stops).toEqual(['orders-dev', 'orders-dev'])
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(0)
+    expect(s.awake).toBe(false)
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    expect(servedBy('orders-dev')).toBe(s.timeline)
+    globalThis.fetch = storage
+  })
+
+  test('a start that takes up a compute told the old timeline (the spec a late wake wrote is kept by a start that finds the Deployment up) is corrected: stopped, started again, and done only once the spec names the new timeline', async () => {
+    family({ awake: true })
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+    const start = repoint.repointIo.start
+    let n = 0
+    repoint.repointIo.start = async (d: any) => { const name = await start(d); if (n++ === 0) specFor(d.name, childTl); return name }
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', awake: true, answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(servedBy('orders-dev')).toBe(s.timeline)
+    expect(world.stops).toEqual(['orders-dev', 'orders-dev'])
+    expect(world.starts.map((d) => d.timeline)).toEqual([s.timeline, s.timeline])
+  })
+
+  test('a compute found on the old timeline a second time fails the operation, said, with the database shut and that compute stopped; the next pass goes on from there', async () => {
+    family({ awake: true })
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+    const start = repoint.repointIo.start
+    let wrong = true
+    repoint.repointIo.start = async (d: any) => { const name = await start(d); if (wrong) specFor(d.name, childTl); return name }
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const failed = obj('orders-dev').status
+    expect(failed).toMatchObject({ phase: 'Resetting', repoint: { request: 'r1', state: 'recoverable-failure' } })
+    expect(failed.message).toContain('twice found on timeline')
+    expect(failed.answered?.reset).toBeUndefined()
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(0)
+    wrong = false
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', awake: true, answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(servedBy('orders-dev')).toBe(s.timeline)
+  })
+
+  test('a compute that has not gone when the stop gives up waiting (a pod on a machine that is off) is an error, said: the timeline is not switched under it, and the door opens again', async () => {
+    family({ awake: true })
+    Object.assign(database.goneWait, { looks: 3, everyMs: 1 })
+    repoint.repointIo.stop = realIo.stop
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-dev-x', namespace: cns, labels: { app: 'peat-compute', compute: 'orders-dev' } }, spec: {}, status: { phase: 'Running' } })
+    api.forced.set(`DELETE /api/v1/namespaces/${cns}/pods/compute-orders-dev-x`, { status: 200, json: {} }) // asked to go, and still there
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', timeline: childTl, repoint: { request: 'r1', state: 'recoverable-failure' } })
+    expect(s.message).toContain('had not gone')
+    expect(cm('db-orders-dev').data.timeline).toBe(childTl)
+    // the machine is back and the pod goes
+    api.forced.clear()
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', answered: { reset: 'r1' }, repoint: { state: 'done' } })
+  })
+
+  test('a start handed a record of a timeline the database has left is refused before anything is made (the caller reads again)', async () => {
+    family()
+    await pass()
+    const d = (await records.getDb('orders-dev'))!
+    await expect(quietly(() => database.startCompute({ ...d, timeline: staleTl }))).rejects.toBeInstanceOf(database.StaleDb)
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev')).toBeUndefined()
+    expect(api.get('v1', 'secrets', cns, 'compute-orders-dev')).toBeUndefined()
+  })
+
+  // ---- the replacement timeline: still being made, refused, or there
+  test('a replacement the storage is still making (the storage controller passes the pageserver\'s 429 on as a 409, and the pageserver does not have the timeline yet) is waited for, never refused and never taken for made: the same timeline is asked for again', async () => {
+    family()
+    Object.assign(world, { createStatus: 409, createSays: 'node 1 (pageserver-1.example) 429 Too Many Requests: 429 Too Many Requests: Timeline is already being created' })
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, repoint: { request: 'r1', state: 'preparing' } })
+    expect(obj('orders-dev').status.message).toContain('still making the replacement timeline')
+    expect(obj('orders-dev').status.answered?.reset).toBeUndefined()
+    const asked = cm('repoint-orders-dev').data.newTimeline
+    expect(cm('repoint-orders-dev').data.phase).toBe('preparing')
+    expect(world.stops).toEqual([])
+    // the pageserver's own 429, should it ever reach the control layer as it is
+    world.createStatus = 429
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ timeline: childTl, repoint: { state: 'preparing' } })
+    world.createStatus = 201
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: asked, answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(world.deleted).toEqual([])
+  })
+
+  test('a 409 for a timeline the pageserver has (an earlier ask made it and its answer was lost) is the timeline made; a 409 that passes on a point the history does not hold (406), with no timeline there, is a refusal', async () => {
+    family()
+    Object.assign(world, { createStatus: 409, createSays: 'node 1 (pageserver-1.example) 409 Conflict: 409 Conflict: timeline already exists with different parameters' })
+    ask('orders-dev', { reset: 'r1' })
+    const real = api.request.bind(api)
+    // the timeline is there by the time the mark names it
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => { const r = await real(m, path, body, ct); const made = cm('repoint-orders-dev')?.data?.newTimeline; if (made) world.exists.add(made); return r }
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    api.request = real
+    // a restore to a log position the pageserver waited for in vain
+    put('orders-x', {}, { timeline: 'a'.repeat(32), record: { mode: 'primary', root: true, parent: '', from: '', port: 15030 } })
+    world.exists.clear()
+    world.createSays = 'node 1 (pageserver-1.example) 406 Not Acceptable: 406 Not Acceptable: Timed out while waiting for WAL record at LSN 9/0 to arrive'
+    ask('orders-x', { restore: { id: 'x1', source: 'orders-x', at: '9/0' } })
+    await pass()
+    expect(obj('orders-x').status).toMatchObject({ phase: 'Ready', timeline: 'a'.repeat(32), answered: { restore: 'x1' }, repoint: { state: 'refused' } })
+    expect(obj('orders-x').status.message).toContain('the restore point is unavailable')
+    expect(world.stops).toEqual(['orders-dev'])
+    expect(cm('repoint-orders-x')).toBeUndefined()
+  })
+
+  test('a refusal removes the replacement timeline an earlier try made (its answer was lost): nothing names it once its mark is gone', async () => {
+    put('orders', {}, { timeline: parentTl, record: { mode: 'primary', root: true, parent: '', from: '', port: 15020 } })
+    world.lsnOf.set(parentTl, { kind: 'present', lsn: '0/5000000' })
+    world.createStatus = 500
+    ask('orders', { restore: { id: 'r1', source: 'orders', at: '2026-12-01T09:30:00.000Z' } })
+    await pass()
+    expect(obj('orders').status.repoint).toMatchObject({ state: 'recoverable-failure' })
+    const made = cm('repoint-orders').data.newTimeline
+    world.exists.add(made) // made after all
+    // the moment is no longer one the history gives
+    world.lsnOf.set(parentTl, { kind: 'future' })
+    await pass()
+    expect(obj('orders').status).toMatchObject({ phase: 'Ready', timeline: parentTl, answered: { restore: 'r1' }, repoint: { state: 'refused' } })
+    expect(world.deleted).toEqual([made])
+    expect(cm('repoint-orders')).toBeUndefined()
   })
 })

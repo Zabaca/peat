@@ -121,9 +121,21 @@ How it goes is `src/control/repoint-run.ts` (`runRepoint`), decided in `src/data
   `Resetting` or `Restoring` (read as closed: no start, no rollover) is set just before the compute is stopped, and a failure before the
   record names the new timeline opens the door again. The stop is a close's and a move's (`stopCompute`, waited for until the pods are
   gone), not the stop through a door: that one joins a stop another pod began and stops nothing itself, so after a control layer that
-  ended in the middle the record would be switched under a compute still running on the old timeline.
-- **An operation under way is settled before another request is read** (`settleRepoint`): one that is still preparing is given up, its
-  unused timeline removed; one whose switch began is carried to its end. No request waits behind another's mark.
+  ended in the middle the record would be switched under a compute still running on the old timeline. A pod still there when the
+  stop's wait is over (a machine that is off) is an error, said: the record is not switched under it.
+- **The compute is looked at after the switch** (`startOnNew`). A wake that read the database before the door was shut can write its
+  compute's spec and bring it up after the stop, and a start that finds the Deployment up keeps that spec. Whatever is up must be told
+  the new timeline: one that is not is stopped and started once more; found a second time, the operation fails with the door shut and
+  is tried again. A start is also refused a record whose timeline the database has left since it was read (`StaleDb`).
+- **A mark is its request's own.** An operation under way is settled before another request is read (`settleRepoint`), and nothing
+  but its own request goes on with a mark: a newer request, or a status written again from the record (`settleRebuilt`), ends it by
+  what the record names. On the old timeline it is given up and its unused timeline removed, however far the mark says it got; on the
+  new one its end is carried out. A mark left over is never the timeline a later request switches to (it was made when the mark was,
+  and every write since would be dropped). The mark is written only on the version it was read at.
+- **A replacement still being made is waited for.** The storage controller answers 409 for every refusal a pageserver gives it (429
+  still making the timeline, 406 a point the history does not hold, 409 a timeline that exists), so on a 409 the pageserver is asked
+  whether the timeline is there: there, it is the one made; not there and still being made, the next pass asks again for the same
+  one; else it is a refusal. A refusal removes a replacement an earlier try may have made.
 - **A reset takes the parent's version.** The record's `pg` becomes the source's, and the compute's Deployment is removed so the next
   start makes it for that version (as a move does); a child whose spec names another version is refused.
 - **A warm rollover ends first.** The switch waits for a rollover that is under way, and `rollable` leaves a database with a reset or
@@ -511,7 +523,8 @@ with its SHA256SUMS, to each `release-*` tag), working through the user's own Ku
 permissions decide who may do what; a token, a client certificate or an exec credential plugin, and a KUBECONFIG of several files, as
 kubectl reads them), each change read back until the control layer has answered it:
 `peat list`, `peat show <db>`, `peat make <db> [--pg 18|19]`, `peat branch <from> <db>`, `peat restore <from> <db> --at <time>`,
-`peat restore <db> --in-place --at <time>`, `peat reset <db> --parent`,
+`peat restore <db> --in-place --at <time> --yes`, `peat reset <db> --parent --yes` (both discard data from the owner's view and ask
+for `--yes` as a delete does, saying what is kept),
 `peat replica <of> <db>`, `peat stop <db>`, `peat resize <db> --memory <size> [--request <size>]` (or `--min <size> --max <size>`, its size left to its use), `peat rollover <db>` (the warm rollover, above), `peat close <db>`, `peat open <db>`, `peat delete <db> --yes`, `peat url <db>`,
 `peat ca [<db>]`, and for the platform `peat status` and `peat retry [<platform>]`. A database is looked up in the kubeconfig context's
 namespace, or `-n`'s; `-A` looks in every namespace and refuses a name more than one holds. A delete and a close name the context and

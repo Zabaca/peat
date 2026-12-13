@@ -136,6 +136,8 @@ export class FakeKube implements Kube {
     if (method === 'PATCH') {
       if (!live) return { status: 404, json: { message: 'not found' } }
       const p = { ...(parsed as any) }
+      // a merge patch that names a resourceVersion is made only on that version of the object, as the API server has it
+      if (p.metadata?.resourceVersion && p.metadata.resourceVersion !== live.metadata.resourceVersion) return { status: 409, json: { message: 'the object has been modified' } }
       if (p.stringData) { p.data = { ...(p.data ?? {}), ...Object.fromEntries(Object.entries(p.stringData).map(([a, v]) => [a, Buffer.from(String(v)).toString('base64')])) }; delete p.stringData }
       // a merge patch that changes the spec is a new generation, as the API server counts it
       const merged = merge(live, p)
