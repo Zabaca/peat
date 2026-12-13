@@ -75,11 +75,12 @@ old compute is not touched.
   needs, within its most: a jump of several steps is one rollover. It is the platform's own doing, so it follows the rules a stale compute
   does: never inside `upgrades.quietHours`, one automatic rollover an hour, not for a database whose owner turned automatic rollovers off,
   one machine at a time, and only where a machine has room for the standby. The standby never starts with less memory than the compute it
-  replaces holds now, and takes the step of what the database held for 15 minutes in the compute's own period: a short spike that autoscale
+  replaces holds now, and never with a lower connection limit than that compute had (a rollover may take a smaller step, with a smaller buffer
+  and less memory, but the apps that are connected must find their connections again when they reconnect; a wake from sleep may still go lower), and takes the step of what the database held for 15 minutes in the compute's own period: a short spike that autoscale
   grew the compute for does not lift it into a step it does not use. Only a compute that has measured no need yet (one made by the earlier
   release, or one awake for less than 15 minutes) has nothing to go by but its limit, so the standby takes the step of the larger of that
-  and what the status last held, and a compute grown to 3 GiB is rolled into the step that holds it, not into the first and stepped up an hour later. **Stepping down never happens while the database is awake:** the next start (a wake, or a rollover for any other
-  reason that starts a fresh period) takes the step of what the database held. Three things keep it from going round in a circle:
+  and what the status last held, and a compute grown to 3 GiB is rolled into the step that holds it, not into the first and stepped up an hour later. **The size loop never steps a running compute down.** The next compute (a wake, or a rollover for any other
+  reason) takes the step of what the database held; a rollover may therefore move an awake database into a smaller step, with the smaller buffer and floor, but it keeps the connection limit of the compute it replaces, which comes down only at a wake from sleep. Three things keep it from going round in a circle:
   the rollover carries what the old compute held to the new one, so a sleep soon after the step-up wakes it in the step it grew
   into and not the one it grew out of (no up, sleep, down, up again); it needs 15 minutes in a row above the step's top in the new
   compute's own period; and a database steps up by itself at most `computes.rollover.stepUpsPerDay` times in a day (3), after which it

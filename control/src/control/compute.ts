@@ -150,7 +150,7 @@ export function notReadyFor(p: any, nowMs = Date.now()): number {
  * when that is more), its step's buffer and connection limit, and the cache's ceiling: the database's own most, inside the platform's optional bound. The step is the one holding the
  * most memory the database held for 15 minutes in its last awake period (`status.step.held`), inside its range. A compute that is no database's (a move's target) has the platform's size.
  */
-export async function sizeFor(d: { namespace: string; name: string }, opts: { maxStep?: number; atLeast?: number; measured?: boolean } = {}): Promise<StartPlan> {
+export async function sizeFor(d: { namespace: string; name: string }, opts: { maxStep?: number; atLeast?: number; measured?: boolean; minConnections?: number } = {}): Promise<StartPlan> {
   const o = await kube('GET', dbObjectPath(d.namespace, d.name))
   const obj = o.status === 200 ? o.json : undefined
   // a replica takes at least its primary's connection limit: a standby with a lower max_connections than its primary can overrun its lock table
@@ -158,11 +158,12 @@ export async function sizeFor(d: { namespace: string; name: string }, opts: { ma
   const primaryConnections = primary?.status === 200 ? Number(primary.json?.status?.step?.maxConnections) : NaN
   return planStart({
     spec: obj?.spec, platform: { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }, held: quantityBytes(obj?.status?.step?.held),
-    settings: STEP_SETTINGS, cache: CACHE_RULE, drillBuffers: sharedBuffersOf(obj), minConnections: Number.isFinite(primaryConnections) ? primaryConnections : undefined,
+    settings: STEP_SETTINGS, cache: CACHE_RULE, drillBuffers: sharedBuffersOf(obj), minConnections: highestOf(Number.isFinite(primaryConnections) ? primaryConnections : undefined, opts.minConnections),
     maxStep: lowestOf(opts.maxStep, Number.isInteger(obj?.status?.step?.cap) ? Number(obj.status.step.cap) : undefined), placeable: await placeableBytes(), atLeast: opts.atLeast, measured: opts.measured, now: Date.now(),
   })
 }
 const lowestOf = (a: number | undefined, b: number | undefined): number | undefined => (a === undefined ? b : b === undefined ? a : Math.min(a, b))
+const highestOf = (a: number | undefined, b: number | undefined): number | undefined => (a === undefined ? b : b === undefined ? a : Math.max(a, b))
 /** The most memory any of the platform's machines can give a compute (the largest allocatable memory of the machines it runs on), in bytes; undefined when the machines cannot be read. */
 export async function placeableBytes(): Promise<number | undefined> {
   const r = await kube('GET', `/api/v1/nodes?labelSelector=${encodeURIComponent(`${PEAT_LABEL}=${PEAT_LABEL_VALUE}`)}`).catch(() => null)

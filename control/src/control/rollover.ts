@@ -20,6 +20,7 @@ import { isLeader, leading, NotLeading } from './leader'
 import { bump, nodeStates } from './watch'
 import { type PauseResult, pausePools, resumePools } from './pooling'
 import { computeImageFor } from '../storage-spec'
+import { CARRY_ALL_CHUNKS } from '../lfc'
 
 /** The seams a test replaces: time, a psql in a pod, a call to a compute_ctl. Nothing else in this file reaches outside the cluster's API. */
 export const io = {
@@ -389,9 +390,10 @@ async function refuseUnlogged(c: Ctx): Promise<void> {
 /** The standby: its spec, its pod (a pod of the same Deployment, made from a template with the rollover's label), and its cache. */
 async function prepare(c: Ctx, oldPod: any): Promise<void> {
   const { ns, name, id, d } = c
-  // the step it goes to: the one a start takes now (its owner's size, what it held), never below the step it runs in (a rollover does not shrink a running compute)
+  // the step it goes to: the one a start takes now (its owner's size, what it held). It may be a smaller one than the compute runs in (its buffer and memory may shrink), but its connection limit is never lower than the
+  // old compute's: a running database whose apps hold more connections than a smaller step allows would have them refused when they reconnect (a wake from sleep may still go lower: nothing is connected then)
   // (never with less memory than the compute it replaces holds: autoscale may have grown it past the bottom of its step, and a standby that starts below what the sessions hold is killed as they come)
-  const plan = await sizeFor(d, { atLeast: quantityBytes(oldPod.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory), measured: c.carriesHeld })
+  const plan = await sizeFor(d, { atLeast: quantityBytes(oldPod.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory), measured: c.carriesHeld, minConnections: c.oldMax || undefined })
   c.plan = plan
   const standbySpec = await buildSpec(d, startOf(plan), 'replica', true)
   const dep = ok(await kube('GET', depPath(name)), `read compute-${name}`).json
@@ -456,7 +458,7 @@ async function claimMachine(c: Ctx, oldPod: any, node: string): Promise<void> {
 }
 /** The pages the old compute's local cache holds, read again by the standby from the pageserver, so that the new compute does not start cold. Best effort: a cache that cannot be carried is said, and the rollover goes on. */
 async function carryCache(old: string, standby: string): Promise<string> {
-  const state = (await io.psql(old, "select translate(encode(neon.get_local_cache_state(), 'base64'), E'\\n', '')", 60_000)).trim()
+  const state = (await io.psql(old, `select translate(encode(neon.get_local_cache_state(${CARRY_ALL_CHUNKS}), 'base64'), E'\\n', '')`, 60_000)).trim()
   if (!state) return 'the old compute had no cache to carry'
   if (state.length > 24 * 1024 * 1024) return 'its cache list was too large to carry'
   await io.psql(standby, `select neon.prewarm_local_cache(decode('${state}', 'base64'), 4)`, 60_000)
@@ -804,9 +806,13 @@ export async function resumeRollover(o: any): Promise<void> {
       ctx.oldStopped = true
       // the step the standby was made in (its pod's mark), so that the spec applied is the one it started with
       const made = markOf(standby)
-      ctx.plan = await sizeFor(d, { atLeast: made?.top ?? quantityBytes(standby.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory), measured: ctx.carriesHeld })
+      // (the status still describes the old compute, whose connection limit the first layer kept, so this plan is the standby's)
+      const plan = await sizeFor(d, { atLeast: made?.top ?? quantityBytes(standby.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory), measured: ctx.carriesHeld, minConnections: Number(o.status?.step?.maxConnections) || undefined })
+      // recorded under the standby's own mark time, not now: the size loop ties what a compute held to the status by that time (`status.step.at` is the mark's `at`), and a record under another time would leave its need unmeasured for the rest of the awake period
+      ctx.plan = made ? { ...plan, record: { ...plan.record, at: made.at }, mark: { ...plan.mark, at: made.at } } : plan
       ctx.cfg = await buildSpec(d, startOf(ctx.plan), 'primary')
-      ctx.oldMax = 0
+      // the old compute's connection limit, which the status still holds: a replica below the new one stops replaying, so a limit that rose puts the replicas to sleep as it does for the layer that began the rollover
+      ctx.oldMax = Number(o.status?.step?.maxConnections) || 0
       await applySpec(ctx)
       await finish(ctx)
       return

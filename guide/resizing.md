@@ -83,8 +83,9 @@ rolled for a step either: it is stale, and the same restart hours replace it.
 - **What it held:** every start looks at the most memory the database needed for 15 minutes in a row in its last awake period (what its
   sessions held, or the data it read, whichever was more) and takes the step holding that, never below its least or past its most. A
   database that has not been awake for 15 minutes, or never held more than the step below, starts in the step of its least.
-- **While it runs, it keeps its step's bottom.** A database that started in step 4 is not taken below 4 GiB until it stops, so the
-  buffer it was given is not left larger than its memory. That holds for an autoscaled one even if you lower its most below the
+- **While it runs, it keeps its step's bottom.** A database whose compute started in step 4 is not taken below 4 GiB for as long as that
+  compute runs, so the buffer it was given is not left larger than its memory. A [warm rollover](rollover.md) makes a new compute, and
+  that one has the bottom of the step it was made in, which may be a lower step (see below). That holds for an autoscaled one even if you lower its most below the
   bottom (it sits at the bottom), and for a fixed one given a smaller `--memory`: the lowering is applied at the next start, and
   `status.resize` says so. A database that never idles has no next start of its own: `peat stop orders` puts it to sleep now, and the
   next connection wakes it with the new size.
@@ -101,12 +102,17 @@ rolled for a step either: it is stale, and the same restart hours replace it.
   setting for the wait yet.
 - **A replica** takes at least its primary's connection limit.
 
-A database takes its step **at its next start**, not while it runs; a running database keeps the settings it started with. The one
-exception is its owner's size: when you give an awake database a size or a range whose least is in a higher step than its compute started
+A database takes its step **at a start of its compute**, not while that compute runs: a running compute keeps the settings it started
+with. A start is a wake from sleep or a [warm rollover](rollover.md), which replaces a running compute with a new one while the database
+stays awake. The exceptions that move an awake database up are its owner's size: when you give an awake database a size or a range whose least is in a higher step than its compute started
 in, the platform replaces its compute by a [warm rollover](rollover.md), so that it has the higher step's buffer and connection limit
 within seconds, with no cold start. A database with a range whose memory need has passed the top of its step for 15 minutes in a row takes the
 step it needs by a warm rollover too, outside the quiet hours and at most once an hour and three times a day ([when it starts](rollover.md#when-it-starts));
-`peat show` and `status.step.next` say that it is coming, or what holds it. Stepping down never happens while it is awake: the next start takes the smaller step. The
+`peat show` and `status.step.next` say that it is coming, or what holds it. The size loop never steps a running compute down. A warm rollover for another reason (a release, a person's request, a drain) can
+take an awake database into a smaller step, when what it held for 15 minutes fits one: the new compute has the smaller step's buffer and
+memory floor, but keeps the memory the old compute holds at that moment (autoscale lowers it later, down to the new floor) and never gets a
+lower connection limit than the old compute had, because the apps that are connected would be refused on reconnect. The connection limit
+comes down only at a wake from sleep, which includes the wake after an owner lowers the database's most: a rollover keeps the old limit. The
 Database's `status.step` says the step it started in and why: its bottom and top, the buffer and connection limit, the cache's largest
 size, and `held`, the most it needed for 15 minutes in a row (the data it read counts for no more than the memory it had). `held` is kept
 through the next start and cleared once that compute is Ready (as is `cap`); a warm rollover carries it to the compute that takes over, because a rollover goes on with the same awake period, so a database that stepped up and goes to sleep soon after wakes in the step it grew into. The step is Peat's choice and is never written into the Database's spec.

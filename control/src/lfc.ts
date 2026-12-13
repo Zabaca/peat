@@ -27,10 +27,14 @@ export const lfcSettingsOf = (env: Record<string, string | undefined>): LfcSetti
  * list of the hottest 16 GiB is under 600 KiB before compression, which fits the Secret that keeps it (1 MiB, base64 inflates it by a third) with room to spare. A cache larger than this prewarms its hottest 16 GiB.
  */
 export const LFC_PREWARM_CHUNKS = 16384
+/** What a rollover asks of the old compute's cache: all of it. `neon.get_local_cache_state()` with no argument is bounded by `neon.file_cache_prewarm_limit`, which a compute with a cache now carries, so the rollover names its own maximum. */
+export const CARRY_ALL_CHUNKS = 2147483647
 /** The largest compressed list the control layer keeps: the Secret's own limit is 1 MiB, and the bytes are stored as base64. */
 export const LFC_STATE_MAX_BYTES = 700 * 1024
 /** How long a stop waits for the compute's last save before it ends the compute: the door is shut for longer than this anyway (STOP_SETTLE_MS), so a sleep is not made slower by it. */
 export const LFC_SAVE_WAIT_MS = 3000
+/** The whole of the save, the look at the compute included, from the moment the stop begins its settle: well inside the stopping mark's 15 s (STOPPING_STALE_MS), so a slow API server cannot make the stop late in renewing its mark. */
+export const LFC_SAVE_HARD_MS = 5000
 
 /** What compute_ctl asks for: `<tenant>/<timeline>/<endpoint>/lfc_state`, under the address the spec names (compute_ctl joins them as `http://<addr>/<tenant>/<timeline>/<endpoint>/lfc_state`). */
 export const LFC_PATH = /^\/([0-9a-f]{32})\/([0-9a-f]{32})\/(peat-[a-z][a-z0-9-]{0,35})\/lfc_state$/

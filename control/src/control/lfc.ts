@@ -5,7 +5,7 @@ import { kube, ok, tenantTokenOk } from './cluster'
 import { getDb } from './db-records'
 import { adminToken, livePod, podReady } from './compute'
 import { bump } from './watch'
-import { LFC_PATH, LFC_SAVE_WAIT_MS, LFC_STATE_MAX_BYTES, lfcSecretName, nameOfEndpoint, prewarmVerdict } from '../lfc'
+import { LFC_PATH, LFC_SAVE_HARD_MS, LFC_SAVE_WAIT_MS, LFC_STATE_MAX_BYTES, lfcSecretName, nameOfEndpoint, prewarmVerdict } from '../lfc'
 
 /** The seams a test replaces: time, and a call to a pod's compute_ctl. */
 export const lfcIo = {
@@ -78,18 +78,27 @@ export const forgetLfcState = async (name: string): Promise<void> => { await kub
 
 /**
  * Before a compute is stopped: it is asked to save its list now (compute_ctl's `POST /lfc/offload`), so that the next wake starts from what this awake period held, however short it was: a database awake for less
- * than the timer's period would otherwise never save one. Waits for the save at most LFC_SAVE_WAIT_MS. Not asked while a prewarm is still running (the cache is part filled and its list would be a part of the
+ * than the timer's period would otherwise never save one. Waits for the save at most LFC_SAVE_WAIT_MS, and the whole of it (the look at the pod included) is cut at `hardMs` from its start. Not asked while a prewarm is still running (the cache is part filled and its list would be a part of the
  * one kept). Best effort: the stop goes on whatever comes of it; says what happened, for the log.
  */
-export async function saveBeforeStop(name: string): Promise<string> {
+export async function saveBeforeStop(name: string, hardMs = LFC_SAVE_HARD_MS): Promise<string> {
   if (!LFC_STATE.enabled) return 'off'
+  // the whole save, the read of the pod and every call to compute_ctl, is raced against a timer started now: a slow API server or compute_ctl cannot hold the stop past it, and what is left running asks nothing more
+  const over = { at: false }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<string>((res) => { timer = setTimeout(() => { over.at = true; res('not saved in time') }, hardMs) })
+  try { return await Promise.race([saveSteps(name, over), late]) } finally { clearTimeout(timer) }
+}
+async function saveSteps(name: string, over: { at: boolean }): Promise<string> {
   const pod = await livePod(name).catch(() => null)
   const ip = pod?.status?.podIP
   if (!ip || !podReady(pod)) return 'no compute to ask'
+  if (over.at) return 'not saved in time'
   const end = lfcIo.now() + LFC_SAVE_WAIT_MS
   try {
     const warm = await lfcIo.ctl(ip, 'GET', '/lfc/prewarm', 1500)
     if (warm.json?.status === 'prewarming') return 'its prewarm is still running: the list kept stays'
+    if (over.at) return 'not saved in time'
     const asked = await lfcIo.ctl(ip, 'POST', '/lfc/offload', 1500)
     if (asked.status !== 202) return `compute_ctl answered ${asked.status}`
     for (;;) {
@@ -97,7 +106,7 @@ export async function saveBeforeStop(name: string): Promise<string> {
       const st = (await lfcIo.ctl(ip, 'GET', '/lfc/offload', 1500)).json?.status
       if (st === 'completed') return 'saved'
       if (st === 'failed' || st === 'skipped') return `not saved (${st})`
-      if (lfcIo.now() >= end) return 'not saved in time'
+      if (over.at || lfcIo.now() >= end) return 'not saved in time'
     }
   } catch (e) { return `not saved (${String(e).slice(0, 120)})` }
 }
