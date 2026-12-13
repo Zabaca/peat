@@ -78,6 +78,7 @@ const ports = new Map<string, { port: number; at: number }>()
 let reading: Promise<void> | undefined
 startFront({
   port: s.frontPort,
+  handoff: (port, client, hello) => gateway.adopt(port, client, hello),
   refresh: () => (reading ??= gateway.refresh().finally(() => { reading = undefined })),
   pooled: poolerOn ? {
     ensure: (database) => pooler.ensure(database),

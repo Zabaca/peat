@@ -355,8 +355,9 @@ describe('the front door at a pooled name', () => {
     await new Promise<void>((resolve) => pool.listen(poolPort, '127.0.0.1', () => resolve()))
     closers.push(() => pool.close())
     const asked: string[] = []
+    const handed: { port: number; request: Buffer }[] = []
     const front = startFront({
-      port: frontPort, routePort: async (db) => opts.own?.[db] ?? null, log: () => {},
+      port: frontPort, routePort: async (db) => opts.own?.[db] ?? null, log: () => {}, handoff: (port, _client, hello) => { handed.push({ port, request: hello.request }); return true },
       pooled: {
         ensure: async (db) => { asked.push(db); return (opts.ensure ?? (async () => ({ ok: true as const })))(db) },
         cert: async (db) => (db === 'orders' ? { cert: leaf.certPem, key: leaf.keyPem } : null),
@@ -376,7 +377,7 @@ describe('the front door at a pooled name', () => {
       closers.push(() => tls.destroy())
       return tls
     }
-    return { client, received, asked, front, ca }
+    return { client, received, asked, front, ca, handed }
   }
   const secure = (tls: ReturnType<typeof tlsConnect>) => new Promise<void>((resolve, reject) => { tls.once('secureConnect', () => resolve()); tls.once('error', reject) })
   const answer = (tls: ReturnType<typeof tlsConnect>) => new Promise<Buffer>((resolve) => tls.once('data', (d) => resolve(Buffer.from(d))))
@@ -428,20 +429,18 @@ describe('the front door at a pooled name', () => {
     expect(d.received).toHaveLength(0)
   })
   test('a label that ends in -pooled and is a database\'s own name is that database\'s direct address, not a pooled one', async () => {
-    // a database made before such names were refused: the front door dials its listener (the SSLRequest it makes there is answered S), and the pooler is not asked
-    const seen: Buffer[] = []
-    const compute: Server = createServer((s: Socket) => { s.on('data', (d) => { seen.push(Buffer.from(d)); if (seen.length === 1) s.write('S') }) })
-    await new Promise<void>((resolve) => compute.listen(0, '127.0.0.1', () => resolve()))
-    closers.push(() => compute.close())
-    const d = await door({ own: { 'legacy-pooled': (compute.address() as any).port } })
-    const tls = await d.client('legacy-pooled.peat-db.svc').catch(() => null)
+    // a database made before such names were refused: the door hands the caller to the gateway at its route (the SSLRequest is what the compute is sent), and the pooler is not asked
+    const d = await door({ own: { 'legacy-pooled': 41234 } })
+    const tls = await d.client('legacy-pooled.peat-db.svc')
+    tls.on('error', () => {})
     await new Promise((res) => setTimeout(res, 300))
-    expect(seen.length).toBeGreaterThan(0)
-    expect(seen[0]!.equals(SSL_REQUEST)).toBe(true)
+    expect(d.handed).toHaveLength(1)
+    expect(d.handed[0]!.port).toBe(41234)
+    expect(d.handed[0]!.request.equals(SSL_REQUEST)).toBe(true)
     expect(d.asked).toEqual([])
     expect(d.received).toHaveLength(0)
     expect(d.front.counts.pooled).toBe(0)
-    tls?.destroy()
+    tls.destroy()
   })
   test('a door that holds as many pooled connections as the pooler takes refuses one more before any TLS is made for it, and takes one again when a connection ends', async () => {
     const d = await door({ maxClients: 2 })

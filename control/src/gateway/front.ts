@@ -4,9 +4,11 @@
 // What a client sends: an SSLRequest, then (after the answer `S`) a TLS ClientHello that carries the server name (libpq sends it by default: sslsni=1, for a host name that is not an address). This program
 //   1. answers the SSLRequest with `S` itself (the databases' Postgres takes TLS, and the name has not arrived yet),
 //   2. reads the first TLS record (the ClientHello) WITHOUT decrypting anything and takes the server name out of it: "<database>.<anything>", the database being the first label,
-//   3. opens a connection to that database's own listener inside this pod (the gateway program listens on one local port per database and does the waking, holding and counting of sessions),
-//      sends it the SSLRequest the client sent (the program passes it to the compute, waking it if it sleeps), reads the compute's answer, and
+//   3. hands the connection to the gateway program in this process, at that database's own route (the program listens on one local port per database and does the waking, holding and counting of
+//      sessions). It sends the compute the SSLRequest the client sent (waking it if it sleeps), reads the compute's answer, and
 //   4. replays the ClientHello to it and passes the bytes both ways untouched. TLS therefore ends at the compute.
+// The hand-over is a call, not a loopback connection: a second socket pair here cost every message a second read and write in the one thread that serves every database, and was
+// the limit of a database's throughput (about 35k statements per second on a quiet machine, against about 63k for one hop).
 // A client that sends no server name, or a name that is no database, gets a TLS alert `unrecognized_name` (the client reports "tlsv1 unrecognized name"); a client that does not use TLS gets a Postgres error saying
 // what is needed. A cancel request cannot be routed (it carries no name) and is closed.
 //
@@ -15,6 +17,7 @@
 // database is the one name the pooler knows it by) and handed to the pooler (pgbouncer.ts), with every byte after it. A cancel request that arrives through TLS goes to the pooler as it is.
 import { type Socket, connect, createServer } from 'node:net'
 import { type TlsOptions, createServer as createTlsServer } from 'node:tls'
+import type { Hello } from './gateway'
 import { pooledDatabase } from '../pooling'
 import { CODE, fatal, pooledStartup } from './pooled'
 
@@ -110,15 +113,14 @@ class Reader {
 
 export interface FrontOptions {
   port: number
-  /** The local port of a database's own listener (the gateway program's), or null when there is no such database; `fresh` asks past any cache. */
+  /** The local port of a database's own route (the gateway program's), or null when there is no such database; `fresh` asks past any cache. */
   routePort: (database: string, fresh?: boolean) => Promise<number | null>
-  /** Reads the routes again now (the gateway program's refresh): a database made a moment ago has its listener only from the gateway's next
-   * read of the routes (every few seconds), so a refused dial of a known database asks for that read and dials again, for up to dialWaitMs. */
+  /** Hands a caller to the gateway program's route on that port (its `adopt`): false when the route is not there yet. */
+  handoff: (port: number, client: Socket, hello: Hello) => boolean
+  /** Reads the routes again now (the gateway program's refresh): a database made a moment ago has its route only from the gateway's next
+   * read of the routes (every few seconds), so a hand-over that finds no route asks for that read and tries again, for up to dialWaitMs. */
   refresh?: () => Promise<void>
   dialWaitMs?: number
-  upstreamHost?: string
-  /** How long the compute's answer to the SSLRequest may take: a wake is held up to the gateway's own limit (120 s). */
-  upstreamMs?: number
   log?: (line: string) => void
   /** The pooled address (absent: no pooled name is served). */
   pooled?: {
@@ -135,7 +137,6 @@ export interface FrontOptions {
 
 export function startFront(o: FrontOptions) {
   const log = o.log ?? ((l: string) => console.log(l))
-  const upstreamMs = o.upstreamMs ?? 125_000
   let pooledOpen = 0
   const counts = { accepted: 0, routed: 0, pooled: 0, refusedFull: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, failed: 0 }
   // ---- the pooled names: TLS ends in a server of this program's own, on the loopback, one for each database (its certificate is the database's: Bun's TLS server takes no per-name certificate callback)
@@ -252,33 +253,25 @@ export function startFront(o: FrontOptions) {
       }
       let port = await o.routePort(database)
       if (port === null) { counts.refusedUnknown++; c.end(ALERT_UNRECOGNIZED_NAME); return }
-      const dial = () => new Promise<Socket>((resolve, reject) => { const s = connect({ host: o.upstreamHost ?? '127.0.0.1', port: port! }); s.once('connect', () => resolve(s)); s.once('error', reject) })
+      // The gateway tells the door if the compute's answer never comes as `S` (a refusal, a compute that goes, no answer in its limit): that caller is counted as failed, not as routed.
+      const refused = () => { counts.routed--; counts.failed++ }
+      // What the caller has sent beyond its ClientHello is read here at the moment of the hand-over, and the door stops reading in the same turn, so no byte falls between.
+      const hello = (): Hello => ({ request: SSL_REQUEST, after: Buffer.concat([rec, body, rd.rest()]), refused })
+      // A caller that left while the door waited (the retry below is up to 8 s) is not handed over.
+      const open = () => c.readable && !c.destroyed
       const t0 = Date.now()
-      let up: Socket
       for (;;) {
-        try { up = await dial(); break } catch (e) {
-          if (!o.refresh || Date.now() - t0 >= (o.dialWaitMs ?? 8000)) throw e
-          await o.refresh().catch(() => {})
-          // a database that has just gone (closed, deleted) has no route now: it is refused at once, not dialed for the whole wait
-          port = await o.routePort(database, true)
-          if (port === null) { counts.refusedUnknown++; c.end(ALERT_UNRECOGNIZED_NAME); return }
-          await new Promise((res) => setTimeout(res, 250))
-        }
+        if (!open()) throw new Error('the caller left')
+        if (o.handoff(port, c, hello())) break
+        if (!o.refresh || Date.now() - t0 >= (o.dialWaitMs ?? 8000)) throw new Error('the database has no route here')
+        await o.refresh().catch(() => {})
+        // a database that has just gone (closed, deleted) has no route now: it is refused at once, not waited for
+        port = await o.routePort(database, true)
+        if (port === null) { counts.refusedUnknown++; c.end(ALERT_UNRECOGNIZED_NAME); return }
+        await new Promise((res) => setTimeout(res, 250))
       }
-      up.setNoDelay(true)
-      up.on('error', () => c.destroy())
-      up.write(SSL_REQUEST)
-      const upReader = new Reader(up)
-      const answer = await upReader.take(1, upstreamMs)
-      upReader.stop()
-      if (answer[0] !== 0x53) { counts.failed++; up.destroy(); c.destroy(); return } // the compute did not say S (or the gateway closed the caller: the wake failed)
       rd.stop()
-      up.write(Buffer.concat([rec, body, rd.rest()]))
       counts.routed++
-      c.on('data', (d) => up.write(d))
-      up.on('data', (d) => c.write(d))
-      const done = () => { c.destroy(); up.destroy() }
-      c.on('close', done); up.on('close', done)
     } catch (e) {
       counts.failed++
       c.destroy()
