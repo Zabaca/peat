@@ -346,12 +346,12 @@ describe('the pooler\'s keeper', () => {
 })
 
 describe('the front door at a pooled name', () => {
-  async function door(opts: { ensure?: (db: string) => Promise<{ ok: true } | { ok: false; error: string }>; own?: Record<string, number>; maxClients?: number } = {}) {
+  async function door(opts: { ensure?: (db: string) => Promise<{ ok: true } | { ok: false; error: string }>; own?: Record<string, number>; maxClients?: number; poolClosesOnData?: boolean } = {}) {
     const ca = newCa()
     const leaf = newLeaf(ca, ['orders-pooled.peat-db.svc'], new Date(), 90)
     const [frontPort, poolPort] = [await freePort(), await freePort()]
     const received: Buffer[] = []
-    const pool: Server = createServer((s: Socket) => { s.on('data', (d) => { received.push(Buffer.from(d)); s.write(Buffer.from('R\0\0\0\x08\0\0\0\0')) }) })
+    const pool: Server = createServer((s: Socket) => { s.on('error', () => {}); s.on('data', (d) => { received.push(Buffer.from(d)); s.write(Buffer.from('R\0\0\0\x08\0\0\0\0')); if (opts.poolClosesOnData) s.end() }) })
     await new Promise<void>((resolve) => pool.listen(poolPort, '127.0.0.1', () => resolve()))
     closers.push(() => pool.close())
     const asked: string[] = []
@@ -367,8 +367,11 @@ describe('the front door at a pooled name', () => {
     })
     closers.push(() => front.close())
     await new Promise((res) => setTimeout(res, 50))
+    // allowHalfOpen: a client behind a tunnel (kubectl port-forward) goes on sending after the door's end of the connection, as a socket of its own would not
+    const raws: Socket[] = []
     const client = async (name: string) => {
-      const raw = connect({ host: '127.0.0.1', port: frontPort })
+      const raw = connect({ host: '127.0.0.1', port: frontPort, allowHalfOpen: true })
+      raws.push(raw)
       closers.push(() => raw.destroy())
       await new Promise<void>((resolve) => raw.once('connect', () => resolve()))
       raw.write(SSL_REQUEST)
@@ -377,7 +380,7 @@ describe('the front door at a pooled name', () => {
       closers.push(() => tls.destroy())
       return tls
     }
-    return { client, received, asked, front, ca, handed }
+    return { client, received, asked, front, ca, handed, raws }
   }
   const secure = (tls: ReturnType<typeof tlsConnect>) => new Promise<void>((resolve, reject) => { tls.once('secureConnect', () => resolve()); tls.once('error', reject) })
   const answer = (tls: ReturnType<typeof tlsConnect>) => new Promise<Buffer>((resolve) => tls.once('data', (d) => resolve(Buffer.from(d))))
@@ -441,6 +444,19 @@ describe('the front door at a pooled name', () => {
     expect(d.received).toHaveLength(0)
     expect(d.front.counts.pooled).toBe(0)
     tls.destroy()
+  })
+  test('a pooler that ends the connection (as PgBouncer does at once on a client\'s Terminate) does not make the door reset the client: what the client still sends after it is read, not answered with a reset', async () => {
+    const d = await door({ poolClosesOnData: true })
+    const tls = await d.client('orders-pooled.peat-db.svc')
+    const errors: string[] = []
+    tls.on('error', (e: any) => errors.push(String(e?.code ?? e)))
+    d.raws.at(-1)!.on('error', (e: any) => errors.push(String(e?.code ?? e)))
+    await secure(tls)
+    tls.write(Buffer.concat([Buffer.from([0, 0, 0, 0x29, 0, 3, 0, 0]), Buffer.from('user\0app\0database\0app\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0')]))
+    // the TLS closing the client sends after its Terminate, which reaches the door after the pooler has ended the connection
+    for (let i = 0; i < 100 && !tls.destroyed; i++) { tls.write(Buffer.from('X\0\0\0\x04')); await new Promise((res) => setTimeout(res, 1)) }
+    await new Promise((res) => setTimeout(res, 200))
+    expect(errors.filter((e) => /ECONNRESET|EPIPE/.test(e))).toEqual([])
   })
   test('a door that holds as many pooled connections as the pooler takes refuses one more before any TLS is made for it, and takes one again when a connection ends', async () => {
     const d = await door({ maxClients: 2 })

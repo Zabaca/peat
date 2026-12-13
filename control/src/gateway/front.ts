@@ -193,16 +193,18 @@ export function startFront(o: FrontOptions) {
       }
       const up = await new Promise<Socket>((resolve, reject) => { const s = connect(o.pooled!.upstream); s.once('connect', () => resolve(s)); s.once('error', reject) })
       up.setNoDelay(true)
-      up.on('error', () => sock.destroy())
+      up.on('error', () => {})
       rd.stop()
       up.write(out)
       const more = rd.rest()
       if (more.length) up.write(more)
       counts.pooled++
-      sock.on('data', (d) => up.write(d))
+      sock.on('data', (d) => { if (!up.destroyed) up.write(d) })
       up.on('data', (d) => sock.write(d))
-      const done = () => { sock.destroy(); up.destroy() }
-      sock.on('close', done); up.on('close', done)
+      // as for the client (above): the pooler's end is passed on as an end (a TLS close_notify and a FIN), and the client's close ends the pooler's
+      let grace: ReturnType<typeof setTimeout> | undefined
+      up.on('close', () => { if (sock.destroyed) return; sock.end(); grace = setTimeout(() => sock.destroy(), 3000) })
+      sock.on('close', () => { clearTimeout(grace); up.destroy() })
     } catch {
       counts.failed++
       sock.destroy()
@@ -241,14 +243,18 @@ export function startFront(o: FrontOptions) {
         if (!port) { counts.refusedUnknown++; c.end(ALERT_UNRECOGNIZED_NAME); return }
         const inner = connect({ host: '127.0.0.1', port })
         inner.setNoDelay(true)
-        inner.on('error', () => c.destroy())
+        inner.on('error', () => {})
         await new Promise<void>((resolve, reject) => { inner.once('connect', () => resolve()); inner.once('error', reject) })
         rd.stop()
         inner.write(Buffer.concat([rec, body, rd.rest()]))
-        c.on('data', (d) => inner.write(d))
+        c.on('data', (d) => { if (!inner.destroyed) inner.write(d) })
         inner.on('data', (d) => c.write(d))
-        const finished = () => { c.destroy(); inner.destroy() }
-        c.on('close', finished); inner.on('close', finished)
+        // The pooler ends a connection the moment its client says Terminate, while the TLS closing that follows is still on its way from the client: the client is ended the way it ends, with a FIN and
+        // what it sends meanwhile read and dropped, and the connection is cut only if the client has not gone in a few seconds. Cut at once, the close is a reset, which ends a tunnel the client may be
+        // behind (kubectl port-forward) with every connection it carries.
+        let grace: ReturnType<typeof setTimeout> | undefined
+        inner.on('close', () => { if (c.destroyed) return; c.end(); grace = setTimeout(() => c.destroy(), 3000) })
+        c.on('close', () => { clearTimeout(grace); inner.destroy() })
         return
       }
       let port = await o.routePort(database)
