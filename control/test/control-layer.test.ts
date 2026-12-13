@@ -2445,12 +2445,14 @@ describe('the warm rollover', () => {
       database({ autoscale: range, ...spec })
       await awake()
       const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
-      api.put({ ...made, metadata: { ...made.metadata, annotations: { ...made.metadata.annotations, [rollover.SETTINGS_ANNOTATION]: config.COMPUTE_SETTINGS_STAMP } } })
-      const at = JSON.parse(made.metadata.annotations['peat.zabaca.com/memory-step']).at
+      // the old compute started an hour ago, as its pod's creation says: a mark made in the same millisecond as the standby's would be taken for it (the tests that tell the two marks apart failed one run in several)
+      const mark = { ...JSON.parse(made.metadata.annotations['peat.zabaca.com/memory-step']), at: new Date(Date.now() - 3_600_000).toISOString() }
+      const at = mark.at
+      api.put({ ...made, metadata: { ...made.metadata, annotations: { ...made.metadata.annotations, [rollover.SETTINGS_ANNOTATION]: config.COMPUTE_SETTINGS_STAMP, 'peat.zabaca.com/memory-step': JSON.stringify(mark) } } })
       const o = dbObj()
       api.put({ ...o, status: { ...o.status, step: { ...o.status.step, at, ...(heldMi !== null ? { held: `${heldMi}Mi`, heldAt: fromThisPeriod ? at : 'an earlier start' } : {}) } } })
       ;(await import('../src/control/db-records')).forgetDbs()
-      return { at, mark: JSON.parse(made.metadata.annotations['peat.zabaca.com/memory-step']) }
+      return { at, mark }
     }
     test('it needed more than its step\'s top for 15 minutes in the period of this compute and its most allows more: a step, by growth', async () => {
       const { mark } = await ranged()
@@ -2569,6 +2571,26 @@ describe('the warm rollover', () => {
       ;(await import('../src/control/db-records')).forgetDbs()
       clock += 2 * 3_600_000
       expect(await verdict()).toEqual({ kind: 'none' })
+    })
+    test('a rollover of a compute a short spike grew to 3 GiB, whose own period measured 600Mi: the standby is made in the first step (the memory is kept, the step is not lifted), and the next start is in it', async () => {
+      await ranged({ min: '512Mi', max: '8Gi' }, 600)
+      const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
+      api.put({ ...made, spec: { ...made.spec, containers: made.spec.containers.map((c: any) => ({ ...c, resources: { requests: c.resources?.requests, limits: { memory: '3Gi' } } })) } })
+      await start('command')
+      expect(status()).toMatchObject({ phase: 'done', kind: 'command' })
+      const tpl = deployment().spec.template
+      expect(tpl.spec.containers[0].resources.limits.memory).toBe('3072Mi')
+      expect(JSON.parse(tpl.metadata.annotations['peat.zabaca.com/memory-step'])).toMatchObject({ bottom: 0, top: 1024 ** 3 })
+      expect(dbObj().status.step).toMatchObject({ bottom: '0Mi', top: '1024Mi', held: '600Mi' })
+      expect((await compute.sizeFor({ namespace: 'peat-db', name: 'orders' })).step.step).toMatchObject({ bottom: 0, top: 1024 ** 3 })
+    })
+    test('a rollover of a compute grown to 3 GiB in its first 15 minutes (the status holds the last period\'s 600Mi, not its own): the standby is made in the step that holds the limit', async () => {
+      await ranged({ min: '512Mi', max: '8Gi' }, 600, false)
+      const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
+      api.put({ ...made, spec: { ...made.spec, containers: made.spec.containers.map((c: any) => ({ ...c, resources: { requests: c.resources?.requests, limits: { memory: '3Gi' } } })) } })
+      await start('command')
+      expect(status()).toMatchObject({ phase: 'done', kind: 'command' })
+      expect(JSON.parse(deployment().spec.template.metadata.annotations['peat.zabaca.com/memory-step'])).toMatchObject({ bottom: 2 * 1024 ** 3, top: 4 * 1024 ** 3 })
     })
     test('a step-up ended by another control layer than the one that began it still counts toward the day\'s and carries the need', async () => {
       await ranged()
