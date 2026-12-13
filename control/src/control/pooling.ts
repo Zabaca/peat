@@ -1,28 +1,31 @@
 // Part of the control layer's program (src/control.ts says what the program is): what the pooled address needs of it (gateway/pgbouncer.ts is the pooler, gateway/front.ts the door).
 //
-//   - the pooler's login: one password for the platform (Secret `pooler-login`, made once), and the authority's public certificate the pooler checks the computes' certificates against;
+//   - the pooler's logins: one master secret for the platform (Secret `pooler-login`, made once, never leaving this program), from which each database's own password for the pooler is derived (so that what
+//     one database learns opens no other), the key the pause calls carry, and the authority's public certificate the pooler checks the computes' certificates against;
 //   - a pooled name's certificate, signed by the platform's own authority, made here and handed to the gateways over the cluster network. It is never written to a log, a Secret or a file
 //     (the gateways keep it in memory; a restart asks again);
-//   - a database made ready for pooling: awake, and with the one function the pooler calls in it (`peat_pool.lookup`: the stored verifier of the user who is connecting), made by the
-//     database's own login, so that the pooler never reads a password from a file;
+//   - a database made ready for pooling: awake, and with the one function the pooler calls in it (`peat_pool.lookup`: the stored verifier of the user who is connecting) and the role it calls it as,
+//     made by the database's own login so that the pooler never reads a password from a file. They are made by a sweep of this layer (`makeLookups`), never on a pooled client's coming: nothing is
+//     written to a database for a client that has not proved it knows the database's login. What is sent to a compute is a SCRAM verifier, never a password;
 //   - the pause of a database's pooled transactions around a rollover's switch.
 import { createHash, createHmac, pbkdf2Sync, randomBytes, X509Certificate } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { newLeaf } from '../operator/keys'
 import { type Db } from '../records'
-import { POOLED_SUFFIX, POOLER_LOOKUP, POOLER_ROLE } from '../pooling'
+import { POOL_KEY_HEADER, mayBePooled, POOLED_SUFFIX, POOLER_LOOKUP, POOLER_SCHEMA, poolerRoleOf, pooledName } from '../pooling'
 import { CA_DIR, CERT_ISSUER, DB_DOMAIN, DB_NS, GW_NS, NS } from './config'
 import { kube, ok } from './cluster'
-import { getDb } from './db-records'
-import { livePod, podReady } from './compute'
+import { dbObjects, getDb, listDbs } from './db-records'
+import { isLeader } from './leader'
+import { livePod, podReady, scram } from './compute'
 import { startPlaced } from './database'
 
 export const POOLER_SECRET = 'pooler-login'
 /** Whether this platform offers the pooled address: its own authority signs the names (a platform whose certificates come from an issuer has no key of its own to make them with). */
 export const poolingOffered = (): boolean => !CERT_ISSUER && existsSync(`${CA_DIR}/tls.crt`) && existsSync(`${CA_DIR}/tls.key`)
 
-/** The pooler's login and the authority's certificate: made on first ask, then the same. */
-export async function poolerLogin(): Promise<{ password: string; ca: string }> {
+/** The platform's master secret for the pooler: made on first ask, then the same. It never leaves this program: what the gateways get is derived from it. */
+async function master(): Promise<string> {
   if (!poolingOffered()) throw new Error('the pooled address is not offered: this platform has no authority of its own to sign its names')
   const path = `/api/v1/namespaces/${NS}/secrets/${POOLER_SECRET}`
   let got = await kube('GET', path)
@@ -33,7 +36,18 @@ export async function poolerLogin(): Promise<{ password: string; ca: string }> {
   }
   const password = Buffer.from(String(ok(got, 'read the pooler login').json.data?.password ?? ''), 'base64').toString()
   if (!password) throw new Error('the pooler login has no password')
-  return { password, ca: readFileSync(`${CA_DIR}/tls.crt`, 'utf8') }
+  return password
+}
+const derive = (secret: string, what: string): string => createHmac('sha256', secret).update(what).digest('hex').slice(0, 48)
+/** What a database's own password for the pooler is: one for each, made from the master secret, so that a database that learns its own (it can read what is sent to it) learns nothing about another's. */
+export const poolerPasswordOf = (secret: string, database: string): string => derive(secret, `database ${database}`)
+/** What the pause and resume calls to a gateway carry (the gateways get it with the pooler's login; no one else in the cluster has it). */
+export const poolerKeyOf = (secret: string): string => derive(secret, 'pause key')
+
+/** What the gateways need to start their poolers: the authority's certificate, and the key their pause and resume calls carry. */
+export async function poolerLogin(): Promise<{ ca: string; key: string }> {
+  const secret = await master()
+  return { ca: readFileSync(`${CA_DIR}/tls.crt`, 'utf8'), key: poolerKeyOf(secret) }
 }
 
 // ---- a pooled name's certificate
@@ -44,7 +58,7 @@ const certs = new Map<string, { cert: string; key: string; notAfter: number }>()
 export async function pooledCert(database: string): Promise<{ cert: string; key: string } | null> {
   const d = await getDb(database)
   if (!d || d.closed || d.mode === 'replica') return null
-  if (!poolingOffered()) return null
+  if (!poolingOffered() || !(await hasPooledAddress(database))) return null
   const hit = certs.get(database)
   if (hit && hit.notAfter - Date.now() > 30 * 86_400_000) return { cert: hit.cert, key: hit.key }
   const leaf = newLeaf({ certPem: readFileSync(`${CA_DIR}/tls.crt`, 'utf8'), keyPem: readFileSync(`${CA_DIR}/tls.key`, 'utf8') }, names(database), new Date(), LEAF_DAYS)
@@ -62,46 +76,85 @@ export function scramMatches(password: string, verifier: string): boolean {
   const stored = createHash('sha256').update(createHmac('sha256', salted).update('Client Key').digest()).digest()
   return stored.toString('base64') === m[3]
 }
-/** What the database's own login runs to make the pooler's lookup (idempotent). The password is hexadecimal, so it is safe in a literal. */
-export const lookupSql = (password: string): string[] => [
-  `do $$ begin if not exists (select from pg_catalog.pg_roles where rolname = '${POOLER_ROLE}') then create role ${POOLER_ROLE} login password '${password}'; end if; end $$`,
-  `alter role ${POOLER_ROLE} login password '${password}'`,
-  `create schema if not exists ${POOLER_ROLE}`,
-  `create or replace function ${POOLER_LOOKUP}(u text) returns table (usename name, passwd text) language sql security definer set search_path = pg_catalog as $$ select s.usename, s.passwd from pg_catalog.pg_shadow s where s.usename = u $$`,
-  `revoke all on function ${POOLER_LOOKUP}(text) from public`,
-  `grant usage on schema ${POOLER_ROLE} to ${POOLER_ROLE}`,
-  `grant execute on function ${POOLER_LOOKUP}(text) to ${POOLER_ROLE}`,
-]
-const CHECK_SQL = `select (select count(*) from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace where n.nspname = '${POOLER_ROLE}' and p.proname = 'lookup')::int as functions, (select passwd from pg_catalog.pg_shadow where usename = '${POOLER_ROLE}') as verifier`
-const madeFor = new Map<string, string>() // database -> the pod it was checked on
+/**
+ * What the database's own login runs to make the pooler's lookup (idempotent). The pooler's role is given its password as a SCRAM verifier made here with a random salt, never as the password:
+ * the statement's text can be read by the database's own sessions (pg_stat_activity), and a verifier of a long random password opens nothing.
+ */
+export const lookupSql = (role: string, verifier: string): string[] => {
+  if (!/^SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(verifier)) throw new Error('the pooler role is made from a SCRAM verifier')
+  return [
+    `do $$ begin if not exists (select from pg_catalog.pg_roles where rolname = '${role}') then create role ${role} login password '${verifier}'; end if; end $$`,
+    `alter role ${role} login password '${verifier}'`,
+    `create schema if not exists ${POOLER_SCHEMA}`,
+    `create or replace function ${POOLER_LOOKUP}(u text) returns table (usename name, passwd text) language sql security definer set search_path = pg_catalog as $$ select s.usename, s.passwd from pg_catalog.pg_shadow s where s.usename = u $$`,
+    `revoke all on function ${POOLER_LOOKUP}(text) from public`,
+    `grant usage on schema ${POOLER_SCHEMA} to ${role}`,
+    `grant execute on function ${POOLER_LOOKUP}(text) to ${role}`,
+  ]
+}
+const checkSql = (role: string) => `select (select count(*) from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace where n.nspname = '${POOLER_SCHEMA}' and p.proname = 'lookup')::int as functions, (select passwd from pg_catalog.pg_shadow where usename = '${role}') as verifier`
+const madeFor = new Map<string, string>() // database -> the pod it was last found made on
 
 async function login(d: Db): Promise<string> {
   const root = d.root ? d.name : (d as any).parent ?? d.name
   const r = ok(await kube('GET', `/api/v1/namespaces/${NS}/secrets/db-${root}-login`), `read the login of ${root}`)
   return Buffer.from(String(r.json.data?.password ?? ''), 'base64').toString()
 }
-
-/** Make the lookup in the database, as its own login, when it is not there (or its password is not the pooler's). */
-export async function ensureLookup(d: Db, podIP: string, password: string): Promise<void> {
+const asApp = async <T>(d: Db, podIP: string, run: (sql: any) => Promise<T>): Promise<T> => {
   const sql = new Bun.SQL({ hostname: podIP, port: 5432, username: 'app', password: await login(d), database: 'app', max: 1, connectionTimeout: 20, idleTimeout: 5,
     tls: { ca: readFileSync(`${CA_DIR}/tls.crt`, 'utf8'), rejectUnauthorized: true, servername: `${d.name}.${DB_NS}.svc` } as any })
-  try {
-    const [row] = await sql.unsafe(CHECK_SQL)
-    if (row && Number(row.functions) === 1 && typeof row.verifier === 'string' && scramMatches(password, row.verifier)) return
-    for (const stmt of lookupSql(password)) await sql.unsafe(stmt)
-  } finally { await sql.close().catch(() => undefined) }
+  try { return await run(sql) } finally { await sql.close().catch(() => undefined) }
+}
+/** Whether the lookup is in the database as it should be (its function there, its role with the password this platform derives): a read only. */
+export async function lookupCurrent(d: Db, podIP: string, secret: string): Promise<boolean> {
+  const role = poolerRoleOf(d.name)
+  const [row] = await asApp<any[]>(d, podIP, (sql) => sql.unsafe(checkSql(role)))
+  return !!row && Number(row.functions) === 1 && typeof row.verifier === 'string' && scramMatches(poolerPasswordOf(secret, d.name), row.verifier)
+}
+/** Make the lookup in the database, as its own login, when it is not there as it should be. */
+export async function ensureLookup(d: Db, podIP: string, secret: string): Promise<void> {
+  const role = poolerRoleOf(d.name)
+  await asApp(d, podIP, async (sql) => {
+    const [row] = await sql.unsafe(checkSql(role))
+    if (row && Number(row.functions) === 1 && typeof row.verifier === 'string' && scramMatches(poolerPasswordOf(secret, d.name), row.verifier)) return
+    for (const stmt of lookupSql(role, scram(poolerPasswordOf(secret, d.name), 4096, randomBytes(16)))) await sql.unsafe(stmt)
+  })
+}
+/**
+ * Make the lookup in every awake database that has none (the acting layer, every few seconds). It is the only thing that writes to a database for the pooled address, and it is not asked by
+ * a client: a database has its lookup whether or not anyone has come to its pooled name. A database that sleeps keeps its lookup (it is in its data), so a wake needs nothing made.
+ */
+export async function makeLookups(): Promise<void> {
+  if (!isLeader || !poolingOffered()) return
+  const secret = await master()
+  const awake = new Set((await dbObjects()).filter((o) => o.status?.awake).map((o) => String(o.metadata?.name ?? '')))
+  for (const d of await listDbs()) {
+    const name = d.name
+    if (!awake.has(name) || d.closed || d.mode === 'replica' || !mayBePooled(name)) continue
+    const pod = await livePod(name).catch(() => null)
+    if (!pod || !podReady(pod) || !pod.status?.podIP || madeFor.get(name) === pod.metadata.name) continue
+    if (!(await hasPooledAddress(name))) continue
+    try { await ensureLookup(d, String(pod.status.podIP), secret); madeFor.set(name, String(pod.metadata.name)) } catch (e) { console.log(`pooling: the lookup of ${name} was not made: ${String((e as any)?.message ?? e).slice(0, 200)}`) }
+  }
+}
+
+/** Whether a database has a pooled address: its name may have one, and no database has that name as its own (one made before names ending in -pooled were refused). */
+export async function hasPooledAddress(name: string): Promise<boolean> {
+  return mayBePooled(name) && !(await getDb(pooledName(name)))
 }
 
 /**
- * The database is ready for a pooled client: it is awake (started as a connection would start it), its compute is Ready, and its lookup is made. Answers with the port of its listener
- * at the gateway, which the pooler connects to.
+ * The database is ready for a pooled client: it is awake (started as a connection would start it), its compute is Ready, and its lookup is there (made by `makeLookups`, which is waited for
+ * for a database that has none yet: nothing is written here). Answers with the port of its listener at the gateway, which the pooler connects to, and the password the pooler logs in to this
+ * database with. Whoever asks has proved nothing yet, so the answer to a failure says only that the address is not ready; the reason is in this layer's log.
  */
-export async function readyForPooling(name: string, deadlineMs = 120_000): Promise<{ ok: true; port: number } | { ok: false; status: number; error: string }> {
+export async function readyForPooling(name: string, deadlineMs = 120_000): Promise<{ ok: true; port: number; password: string } | { ok: false; status: number; error: string }> {
   if (!poolingOffered()) return { ok: false, status: 501, error: 'the pooled address is not offered on this platform' }
   const d = await getDb(name)
   if (!d || !d.port) return { ok: false, status: 404, error: `no database ${name}` }
   if (d.closed) return { ok: false, status: 409, error: `${name} is closed` }
   if (d.mode === 'replica') return { ok: false, status: 409, error: `${name} is a replica: it has no pooled address (use its direct name)` }
+  if (!(await hasPooledAddress(name))) return { ok: false, status: 409, error: `${name} has no pooled address (use its direct name)` }
   const t0 = Date.now()
   let pod = await livePod(name)
   if (!pod) { const r = await startPlaced(d, t0); if ('refused' in r) return { ok: false, status: 503, error: `${name} cannot start: ${r.refused}` } }
@@ -112,17 +165,23 @@ export async function readyForPooling(name: string, deadlineMs = 120_000): Promi
     pod = null
   }
   if (!pod) return { ok: false, status: 504, error: `${name}'s compute was not Ready in ${Math.round(deadlineMs / 1000)} s` }
+  const secret = await master()
   if (madeFor.get(name) !== pod.metadata.name) {
-    try {
-      await ensureLookup(d, String(pod.status.podIP), (await poolerLogin()).password)
-      madeFor.set(name, String(pod.metadata.name))
-    } catch (e) { return { ok: false, status: 502, error: `its lookup could not be made: ${String((e as any)?.message ?? e).slice(0, 200)}` } }
+    // a read only: found made, it is noted; not found, the sweep makes it and this waits for that
+    for (let i = 0; ; i++) {
+      try {
+        if (await lookupCurrent(d, String(pod.status.podIP), secret)) { madeFor.set(name, String(pod.metadata.name)); break }
+      } catch (e) { console.log(`pooling: ${name}: its lookup could not be read: ${String((e as any)?.message ?? e).slice(0, 200)}`) }
+      if (i >= 30) return { ok: false, status: 503, error: 'the pooled address of this database is not ready yet: try again in a moment' }
+      await new Promise((res) => setTimeout(res, 1000))
+    }
   }
-  return { ok: true, port: d.port }
+  return { ok: true, port: d.port, password: poolerPasswordOf(secret, name) }
 }
 
 // ---- the pause around a rollover's switch
 const POOLER_PORT = 9090
+const poolerKey = async (): Promise<string> => poolerKeyOf(await master())
 const gatewayIps = async (): Promise<string[]> => ((ok(await kube('GET', `/api/v1/namespaces/${GW_NS}/pods?labelSelector=app%3Dpeat-gateway`), 'list gateway pods').json.items ?? []) as any[])
   .filter((p) => p.status?.podIP && !p.metadata.deletionTimestamp && podReady(p)).map((p) => String(p.status.podIP))
 
@@ -134,16 +193,18 @@ export interface PauseResult { poolers: number; paused: number; ended: number; m
  */
 export async function pausePools(name: string, maxMs: number, call: typeof fetch = fetch): Promise<PauseResult> {
   const t0 = Date.now()
+  const key = await poolerKey().catch((e) => { console.log(`pooler: the pause key could not be read: ${e}`); return '' })
   const ips = await gatewayIps().catch(() => [] as string[])
   const out = await Promise.all(ips.map(async (ip) => {
     try {
-      const r = await call(`http://${ip}:${POOLER_PORT}/pool/${encodeURIComponent(name)}/pause?maxMs=${maxMs}`, { method: 'POST', signal: AbortSignal.timeout(maxMs + 15_000) })
+      const r = await call(`http://${ip}:${POOLER_PORT}/pool/${encodeURIComponent(name)}/pause?maxMs=${maxMs}`, { method: 'POST', headers: { [POOL_KEY_HEADER]: key }, signal: AbortSignal.timeout(maxMs + 15_000) })
       return r.ok ? ((await r.json()) as { paused: boolean; ended: number }) : null
     } catch (e) { console.log(`pooler ${ip}: pause of ${name}: ${e}`); return null }
   }))
   return { poolers: ips.length, paused: out.filter((x) => x?.paused).length, ended: out.reduce((n, x) => n + (x?.ended ?? 0), 0), ms: Date.now() - t0, failed: out.filter((x) => x === null).length }
 }
 export async function resumePools(name: string, call: typeof fetch = fetch): Promise<void> {
+  const key = await poolerKey().catch(() => '')
   const ips = await gatewayIps().catch(() => [] as string[])
-  await Promise.all(ips.map((ip) => call(`http://${ip}:${POOLER_PORT}/pool/${encodeURIComponent(name)}/resume`, { method: 'POST', signal: AbortSignal.timeout(10_000) }).catch((e) => console.log(`pooler ${ip}: resume of ${name}: ${e}`))))
+  await Promise.all(ips.map((ip) => call(`http://${ip}:${POOLER_PORT}/pool/${encodeURIComponent(name)}/resume`, { method: 'POST', headers: { [POOL_KEY_HEADER]: key }, signal: AbortSignal.timeout(10_000) }).catch((e) => console.log(`pooler ${ip}: resume of ${name}: ${e}`))))
 }

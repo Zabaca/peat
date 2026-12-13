@@ -15,13 +15,13 @@
 // The program is this file, which answers the calls and starts the loops, and the files of src/control/, one per part of the work.
 import { callerVerdict, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
 import { copyRecords, type Db, DB_API, dbObjectPath, HELD_SELECTOR, purgeHeld } from './records'
-import { DB_NAME, DRILL } from './databases'
+import { DB_NAME, DRILL, NEW_DB_NAME } from './databases'
 import { GROUP } from './names'
 import { CNS, DB_NS, GW_NS, KEEPER_MACHINES, NS, SK_MAX_ID, SK_SUFFIX } from './control/config'
 import { hookTokenOk, kube, ok, scoped, storcon } from './control/cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './control/db-records'
 import { depPath, livePod, PROBE_EVERY_MS } from './control/compute'
-import { poolerLogin, pooledCert, readyForPooling } from './control/pooling'
+import { makeLookups, poolerLogin, pooledCert, readyForPooling } from './control/pooling'
 import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
 import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts } from './control/watch'
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
@@ -354,14 +354,14 @@ Bun.serve({
       if (req.method === 'GET' && path === '/pooler/login') { try { return json(await poolerLogin()) } catch (e) { return json({ error: String((e as any)?.message ?? e) }, 501) } }
       if (req.method === 'GET' && path.startsWith('/pooled-cert/')) { const n = path.slice('/pooled-cert/'.length); if (!DB_NAME.test(n)) return json({ error: 'bad name' }, 400); const c = await pooledCert(n); return c ? json(c) : json({ error: 'no such database' }, 404) }
       const pooling = path.match(/^\/pooling\/([a-z][a-z0-9-]{0,30})$/)
-      if (req.method === 'POST' && pooling) { const r = await readyForPooling(pooling[1]!); return r.ok ? json({ port: r.port }) : json({ error: r.error }, r.status) }
+      if (req.method === 'POST' && pooling) { const r = await readyForPooling(pooling[1]!); return r.ok ? json({ port: r.port, password: r.password }) : json({ error: r.error }, r.status) }
       if (req.method === 'GET' && path.startsWith('/pod/')) { if (!POD_NAME.test(path.slice(5))) return json({ error: 'bad name' }, 400); const r = await kube('GET', `/api/v1/namespaces/${CNS}/pods/${path.slice(5)}`); return json(r.json, r.status) }
       // Making a database through the API writes its Database object (in DB_NS, or `namespace`; a branch, a restore and a replica in their
       // parent's) and waits for the acting layer to make it, as the command does: one record, whoever asks.
       if (req.method === 'POST' && (path === '/db' || path === '/branch' || path === '/restore' || path === '/replica')) {
         const b = await read(req)
         if (reservedName(b.name, req)) return json(RESERVED_MESSAGE, 403)
-        if (typeof b.name !== 'string' || !DB_NAME.test(b.name)) return json({ error: `bad name ${JSON.stringify(b.name)}` }, 400)
+        if (typeof b.name !== 'string' || !NEW_DB_NAME.test(b.name)) return json({ error: `bad name ${JSON.stringify(b.name)}: 1 to 31 lowercase letters, digits or hyphens, starting with a letter, not ending in -pooled and not pgbouncer` }, 400)
         if (path === '/restore' && !b.at) return json({ error: 'restore needs "at"' }, 400)
         if (b.namespace !== undefined && (typeof b.namespace !== 'string' || !NAMESPACE_NAME.test(b.namespace))) return json({ error: `bad namespace ${JSON.stringify(b.namespace)}` }, 400)
         const parent = path === '/db' ? null : await getDb(String(b.from ?? ''))
@@ -441,6 +441,7 @@ void loop('reconcile computes', PROBE_EVERY_MS + 1000, reconcileComputes)
 void loop('reload renewed certificates', 300_000, reloadRenewedCerts)
 void loop('renew the certificates this layer signs', 3_600_000, renewOwnCerts)
 void loop('pooled names', 60_000, reconcilePooledNames)
+void loop('pooler lookups', 5_000, makeLookups)
 void loop('databases', 2000, reconcileDatabases)
 void loop('sizes', 5000, reconcileSizes)
 void loop('restart hours', 60_000, restartStaleComputes)

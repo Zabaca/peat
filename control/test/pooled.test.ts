@@ -4,11 +4,11 @@ import { connect as tlsConnect } from 'node:tls'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DB_NAME } from '../src/databases'
+import { DB_NAME, NEW_DB_NAME } from '../src/databases'
 import { newCa, newLeaf } from '../src/operator/keys'
 import { startFront } from '../src/gateway/front'
 import { adminQuery, DEFAULT_POOLER, iniOf, Pooler, type PoolerIo } from '../src/gateway/pgbouncer'
-import { pooledDatabase } from '../src/pooling'
+import { isPoolerUser, mayBePooled, pooledDatabase, poolerRoleOf } from '../src/pooling'
 import { CODE, buildStartup, fatal, parseStartup, pooledStartup } from '../src/gateway/pooled'
 
 const closers: (() => void)[] = []
@@ -26,11 +26,34 @@ describe('the pooled name', () => {
     expect(pooledDatabase('1x-pooled')).toBeNull()
     expect(pooledDatabase('pooled')).toBeNull()
   })
-  test('a database cannot be given a name that ends in -pooled, so no name is both', () => {
-    expect(DB_NAME.test('orders')).toBe(true)
-    expect(DB_NAME.test('pooled')).toBe(true)
-    expect(DB_NAME.test('orders-pooled')).toBe(false)
-    expect(DB_NAME.test('orders-pooled-2')).toBe(true)
+  test('a database cannot be made with a name that ends in -pooled or is pgbouncer, but a name already recorded is read as any other', () => {
+    expect(NEW_DB_NAME.test('orders')).toBe(true)
+    expect(NEW_DB_NAME.test('pooled')).toBe(true)
+    expect(NEW_DB_NAME.test('orders-pooled')).toBe(false)
+    expect(NEW_DB_NAME.test('orders-pooled-2')).toBe(true)
+    expect(NEW_DB_NAME.test('pgbouncer')).toBe(false)
+    expect(NEW_DB_NAME.test('pgbouncer2')).toBe(true)
+    // one made before the refusal keeps working at its direct name, in a path and a record
+    expect(DB_NAME.test('orders-pooled')).toBe(true)
+    expect(DB_NAME.test('pgbouncer')).toBe(true)
+    expect(DB_NAME.test('Orders')).toBe(false)
+  })
+  test('a name that ends in -pooled, or is pgbouncer, has no pooled address of its own', () => {
+    expect(mayBePooled('orders')).toBe(true)
+    expect(mayBePooled('orders-pooled')).toBe(false)
+    expect(mayBePooled('pgbouncer')).toBe(false)
+  })
+  test('each database has its own user for the pooler, and the pooler\'s users are not a client\'s', () => {
+    expect(poolerRoleOf('orders')).toBe('peat_pool_orders')
+    expect(poolerRoleOf('a-b')).toBe('peat_pool_a_b')
+    expect(poolerRoleOf('a-b')).not.toBe(poolerRoleOf('a-c'))
+    expect(isPoolerUser('peat_pool_orders')).toBe(true)
+    expect(isPoolerUser('peat_pool')).toBe(true)
+    expect(isPoolerUser('peat_admin')).toBe(true)
+    expect(isPoolerUser('app')).toBe(false)
+    const r = pooledStartup(buildStartup({ protocol: CODE.startup3, params: [['user', 'peat_pool_orders'], ['database', 'app']] }), 'orders')
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.code).toBe('28P01')
   })
 })
 
@@ -71,8 +94,8 @@ describe('the startup message', () => {
 describe('the pooler\'s configuration', () => {
   const ini = iniOf(DEFAULT_POOLER, new Map([['orders', 40002], ['accounts', 40001]]))
   test('one entry per database, to its listener, each reaching the compute\'s app database', () => {
-    expect(ini).toContain('accounts = host=127.0.0.1 port=40001 dbname=app auth_user=peat_pool')
-    expect(ini).toContain('orders = host=127.0.0.1 port=40002 dbname=app auth_user=peat_pool')
+    expect(ini).toContain('accounts = host=127.0.0.1 port=40001 dbname=app auth_user=peat_pool_accounts')
+    expect(ini).toContain('orders = host=127.0.0.1 port=40002 dbname=app auth_user=peat_pool_orders')
     expect(ini.indexOf('accounts =')).toBeLessThan(ini.indexOf('orders ='))
   })
   test('transaction mode, protocol-level prepared statements, 10,000 clients, pools of 20, a server side that is always TLS and checked', () => {
@@ -85,6 +108,11 @@ describe('the pooler\'s configuration', () => {
   })
   test('a server connection idle for a minute is closed, so that the database can sleep', () => {
     expect(ini).toContain('server_idle_timeout = 60')
+  })
+  test('a database named like the admin console is no entry (it would be the console\'s own name, and the pooler\'s load of its whole file is not to depend on it)', () => {
+    const withConsole = iniOf(DEFAULT_POOLER, new Map([['pgbouncer', 40009], ['orders', 40002]]))
+    expect(withConsole).not.toContain('pgbouncer = ')
+    expect(withConsole).toContain('orders = host=127.0.0.1')
   })
 })
 
@@ -138,12 +166,12 @@ function keeper(over: Partial<PoolerIo> = {}) {
   let running = new Set(['5'])
   let pauseDone: (() => void) | undefined
   const io: PoolerIo = {
-    ensure: async (db) => (db === 'gone' ? { ok: false, error: 'no database gone' } : { ok: true, port: 40000 + db.length }),
-    login: async () => ({ password: 'pw', ca: 'CA' }),
+    ensure: async (db) => (db === 'gone' ? { ok: false, error: 'no database gone' } : { ok: true, port: 40000 + db.length, password: `pw-${db}` }),
+    login: async () => ({ ca: 'CA', key: 'KEY' }),
     admin: async (sql) => {
       asked.push(sql)
       if (sql.startsWith('PAUSE')) { if (running.size) await new Promise<void>((res) => { pauseDone = res }); return { tag: 'PAUSE', rows: [] } }
-      if (sql === 'SHOW CLIENTS') return { tag: 'SHOW', rows: [...running].map((id) => ({ id, database: 'orders', state: 'active' })).concat([{ id: '9', database: 'other', state: 'active' }]) }
+      if (sql === 'SHOW CLIENTS') return { tag: 'SHOW', rows: [...running].map((id) => ({ id, database: 'orders', state: 'active', link: `0x${id}` })).concat([{ id: '9', database: 'other', state: 'active', link: '0x9' }, { id: '11', database: 'orders', state: 'active', link: '' }, { id: '12', database: 'orders', state: 'idle', link: '' }]) }
       if (sql.startsWith('KILL_CLIENT')) { running.delete(sql.split(' ')[1]!); if (!running.size) pauseDone?.(); return { tag: 'KILL', rows: [] } }
       return { tag: 'OK', rows: [] }
     },
@@ -156,19 +184,20 @@ function keeper(over: Partial<PoolerIo> = {}) {
   }
   return { io, asked, files, finish: () => { running = new Set(); pauseDone?.() }, tick: (ms: number) => { t += ms } }
 }
+const NO_WATCH = { ...DEFAULT_POOLER, healthMs: 0 }
 async function started(k: ReturnType<typeof keeper>) {
-  const p = new Pooler(k.io)
+  const p = new Pooler(k.io, NO_WATCH)
   void p.run()
   for (let i = 0; i < 20 && !p.running; i++) await new Promise((res) => setTimeout(res, 5))
   return p
 }
 
 describe('the pooler\'s keeper', () => {
-  test('writes its files and starts: the login file holds the one pooler password, the authority\'s certificate is where the server side looks', async () => {
+  test('writes its files and starts: the login file holds the console\'s user only until a database comes, the authority\'s certificate is where the server side looks', async () => {
     const k = keeper()
     const p = await started(k)
     expect(p.running).toBe(true)
-    expect(k.files['/tmp/pooler/userlist.txt']).toMatch(/^"peat_pool" "pw"\n"peat_admin" "[0-9a-f]{48}"\n$/)
+    expect(k.files['/tmp/pooler/userlist.txt']).toMatch(/^"peat_admin" "[0-9a-f]{48}"\n$/)
     expect(k.files['/tmp/pooler/ca.crt']).toBe('CA')
     expect(k.files['/tmp/pooler/hba.conf']).toContain('scram-sha-256')
     p.stop()
@@ -191,7 +220,7 @@ describe('the pooler\'s keeper', () => {
   })
   test('clients that come together for a database ask the control layer once', async () => {
     let asks = 0
-    const k = keeper({ ensure: async () => { asks++; await new Promise((res) => setTimeout(res, 20)); return { ok: true, port: 40001 } } })
+    const k = keeper({ ensure: async () => { asks++; await new Promise((res) => setTimeout(res, 20)); return { ok: true, port: 40001, password: 'pw' } } })
     const p = await started(k)
     const all = await Promise.all([1, 2, 3, 4, 5].map(() => p.ensure('orders')))
     expect(all.every((r) => r.ok)).toBe(true)
@@ -199,7 +228,7 @@ describe('the pooler\'s keeper', () => {
     p.stop()
   })
   test('a pooler that is not running yet answers "not ready", not a hang', async () => {
-    const p = new Pooler(keeper().io)
+    const p = new Pooler(keeper().io, NO_WATCH)
     expect(await p.ensure('orders')).toEqual({ ok: false, error: 'the pooler is not running yet' })
   })
   test('a pause that finds no running transaction returns at once; a transaction still running when the wait is over is ended, and only that client\'s', async () => {
@@ -210,7 +239,10 @@ describe('the pooler\'s keeper', () => {
     expect(r.paused).toBe(true)
     expect(r.ended).toBe(1)
     expect(k.asked).toContain('KILL_CLIENT 5')
+    // not another database's, and not the clients of this one that are not in a transaction (one idle, one waiting: no server connection linked)
     expect(k.asked).not.toContain('KILL_CLIENT 9')
+    expect(k.asked).not.toContain('KILL_CLIENT 11')
+    expect(k.asked).not.toContain('KILL_CLIENT 12')
     expect(k.asked.indexOf('PAUSE orders')).toBeLessThan(k.asked.indexOf('SHOW CLIENTS'))
     p.stop()
   })
@@ -231,6 +263,63 @@ describe('the pooler\'s keeper', () => {
     expect(k.asked.some((s) => s.startsWith('PAUSE'))).toBe(false)
     p.stop()
   })
+  test('each database has its own password for the pooler in the login file, and a changed one is written and loaded', async () => {
+    let pw = 'one'
+    const k = keeper({ ensure: async (db) => ({ ok: true, port: 40001, password: `${pw}-${db}` }) })
+    const p = await started(k)
+    await p.ensure('orders'); await p.ensure('accounts')
+    expect(k.files['/tmp/pooler/userlist.txt']).toMatch(/^"peat_pool_accounts" "one-accounts"\n"peat_pool_orders" "one-orders"\n"peat_admin" "[0-9a-f]{48}"\n$/)
+    expect(k.files['/tmp/pooler/pgbouncer.ini']).not.toContain('one-')
+    pw = 'two'
+    k.tick(60_000)
+    await p.ensure('orders')
+    expect(k.files['/tmp/pooler/userlist.txt']).toContain('"peat_pool_orders" "two-orders"')
+    expect(k.files['/tmp/pooler/userlist.txt']).toContain('"peat_pool_accounts" "one-accounts"')
+    p.stop()
+  })
+  test('a pause or resume is for the control layer\'s key only', async () => {
+    const k = keeper()
+    const p = await started(k)
+    expect(p.authorized('KEY')).toBe(true)
+    expect(p.authorized('KEY2')).toBe(false)
+    expect(p.authorized('')).toBe(false)
+    expect(p.authorized(null)).toBe(false)
+    expect(new Pooler(keeper().io, NO_WATCH).authorized('')).toBe(false)
+    p.stop()
+  })
+  test('a pooler that stops answering its console is ended, and started again with its databases', async () => {
+    let spawned = 0
+    const kills: number[] = []
+    let hung = false
+    let ends: (() => void)[] = []
+    const k = keeper({
+      spawn: () => { const n = ++spawned; return { exited: new Promise<number>((res) => { ends.push(() => res(137)) }), kill: () => { kills.push(n); ends[n - 1]!() } } },
+      sleep: async (ms) => { await new Promise((res) => setTimeout(res, ms >= 1000 ? 1 : 1)) },
+    })
+    const io = { ...k.io, admin: async (sql: string, ms: number) => { if (hung && sql === 'SHOW VERSION') throw new Error(`the pooler did not answer ${JSON.stringify(sql)} in ${ms} ms`); return k.io.admin(sql, ms) } }
+    const p = new Pooler(io, { ...DEFAULT_POOLER, healthMs: 5 })
+    void p.run()
+    for (let i = 0; i < 100 && !p.running; i++) await new Promise((res) => setTimeout(res, 5))
+    await p.ensure('orders')
+    hung = true
+    for (let i = 0; i < 400 && spawned < 2; i++) await new Promise((res) => setTimeout(res, 5))
+    expect(kills).toEqual([1])
+    expect(spawned).toBe(2)
+    hung = false
+    for (let i = 0; i < 100 && !p.running; i++) await new Promise((res) => setTimeout(res, 5))
+    expect(p.databases.has('orders')).toBe(true)
+    expect(k.files['/tmp/pooler/pgbouncer.ini']).toContain('orders = host=127.0.0.1')
+    p.stop()
+  })
+  test('a pooler that answers is left alone', async () => {
+    let spawned = 0
+    const k = keeper({ spawn: () => { spawned++; return { exited: new Promise<number>(() => {}), kill: () => { throw new Error('killed') } } }, sleep: async () => { await new Promise((res) => setTimeout(res, 1)) } })
+    const p = new Pooler(k.io, { ...DEFAULT_POOLER, healthMs: 5 })
+    void p.run()
+    await new Promise((res) => setTimeout(res, 150))
+    expect(spawned).toBe(1)
+    p.stop()
+  })
   test('resume lets the database go on, once asked', async () => {
     const k = keeper()
     const p = await started(k)
@@ -243,7 +332,7 @@ describe('the pooler\'s keeper', () => {
 })
 
 describe('the front door at a pooled name', () => {
-  async function door(opts: { ensure?: (db: string) => Promise<{ ok: true } | { ok: false; error: string }> } = {}) {
+  async function door(opts: { ensure?: (db: string) => Promise<{ ok: true } | { ok: false; error: string }>; own?: Record<string, number> } = {}) {
     const ca = newCa()
     const leaf = newLeaf(ca, ['orders-pooled.peat-db.svc'], new Date(), 90)
     const [frontPort, poolPort] = [await freePort(), await freePort()]
@@ -253,7 +342,7 @@ describe('the front door at a pooled name', () => {
     closers.push(() => pool.close())
     const asked: string[] = []
     const front = startFront({
-      port: frontPort, routePort: async () => null, log: () => {},
+      port: frontPort, routePort: async (db) => opts.own?.[db] ?? null, log: () => {},
       pooled: {
         ensure: async (db) => { asked.push(db); return (opts.ensure ?? (async () => ({ ok: true as const })))(db) },
         cert: async (db) => (db === 'orders' ? { cert: leaf.certPem, key: leaf.keyPem } : null),
@@ -322,6 +411,22 @@ describe('the front door at a pooled name', () => {
     const failed = await secure(tls).then(() => false, () => true)
     expect(failed).toBe(true)
     expect(d.received).toHaveLength(0)
+  })
+  test('a label that ends in -pooled and is a database\'s own name is that database\'s direct address, not a pooled one', async () => {
+    // a database made before such names were refused: the front door dials its listener (the SSLRequest it makes there is answered S), and the pooler is not asked
+    const seen: Buffer[] = []
+    const compute: Server = createServer((s: Socket) => { s.on('data', (d) => { seen.push(Buffer.from(d)); if (seen.length === 1) s.write('S') }) })
+    await new Promise<void>((resolve) => compute.listen(0, '127.0.0.1', () => resolve()))
+    closers.push(() => compute.close())
+    const d = await door({ own: { 'legacy-pooled': (compute.address() as any).port } })
+    const tls = await d.client('legacy-pooled.peat-db.svc').catch(() => null)
+    await new Promise((res) => setTimeout(res, 300))
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen[0]!.equals(SSL_REQUEST)).toBe(true)
+    expect(d.asked).toEqual([])
+    expect(d.received).toHaveLength(0)
+    expect(d.front.counts.pooled).toBe(0)
+    tls?.destroy()
   })
   test('a cancel request that arrives through TLS goes to the pooler unchanged', async () => {
     const d = await door()

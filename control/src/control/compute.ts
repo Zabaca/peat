@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): a compute: its spec, the key compute_ctl trusts, and the Deployment of one pod it is.
-import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, sign as edSign } from 'node:crypto'
+import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as edSign } from 'node:crypto'
 import { type Db, dbObjectPath } from '../records'
 import { sharedBuffersOf } from '../databases'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
@@ -16,11 +16,9 @@ import { endpointOf, lfcConfLine, lfcSpecLines } from '../lfc'
 // The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
 
 // ---- the compute's spec, as neon_local writes one for an endpoint (control_plane/src/endpoint.rs), reduced to what a pod needs
-// The salt is derived from the password (HMAC-SHA256, keyed by it), not drawn at random: a database's stored verifier is then the same at every start of its compute, as the password is. The pooled address needs that:
-// the pooler keeps the keys a client's login proved and logs in to the compute with them, which a compute that was started again with a new salt would refuse. The passwords are 96 random bits each, so a salt derived
-// from one is no weaker against a precomputed table than a random one is.
-export function scram(password: string, iterations = 4096): string {
-  const salt = createHmac('sha256', password).update('peat scram salt').digest().subarray(0, 16)
+// The salt is the caller's, kept: a database's stored verifier is then the same at every start of its compute (the pooler keeps the keys a client's login proved and logs in to the compute with them, which a compute
+// started again with a new salt would refuse). A database's salt is drawn at random once and kept in its login Secret (`loginSalt`); a role made for one use takes a fresh one.
+export function scram(password: string, iterations = 4096, salt: Buffer = randomBytes(16)): string {
   const salted = pbkdf2Sync(password, salt, iterations, 32, 'sha256')
   const clientKey = createHmac('sha256', salted).update('Client Key').digest()
   const storedKey = createHash('sha256').update(clientKey).digest()
@@ -49,7 +47,7 @@ export const CACHE_DIR = '/var/cache/peat'
 /** What a compute is started with that depends on the database: its memory limit (the cache's size in use follows it), its buffer and connection limit (the step's), and the largest its cache may be (0: no cache). */
 export interface ComputeStart { memoryLimit: string; sharedBuffers: string; maxConnections: number; cacheMb: number }
 export const startOf = (plan: StartPlan): ComputeStart => ({ memoryLimit: plan.memory.limit, sharedBuffers: plan.sharedBuffers, maxConnections: plan.maxConnections, cacheMb: plan.cacheMb })
-export function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any, start: ComputeStart, standbyOfPrimary = false) {
+export function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any, start: ComputeStart, standbyOfPrimary = false, salt?: Buffer) {
   const conf = [...BASE_CONF, `max_connections=${start.maxConnections}`, `shared_buffers=${start.sharedBuffers}`]
   // the local cache: its largest size (the database's own most, which the cache's volume is made for) is fixed at the compute's start; its size in use is the memory the compute has now and is changed by a reload
   // as that changes (followCacheToMemory below), up to the largest
@@ -70,7 +68,7 @@ export function computeSpec(d: Db, password: string, pageserver: string, sk: { m
   return {
     spec: {
       format_version: 1.0, suspend_timeout_seconds: -1, skip_pg_catalog_updates: false,
-      cluster: { roles: [{ name: 'app', encrypted_password: scram(password), options: null }], databases: [{ name: 'app', owner: 'app', options: null, restrict_conn: false, invalid: false }], settings: null, postgresql_conf: conf.join('\n') + '\n' },
+      cluster: { roles: [{ name: 'app', encrypted_password: scram(password, 4096, salt), options: null }], databases: [{ name: 'app', owner: 'app', options: null, restrict_conn: false, invalid: false }], settings: null, postgresql_conf: conf.join('\n') + '\n' },
       tenant_id: d.tenant, timeline_id: d.timeline, endpoint_id: endpointOf(d.name),
       mode: d.mode === 'primary' ? 'Primary' : 'Replica',
       pageserver_connstring: psConnstr(pageserver),
@@ -173,11 +171,27 @@ export async function placeableBytes(): Promise<number | undefined> {
 }
 /** The compute's spec as it should be now, written into its Secret (create or replace). */
 /** A compute's spec for a database as `as` (a standby is a replica on its primary's timeline): its login, the pageserver that serves its tenant now (not the one the storage controller only intends) and the timeline's safekeepers. */
+/**
+ * The salt of a root's stored verifier: drawn at random once, then kept in its login Secret (a field the operator's copy for the owner does not carry). A login from before it is given one the
+ * first time its compute's spec is built; the verifier then stays the same at every start.
+ */
+export async function loginSalt(root: string): Promise<Buffer> {
+  const path = `/api/v1/namespaces/${NS}/secrets/db-${root}-login`
+  const got = ok(await kube('GET', path), `read the login of ${root}`)
+  const have = got.json.data?.salt
+  if (have) return Buffer.from(String(have), 'base64')
+  const salt = randomBytes(16)
+  ok(await kube('PATCH', path, { data: { salt: salt.toString('base64') } }, 'application/merge-patch+json'), `keep the salt of ${root}'s verifier`)
+  // two layers racing to give the first salt: the one the Secret holds now is the one used
+  return Buffer.from(String(ok(await kube('GET', path), `read the login of ${root}`).json.data?.salt ?? ''), 'base64')
+}
 export async function buildSpec(d: Db, start: ComputeStart, as: Db['mode'] = d.mode, standbyOfPrimary = false): Promise<{ spec: any; compute_ctl_config: any }> {
-  const pw = Buffer.from(ok(await kube('GET', `/api/v1/namespaces/${NS}/secrets/db-${d.root ? d.name : rootOf(d)}-login`), 'read login').json.data.password, 'base64').toString()
+  const root = d.root ? d.name : rootOf(d)
+  const pw = Buffer.from(ok(await kube('GET', `/api/v1/namespaces/${NS}/secrets/db-${root}-login`), 'read login').json.data.password, 'base64').toString()
+  const salt = await loginSalt(root)
   const node = await observedNode(d.tenant)
   const sk = await safekeepersOf(d.tenant, d.timeline)
-  return computeSpec({ ...d, mode: as }, pw, pageserverHost(node), sk, (await jwtKeyPair()).jwk, start, standbyOfPrimary)
+  return computeSpec({ ...d, mode: as }, pw, pageserverHost(node), sk, (await jwtKeyPair()).jwk, start, standbyOfPrimary, salt)
 }
 export async function writeSpec(d: Db, start: ComputeStart): Promise<void> {
   const cfg = await buildSpec(d, start)

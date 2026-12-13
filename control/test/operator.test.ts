@@ -616,6 +616,17 @@ describe('what a client of a database needs, in its own namespace', () => {
     await reconcile(k)
     expect(k.get('v1', 'secrets', 'shop', 'orders-login').data.pooledUrl).toBeUndefined()
   })
+  test('a database made before names ending in -pooled were refused has its direct address in its login and no pooled one, and neither has the database whose pooled name it has as its own', async () => {
+    const mk = (name: string) => k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 } } })
+    k.put(platform({ gateways: { domain: 'db.example.com' } }))
+    await reconcile(k)
+    for (const n of ['legacy', 'legacy-pooled', 'pgbouncer', 'orders']) k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${n}-login`, namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    for (const n of ['legacy', 'legacy-pooled', 'pgbouncer', 'orders']) mk(n)
+    await reconcile(k)
+    expect(decode(k.get('v1', 'secrets', 'shop', 'legacy-pooled-login'), 'host')).toBe('legacy-pooled.db.example.com')
+    for (const n of ['legacy-pooled', 'legacy', 'pgbouncer']) expect(k.get('v1', 'secrets', 'shop', `${n}-login`).data.pooledUrl).toBeUndefined()
+    expect(decode(k.get('v1', 'secrets', 'shop', 'orders-login'), 'pooledHost')).toBe('orders-pooled.db.example.com')
+  })
   test('a failed list of the Databases stops the pass, and a login not there yet leaves its copy as it is: neither prunes a published copy', async () => {
     k.put(platform())
     await reconcile(k)

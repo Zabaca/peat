@@ -14,8 +14,8 @@ import { forgetAddrs, forgetClusters } from './gateway-view'
 import { MOVE_TARGET_LABEL } from '../move'
 import { markOf, type StartPlan, stepIndexOf } from '../steps'
 import { quantityBytes } from '../usage'
-import { POOLED_SUFFIX } from '../pooling'
-import { poolingOffered } from './pooling'
+import { mayBePooled, POOLED_SUFFIX, pooledName } from '../pooling'
+import { hasPooledAddress, poolingOffered } from './pooling'
 import { saveBeforeStop } from './lfc'
 
 // ---- a database's name and certificate
@@ -77,16 +77,24 @@ export const pooledNameService = (name: string) => ({
 /** A database's names made: its own, and the pooled one where the platform offers the pooled address (a replica has none: its lookup is its primary's, which it has only once the primary was readied). */
 export async function applyNames(name: string, replica = false): Promise<void> {
   await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
-  if (!replica && poolingOffered()) await apply(`/api/v1/namespaces/${DB_NS}/services`, `${name}${POOLED_SUFFIX}`, pooledNameService(name))
+  if (!replica && poolingOffered() && await hasPooledAddress(name)) await apply(`/api/v1/namespaces/${DB_NS}/services`, `${name}${POOLED_SUFFIX}`, pooledNameService(name))
 }
 /** Every database has its pooled name: the acting layer, every minute (a database made before the pooled address, or a name that was removed). Names whose database is gone are removed. */
 export async function reconcilePooledNames(): Promise<void> {
   if (!isLeader || !poolingOffered()) return
   const have = ok(await kube('GET', `/api/v1/namespaces/${DB_NS}/services?labelSelector=${encodeURIComponent('peat-pooled=true')}`), 'list the pooled names').json.items as any[]
-  const names = new Set((await listDbs()).filter((d) => d.port && !d.closed && d.mode !== 'replica').map((d) => d.name))
+  const all = new Set((await listDbs()).map((d) => d.name))
+  // a database with no pooled address: a replica, one whose name cannot have one, and one whose pooled name is another database's own name
+  const names = new Set((await listDbs()).filter((d) => d.port && !d.closed && d.mode !== 'replica' && mayBePooled(d.name) && !all.has(pooledName(d.name))).map((d) => d.name))
   const present = new Set(have.map((x) => String(x.metadata.name)))
   for (const n of names) if (!present.has(`${n}${POOLED_SUFFIX}`)) await apply(`/api/v1/namespaces/${DB_NS}/services`, `${n}${POOLED_SUFFIX}`, pooledNameService(n)).catch((e) => console.log(`pooled name of ${n}: ${e}`))
-  for (const x of have) { const n = String(x.metadata.name).slice(0, -POOLED_SUFFIX.length); if (!names.has(n)) await kube('DELETE', `/api/v1/namespaces/${DB_NS}/services/${x.metadata.name}`).catch(() => undefined) }
+  for (const x of have) {
+    const n = String(x.metadata.name).slice(0, -POOLED_SUFFIX.length)
+    if (names.has(n)) continue
+    // a name that is a database's own is never taken away: it only loses the label that made it a pooled name
+    if (all.has(String(x.metadata.name))) await apply(`/api/v1/namespaces/${DB_NS}/services`, String(x.metadata.name), nameService(String(x.metadata.name))).catch(() => undefined)
+    else await kube('DELETE', `/api/v1/namespaces/${DB_NS}/services/${x.metadata.name}`).catch(() => undefined)
+  }
 }
 
 /**

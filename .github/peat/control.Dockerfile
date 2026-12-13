@@ -1,10 +1,10 @@
 # The control image: Peat's control layer, gateways and operator, one TypeScript program run by Bun (control/src/main.ts names the role:
 # operator, control, gateway or pooler). The program imports only Node's and Bun's own modules. The pooler role runs PgBouncer, which
 # this image carries: built from the release's source (pinned by its checksum) in a first stage, so that the final image holds the
-# program and its one runtime library, not a compiler. Built from the control folder: docker build -f .github/peat/control.Dockerfile control
+# program and its one runtime library, not a compiler. Only the program is built (the documentation's tools are not in the builder). Built from the control folder: docker build -f .github/peat/control.Dockerfile control
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS pgbouncer
-ARG PGBOUNCER_VERSION=1.24.1
-ARG PGBOUNCER_SHA256=da72a3aba13072876d055a3e58dd4aba4a5de4ed6148e73033185245598fd3e0
+ARG PGBOUNCER_VERSION=1.26.1
+ARG PGBOUNCER_SHA256=00886a2994b4844cd37110970df777772cfc42a74c400522c82fba509a3f42d9
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config libevent-dev libssl-dev \
  && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL -o /tmp/pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" \
@@ -12,7 +12,7 @@ RUN curl -fsSL -o /tmp/pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/fil
  && tar -xzf /tmp/pgbouncer.tar.gz -C /tmp \
  && cd /tmp/pgbouncer-${PGBOUNCER_VERSION} \
  && ./configure --prefix=/usr/local --without-cares --without-c-ares --with-openssl --disable-evdns \
- && make -j"$(nproc)" && make install DESTDIR=/out && strip /out/usr/local/bin/pgbouncer
+ && make -j"$(nproc)" pgbouncer && install -D -s pgbouncer /out/usr/local/bin/pgbouncer
 
 FROM oven/bun:1.3.14-slim@sha256:d56a2534ffd262e92c12fd3249d3924d296d97086da773f821d7d0477435ea04
 ARG REVISION=unknown

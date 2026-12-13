@@ -20,6 +20,7 @@ import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATO
 import { moveExecPods, moveExecRole } from '../move'
 import { BUDGET_LABEL, platformStop, rolloverExecPods } from '../rollover'
 import { quantityBytes } from '../usage'
+import { mayBePooled, pooledName } from '../pooling'
 
 export const FIELD_MANAGER = OPERATOR
 /** The operator's record of where each pinned piece runs, in the platform namespace. */
@@ -217,7 +218,7 @@ async function published(k: Kube, r: Resolved, keys: Record<string, string>, caP
     const serviceHost = `${d.metadata.name}.${r.names.dbNamespace}.svc`
     const host = r.spec.gateways.domain ? `${d.metadata.name}.${r.spec.gateways.domain}` : serviceHost
     // the pooled address (gateways.pooler): the same name with `-pooled` after the database's, at the same front door; offered when the platform's own authority signs it
-    const pooled = r.spec.gateways.pooler.enabled && !r.spec.certificates.issuer && !d.spec?.replicaOf ? { pooledServiceHost: `${d.metadata.name}-pooled.${r.names.dbNamespace}.svc`, pooledHost: r.spec.gateways.domain ? `${d.metadata.name}-pooled.${r.spec.gateways.domain}` : `${d.metadata.name}-pooled.${r.names.dbNamespace}.svc` } : undefined
+    const pooled = r.spec.gateways.pooler.enabled && !r.spec.certificates.issuer && !d.spec?.replicaOf && mayBePooled(d.metadata.name) && !dbs.some((x) => x.metadata.name === pooledName(d.metadata.name)) ? { pooledServiceHost: `${d.metadata.name}-pooled.${r.names.dbNamespace}.svc`, pooledHost: r.spec.gateways.domain ? `${d.metadata.name}-pooled.${r.spec.gateways.domain}` : `${d.metadata.name}-pooled.${r.names.dbNamespace}.svc` } : undefined
     out.push({ apiVersion: 'v1', kind: 'Secret', metadata: meta(`${d.metadata.name}-login`, d.metadata.namespace, d.metadata.uid ? [d] : []), type: 'Opaque', stringData: {
       username: 'app', password, dbname: 'app', host, serviceHost, port: '5432',
       url: `postgresql://app:${encodeURIComponent(password)}@${host}:5432/app?sslmode=verify-full`,

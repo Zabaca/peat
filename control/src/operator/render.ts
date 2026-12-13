@@ -537,7 +537,7 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
           containers: [{
             name: 'gateway', image: images.control, args: ['gateway'],
             env: [...toEnv(n), { name: 'HOME', value: '/tmp' }, { name: 'IDLE_MINUTES', value: String(idleMinutesOf(r.spec.computes.idleAfter)) }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
-              { name: 'POOLER_ENABLED', value: String(r.spec.gateways.pooler.enabled) }, { name: 'POOLER_POOL_SIZE', value: String(r.spec.gateways.pooler.poolSize) }, { name: 'POOLER_MAX_CLIENTS', value: String(r.spec.gateways.pooler.maxClients) }],
+              { name: 'POOLER_ENABLED', value: String(r.spec.gateways.pooler.enabled && !r.spec.certificates.issuer) }, { name: 'POOLER_POOL_SIZE', value: String(r.spec.gateways.pooler.poolSize) }, { name: 'POOLER_MAX_CLIENTS', value: String(r.spec.gateways.pooler.maxClients) }],
             ports: [{ name: 'pg', containerPort: PORTS.gatewayPg }, { name: 'metrics', containerPort: PORTS.gatewayMetrics }],
             resources: { requests: { cpu: '20m', memory: r.spec.gateways.memory.request }, limits: { memory: r.spec.gateways.memory.limit } },
             securityContext: RESTRICTED_CONTAINER, readinessProbe: probe, livenessProbe: { ...probe, failureThreshold: 10 },

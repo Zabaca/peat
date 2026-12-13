@@ -7,6 +7,7 @@ import { neonApi } from './neon-api'
 import { startFront } from './front'
 import { gatewaySettings } from './settings'
 import { DEFAULT_POOLER, Pooler, podPoolerIo } from './pgbouncer'
+import { POOL_KEY_HEADER } from '../pooling'
 
 const s = gatewaySettings()
 const CONTROL = s.controlUrl
@@ -104,7 +105,9 @@ Bun.serve({
     // the control layer's pause of a database's pooled transactions around a rollover's switch (control/pooling.ts)
     const pool = path.match(/^\/pool\/([a-z][a-z0-9-]{0,30})\/(pause|resume)$/)
     if (pool && req.method === 'POST') {
+      // the metrics port is read by the scrapers' namespaces too: only a call that carries the control layer's key may hold or release a database
       if (!poolerOn) return Response.json({ paused: false, ended: 0, ms: 0, note: 'the pooler is off' })
+      if (!pooler.authorized(req.headers.get(POOL_KEY_HEADER))) return Response.json({ error: 'not the control layer' }, { status: 403 })
       if (pool[2] === 'resume') return Response.json(await pooler.resume(pool[1]!))
       const maxMs = Math.min(Math.max(Number(new URL(req.url).searchParams.get('maxMs')) || 5000, 100), 60_000)
       return Response.json(await pooler.pause(pool[1]!, maxMs))

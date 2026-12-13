@@ -45,6 +45,8 @@ reconnect and retry, as they should for any Postgres.
 
 A gateway restarted by an upgrade drops the connections it holds, pooled or not (the upgrade restarts them one at a time, so the other keeps the front door): a client reconnects, and its connection goes to the gateway that is up. A pooled client has no state to lose between transactions, so only a transaction in flight is cut.
 
+The release that brought the pooled address also refuses new databases named `...-pooled` or `pgbouncer`. A database that already has such a name keeps working at its own address, and has no pooled address.
+
 A database's own compute takes the new release the next time it starts. One that stays awake is replaced by a
 [warm rollover](rollover.md): a compute that is already running is promoted in place of the old one, inside `upgrades.restartHours`
 if you set them, else a day after the platform first saw it stale. An upgrade replaces no running compute itself.

@@ -408,7 +408,7 @@ describe('who may call which route', () => {
     // names that reach an API path are held to a pattern, and a name with a slash or `..` matches neither
     const DB = /^[a-z][a-z0-9-]{0,30}$/
     const POD = /^[a-z0-9]([a-z0-9-]{0,250}[a-z0-9])?$/
-    expect(readFileSync(join(import.meta.dir, '../src/databases.ts'), 'utf8')).toContain('export const DB_NAME = /^(?!.*-pooled$)[a-z][a-z0-9-]{0,30}$/')
+    expect(readFileSync(join(import.meta.dir, '../src/databases.ts'), 'utf8')).toContain('export const DB_NAME = /^[a-z][a-z0-9-]{0,30}$/')
     expect(controlImports('./databases')).toEqual(expect.arrayContaining(['COPYING', 'DB_NAME']))
     expect(control).toContain('const POD_NAME = /^[a-z0-9]([a-z0-9-]{0,250}[a-z0-9])?$/')
     for (const bad of ['..', '../x', 'a/b', '', 'A', '-a', 'a.b']) { expect(DB.test(bad), bad).toBe(false); expect(POD.test(bad), bad).toBe(false) }

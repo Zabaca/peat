@@ -3761,14 +3761,26 @@ describe('the pooled address, on the control layer\'s side', () => {
     try { await leader.leaderTick() } finally { console.log = log }
   })
 
-  test('the pooler\'s login is made on the first ask and is the same after, with the authority\'s certificate beside it', async () => {
+  test('the pooler\'s login is made on the first ask and is the same after; the gateways get the authority\'s certificate and a key, never the secret the databases\' passwords come from', async () => {
     expect(pooling.poolingOffered()).toBe(true)
     const a = await pooling.poolerLogin()
     const b = await pooling.poolerLogin()
-    expect(a.password).toMatch(/^[0-9a-f]{48}$/)
     expect(b).toEqual(a)
     expect(a.ca).toContain('BEGIN CERTIFICATE')
-    expect(Buffer.from(api.get('v1', 'secrets', platformNs, pooling.POOLER_SECRET).data.password, 'base64').toString()).toBe(a.password)
+    expect(a.key).toMatch(/^[0-9a-f]{48}$/)
+    const secret = Buffer.from(api.get('v1', 'secrets', platformNs, pooling.POOLER_SECRET).data.password, 'base64').toString()
+    expect(secret).toMatch(/^[0-9a-f]{48}$/)
+    expect(JSON.stringify(a)).not.toContain(secret)
+    expect(a.key).toBe(pooling.poolerKeyOf(secret))
+  })
+
+  test('each database has its own password for the pooler, made from the platform\'s secret: the same every time, different between databases and between secrets', () => {
+    const p = pooling.poolerPasswordOf
+    expect(p('s1', 'orders')).toBe(p('s1', 'orders'))
+    expect(p('s1', 'orders')).not.toBe(p('s1', 'accounts'))
+    expect(p('s1', 'orders')).not.toBe(p('s2', 'orders'))
+    expect(p('s1', 'orders')).toMatch(/^[0-9a-f]{48}$/)
+    expect(p('s1', 'orders')).not.toBe(pooling.poolerKeyOf('s1'))
   })
 
   test('a pooled name\'s certificate is the platform authority\'s, for the database\'s pooled names alone, kept in memory (nothing stored), and made for no database that does not exist', async () => {
@@ -3785,13 +3797,22 @@ describe('the pooled address, on the control layer\'s side', () => {
     expect(api.all('secrets').some((sec) => JSON.stringify(sec).includes(c.key.slice(40, 80)))).toBe(false)
   })
 
-  test('a database\'s verifier is the same at every start of its compute (the pooler keeps keys a client\'s login proved, which a verifier with a new salt would refuse), and differs between passwords', async () => {
-    const { scram } = await import('../src/control/compute')
-    expect(scram('hunter2')).toBe(scram('hunter2'))
-    expect(scram('hunter2')).not.toBe(scram('hunter3'))
-    expect(scram('hunter2')).toMatch(/^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]{24}\$[A-Za-z0-9+/=]{44}:[A-Za-z0-9+/=]{44}$/)
-    // the one the pooler's lookup returns for a client is matched to its password as any verifier is
-    expect(pooling.scramMatches('hunter2', scram('hunter2'))).toBe(true)
+  test('a database\'s verifier is the same at every start of its compute when its salt is kept (the pooler keeps keys a client\'s login proved, which a verifier with a new salt would refuse); a salt is random, and kept in the login Secret', async () => {
+    const compute = await import('../src/control/compute')
+    const salt = Buffer.from('0123456789abcdef')
+    expect(compute.scram('hunter2', 4096, salt)).toBe(compute.scram('hunter2', 4096, salt))
+    expect(compute.scram('hunter2', 4096, salt)).not.toBe(compute.scram('hunter3', 4096, salt))
+    // the salt is not a function of the password: a stored verifier does not let a guess be checked in one step against a salt known beforehand, and two databases with one password differ
+    expect(compute.scram('hunter2')).not.toBe(compute.scram('hunter2'))
+    expect(compute.scram('hunter2', 4096, salt)).toMatch(/^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]{24}\$[A-Za-z0-9+/=]{44}:[A-Za-z0-9+/=]{44}$/)
+    expect(pooling.scramMatches('hunter2', compute.scram('hunter2', 4096, salt))).toBe(true)
+    // a login Secret without a salt is given one, once; the salt it holds is the one every later start uses
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-saltless-login', namespace: platformNs }, data: { password: Buffer.from('pw').toString('base64') } })
+    const first = await compute.loginSalt('saltless')
+    expect(first).toHaveLength(16)
+    expect((await compute.loginSalt('saltless')).toString('hex')).toBe(first.toString('hex'))
+    expect(Buffer.from(api.get('v1', 'secrets', platformNs, 'db-saltless-login').data.salt, 'base64').toString('hex')).toBe(first.toString('hex'))
+    expect(Buffer.from(api.get('v1', 'secrets', platformNs, 'db-saltless-login').data.password, 'base64').toString()).toBe('pw')
   })
 
   test('a stored verifier is matched to its password, a real one from Postgres; another password or a verifier of another kind is not', () => {
@@ -3801,14 +3822,53 @@ describe('the pooled address, on the control layer\'s side', () => {
     expect(pooling.scramMatches('hunter2', 'md5abcdef')).toBe(false)
   })
 
-  test('the lookup the database\'s own login makes: a role that can only log in and call one function, which reads one user\'s verifier and is callable by no one else', () => {
-    const sql = pooling.lookupSql('abc123').join(';\n')
-    expect(sql).toContain("create role peat_pool login password 'abc123'")
+  test('the lookup the database\'s own login makes: a role of that database that can only log in and call one function, which reads one user\'s verifier and is callable by no one else; its password is sent as a verifier, never as itself', async () => {
+    const { scram } = await import('../src/control/compute')
+    const password = pooling.poolerPasswordOf('secret', 'orders')
+    const verifier = scram(password)
+    const sql = pooling.lookupSql('peat_pool_orders', verifier).join(';\n')
+    expect(sql).toContain(`create role peat_pool_orders login password '${verifier}'`)
+    expect(sql).toContain(`alter role peat_pool_orders login password '${verifier}'`)
+    expect(sql).not.toContain(password)
     expect(sql).toContain('security definer')
     expect(sql).toContain('revoke all on function peat_pool.lookup(text) from public')
-    expect(sql).toContain('grant execute on function peat_pool.lookup(text) to peat_pool')
+    expect(sql).toContain('grant execute on function peat_pool.lookup(text) to peat_pool_orders')
     expect(sql).toContain('where s.usename = u')
     expect(sql).not.toMatch(/superuser|createrole|createdb/i)
+    // a plain password, or anything that is not a verifier, is never put into a statement
+    expect(() => pooling.lookupSql('peat_pool_orders', password)).toThrow()
+    expect(() => pooling.lookupSql('peat_pool_orders', "SCRAM-SHA-256$4096:x$y:z'; drop table t; --")).toThrow()
+  })
+
+  test('nothing is written to a database for a client that has not logged in: the readying a pooled client waits for only reads, and the lookup is made by the sweep alone', () => {
+    expect(pooling.readyForPooling.toString()).not.toContain('ensureLookup')
+    expect(pooling.readyForPooling.toString()).toContain('lookupCurrent')
+    expect(pooling.lookupCurrent.toString()).not.toContain('lookupSql')
+    expect(pooling.makeLookups.toString()).toContain('ensureLookup')
+  })
+
+  test('a name that is a database\'s own, ending in -pooled, keeps its direct address and has no pooled one; the database before it has none either, and nothing of the other\'s is touched', async () => {
+    const mk = (name: string) => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: dbNs }, spec: {}, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, port: 15040, tenant, timeline, created: new Date().toISOString(), pg: 19 } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    mk('legacy-pooled'); mk('legacy')
+    ;(await import('../src/control/db-records')).forgetDbs()
+    expect(await pooling.hasPooledAddress('legacy-pooled')).toBe(false)
+    expect(await pooling.hasPooledAddress('legacy')).toBe(false)
+    expect(await pooling.pooledCert('legacy-pooled')).toBeNull()
+    expect(await pooling.pooledCert('legacy')).toBeNull()
+    expect(await pooling.readyForPooling('legacy-pooled')).toMatchObject({ ok: false, status: 409 })
+    expect(await pooling.readyForPooling('legacy')).toMatchObject({ ok: false, status: 409 })
+    await database.applyNames('legacy-pooled'); await database.applyNames('legacy')
+    expect(api.get('v1', 'services', dbNs, 'legacy-pooled').metadata.labels['peat-pooled']).toBeUndefined()
+    expect(api.get('v1', 'services', dbNs, 'legacy').spec.type).toBe('ExternalName')
+    // the sweep that makes the pooled names leaves them: it neither makes `legacy-pooled` a pooled name nor takes it away
+    api.put({ apiVersion: 'v1', kind: 'Service', metadata: { name: 'legacy-pooled', namespace: dbNs, labels: { 'peat-route': 'true', 'peat-pooled': 'true' } }, spec: { type: 'ExternalName', externalName: 'x.example.svc' } })
+    await database.reconcilePooledNames()
+    expect(api.get('v1', 'services', dbNs, 'legacy-pooled')).toBeDefined()
+    expect(api.get('v1', 'services', dbNs, 'legacy-pooled').metadata.labels['peat-pooled']).toBeUndefined()
+    // and the pooler's admin console's name has no pooled address either
+    mk('pgbouncer'); ;(await import('../src/control/db-records')).forgetDbs()
+    expect(await pooling.hasPooledAddress('pgbouncer')).toBe(false)
   })
 
   test('a database has its two names, and the pooled one goes with it when its database goes', async () => {
@@ -3843,8 +3903,10 @@ describe('the pooled address, on the control layer\'s side', () => {
     const gw = (name: string, ip: string, ready = true) => api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name, namespace: 'peat-gateway', labels: { app: 'peat-gateway' } }, status: { podIP: ip, conditions: [{ type: 'Ready', status: ready ? 'True' : 'False' }] } })
     gw('g1', '192.0.2.71'); gw('g2', '192.0.2.72'); gw('g3', '192.0.2.73', false)
     const seen: string[] = []
+    const keys = new Set<string>()
     const call = (async (url: string | URL | Request, init?: RequestInit) => {
       seen.push(`${init?.method} ${String(url)}`)
+      keys.add(String((init?.headers as Record<string, string>)?.['x-peat-pool-key']))
       if (String(url).includes('192.0.2.72')) throw new Error('refused')
       return new Response(JSON.stringify({ paused: true, ended: 2, ms: 30 }))
     }) as unknown as typeof fetch
@@ -3854,6 +3916,8 @@ describe('the pooled address, on the control layer\'s side', () => {
     seen.length = 0
     await pooling.resumePools('orders', call)
     expect(seen.sort()).toEqual(['POST http://192.0.2.71:9090/pool/orders/resume', 'POST http://192.0.2.72:9090/pool/orders/resume'])
+    // every call carries the key the gateways were given with the pooler's login (and nothing else does)
+    expect([...keys]).toEqual([(await pooling.poolerLogin()).key])
   })
 })
 

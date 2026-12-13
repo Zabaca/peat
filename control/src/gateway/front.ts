@@ -154,6 +154,16 @@ export function startFront(o: FrontOptions) {
     servers.set(database, entry)
     return entry.port
   }
+  // whether a label that ends in -pooled is a database's own name (asked of the control layer at most every 30 s for each: a pooled client is not to cost it a call)
+  const own = new Map<string, { at: number; own: boolean }>()
+  const isOwnName = async (label: string): Promise<boolean> => {
+    const hit = own.get(label)
+    if (hit && Date.now() - hit.at < 30_000) return hit.own
+    const found = (await o.routePort(label).catch(() => null)) !== null
+    own.set(label, { at: Date.now(), own: found })
+    if (own.size > 5000) for (const [k, v] of own) if (Date.now() - v.at > 30_000) own.delete(k)
+    return found
+  }
   const servePooled = async (sock: Socket & { servername?: string }, database: string) => {
     sock.setNoDelay(true)
     sock.on('error', () => {})
@@ -170,7 +180,7 @@ export function startFront(o: FrontOptions) {
       let out: Buffer = msg
       if (code !== CODE.cancel) {
         const r = pooledStartup(msg, database)
-        if (!r.ok) { counts.refusedPlain++; sock.end(fatal('3D000', r.error)); return }
+        if (!r.ok) { counts.refusedPlain++; sock.end(fatal(r.code ?? '3D000', r.error)); return }
         const ready = await o.pooled.ensure(database)
         if (!ready.ok) { counts.failed++; sock.end(fatal('57P03', `the pooled address of ${database} is not ready: ${ready.error}`)); return }
         out = r.msg
@@ -215,8 +225,9 @@ export function startFront(o: FrontOptions) {
       const database = name?.split('.')[0] ?? ''
       if (!name || !NAME.test(database)) { counts.refusedNoName++; c.end(ALERT_UNRECOGNIZED_NAME); return }
       // a pooled name: its TLS ends in this program's own server, which is given what was read
+      // (a database made before names ending in -pooled were refused keeps its own name: a label that a database has as its own is that database's direct address)
       const pooledOf = pooledDatabase(database)
-      if (pooledOf && o.pooled) {
+      if (pooledOf && o.pooled && !(await isOwnName(database))) {
         const port = await poolTlsPort(pooledOf).catch(() => 0)
         if (!port) { counts.refusedUnknown++; c.end(ALERT_UNRECOGNIZED_NAME); return }
         const inner = connect({ host: '127.0.0.1', port })

@@ -90,8 +90,20 @@ by a connection are not safe on it, as with any PgBouncer in transaction mode. P
 the direct name for a tool that needs the rest (a migration tool that takes a lock for its whole run, `pg_dump`, logical replication). The pooled address is offered when the platform signs its own certificates
 (not with `certificates.issuer`) and `gateways.pooler.enabled` is not `false`. A [replica](replicas.md) has no pooled address.
 
+A database cannot be made with a name that ends in `-pooled` (that is the pooled address of the database before it) or is `pgbouncer` (the pooler's console). A database made before that rule keeps its name and its
+direct address; it has no pooled address, and a database whose pooled name it has as its own name has none either.
+
 A pooled database still sleeps and wakes: the pooler closes a connection it has not used for a minute, so a database whose clients are quiet has no session at the front door and sleeps at its idle time;
-the next query of a pooled client wakes it, as a connection to the direct name does (the first query waits while the compute starts).
+the next query of a pooled client wakes it, as a connection to the direct name does (the first query waits while the compute starts). A pooled client counts for a database's sleep only through the connections the
+pooler itself holds open to it (an idle pooled client holds none), not as a session of its own.
+
+**How a pooled login works, and what a gateway that is taken over would gain.** The pooler does not hold the databases' passwords. When a client logs in, it asks the database for the stored SCRAM verifier of that user
+(a function the control layer makes in each database, `peat_pool.lookup`, and a user of the pooler's own in that database, `peat_pool_<database>`, whose password is that database's alone and is sent to the database only as
+a verifier), checks the client against it, and logs in to the database as the client with the proof the client sent. Nothing is written to a database for a client that has not logged in. A gateway
+that an attacker took over would hold, while its pooler runs: the keys the logins of its pooled clients proved (which log in to those clients' databases as them, until the client's password is changed), the pooler's
+password for each database it has served, the key of the control layer's pause calls, and the certificates for the pooled names (which make a pooled name look genuine to a client that does not check it). The gateway
+already passes every direct connection through, and holds no database's password, no authority key and no storage credential. Use `sslmode=verify-full` with the platform's authority on both addresses, so that a
+certificate for a name that is not the one asked for is refused.
 
 ## The first connection after a sleep
 

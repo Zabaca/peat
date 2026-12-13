@@ -296,6 +296,8 @@ describe('the ways out to the cluster itself, and the front door\'s way in', () 
     const env = (ms: Manifest[]) => Object.fromEntries(named(ms, 'Deployment', 'peat-gateway').spec.template.spec.containers[0].env.map((e: any) => [e.name, e.value]))
     expect(env(at({}, {}))).toMatchObject({ POOLER_ENABLED: 'true', POOLER_POOL_SIZE: '20', POOLER_MAX_CLIENTS: '10000' })
     expect(env(at({ gateways: { pooler: { enabled: false, poolSize: 50, maxClients: 500 } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false', POOLER_POOL_SIZE: '50', POOLER_MAX_CLIENTS: '500' })
+    // certificates from an issuer: the control layer has no key of its own to sign a pooled name with, so the gateways do not start a pooler (and ask for its login again and again)
+    expect(env(at({ certificates: { issuer: { name: 'ca-issuer', kind: 'ClusterIssuer' } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false' })
     const metricsFrom = named(at({}, {}), 'NetworkPolicy', 'peat-gateway').spec.ingress.find((i: any) => i.ports.some((x: any) => x.port === 9090)).from
     expect(JSON.stringify(metricsFrom)).toContain('peat-control')
     const toGateways = named(at({}, {}), 'NetworkPolicy', 'peat-control').spec.egress.filter((e: any) => e.ports?.some((x: any) => x.port === 9090))

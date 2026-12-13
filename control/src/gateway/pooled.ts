@@ -2,6 +2,8 @@
 // through the pooler (pgbouncer.ts) instead of straight to the compute. This file holds the startup message the front door reads and the one change it makes to it (the pooler is
 // told which of Peat's databases a client means).
 
+import { isPoolerUser } from '../pooling'
+
 /** The codes a client may open with, by the 4 bytes after the length. */
 export const CODE = { startup3: 196608, cancel: 80877102, ssl: 80877103, gss: 80877104 } as const
 
@@ -51,12 +53,14 @@ export const POOLED_DBNAME = 'app'
  * A client's startup message, changed for the pooler: `database` becomes the name of Peat's database (the pooler's own name for it), and nothing else changes (the user, and
  * every setting the client sends, go on). A client that asks for a Postgres database other than `app` is refused: the pooler reaches `app` only. `ok: false` carries what to tell it.
  */
-export function pooledStartup(msg: Buffer, peatDatabase: string): { ok: true; msg: Buffer } | { ok: false; error: string } {
+export function pooledStartup(msg: Buffer, peatDatabase: string): { ok: true; msg: Buffer } | { ok: false; error: string; code?: string } {
   const s = parseStartup(msg)
   if (s.protocol >> 16 !== 3) return { ok: false, error: `unsupported frontend protocol ${s.protocol >> 16}.${s.protocol & 0xffff}` }
   const get = (k: string) => s.params.find(([name]) => name === k)?.[1]
   const user = get('user')
   if (!user) return { ok: false, error: 'no user name was given' }
+  // the pooler's own users are not for a client (they are in the pooler's own list of users, with passwords no client has)
+  if (isPoolerUser(user)) return { ok: false, code: '28P01', error: `password authentication failed for user "${user}"` }
   const asked = get('database') ?? user
   if (asked !== POOLED_DBNAME) return { ok: false, error: `database "${asked}" does not exist: the pooled address reaches the database ${POOLED_DBNAME} (use the direct address for another)` }
   return { ok: true, msg: buildStartup({ protocol: s.protocol, params: [...s.params.filter(([k]) => k !== 'database'), ['database', peatDatabase]] }) }
