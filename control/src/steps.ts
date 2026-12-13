@@ -6,6 +6,9 @@ import { autoscaleOf, desiredMemory, type Memory, mi, quantityBytes, scaledReque
 const MI = 2 ** 20
 const GI = 2 ** 30
 
+/** The width every step table had before the default became 2: a compute whose mark does not say its step's top (the `top` of its mark) was started in a step this many times wider than the one below. */
+export const LEGACY_STEP_WIDTH = 4
+
 /** What a compute is started with that today's platform has always given: the buffer (`shared_buffers`) and the connection limit. A database up to 1 GiB keeps both. */
 export const TODAY_BUFFER_MB = 128
 export const TODAY_CONNECTIONS = 100
@@ -16,7 +19,11 @@ export const TODAY_CONNECTIONS = 100
  * (never below today's 100, at most `maxConnections`), and the compute asks its machine for at least `requestBuffers` times its buffer.
  */
 export interface StepSettings { width: number; bufferShare: number; connectionsPerGiB: number; maxConnections: number; requestBuffers: number }
-export const DEFAULT_STEP_SETTINGS: StepSettings = { width: 4, bufferShare: 0.25, connectionsPerGiB: 100, maxConnections: 4000, requestBuffers: 2 }
+/**
+ * Steps are twice as wide as the one below by default: a buffer at a quarter of memory measurably speeds reads where one at a sixteenth barely does, so narrower steps keep the buffer within an eighth of the memory
+ * at worst, at the cost of twice as many rollovers as a database grows. 4 is settable. (Until 2026-12 the default was 4: `LEGACY_STEP_WIDTH`.)
+ */
+export const DEFAULT_STEP_SETTINGS: StepSettings = { width: 2, bufferShare: 0.25, connectionsPerGiB: 100, maxConnections: 4000, requestBuffers: 2 }
 
 /** A step: its memory is above `bottom` and up to `top`, in bytes (the first step's bottom is 0). */
 export interface Step { index: number; bottom: number; top: number }
@@ -63,16 +70,21 @@ export const cacheCeilingMb = (most: number, rule: CacheRule): number => {
 /** The memory floor of a step an autoscaled compute started in: it never goes below it while it runs. */
 export const STEP_ANNOTATION = 'peat.zabaca.com/memory-step'
 /** What a compute's pod records of the step it started in: when (the Database's `status.step.at` says the same), the step's bottom and the request it asked for at least. */
-export interface StepMark { at: string; bottom: number; requestFloor: number }
+export interface StepMark { at: string; bottom: number; requestFloor: number; top?: number }
 export const markOf = (pod: any): StepMark | undefined => {
   try {
     const m = JSON.parse(String(pod?.metadata?.annotations?.[STEP_ANNOTATION] ?? ''))
-    return typeof m?.at === 'string' && Number.isFinite(m.bottom) && Number.isFinite(m.requestFloor) ? { at: m.at, bottom: Number(m.bottom), requestFloor: Number(m.requestFloor) } : undefined
+    return typeof m?.at === 'string' && Number.isFinite(m.bottom) && Number.isFinite(m.requestFloor) ? { at: m.at, bottom: Number(m.bottom), requestFloor: Number(m.requestFloor), ...(Number.isFinite(m.top) && m.top > 0 ? { top: Number(m.top) } : {}) } : undefined
   } catch { return undefined }
 }
 
 /** The index of the step a compute started in, from its mark: its bottom is the top of the step below. 0 for the first step and for a compute from before steps. */
 export const stepIndexOf = (mark: StepMark | undefined, s: StepSettings): number => (mark && mark.bottom > 0 ? stepOf(mark.bottom + 1, s).index : 0)
+/**
+ * The top of the step a compute started in, in bytes: what its mark says, else (a compute started before marks held it) its bottom times the width every table had then. A change of the Platform's `width` therefore
+ * never moves a running compute into another step: it is judged against the step it was started in, not against the table of now.
+ */
+export const startedTop = (mark: StepMark | undefined): number => (mark?.top !== undefined ? mark.top : mark && mark.bottom > 0 ? mark.bottom * LEGACY_STEP_WIDTH : GI)
 /** A request raised to the floor of the step a compute started in (steps.ts): a compute in a step above the first asks its machine for at least twice its buffer. */
 export const stepRequest = (request: string, mark: StepMark | undefined): string => (mark?.requestFloor ? mi(Math.max(quantityBytes(request) ?? 0, mark.requestFloor)) : request)
 /**
@@ -165,7 +177,7 @@ export function planStart(i: PlanInput): StartPlan {
     bottom: mi(step.bottom), top: mi(step.top), sharedBuffers: buffers, maxConnections: connections,
     cache: cacheMb > 0 ? `${cacheMb}Mi` : 'off', request: memory.request, because: becauseFull, at: new Date(i.now).toISOString(),
   }
-  return { memory, autoscaled: Boolean(scale), sharedBuffers: buffers, maxConnections: connections, cacheMb, step: { ...start, maxConnections: connections }, mark: { at: record.at, bottom: floor, requestFloor: start.requestFloor }, record }
+  return { memory, autoscaled: Boolean(scale), sharedBuffers: buffers, maxConnections: connections, cacheMb, step: { ...start, maxConnections: connections }, mark: { at: record.at, bottom: floor, requestFloor: start.requestFloor, top: step.top }, record }
 }
 
 // ---- what a database held, for the step its next start takes

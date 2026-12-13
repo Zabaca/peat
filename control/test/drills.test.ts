@@ -826,12 +826,12 @@ describe('the numbers the buffer measurement reads', () => {
     expect(barVerdict(1000, null)).toMatch(/^NOT JUDGED/)
     expect(barVerdict(null, 1300)).toMatch(/^NOT JUDGED/)
   })
-  test('the cache-follow drill\'s database is a fixed 2 GiB started anew: its cache has the step\'s top to grow into, and the drill can show the following', async () => {
+  test('the cache-follow drill\'s database is a fixed 512 MiB started anew: its cache has the first step\'s top (1 GiB) to grow into, and the doubling stays inside that step, and the drill can show the following', async () => {
     const drill = DRILLS.find((d) => d.name === 'cache-follow')!
     const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
     await drill.run(new FakeCtx(g, 'cache-follow', 1), {} as any)
     const memory = g.actions.filter((a) => /^set drill-cache/.test(a.what)).map((a) => JSON.stringify(a.argv))
-    expect(memory[0]).toContain('2048Mi')
+    expect(memory[0]).toContain('512Mi')
   })
   test('the rollover drill asks only for rollovers of its own databases, with only the faults the control layer lists, and every phase and fault is in its plan', async () => {
     const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })

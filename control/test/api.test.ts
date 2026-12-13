@@ -47,7 +47,7 @@ describe('Platform', () => {
     expect(p.safekeepers).toMatchObject({ count: 3, zoneLabel: 'kubernetes.io/hostname', memory: { request: '128Mi', limit: '512Mi' } })
     expect(p.controller).toMatchObject({ records: 'kubernetes', memory: { request: '64Mi', limit: '256Mi' } })
     expect(p.gateways).toMatchObject({ count: 2, service: { type: 'ClusterIP' } })
-    expect(p.computes).toMatchObject({ defaultPgVersion: 19, idleAfter: '30m', scratch: '2Gi', memory: { request: '512Mi', limit: '1Gi' }, steps: { width: 4, bufferShare: 0.25, connectionsPerGiB: 100, maxConnections: 4000, requestBuffers: 2 } })
+    expect(p.computes).toMatchObject({ defaultPgVersion: 19, idleAfter: '30m', scratch: '2Gi', memory: { request: '512Mi', limit: '1Gi' }, steps: { width: 2, bufferShare: 0.25, connectionsPerGiB: 100, maxConnections: 4000, requestBuffers: 2 } })
     // no default for the cache: a stored one is what could not be told from a choice, so the ceiling is never read from it, and the bound is the operator's alone
     expect(p.computes.cache).toBeUndefined()
     expect(p.computes.cacheMax).toBeUndefined()

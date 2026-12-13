@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { exec, type ExecDeps } from '../exec'
 import { type Db } from '../records'
-import { markOf, planStart, type StartPlan, stepIndexOf } from '../steps'
+import { markOf, planStart, type StartPlan, startedTop } from '../steps'
 import { allowsUnlogged, beforeKey, DATABASES_SQL, databasesFrom, drainReason, resizeStuckReason, FAULT_ENV, faultFor, isStandbyPod, platformStop, psqlCommand, quietFrom, QUIET_SQL, ROLL_LABEL, type RolloverStatus, rolloverActive, rolloverVerdict, type RolloverVerdict, staleReason, standbyKey, UNLOGGED_SQL, unloggedFrom, withoutComments } from '../rollover'
 import { windowAt } from '../quiet-hours'
 import { PEAT_LABEL, PEAT_LABEL_VALUE, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, COMPUTE_SETTINGS_STAMP, CACHE_RULE, CNS, QUIET_HOURS, RESTART_HOURS, ROLLOVER, STEP_SETTINGS } from './config'
@@ -84,13 +84,13 @@ export function busyNodes(objects: any[], except?: string): Set<string> {
 }
 
 /**
- * The step the owner's range or size gives, by the rules of a start that held nothing: the floor of what the compute should run in. It is the step a start would take (`sizeFor`): a step no machine can place is
+ * The bottom of the step the owner's range or size gives, by the rules of a start that held nothing: the floor of what the compute should run in. It is the step a start would take (`sizeFor`): a step no machine can place is
  * not the owner's step (`placeable`, the most memory any machine gives), nor is one a start was capped below (`status.step.cap`), or a database whose size no machine holds would be rolled again and again.
  */
-export function ownersStepIndex(o: any, placeable?: number): number {
+export function ownersStepBottom(o: any, placeable?: number): number {
   const cap = Number.isInteger(o.status?.step?.cap) ? Number(o.status.step.cap) : undefined
   const plan = planStart({ spec: o.spec, platform: { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }, settings: STEP_SETTINGS, cache: CACHE_RULE, now: 0, placeable, maxStep: cap })
-  return stepIndexOf(plan.mark, STEP_SETTINGS)
+  return plan.mark.bottom
 }
 
 /** What a database that is awake asks of a rollover now (its verdict), from what is in its object and its pod. `placeable` is the most memory a machine gives; `stop` the platform-wide stop. */
@@ -100,7 +100,8 @@ export function verdictFor(o: any, pod: any, objects: any[], now = io.now(), mor
   const asked = typeof o.spec?.requests?.rollover === 'string' && o.spec.requests.rollover !== (o.status?.answered?.rollover ?? '')
   return rolloverVerdict({
     now, settings: ROLLOVER, quiet: QUIET_HOURS, restartHours: RESTART_HOURS, status: o.status?.rollover, command: asked,
-    stepUp: ownersStepIndex(o, more.placeable) > stepIndexOf(markOf(pod), STEP_SETTINGS),
+    // above the step the compute was started in, judged by that step's own top (its mark), never by the table of now: a change of the Platform's step width moves no running compute
+    stepUp: ownersStepBottom(o, more.placeable) >= startedTop(markOf(pod)),
     stale: stamp.image ? staleReason(pod, stamp) : null,
     busyNodes: busyNodes(objects, String(o.metadata.name)), node: pod?.spec?.nodeName,
     optOut: o.spec?.rollover?.automatic === false, platformStop: more.stop ?? null,

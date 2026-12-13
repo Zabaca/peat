@@ -43,15 +43,18 @@ step (below).
 ## Memory steps
 
 Some of what Postgres is told at start depends on how much memory the database may have: its buffer (`shared_buffers`) and its number
-of connections (`max_connections`), and Postgres reads both only at start. So Peat sorts a database's memory into **steps**, each four
-times the one before, and starts a database with the settings of its step:
+of connections (`max_connections`), and Postgres reads both only at start. So Peat sorts a database's memory into **steps**, each twice
+as wide as the one before, and starts a database with the settings of its step:
 
 | Memory | Step | Buffer | Connections | Asks its machine for at least |
 |---|---|---|---|---|
 | up to 1 GiB | 1 | 128MB | 100 | what it asked for |
-| 1 to 4 GiB | 2 | 256MB | up to 400 | 512 MiB |
-| 4 to 16 GiB | 3 | 1 GiB | up to 1,600 | 2 GiB |
-| 16 to 64 GiB | 4 | 4 GiB | up to 4,000 | 8 GiB |
+| 1 to 2 GiB | 2 | 256MB | up to 200 | 512 MiB |
+| 2 to 4 GiB | 3 | 512MB | up to 400 | 1 GiB |
+| 4 to 8 GiB | 4 | 1 GiB | up to 800 | 2 GiB |
+| 8 to 16 GiB | 5 | 2 GiB | up to 1,600 | 4 GiB |
+| 16 to 32 GiB | 6 | 4 GiB | up to 3,200 | 8 GiB |
+| 32 to 64 GiB | 7 | 8 GiB | up to 4,000 | 16 GiB |
 
 The buffer is a quarter of the bottom of the step, and never below 128MB; connections are 100 for each GiB of the step's top, cut to
 the database's most when that is lower (a database that may use at most 2 GiB gets 200, not 400), between 100 and 4,000; and a
@@ -59,13 +62,23 @@ database in step 2 or above asks its machine for at least twice its buffer. A da
 up to 1 GiB gets exactly the settings every database had before steps. All the numbers can be changed in the Platform's
 `computes.steps` (`width`, `bufferShare`, `connectionsPerGiB`, `maxConnections`, `requestBuffers`); see [Settings](settings.md).
 
-- **Fixed size:** the step of that size. `peat resize orders --memory 6Gi` puts the database in step 3 at its next start, or at once by a [warm rollover](rollover.md) when it is awake.
+**Why 2.** A buffer at a quarter of the memory measurably speeds reads, and one at a sixteenth barely does. With steps twice as wide the
+buffer is at worst an eighth of the memory (just above a step's bottom, where the buffer is a quarter of the bottom); with steps four times
+as wide it fell to a sixteenth. The price is twice as many changes of step as a database grows, each one a [warm rollover](rollover.md)
+when it is awake. `computes.steps.width: 4` gives the wider table back (1 to 4, 4 to 16, 16 to 64 GiB).
+
+**A change of the width moves no running compute.** A compute keeps the step it started in (its pod records the step's bottom and top), and
+the step table of now is applied at its next start, or when its owner asks for more memory than that step holds (a rollover, as before). A
+database that started under the 4 times wider steps and sits in 1 to 4 GiB is therefore not replaced when the default changes; at its next
+start it takes the step of 2 times the width that holds its memory.
+
+- **Fixed size:** the step of that size. `peat resize orders --memory 6Gi` puts the database in step 4 (4 to 8 GiB) at its next start, or at once by a [warm rollover](rollover.md) when it is awake.
 - **A range** (`--min` and `--max`): the step is the one holding what the database held, inside the range; the connection limit is the
   step's, cut to the most the database may have. A database whose range is inside one step always starts in that step.
 - **What it held:** every start looks at the most memory the database needed for 15 minutes in a row in its last awake period (what its
   sessions held, or the data it read, whichever was more) and takes the step holding that, never below its least or past its most. A
   database that has not been awake for 15 minutes, or never held more than the step below, starts in the step of its least.
-- **While it runs, it keeps its step's bottom.** A database that started in step 3 is not taken below 4 GiB until it stops, so the
+- **While it runs, it keeps its step's bottom.** A database that started in step 4 is not taken below 4 GiB until it stops, so the
   buffer it was given is not left larger than its memory. That holds for an autoscaled one even if you lower its most below the
   bottom (it sits at the bottom), and for a fixed one given a smaller `--memory`: the lowering is applied at the next start, and
   `status.resize` says so. A database that never idles has no next start of its own: `peat stop orders` puts it to sleep now, and the

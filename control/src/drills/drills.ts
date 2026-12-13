@@ -281,9 +281,10 @@ const cacheDrills: DrillSpec[] = [
     async run(c) {
       const D = 'drill-cache', ns = c.g.names.computeNamespace
       await c.createDb(D); await c.waitReady(ns, `app=peat-compute,compute=${D}`, 180)
-      // a fixed 2 GiB is in the step of 1 to 4 GiB, whose top (4 GiB) is the cache's ceiling: there is room above the memory to follow into (a database of 1 GiB has a ceiling equal to its memory, and the
-      // cache could show no following). The compute started at the platform's 1 GiB is started again for it, so that it takes that ceiling.
-      await c.g.setDrillDatabase(D, { memoryLimit: '2048Mi' })
+      // a fixed 512 MiB is in the first step (up to 1 GiB), whose top (1 GiB) is the cache's ceiling: there is room above the memory to follow into, and the doubling below stays inside the step (a step above the
+      // first is only twice as wide as the one below, so no memory in it can be doubled inside it; a database at 1 GiB has a ceiling equal to its memory, and the cache could show no following). The compute started at the
+      // platform's 1 GiB is started again for it, so that it takes that ceiling.
+      await c.g.setDrillDatabase(D, { memoryLimit: '512Mi' })
       await restartCompute(c, D)
       const start = await cacheOf(c, D)
       c.record('cache at the start: largest, in use (MB)', `${start.max}; ${start.use}`, start.max > start.use ? 'the largest is the top of the database\'s step, the size in use is the memory' : 'THE LARGEST IS NOT ABOVE THE SIZE IN USE: nothing for the cache to grow into (the Platform\'s computes.cacheMax is at or below the database\'s memory, or the cache is off)')
@@ -938,7 +939,7 @@ const rolloverDrills: DrillSpec[] = [
         step = (await c.g.drillRollover(D).catch(() => null))?.rollover
       }, 25)
       c.record('step: the rollover the owner\'s change started, how it ended', `${step?.kind ?? 'none'}; ${step?.phase ?? 'no status'}`, said(step))
-      c.record('step: shared_buffers and max_connections before / after, read from Postgres', `${buffersBefore}, ${connsBefore} / ${await shown('shared_buffers')}, ${await shown('max_connections')}`, 'a database of 2 GiB is in the step of 1 to 4 GiB: a larger buffer and more connections than the first step gives')
+      c.record('step: shared_buffers and max_connections before / after, read from Postgres', `${buffersBefore}, ${connsBefore} / ${await shown('shared_buffers')}, ${await shown('max_connections')}`, 'a database of 2 GiB is in the step of 1 to 2 GiB: a larger buffer and more connections than the first step gives')
 
       // 3. a failure injected at each stage: the old compute keeps serving or is replaced as a plain replacement was, and no acknowledged commit is lost
       for (const [fault, what] of [

@@ -132,7 +132,7 @@ describe('volumes', () => {
     // the cache's ceiling is each database's own most; `computes.cache` reaches the control layer only at 0 (off), and `computes.cacheMax` is the optional bound
     expect(env['COMPUTE_CACHE']).toBeUndefined()
     expect(env['COMPUTE_CACHE_MAX']).toBeUndefined()
-    expect(['COMPUTE_STEP_WIDTH', 'COMPUTE_STEP_BUFFER_SHARE', 'COMPUTE_STEP_CONNECTIONS_PER_GIB', 'COMPUTE_STEP_MAX_CONNECTIONS', 'COMPUTE_STEP_REQUEST_BUFFERS'].map((k) => env[k])).toEqual(['4', '0.25', '100', '4000', '2'])
+    expect(['COMPUTE_STEP_WIDTH', 'COMPUTE_STEP_BUFFER_SHARE', 'COMPUTE_STEP_CONNECTIONS_PER_GIB', 'COMPUTE_STEP_MAX_CONNECTIONS', 'COMPUTE_STEP_REQUEST_BUFFERS'].map((k) => env[k])).toEqual(['2', '0.25', '100', '4000', '2'])
   })
   test('the cache is off at computes.cache 0, a stored value is never handed over, the bound and the step rules are', () => {
     const envOf = (computes: Record<string, unknown>) => {
