@@ -149,7 +149,7 @@ describe('the names and settings the program reads', () => {
       const specifiers = [...src(f).matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]!)
       // a file of src/control/ reaches the folder's shared modules one level up, and the program's other files beside it
       const own = CONTROL_FILES.filter((x) => x.startsWith('control/')).map((x) => x.slice('control/'.length, -3))
-      for (const s0 of specifiers) { const s = f.startsWith('control/') ? s0.replace(/^\.\.\//, './') : s0; if ((f.startsWith('control/') && s0.startsWith('./') && own.includes(s0.slice(2))) || (f === 'control.ts' && s0.startsWith('./control/') && own.includes(s0.slice('./control/'.length)))) continue; expect(s.startsWith('node:') || ['./storage-spec', './names', './operator/keys', './databases', './records', './quiet-hours', './move', './exec', './api/schema', './usage', './steps', './rollover', './lfc'].includes(s), `${f}: ${s}`).toBe(true) }
+      for (const s0 of specifiers) { const s = f.startsWith('control/') ? s0.replace(/^\.\.\//, './') : s0; if ((f.startsWith('control/') && s0.startsWith('./') && own.includes(s0.slice(2))) || (f === 'control.ts' && s0.startsWith('./control/') && own.includes(s0.slice('./control/'.length)))) continue; expect(s.startsWith('node:') || ['./storage-spec', './names', './operator/keys', './databases', './records', './quiet-hours', './move', './exec', './api/schema', './usage', './steps', './rollover', './lfc', './pooling'].includes(s), `${f}: ${s}`).toBe(true) }
     }
   })
 })
@@ -158,7 +158,7 @@ describe('what the control layer makes, and what its account must be granted', (
   test('the objects it makes carry only its own labels: a label copied from elsewhere could make another tool prune them', () => {
     const keys = [...control.matchAll(/labels: \{([^}]*)\}/g)].flatMap((m) => [...m[1]!.matchAll(/(?:'([^']+)'|\b([a-z][\w-]*))\s*:/g)].map((k) => k[1] ?? k[2]!))
     expect(keys.length).toBeGreaterThan(8)
-    for (const k of keys) expect(['app', 'compute', 'tenant', 'peat-port', 'peat-record', 'peat-compute-spec', 'peat-lfc-state', 'peat-compute-deploy', 'peat-pg', 'peat-db-cert', 'peat-route', 'peat-sk', 'peat-sk-lost', 'peat-sk-open', 'peat-sk-keeper-tried', 'peat-recovered', 'peat-sk-replacement', 'peat-held', 'peat-superseded'], k).toContain(k)
+    for (const k of keys) expect(['app', 'compute', 'tenant', 'peat-port', 'peat-record', 'peat-compute-spec', 'peat-lfc-state', 'peat-compute-deploy', 'peat-pg', 'peat-db-cert', 'peat-route', 'peat-sk', 'peat-sk-lost', 'peat-sk-open', 'peat-sk-keeper-tried', 'peat-recovered', 'peat-sk-replacement', 'peat-held', 'peat-superseded', 'peat-pooled'], k).toContain(k)
   })
 
   // What the account needs, per namespace, read from the program's calls: the operator's Roles grant exactly this (judged with them).
@@ -218,7 +218,7 @@ describe('a read replica, reached as any database', () => {
   test('it has its own route port and name Service; the routes, the route lookup and the Clusters the gateways wake and put to sleep include it', () => {
     const replica = control.slice(control.indexOf('async function makeReplica'), control.indexOf('// A deleted database'))
     expect(replica).toContain('const port = await claimPort(RECORDS, name, parent.timeline, PORT_BASE, await usedPorts())')
-    expect(replica).toContain('await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))')
+    expect(replica).toContain('await applyNames(name, true)')
     expect(replica).not.toContain('port: 0')
     expect(control).toContain('const rows = (async () => (await listDbs()).filter((d) => d.port && !d.closed).map((d) =>')
     expect(control).toContain("return d && d.port && !d.closed ? json({ port: d.port })")

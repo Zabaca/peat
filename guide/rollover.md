@@ -42,6 +42,11 @@ works. Sessions that are open when the old compute stops are ended, as in any re
 acknowledged is lost, and the new compute does not start cold: in a drill, the first read of a 580 MB table on it took about as long
 as on the old compute (216 ms against 144 ms), where a compute started from nothing took 4253 ms.
 
+**On the pooled address.** A client of [the pooled address](connecting.md#the-pooled-address) is not cut. Once the door is shut and the standby is caught up, right before the old compute is asked to stop, the pooler in each gateway holds the
+database's new transactions and lets the running ones finish; one still running 5 s later is ended (its client sees a closed connection) and the others go on. The pooler lets them go on against the new compute when it
+serves. In the lab a pooled client with no state between transactions waited at most 1.7 s through a rollover and saw no error, where a client of the direct name had its connection cut. The status says how long the hold was
+(`the pooled address held its transactions 9 ms`). A pooler that cannot be reached is not waited for (the rollover goes on), and a pooler releases a hold by itself after a minute.
+
 **Under a heavy writer.** The switch waits for a quiet moment without a long transaction, not for a quiet database: a database that
 is being written to hard is switched while it writes, and what was being written when the old compute stopped is waited for by the
 standby before it is promoted. A standby that falls behind such a writer is not promoted over a gap: the rollover is put off (with

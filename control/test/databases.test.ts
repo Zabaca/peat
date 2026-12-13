@@ -39,6 +39,15 @@ describe('made as its spec says', () => {
     expect(act(restore, [primary, ro, restore])).toEqual({ do: 'refuse', why: 'orders-ro is a replica of orders: make a restore of orders instead' })
     expect(act(again, [primary, ro, again])).toEqual({ do: 'refuse', why: 'orders-ro is a replica of orders: make a replica of orders instead' })
   })
+  test('a new database named like a pooled address or the pooler\'s console is refused; one made before keeps working (its record is brought back, its object is left alone)', () => {
+    expect(act(db('orders-pooled'))).toMatchObject({ do: 'refuse' })
+    expect(act(db('pgbouncer'))).toMatchObject({ do: 'refuse' })
+    expect((act(db('orders-pooled')) as { why: string }).why).toContain('-pooled')
+    expect(act(db('orders-pooled-2'))).toEqual({ do: 'make', kind: 'root' })
+    // made earlier: nothing is refused, whatever its name
+    expect(act(db('orders-pooled', { made: true }))).toEqual({ do: 'none' })
+    expect(databaseAction(db('orders-pooled'), [db('orders-pooled')], { replacementOpen: null, records: new Map([['orders-pooled', { namespace: 'shop' }]]) })).toEqual({ do: 'rebuild' })
+  })
   test('a name is unique across the platform: the oldest object keeps it, a later one in another namespace is refused', () => {
     const first = db('orders', { ns: 'a' }), second = db('orders', { ns: 'b' })
     expect(act(first, [first, second])).toMatchObject({ do: 'make' })

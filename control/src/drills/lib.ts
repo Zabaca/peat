@@ -204,7 +204,7 @@ const clientPolicy = (n: Names) => ({
     ],
   },
 })
-const loop = (label: string, sql: string, timeout: number) => `while true; do t=$(date +%s%3N); out=$(timeout ${timeout} psql -qAtX -c "${sql}" 2>&1); rc=$?; t2=$(date +%s%3N); if [ $rc -eq 0 ]; then echo "ok $t $t2 $out"; else echo "err $t $t2 rc=$rc $(echo $out | tr '\\n' ' ' | cut -c1-200)"; fi; sleep 1; done`
+export const loop = (label: string, sql: string, timeout: number) => `while true; do t=$(date +%s%3N); out=$(timeout ${timeout} psql -qAtX -c "${sql}" 2>&1); rc=$?; t2=$(date +%s%3N); if [ $rc -eq 0 ]; then echo "ok $t $t2 $out"; else echo "err $t $t2 rc=$rc $(echo $out | tr '\\n' ' ' | cut -c1-200)"; fi; sleep 1; done`
 function clientPod(n: Names, image: string, name: string, node: string, db: string, password: string, command: string, extra: Record<string, string> = {}): any {
   const p = placement(n)
   return {
@@ -294,7 +294,7 @@ export class LiveCtx implements Ctx {
   }
   async startWriter(node: string, db = DB) { await this.startClientPod('drill-writer', node, db, loop('writer', 'insert into proof_rows default values returning n, ts', 40)) }
   async startReader(node: string, db = DB) { await this.startClientPod('drill-reader', node, db, loop('reader', READER_SQL, 60)) }
-  async stopClients() { for (const p of ['drill-writer', 'drill-reader', 'drill-sql', 'drill-session', 'drill-session-1', 'drill-session-2', 'drill-session-3', 'drill-fence-old', 'drill-fence-new']) await this.g.deleteObject(this.n.computeNamespace, 'Pod', p) }
+  async stopClients() { for (const p of ['drill-writer', 'drill-reader', 'drill-sql', 'drill-session', 'drill-session-1', 'drill-session-2', 'drill-session-3', 'drill-pooled-writer', 'drill-pooled-session', 'drill-fence-old', 'drill-fence-new']) await this.g.deleteObject(this.n.computeNamespace, 'Pod', p) }
   async clientClock() { return Number((await this.g.clientClock('drill-writer')).trim()) }
   async clientLog(pod: string) { return this.g.kread(['-n', this.n.computeNamespace, 'logs', pod]) }
   sqlClientOn(node: string) { this.clientHome = node }

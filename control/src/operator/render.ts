@@ -501,6 +501,8 @@ export function controlPolicies(r: Resolved): Manifest[] {
       { to: [inPeat('pageserver')], ports: tcp(PORTS.pageserverHttp) },
       { to: [inPeat('safekeeper')], ports: tcp(PORTS.safekeeperHttp) },
       { to: [computes], ports: tcp(3080, 5432) },
+      // the gateways' pooler, which it asks to hold a database's pooled transactions around a rollover's switch
+      { to: [gateways], ports: tcp(PORTS.gatewayMetrics) },
       // the kubelet port of every platform machine, the probe that tells a dead machine; and the store, for the WAL trim
       KUBELET(r),
       STORE(r),
@@ -534,7 +536,8 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
           securityContext: RESTRICTED_POD,
           containers: [{
             name: 'gateway', image: images.control, args: ['gateway'],
-            env: [...toEnv(n), { name: 'HOME', value: '/tmp' }, { name: 'IDLE_MINUTES', value: String(idleMinutesOf(r.spec.computes.idleAfter)) }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } }],
+            env: [...toEnv(n), { name: 'HOME', value: '/tmp' }, { name: 'IDLE_MINUTES', value: String(idleMinutesOf(r.spec.computes.idleAfter)) }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+              { name: 'POOLER_ENABLED', value: String(r.spec.gateways.pooler.enabled && !r.spec.certificates.issuer) }, { name: 'POOLER_POOL_SIZE', value: String(r.spec.gateways.pooler.poolSize) }, { name: 'POOLER_MAX_CLIENTS', value: String(r.spec.gateways.pooler.maxClients) }],
             ports: [{ name: 'pg', containerPort: PORTS.gatewayPg }, { name: 'metrics', containerPort: PORTS.gatewayMetrics }],
             resources: { requests: { cpu: '20m', memory: r.spec.gateways.memory.request }, limits: { memory: r.spec.gateways.memory.limit } },
             securityContext: RESTRICTED_CONTAINER, readinessProbe: probe, livenessProbe: { ...probe, failureThreshold: 10 },
@@ -546,7 +549,7 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
     },
     // In: the front door's 5432 from any pod, and from outside from gateways.allowFrom (all by default; a client is a pod of the cluster or comes through the Service; the databases' own logins keep the wrong caller out: TLS and a password),
     // the other gateway's and a scraper's 9090. Out: DNS, the control layer, the computes' 5432 and the other gateway's 9090.
-    policy(r, n.gatewayNamespace, 'peat-gateway', [{ from: [{ namespaceSelector: {} }, ...r.spec.gateways.allowFrom.map((cidr) => ({ ipBlock: { cidr } }))], ports: tcp(PORTS.gatewayPg) }, { from: [SCRAPER, piece(n.gatewayNamespace, 'peat-gateway')], ports: tcp(PORTS.gatewayMetrics) }],
+    policy(r, n.gatewayNamespace, 'peat-gateway', [{ from: [{ namespaceSelector: {} }, ...r.spec.gateways.allowFrom.map((cidr) => ({ ipBlock: { cidr } }))], ports: tcp(PORTS.gatewayPg) }, { from: [SCRAPER, piece(n.gatewayNamespace, 'peat-gateway'), piece(n.namespace, 'peat-control')], ports: tcp(PORTS.gatewayMetrics) }],
       [DNS, { to: [piece(n.namespace, 'peat-control')], ports: tcp(PORTS.control) }, { to: [piece(n.computeNamespace, 'peat-compute')], ports: tcp(5432) }, { to: [piece(n.gatewayNamespace, 'peat-gateway')], ports: tcp(PORTS.gatewayMetrics) }]),
   ]
 }

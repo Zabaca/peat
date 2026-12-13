@@ -378,6 +378,16 @@ sql 'create table t (id int primary key, payload text)'
 sql "insert into t select g, md5(g::text) from generate_series(1, 100000) g"
 [ "$(sql 'select count(*) from t')" = 100000 ] || fail 'the rows written were not read back'
 echo "  first answer $first_s s after the make; 100000 rows written and read back with verify-full"
+# the pooled address: the same database by its second name (the pooler in each gateway, TLS ended at the front door with the platform's own certificate for that name): one connection made, a row written and read back,
+# and the row seen by the direct address too
+pooled_sql() { PGPASSWORD="$password" psql "host=first-pooled.peat-db.svc hostaddr=127.0.0.1 port=15432 user=app dbname=app sslmode=verify-full sslrootcert=$work/ca.crt connect_timeout=30" -XAtq -v ON_ERROR_STOP=1 -c "$1"; }
+t0=$(date +%s); until pooled_sql 'select 1' >/dev/null 2>&1; do [ "$(since "$t0")" -lt 180 ] || fail "the pooled address of the first database did not answer in 3 minutes: $(pooled_sql 'select 1' 2>&1 | tail -2)"; sleep 3; done
+# its own table: the steps after this one count the rows of `t`
+pooled_sql 'create table pooled_t (payload text)'
+pooled_sql "insert into pooled_t values ('through the pooler')"
+[ "$(pooled_sql 'select payload from pooled_t')" = 'through the pooler' ] || fail 'the row written through the pooled address was not read back through it'
+[ "$(sql 'select payload from pooled_t')" = 'through the pooler' ] || fail 'the row written through the pooled address was not seen through the direct one'
+echo "  the pooled address: a connection made, a row written and read back through it, and seen on the direct address"
 if [ -n "$map" ]; then
   got=$(k -n peat-compute get pods -l compute=first -o jsonpath='{.items[0].spec.containers[0].image}')
   [ "$got" = "$compute18" ] || [ "$got" = "$compute19" ] || fail "the first database's compute runs $got, not one of the map's compute images"

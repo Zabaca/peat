@@ -2,10 +2,13 @@
 // Its settings are settings.ts's. The limits: a wake is held 120 s, a first dial 0.3 s, a wake's dials 0.3 s every 0.25 s, keepalive
 // 30 s. The one thing the program is given that its CloudNativePG default lacks is `target`: a database is dialed at its compute pod's
 // own address, from the control layer's list of running computes.
+import { readFileSync } from 'node:fs'
 import { createGateway } from './gateway'
 import { neonApi } from './neon-api'
 import { startFront } from './front'
 import { gatewaySettings } from './settings'
+import { DEFAULT_POOLER, Pooler, clientsThatFit, podPoolerIo } from './pgbouncer'
+import { POOL_KEY_HEADER } from '../pooling'
 
 const s = gatewaySettings()
 const CONTROL = s.controlUrl
@@ -56,6 +59,20 @@ const gateway = createGateway({
   stallMs: 300_000,
 })
 gateway.start()
+// The pooler (pgbouncer.ts): one PgBouncer beside the front door, for the pooled names. It is off when POOLER_ENABLED is `false` (the Platform's `gateways.pooler.enabled`).
+const poolerOn = process.env['POOLER_ENABLED'] !== 'false'
+// the pod's memory limit (cgroup v2), when it has one: a gateway made before the pooler keeps the limit its Platform holds, which does not fit 10,000 clients, and a gateway killed for memory ends every connection it has, pooled or not
+const memoryLimit = (): number | null => { try { const t = readFileSync('/sys/fs/cgroup/memory.max', 'utf8').trim(); return /^\d+$/.test(t) ? Number(t) : null } catch { return null } }
+const wantedClients = Number(process.env['POOLER_MAX_CLIENTS']) || DEFAULT_POOLER.maxClients
+const poolerSettings = { ...DEFAULT_POOLER, poolSize: Number(process.env['POOLER_POOL_SIZE']) || DEFAULT_POOLER.poolSize, maxClients: clientsThatFit(memoryLimit(), wantedClients) }
+if (poolerSettings.maxClients < wantedClients) console.log(`pooler: ${poolerSettings.maxClients} client connections, not ${wantedClients}: that is what this pod's memory limit holds (raise gateways.memory.limit to take more)`)
+const controlJson = async (url: string, init?: RequestInit): Promise<any> => {
+  const r = await fetch(url, { ...init, signal: AbortSignal.timeout(150_000) })
+  const body = await r.json().catch(() => ({}))
+  return r.ok ? body : { error: body?.error ?? `${r.status}` }
+}
+const pooler = new Pooler(podPoolerIo(poolerSettings, CONTROL, controlJson), poolerSettings)
+if (poolerOn) void pooler.run().catch((e) => console.log(`pooler: ${e}`))
 const ports = new Map<string, { port: number; at: number }>()
 // one read of the routes at a time, shared by every caller that asks for one meanwhile
 let reading: Promise<void> | undefined
@@ -63,6 +80,12 @@ startFront({
   port: s.frontPort,
   handoff: (port, client, hello) => gateway.adopt(port, client, hello),
   refresh: () => (reading ??= gateway.refresh().finally(() => { reading = undefined })),
+  pooled: poolerOn ? {
+    ensure: (database) => pooler.ensure(database),
+    cert: async (database) => { const r = await controlJson(`${CONTROL}/pooled-cert/${encodeURIComponent(database)}`); return r?.cert && r?.key ? { cert: String(r.cert), key: String(r.key) } : null },
+    upstream: { host: '127.0.0.1', port: poolerSettings.port },
+    maxClients: poolerSettings.maxClients,
+  } : undefined,
   routePort: async (database, fresh) => {
     const hit = ports.get(database)
     if (hit && !fresh && Date.now() - hit.at < 30_000) return hit.port
@@ -83,8 +106,19 @@ setInterval(() => Bun.gc(true), 30_000).unref()
 Bun.serve({
   hostname: '0.0.0.0',
   port: s.metricsPort,
-  fetch: (req) => {
-    if (new URL(req.url).pathname === '/activity') return Response.json(Object.fromEntries([...lastOpen].map(([db, at]) => [db, Date.now() - at])))
+  fetch: async (req) => {
+    const path = new URL(req.url).pathname
+    if (path === '/activity') return Response.json(Object.fromEntries([...lastOpen].map(([db, at]) => [db, Date.now() - at])))
+    // the control layer's pause of a database's pooled transactions around a rollover's switch (control/pooling.ts)
+    const pool = path.match(/^\/pool\/([a-z][a-z0-9-]{0,30})\/(pause|resume)$/)
+    if (pool && req.method === 'POST') {
+      // the metrics port is read by the scrapers' namespaces too: only a call that carries the control layer's key may hold or release a database
+      if (!poolerOn) return Response.json({ paused: false, ended: 0, ms: 0, note: 'the pooler is off' })
+      if (!pooler.authorized(req.headers.get(POOL_KEY_HEADER))) return Response.json({ error: 'not the control layer' }, { status: 403 })
+      if (pool[2] === 'resume') return Response.json(await pooler.resume(pool[1]!))
+      const maxMs = Math.min(Math.max(Number(new URL(req.url).searchParams.get('maxMs')) || 5000, 100), 60_000)
+      return Response.json(await pooler.pause(pool[1]!, maxMs))
+    }
     return gateway.handle(req)
   },
 })

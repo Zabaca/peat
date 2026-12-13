@@ -18,6 +18,7 @@ import { isStopping, recordStep, startCompute, stopCompute, stopThroughDoor } fr
 import { forgetAddrs, forgetClusters } from './gateway-view'
 import { isLeader, leading, NotLeading } from './leader'
 import { bump, nodeStates } from './watch'
+import { type PauseResult, pausePools, resumePools } from './pooling'
 import { computeImageFor } from '../storage-spec'
 import { CARRY_ALL_CHUNKS } from '../lfc'
 
@@ -39,6 +40,9 @@ export const io = {
     if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(-300) || `psql exited ${r.code}`)
     return r.stdout
   },
+  /** The pooled address's hold (pooling.ts): new transactions of the database wait at every gateway's pooler, running ones finish and those still running after `maxMs` are ended; and the release. Neither throws. */
+  pausePool: (name: string, maxMs: number): Promise<PauseResult | null> => pausePools(name, maxMs).catch((e) => { console.log(`rollover: pause of the pooled address of ${name}: ${e}`); return null }),
+  resumePool: (name: string): Promise<void> => resumePools(name).catch((e) => console.log(`rollover: resume of the pooled address of ${name}: ${e}`)),
   /** A call to a pod's compute_ctl, with the admin token. */
   async ctl(ip: string, method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = 30_000): Promise<{ status: number; json: any }> {
     const r = await fetch(`http://${ip}:3080${path}`, { method, headers: { authorization: `Bearer ${await adminToken()}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) })
@@ -56,6 +60,8 @@ export const ROLLOVER_SETTLE_MS = Number(process.env['ROLLOVER_SETTLE_MS'] ?? '2
 const STANDBY_WAIT_MS = Number(process.env['ROLLOVER_STANDBY_WAIT_MS'] ?? '300000')
 /** How long a standby the scheduler cannot place (no machine has the memory for it beside the compute) is waited for before the rollover is put off, with no failure counted. */
 const UNPLACED_MS = Number(process.env['ROLLOVER_UNPLACED_MS'] ?? '30000')
+/** How long the pooled address holds a database's new transactions for running ones to finish, once the moment is chosen: a transaction still running then is ended with an error (the same cut a direct connection gets). */
+export const POOL_HOLD_MS = Number(process.env['ROLLOVER_POOL_HOLD_MS'] ?? '5000')
 /** How long the standby may take, once promoted, to be Ready. */
 const PROMOTED_WAIT_MS = Number(process.env['ROLLOVER_PROMOTED_WAIT_MS'] ?? '60000')
 /** How far behind the safekeepers' commit position a standby may be at the switch: its promotion waits for the log up to the old compute's last position, 20 s at most (compute_ctl's own limit). */
@@ -307,7 +313,7 @@ interface Ctx {
   done: boolean
   /** The door was shut (status `switching`): from then on a failure is a failure of the switch, the only kind that counts against a database and against the platform. */
   switching: boolean
-  standby?: string; standbyIP?: string; sessions: number; oldMax: number; cache?: string; note?: string; fault?: string; doorAt?: number; cfg?: { spec: any; compute_ctl_config: any }
+  standby?: string; standbyIP?: string; sessions: number; oldMax: number; cache?: string; note?: string; fault?: string; doorAt?: number; pooled?: boolean; cfg?: { spec: any; compute_ctl_config: any }
   /** Unlogged tables with rows, as last counted (undefined: not counted), and whether a person said to go ahead with them. */
   unlogged?: number; allowUnlogged: boolean
   /** The standby's machine is in the status. */
@@ -358,8 +364,11 @@ export async function rollOver(o: any, pod: any, v: Extract<RolloverVerdict, { k
     await switchOver(ctx)
     await finish(ctx)
   } catch (e) {
+    // a rollover put off with the old compute untouched releases the pooled transactions at once; one that stopped it holds them until its cold start is made (the poolers release themselves after a minute)
+    if (!ctx.terminateAsked) await resumePooled(ctx)
     await putBack(ctx, e)
   } finally {
+    await resumePooled(ctx)
     holding.delete(key)
   }
 }
@@ -559,6 +568,12 @@ async function switchOver(c: Ctx): Promise<void> {
     if (io.now() > until) throw new PutOff(`the standby could not catch up with the old compute's writes before the switch (${now.lag === null ? 'its position is unknown' : `${now.lag} bytes behind${moving ? '' : ', and its replay is not moving'}`}): the old compute was not stopped`)
     seen = now
   }
+  // the pooled address: the poolers hold the database's new transactions now that the moment is chosen, the standby is warm and caught up, and the door has been shut (a pooled client works as a direct one does
+  // through the door's settling time, and waits only from here to the promotion). Running transactions finish; those still running after POOL_HOLD_MS are ended. They are released when the route moves, or whatever
+  // ends the rollover (the poolers release it themselves after a minute). A pooler that cannot be reached is not waited for: the rollover goes on.
+  c.pooled = true
+  const held = await io.pausePool(name, POOL_HOLD_MS)
+  if (held && held.paused > 0) c.note = `${c.note ? `${c.note}; ` : ''}the pooled address held its transactions ${held.ms} ms${held.ended ? ` (${held.ended} still running after ${Math.round(POOL_HOLD_MS / 1000)} s ended)` : ''}`
   await assertServing(c)
   // from here the old compute may be stopped or stopping, and nothing that is not proven may be taken for it: written before the ask, so that a layer that finds this rollover knows
   c.terminateAsked = true
@@ -583,7 +598,7 @@ async function switchOver(c: Ctx): Promise<void> {
     // term. So a failed answer is not taken for a failed promotion: the standby is asked whether it is now a writable primary, and when it is, the spec is applied by /configure, which runs that step where it can.
     if (!(await unlessStopped(c, writable(c)))) throw new Error(`the standby was not promoted: ${pr.status} ${JSON.stringify(pr.json).slice(0, 200)}`)
     await unlessStopped(c, applySpec(c))
-    c.note = `compute_ctl's promotion ended in its reconfigure step (${JSON.stringify(pr.json).slice(0, 80)}): the spec was applied by /configure`
+    c.note = `${c.note ? `${c.note}; ` : ''}compute_ctl's promotion ended in its reconfigure step (${JSON.stringify(pr.json).slice(0, 80)}): the spec was applied by /configure`
   }
   // The standby is promoted and writes: from here the cold way would take down a compute that serves. A read of the Deployment or the pods that fails (the API server blinking) says nothing of it, so it is read again
   // until the wait runs out; a stop of the database (the Deployment gone) or the loss of the lease still ends it. When the wait runs out and the cluster never answered, the standby itself is asked.
@@ -607,6 +622,12 @@ async function switchOver(c: Ctx): Promise<void> {
     }
     await io.sleep(250)
   }
+}
+/** The pooled address's hold released (once: after the route moved, or whatever ended the rollover). */
+async function resumePooled(c: Ctx): Promise<void> {
+  if (!c.pooled) return
+  c.pooled = false
+  await io.resumePool(c.name)
 }
 /** Whether the standby is a writable primary now (promoted and out of recovery). */
 async function writable(c: Ctx): Promise<boolean> {
@@ -637,6 +658,7 @@ async function finish(c: Ctx): Promise<void> {
   // from here the standby serves and the status says so: nothing below puts anything back (a failure is told, never undone: undoing it would take down the compute that serves)
   c.done = true
   forgetDbs(); forgetAddrs(); forgetClusters()
+  await resumePooled(c)
   const tell = (what: string) => (e: unknown) => console.log(`rollover ${ns}/${name}: after the end, ${what}: ${e}`)
   // the Deployment as every compute has it (one pod may go before another comes), and the Secret without the rollover's keys
   await patchDeployment(name, [{ op: 'replace', path: '/spec/strategy', value: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 1, maxUnavailable: 1 } } }]).catch(tell('its strategy'))

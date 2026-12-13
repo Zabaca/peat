@@ -26,7 +26,7 @@ earlier point.
 | Safekeepers | Take each write from a compute and keep it durable. A write is acknowledged once two of three hold it. | 3 |
 | Pageservers | Turn the stream of writes into pages, serve them to computes, and upload everything to your bucket. | 2 |
 | Storage controller | Decides which pageserver serves which database, and moves them when one is drained or lost. | 1 |
-| Gateways | The front door. A client connects to a database's name; the gateway wakes it if it sleeps and passes the connection through. | 2 |
+| Gateways | The front door. A client connects to a database's name; the gateway wakes it if it sleeps and passes the connection through. A client of a database's pooled name (`<name>-pooled`) ends its TLS there and goes through the PgBouncer each gateway runs ([connecting](connecting.md#the-pooled-address)). | 2 |
 | Control layer | Turns "a database" into storage and a compute, starts and stops computes, replaces what is lost. | 2, one acting |
 | Operator | Reads the Platform and makes all of the above. Runs upgrades one piece at a time. | 1 |
 
