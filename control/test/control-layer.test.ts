@@ -10,7 +10,7 @@ import { placementDiffers } from '../src/storage-spec'
 import { newCa, newLeaf } from '../src/operator/keys'
 import { CACHE_FOLLOWS_MARK, quantityBytes } from '../src/usage'
 import { FakeKube } from './fake-kube'
-import { LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES } from '../src/lfc'
+import { CARRY_ALL_CHUNKS, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES } from '../src/lfc'
 
 // The control layer's own modules, loaded as the program loads them: from the environment the operator hands its Deployment (`controlEnv`),
 // not from a copy of it. Its signing key is a made one in a folder of its own. The environment is set for the length of this file and put back.
@@ -1254,6 +1254,8 @@ describe('the warm rollover', () => {
     expect(promote.spec.cluster.postgresql_conf).not.toContain('#')
     // the cache was carried: the old compute's state read, the standby's prewarmed with it
     expect(psqlCalls.some((c) => c.pod === 'compute-orders-old' && c.sql.includes('get_local_cache_state'))).toBe(true)
+    // all of it: the old compute's own `neon.file_cache_prewarm_limit` (the cache across a sleep) bounds a list asked for with no maximum, and a rollover carries more than that
+    expect(psqlCalls.find((c) => c.pod === 'compute-orders-old' && c.sql.includes('get_local_cache_state'))!.sql).toContain(`neon.get_local_cache_state(${CARRY_ALL_CHUNKS})`)
     expect(psqlCalls.some((c) => c.pod.startsWith('compute-orders-r-') && c.sql.includes("decode('QUJD', 'base64')"))).toBe(true)
     // the end: the stored spec is the new compute's, the keys are gone, the Deployment is as every compute has it, the status says what happened
     const s = status()
@@ -3758,6 +3760,27 @@ describe('the cache\'s hot set across a sleep', () => {
       expect(await lfc.saveBeforeStop('orders')).toBe('not saved (failed)')
       replies = {}
       expect(await lfc.saveBeforeStop('orders')).toContain('not saved (')
+    })
+    test('the whole save is bounded from its start: a slow read of the pod, or a compute_ctl that never answers, ends it at the bound, and nothing more is asked after', async () => {
+      const slow = api.request.bind(api)
+      api.request = async (m: string, path: string, ...rest: any[]) => { if (path.includes('/pods?')) await new Promise((res) => setTimeout(res, 300)); return (slow as any)(m, path, ...rest) }
+      const t0 = Date.now()
+      expect(await lfc.saveBeforeStop('orders', 60)).toBe('not saved in time')
+      expect(Date.now() - t0).toBeLessThan(250)
+      await new Promise((res) => setTimeout(res, 400))
+      expect(calls).toEqual([]) // the late read of the pod found the bound passed and asked the compute nothing
+      api.request = slow
+      lfc.lfcIo.ctl = async (_ip, method, p) => { calls.push(`${method} ${p}`); return new Promise(() => {}) }
+      const t1 = Date.now()
+      expect(await lfc.saveBeforeStop('orders', 60)).toBe('not saved in time')
+      expect(Date.now() - t1).toBeLessThan(250)
+      expect(calls).toEqual(['GET /lfc/prewarm'])
+    })
+    test('the bound is well inside the stopping mark\'s life', async () => {
+      const { LFC_SAVE_HARD_MS } = await import('../src/lfc')
+      const database = await import('../src/control/database')
+      expect(LFC_SAVE_HARD_MS).toBeLessThan(15_000 / 2)
+      expect(database.isStopping({ status: { stopping: new Date(Date.now() - LFC_SAVE_HARD_MS - 4000).toISOString() } })).toBe(true)
     })
     test('a database with no compute, or one not Ready, is not asked', async () => {
       expect(await lfc.saveBeforeStop('nobody')).toBe('no compute to ask')

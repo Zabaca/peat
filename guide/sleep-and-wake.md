@@ -21,10 +21,24 @@ arrive while it does. A prewarm that is still reading after two minutes is stopp
 
 - Only a database with a cache has one; a first wake, or a wake after a reset or a restore in place (the list belongs to the timeline it was taken on), has no list and starts cold.
 - A list is kept in one small Secret of the database's in the compute namespace and goes with the database when it is deleted.
-- The warm rollover carries the old compute's cache to the new one as before; this is for the sleep.
+- The warm rollover carries the old compute's cache to the new one as before, all of it; this is for the sleep.
+- A prewarm that was cancelled at its time limit, or that failed (the control layer could not be reached as the compute woke), leaves the compute's timer saves off for that awake period (compute_ctl saves on its timer only after a prewarm that finished or found nothing). The save as the database is put to sleep still runs, unless the prewarm is still reading at that moment; it keeps the pages the cache holds then. Only a compute that ends without a normal stop (its machine lost, killed) keeps the list from before.
+- The save at sleep is bounded as a whole to 5 seconds from the start of the stop, so a slow cluster API or compute never holds a sleep.
 - `computes.cacheState` on the Platform turns it off (`enabled: false`) or changes the interval and the time limit; a change reaches a database at its next start.
 
 The reads a prewarm makes come from the storage like any other, so a database woken with a large list asks its pageserver for a burst of pages in its first seconds.
+
+## Measuring the cache after a wake
+
+To check that it helps on a real install, use a database with a cache and a table of 500 MB or more, read by a fixed set of queries, and measure the same way each time. The time that counts is the first-query latency from the moment the database is Ready (the compute's pod Ready), taken at fixed delays after it, not from the connection:
+
+1. Warm baseline: run the set twice while awake; the second run's total and its first query are the warm numbers.
+2. Cold baseline: `computes.cacheState.enabled: false` (or the release before it), `peat stop`, wake, and at 0, 10 and 30 seconds after Ready run the set once and record each first-query latency and total; use a fresh stop and wake for each delay. Five wakes for each delay, medians.
+3. With it on: run the set awake for over a minute, `peat stop` (the control layer's log says `the cache's list: saved`, and the Secret `lfc-<database>` exists), then the same wakes, delays and counts as the cold baseline.
+4. One more wake with it on, where the set is run only after the compute's `/lfc/prewarm` reports `completed` (`total`, `prewarmed`, `skipped` and `prewarm_time_ms` are in it): the best case this can give.
+5. Also record the time to Ready (it must not change from the cold baseline) and the pageserver's page-read rate in the 30 seconds after a wake (a prewarm is a burst of reads).
+
+The change helps when the latencies at 0 and 10 seconds move toward the warm numbers. If they stay slow with `prewarmed` equal to `total`, the cost is in `shared_buffers` (this warms the local file cache only) or in the compute's own start.
 
 ## Setting the idle time
 

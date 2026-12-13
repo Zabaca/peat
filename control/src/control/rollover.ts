@@ -19,6 +19,7 @@ import { forgetAddrs, forgetClusters } from './gateway-view'
 import { isLeader, leading, NotLeading } from './leader'
 import { bump, nodeStates } from './watch'
 import { computeImageFor } from '../storage-spec'
+import { CARRY_ALL_CHUNKS } from '../lfc'
 
 /** The seams a test replaces: time, a psql in a pod, a call to a compute_ctl. Nothing else in this file reaches outside the cluster's API. */
 export const io = {
@@ -447,7 +448,7 @@ async function claimMachine(c: Ctx, oldPod: any, node: string): Promise<void> {
 }
 /** The pages the old compute's local cache holds, read again by the standby from the pageserver, so that the new compute does not start cold. Best effort: a cache that cannot be carried is said, and the rollover goes on. */
 async function carryCache(old: string, standby: string): Promise<string> {
-  const state = (await io.psql(old, "select translate(encode(neon.get_local_cache_state(), 'base64'), E'\\n', '')", 60_000)).trim()
+  const state = (await io.psql(old, `select translate(encode(neon.get_local_cache_state(${CARRY_ALL_CHUNKS}), 'base64'), E'\\n', '')`, 60_000)).trim()
   if (!state) return 'the old compute had no cache to carry'
   if (state.length > 24 * 1024 * 1024) return 'its cache list was too large to carry'
   await io.psql(standby, `select neon.prewarm_local_cache(decode('${state}', 'base64'), 4)`, 60_000)
