@@ -71,6 +71,8 @@ export const markOf = (pod: any): StepMark | undefined => {
   } catch { return undefined }
 }
 
+/** The index of the step a compute started in, from its mark: its bottom is the top of the step below. 0 for the first step and for a compute from before steps. */
+export const stepIndexOf = (mark: StepMark | undefined, s: StepSettings): number => (mark && mark.bottom > 0 ? stepOf(mark.bottom + 1, s).index : 0)
 /** A request raised to the floor of the step a compute started in (steps.ts): a compute in a step above the first asks its machine for at least twice its buffer. */
 export const stepRequest = (request: string, mark: StepMark | undefined): string => (mark?.requestFloor ? mi(Math.max(quantityBytes(request) ?? 0, mark.requestFloor)) : request)
 /**
@@ -115,6 +117,8 @@ export interface PlanInput {
   drillBuffers?: string
   /** A replica's primary's connection limit: a standby with a lower `max_connections` than its primary can overrun its lock table, so it takes at least this. */
   minConnections?: number
+  /** The highest step this start may take (`status.step.cap`, or the one a wake that was refused for room is trying): never the one above it. Nothing: the step of what it held. */
+  maxStep?: number
   /** The most memory any machine can give a compute (the largest allocatable memory of the platform's machines), in bytes; undefined when not known. A step whose request is more is not started in. */
   placeable?: number
   now: number
@@ -131,7 +135,10 @@ export function planStart(i: PlanInput): StartPlan {
   const fixed = desiredMemory(i.spec?.memory, i.platform)
   const size = quantityBytes(fixed.limit) ?? 0
   const range = scale ?? { min: size, max: size }
-  const picked = pickStep(range, i.held, i.settings)
+  const wanted0 = pickStep(range, i.held, i.settings)
+  // a cap (a start refused for room, or never Ready, one step above): the step below it, down to the first, whatever the database held
+  const capped = i.maxStep !== undefined && wanted0.index > i.maxStep
+  const picked = capped ? stepAt(Math.max(0, i.maxStep!), i.settings) : wanted0
   const most = scale ? scale.max : size
   const build = (step: Step) => {
     const start = stepStart(step, most, i.settings)
@@ -152,10 +159,11 @@ export function planStart(i: PlanInput): StartPlan {
   // a fixed size's cache may grow to its step's top (a resize inside the step is followed in place); an autoscaled one's to its most
   const cacheMb = cacheCeilingMb(scale ? scale.max : step.top, i.cache)
   const base = i.held !== undefined && scale ? `it held ${mi(i.held)} for 15 minutes in its last awake period` : scale ? 'its least: nothing held for 15 minutes in its last awake period' : 'its size'
-  const because = step.index !== picked.index ? `${base}; no machine can place the step above, so this one` : base
+  const because = capped ? `${base}; the step above could not be started for room, so this one` : base
+  const becauseFull = step.index !== picked.index ? `${because}; no machine can place the step above, so this one` : because
   const record: StepRecord = {
     bottom: mi(step.bottom), top: mi(step.top), sharedBuffers: buffers, maxConnections: connections,
-    cache: cacheMb > 0 ? `${cacheMb}Mi` : 'off', request: memory.request, because, at: new Date(i.now).toISOString(),
+    cache: cacheMb > 0 ? `${cacheMb}Mi` : 'off', request: memory.request, because: becauseFull, at: new Date(i.now).toISOString(),
   }
   return { memory, autoscaled: Boolean(scale), sharedBuffers: buffers, maxConnections: connections, cacheMb, step: { ...start, maxConnections: connections }, mark: { at: record.at, bottom: floor, requestFloor: start.requestFloor }, record }
 }

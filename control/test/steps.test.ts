@@ -302,3 +302,19 @@ test('a limit above the owner\'s most comes down to it whatever the data read: o
   // sessions that hold what the most could not give keep it (the kubelet refuses a lowering below it anyway)
   expect(scaleStep({ limit: 4 * Gi, working: 1900 * Mi, now: 0 }, bounds, {}, QUIET).limit).toBe(4 * Gi)
 })
+
+test('a cap lowers the step a start takes, whatever the database held, down to the first, and says so', () => {
+  const spec = { autoscale: { min: '512Mi', max: '64Gi' } }
+  const held = 5 * Gi
+  const free = plan(spec, { held })
+  expect(free.step.step.index).toBe(2)
+  const capped = plan(spec, { held, maxStep: 1 })
+  expect(capped.step.step.index).toBe(1)
+  expect(capped.record.because).toContain('the step above could not be started for room, so this one')
+  expect(plan(spec, { held, maxStep: 0 }).step.step.index).toBe(0)
+  // a cap at or above the step it would take changes nothing
+  expect(plan(spec, { held, maxStep: 2 })).toEqual(free)
+  expect(plan(spec, { held, maxStep: 5 })).toEqual(free)
+  // a fixed size is capped as well
+  expect(plan({ memory: { limit: '6Gi' } }, { maxStep: 1 }).step.step.index).toBe(1)
+})

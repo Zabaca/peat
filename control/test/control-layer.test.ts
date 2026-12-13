@@ -8,7 +8,7 @@ import { resolve, specOf } from '../src/operator/platform'
 import { controlEnv, safekeeperPlacement } from '../src/operator/render'
 import { placementDiffers } from '../src/storage-spec'
 import { newCa, newLeaf } from '../src/operator/keys'
-import { CACHE_FOLLOWS_MARK } from '../src/usage'
+import { CACHE_FOLLOWS_MARK, quantityBytes } from '../src/usage'
 import { FakeKube } from './fake-kube'
 
 // The control layer's own modules, loaded as the program loads them: from the environment the operator hands its Deployment (`controlEnv`),
@@ -432,7 +432,7 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
     api.put({ ...api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders'), spec: { memory: { limit: '1Gi' } } })
     await pass()
     expect(resizeCalls()).toEqual([])
-    expect(statusOfOrders().resize).toBe('its new size (1Gi) is below the memory step it started in (4096Mi, where its buffer would not fit): it takes the size at its next start')
+    expect(statusOfOrders().resize).toBe('its new size (1Gi) is below the memory step it started in (4096Mi, where its buffer would not fit): it takes the size at its next start (peat stop puts a database that never idles to sleep now)')
     // within its step: applied as ever
     api.put({ ...api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders'), spec: { memory: { limit: '5Gi' } } })
     ;(await import('../src/control/db-records')).forgetDbs() // the loop reads the objects through a cache of a few seconds
@@ -447,7 +447,7 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
     kubeletSays(100)
     await pass()
     expect(resizeCalls()).toEqual([])
-    expect(statusOfOrders().resize).toBe('its most (1024Mi) is below the memory step it started in: it stays at least 4096Mi until its next start')
+    expect(statusOfOrders().resize).toBe('its most (1024Mi) is below the memory step it started in: it stays at least 4096Mi until its next start (peat stop puts a database that never idles to sleep now)')
   })
 
   test('the data a compute read counts only for a compute that started in a step: an older compute is sized by its sessions as ever, so an upgrade resizes no running one', async () => {
@@ -906,4 +906,132 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     expect((await sizeFor({ namespace: 'peat-db', name: 'prim' })).maxConnections).toBe(600)
   })
 
+  /**
+   * A scheduler for the tests: a Deployment at one replica with no pod gets one, placed when the memory it asks for is no more than `free` bytes (the machine's room), else Pending and
+   * Unschedulable as the real scheduler leaves it. Stopped by the returned function.
+   */
+  const scheduler = (free: number) => {
+    let n = 0
+    const timer = setInterval(() => {
+      for (const dep of api.all('deployments').filter((x) => x.metadata.namespace === cns)) {
+        const name = dep.metadata.name.replace(/^compute-/, '')
+        const live = api.all('pods').filter((p) => p.metadata.namespace === cns && p.metadata.labels?.compute === name)
+        if (dep.spec.replicas !== 1 || live.length) continue
+        const t = dep.spec.template
+        const fits = (quantityBytes(t.spec.containers[0].resources.requests.memory) ?? 0) <= free
+        api.put({
+          apiVersion: 'v1', kind: 'Pod', metadata: { name: `${dep.metadata.name}-p${++n}`, namespace: cns, labels: t.metadata.labels, annotations: t.metadata.annotations },
+          spec: { ...t.spec, ...(fits ? { nodeName: 'machine-1' } : {}) },
+          status: fits ? { phase: 'Running', conditions: [] } : { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable', message: '0/1 nodes are available: 1 Insufficient memory.' }] },
+        })
+      }
+    }, 40)
+    return () => clearInterval(timer)
+  }
+  const wake = async (name: string) => {
+    const { getDb } = await import('../src/control/db-records')
+    const { startPlaced } = await import('../src/control/database')
+    const d = (await getDb(name))!
+    const log = console.log
+    console.log = () => {}
+    try { return await startPlaced(d, Date.now()) } finally { console.log = log }
+  }
+
+  test('a wake is not refused for the step: a database that held 5 GiB on a cluster with room for 1 GiB comes up one step down, in the same wake, and the status says so', async () => {
+    database('busy', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '5120Mi' } } })
+    const stop = scheduler(1024 * 2 ** 20)
+    try {
+      const r = await wake('busy')
+      expect(r).toEqual({ pod: 'compute-busy' })
+      // the step of 5 GiB (4 to 16 GiB) asks for 2 GiB: not placed; the step below (1 to 4 GiB) asks for 512Mi and starts at 1 GiB
+      expect(podSpec('busy').spec.containers[0].resources).toMatchObject({ requests: { memory: '512Mi' }, limits: { memory: '1024Mi' } })
+      expect(stored('busy')).toContain('shared_buffers=256MB\n')
+      expect(statusOf('busy').step.bottom).toBe('1024Mi')
+      expect(statusOf('busy').step.because).toBe('it held 5120Mi for 15 minutes in its last awake period; the step above could not be started for room, so this one')
+      // the next start is capped too, until a compute started with the cap is Ready; the held is kept
+      expect(statusOf('busy').step.cap).toBe(1)
+      expect(statusOf('busy').step.held).toBe('5120Mi')
+      // the pod the scheduler left Pending is gone, the placed one is there
+      const pods = api.all('pods').filter((p) => p.metadata.labels?.compute === 'busy')
+      expect(pods).toHaveLength(1)
+      expect(pods[0].spec.nodeName).toBe('machine-1')
+    } finally { stop() }
+  })
+
+  test('a wake that cannot be placed even in the first step is refused as it was: nothing is stepped down to a request that is no smaller', async () => {
+    database('crowded', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } } })
+    const stop = scheduler(100 * 2 ** 20)
+    const had = process.env['START_LOOK_S']
+    try {
+      const r = await wake('crowded')
+      expect('refused' in r).toBe(true)
+      expect(statusOf('crowded').step.cap).toBeUndefined()
+    } finally { stop(); if (had === undefined) delete process.env['START_LOOK_S'] }
+  })
+
+  test('the next start is capped at the step below the one that could not be started, and a cap is the planner\'s only: the step of what the database held is taken once it is cleared', async () => {
+    const { sizeFor } = await import('../src/control/compute')
+    database('capped2', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '20480Mi', cap: 1 } } })
+    expect((await sizeFor({ namespace: 'peat-db', name: 'capped2' })).step.step.index).toBe(1)
+    expect((await sizeFor({ namespace: 'peat-db', name: 'capped2' }, { maxStep: 0 })).step.step.index).toBe(0)
+    database('uncapped', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '20480Mi' } } })
+    expect((await sizeFor({ namespace: 'peat-db', name: 'uncapped' })).step.step.index).toBe(3)
+  })
+
+  const pendingPod = (name: string, ageS: number, conditions: any[], more: Record<string, unknown> = {}) => {
+    const dep = api.get('apps/v1', 'deployments', cns, `compute-${name}`)
+    const t = dep.spec.template
+    return api.put({
+      apiVersion: 'v1', kind: 'Pod', metadata: { name: `compute-${name}-q`, namespace: cns, labels: t.metadata.labels, annotations: t.metadata.annotations, creationTimestamp: new Date(Date.now() - ageS * 1000).toISOString() },
+      spec: t.spec, status: { phase: 'Pending', conditions, ...more },
+    })
+  }
+  const unschedulable = [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable', message: '0/1 nodes are available: 1 Insufficient memory.' }]
+
+  test('a pod that stays unplaced for 30 seconds in a step above the first is started again one step down, with the cap kept for the next start; a pod that served and lost Ready is not', async () => {
+    const run = await import('../src/control/databases-run')
+    database('waiting', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '5120Mi' } } })
+    await start('waiting')
+    expect(podSpec('waiting').spec.containers[0].resources.requests.memory).toBe('2048Mi')
+    const objects = () => new Map([['waiting', api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'waiting')]])
+    const quiet = async (f: () => Promise<void>) => { const log = console.log; console.log = () => {}; try { await f() } finally { console.log = log } }
+    // 10 seconds unplaced: not yet
+    pendingPod('waiting', 10, unschedulable)
+    await quiet(() => run.stepDownStuck(api.all('pods').filter((p) => p.metadata.labels?.compute === 'waiting'), objects()))
+    expect(podSpec('waiting').spec.containers[0].resources.requests.memory).toBe('2048Mi')
+    // 60 seconds unplaced: started again one step down
+    pendingPod('waiting', 60, unschedulable)
+    await quiet(() => run.stepDownStuck(api.all('pods').filter((p) => p.metadata.labels?.compute === 'waiting'), objects()))
+    expect(podSpec('waiting').spec.containers[0].resources).toMatchObject({ requests: { memory: '512Mi' }, limits: { memory: '1024Mi' } })
+    expect(statusOf('waiting').step.cap).toBe(1)
+    expect(statusOf('waiting').step.because).toContain('could not be started for room')
+    // a pod that was Ready and lost it is the stuck check's, not a step's: left alone however long
+    database('served', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '5120Mi' } } })
+    await start('served')
+    pendingPod('served', 600, [{ type: 'Ready', status: 'False', lastTransitionTime: new Date(Date.now() - 200_000).toISOString() }], { podIP: '192.0.2.9' })
+    const before = podSpec('served').spec.containers[0].resources.requests.memory
+    await quiet(() => run.stepDownStuck(api.all('pods').filter((p) => p.metadata.labels?.compute === 'served'), new Map([['served', api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'served')]])))
+    expect(podSpec('served').spec.containers[0].resources.requests.memory).toBe(before)
+    expect(statusOf('served').step.cap).toBeUndefined()
+  })
+
+  test('a cap is cleared once the compute started with it is Ready, and not before', async () => {
+    const run = await import('../src/control/databases-run')
+    database('capwait', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '8Gi' } }, status: { step: { held: '5120Mi' } } })
+    await start('capwait')
+    const at = statusOf('capwait').step.at
+    const o = api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'capwait')
+    api.put({ ...o, status: { ...o.status, step: { ...o.status.step, cap: 1 } } })
+    const object = () => api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'capwait')
+    const pod = pendingPod('capwait', 100, [{ type: 'Ready', status: 'False' }], { phase: 'Running' })
+    await run.clearSpentCap(pod, object())
+    expect(statusOf('capwait').step.cap).toBe(1)
+    const ready = { ...pod, status: { ...pod.status, conditions: [{ type: 'Ready', status: 'True' }] } }
+    // a pod of an older start is not the one the cap was for
+    await run.clearSpentCap({ ...ready, metadata: { ...ready.metadata, annotations: { 'peat.zabaca.com/memory-step': JSON.stringify({ at: 'older', bottom: 2 ** 32, requestFloor: 2 ** 31 }) } } }, object())
+    expect(statusOf('capwait').step.cap).toBe(1)
+    await run.clearSpentCap(ready, object())
+    expect(statusOf('capwait').step.cap).toBeUndefined()
+    expect(statusOf('capwait').step.at).toBe(at)
+  })
 })

@@ -57,7 +57,7 @@ test('a compute is started with the local cache at its database\'s own most, on 
   // and the spec is written new only for a pod made from the new template
   expect(database).toContain("if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)\n  else await writeSpec(d, startOf(size))")
   // and for the memory and buffer it is written for, the template is made from the same reading
-  expect(database).toContain("const size = await sizeFor(d)\n  if (dep.status === 200")
+  expect(database).toContain("const size = await sizeFor(d, { maxStep: opts.maxStep })\n  if (dep.status === 200")
   expect(database).toContain("template: computePodTemplate(d, size, opts.moveTarget) },")
   expect(database).toContain("const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'")
   expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, size, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")

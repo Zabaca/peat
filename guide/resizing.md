@@ -67,16 +67,20 @@ up to 1 GiB gets exactly the settings every database had before steps. All the n
   database that has not been awake for 15 minutes, or never held more than the step below, starts in the step of its least.
 - **While it runs, it keeps its step's bottom.** A database that started in step 3 is not taken below 4 GiB until it stops, so the
   buffer it was given is not left larger than its memory. That holds for an autoscaled one even if you lower its most below the
-  bottom (it sits at the bottom), and for a fixed one given a smaller `--memory`: the lowering waits for the next start, and
-  `status.resize` says so.
-- **A step no machine can place is not started in.** The step below is taken instead (its `status.step.because` says so), so a wake is
-  never refused for the step.
+  bottom (it sits at the bottom), and for a fixed one given a smaller `--memory`: the lowering is applied at the next start, and
+  `status.resize` says so. A database that never idles has no next start of its own: `peat stop orders` puts it to sleep now, and the
+  next connection wakes it with the new size.
+- **A wake is not refused for the step.** A step whose request no machine could ever give is not started in, and a step the machines
+  have no room for now is not kept: a start that is refused for room, or whose pod is not placed within 30 seconds or never becomes
+  Ready, is started again one step down, and again, down to the first. When the time of the wake lasts, that happens within the wake;
+  otherwise the next start does it (`status.step.cap` names the highest step it may take, and `status.step.because` says why it took
+  the step it did). A wake is still refused when even the first step has no room: that is a full cluster, not a step.
 - **A replica** takes at least its primary's connection limit.
 
 A database takes its step **at its next start**, not while it runs; a running database keeps the settings it started with. The
 Database's `status.step` says the step it started in and why: its bottom and top, the buffer and connection limit, the cache's largest
 size, and `held`, the most it needed for 15 minutes in a row (the data it read counts for no more than the memory it had). `held` is kept
-through the next start and cleared once that compute is Ready. The step is Peat's choice and is never written into the Database's spec.
+through the next start and cleared once that compute is Ready (as is `cap`). The step is Peat's choice and is never written into the Database's spec.
 
 ## When a size cannot be given
 

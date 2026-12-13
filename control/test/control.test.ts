@@ -1340,7 +1340,8 @@ describe('the look never turns a wake the old route would have answered into a f
     expect(lookFn).toContain("bounded(kube('GET'")
     expect(lookFn).toContain('await bounded(stopCompute(d.name))')
     expect(lookFn).not.toContain('await stopCompute(')
-    expect(lookFn.match(/STOP_RESERVE_MS/g)!.length).toBe(2) // before the reread and before the stop
+    expect(lookFn.match(/STOP_RESERVE_MS/g)!.length).toBe(3) // before the reread, before the step down and before the stop
+    expect(lookFn).toContain('await bounded(startCompute(d, { maxStep: lower.cap }))') // the step down's reads and writes are bounded too
     expect(control).toContain("process.env['START_HARD_S'] ?? '8'")
     expect(control).toContain('const hardEnds = requestAt + START_HARD_S * 1000')
     expect(Number(/START_HARD_S'\] \?\? '(\d+)'/.exec(control)![1])).toBeLessThanOrEqual(9)

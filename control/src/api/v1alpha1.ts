@@ -276,6 +276,7 @@ export const databaseStatus: Schema = obj('The database as it is.', {
     cache: str('The largest its local cache may be (the most of its range, or for a fixed size the top of its step, within the Platform\'s computes.cacheMax), or off.'),
     request: str('What its compute asks its machine for.'), because: str('Why this step.'), at: str('When the compute started in it.', { format: 'date-time' }),
     held: str('The most memory its compute needed for 15 minutes in a row in the awake period it was written in (heldAt), what the next start takes its step from. It is kept through the next start and cleared once that compute is Ready, so a start that fails does not lose it.'),
+    cap: int('Set when a start was refused for room, or never reached Ready: the highest step the next start may take (the step below the one that could not be started). Cleared once that start is Ready.'),
     heldAt: str('The start (`at`) of the awake period held was written in.', { format: 'date-time' }),
   }),
   scaled: str('With spec.autoscale: the last change the platform made to its size by itself, or why it could not (its machine had no room to grow it).'),
