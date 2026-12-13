@@ -347,7 +347,7 @@ test('the step a compute started in is its own mark\'s: a mark that names its to
   expect(markOf({ metadata: { annotations: { [STEP_ANNOTATION]: JSON.stringify(p.mark) } } })).toEqual(p.mark)
 })
 
-test('a standby takes the step of the larger of what was held and what the compute it replaces has: a compute autoscale grew to 3 GiB, or one awake for less than 15 minutes, goes into the step that holds it, within the owner\'s most', () => {
+test('a standby of a compute with no need measured of its own takes the step of the larger of what was held and what the compute it replaces has: a compute autoscale grew to 3 GiB, or one awake for less than 15 minutes, goes into the step that holds it, within the owner\'s most', () => {
   const spec = { autoscale: { min: '512Mi', max: '8Gi' } }
   // nothing held (awake for less than 15 minutes): the step of its limit
   const grown = plan(spec, { settings: two, atLeast: 3 * Gi })
@@ -365,6 +365,28 @@ test('a standby takes the step of the larger of what was held and what the compu
   // a start that is no rollover's (no limit given) is as it was, and a fixed size is its own step
   expect(plan(spec, { settings: two }).step.step.top).toBe(1 * Gi)
   expect(plan({ memory: { limit: '2Gi' } }, { settings: two, atLeast: 6 * Gi }).step.step).toMatchObject({ top: 2 * Gi })
+})
+
+test('a standby takes the step of what its compute measured: a limit that a short spike grew is no need, so 600 Mi held in a limit of 3 GiB is the first step, not the one that holds the limit', () => {
+  const spec = { autoscale: { min: '512Mi', max: '8Gi' } }
+  // the spike case: the running compute wrote its held need (600 Mi); autoscale had grown its limit to 3 GiB
+  const spike = plan(spec, { settings: two, held: 600 * Mi, atLeast: 3 * Gi, measured: true })
+  expect(spike.step.step).toMatchObject({ bottom: 0, top: 1 * Gi })
+  expect(spike.record.because).toBe('it held 600Mi for 15 minutes in its last awake period')
+  // it still never starts with less memory than the compute it replaces holds: no step floor above what it needs
+  expect(spike.memory.limit).toBe('3072Mi')
+  expect(spike.mark.bottom).toBe(0)
+  // the need above the limit's step is the need's step
+  expect(plan(spec, { settings: two, held: 5 * Gi, atLeast: 3 * Gi, measured: true }).step.step).toMatchObject({ bottom: 4 * Gi, top: 8 * Gi })
+  // the upgrade case (a compute of the earlier release has no need measured): only its limit says how big it is
+  const upgraded = plan(spec, { settings: two, atLeast: 3264 * Mi })
+  expect(upgraded.step.step).toMatchObject({ bottom: 2 * Gi, top: 4 * Gi })
+  expect(upgraded.record.because).toBe('the compute it replaced had 3264Mi')
+  // the early start (awake for less than 15 minutes: the status holds the last period's need, not this compute's): the larger of that and the limit
+  const early = plan(spec, { settings: two, held: 600 * Mi, atLeast: 3 * Gi, measured: false })
+  expect(early.step.step).toMatchObject({ bottom: 2 * Gi, top: 4 * Gi })
+  expect(early.record.because).toBe('the compute it replaced had 3072Mi, more than the 600Mi it held for 15 minutes')
+  expect(plan(spec, { settings: two, held: 5 * Gi, atLeast: 3 * Gi, measured: false }).step.step).toMatchObject({ bottom: 4 * Gi, top: 8 * Gi })
 })
 
 test('a standby never starts with less memory than the compute it replaces holds: an autoscaled compute grown past its step\'s bottom keeps it, inside its range; a fixed size and a first start are not touched', () => {

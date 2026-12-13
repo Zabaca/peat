@@ -133,8 +133,10 @@ export interface PlanInput {
   maxStep?: number
   /** The most memory any machine can give a compute (the largest allocatable memory of the platform's machines), in bytes; undefined when not known. A step whose request is more is not started in. */
   placeable?: number
-  /** A rollover's standby never starts with less memory than the compute it replaces holds now (its limit, which autoscale may have grown past its step's bottom), and takes the step of the larger of that and what was held: a smaller one would be killed as its sessions come, or shrink what the database was using. Within the range. */
+  /** A rollover's standby never starts with less memory than the compute it replaces holds now (its limit, which autoscale may have grown past its step's bottom): a smaller one would be killed as its sessions come, or shrink what the database was using. Within the range. */
   atLeast?: number
+  /** `held` was measured by the compute this start replaces (the status's `heldAt` is that compute's own start), so it is what the database needs and the step is its. When it is not (a compute made by an earlier release, or one awake for less than 15 minutes) a rollover's standby takes the step of the larger of `held` and `atLeast`: the limit then says how big the compute is. */
+  measured?: boolean
   now: number
 }
 
@@ -149,9 +151,9 @@ export function planStart(i: PlanInput): StartPlan {
   const fixed = desiredMemory(i.spec?.memory, i.platform)
   const size = quantityBytes(fixed.limit) ?? 0
   const range = scale ?? { min: size, max: size }
-  // a rollover's standby takes the step of the larger of what the database held and what the compute it replaces has now (its limit: autoscale may have grown it past what was held, or the
-  // database has been awake for less than the 15 minutes that make a held need), so that the compute is not stepped up again by a second rollover an hour later
-  const fromLimit = scale && i.atLeast !== undefined && i.atLeast > (i.held ?? 0)
+  // a rollover's standby takes the step of what the compute it replaces needed (`held`, measured by that compute); only when that compute has measured no need (one made by an earlier release, or awake for
+  // less than the 15 minutes that make one) its limit says how big it is, and the step is the larger of the two. A limit that a short spike grew is no need: it must not lift the database into a step it does not use.
+  const fromLimit = scale && !i.measured && i.atLeast !== undefined && i.atLeast > (i.held ?? 0)
   const wanted0 = pickStep(range, fromLimit ? i.atLeast : i.held, i.settings)
   // a cap (a start refused for room, or never Ready, one step above): the step below it, down to the first, whatever the database held
   const capped = i.maxStep !== undefined && wanted0.index > i.maxStep

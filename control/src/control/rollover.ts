@@ -382,7 +382,7 @@ async function prepare(c: Ctx, oldPod: any): Promise<void> {
   const { ns, name, id, d } = c
   // the step it goes to: the one a start takes now (its owner's size, what it held), never below the step it runs in (a rollover does not shrink a running compute)
   // (never with less memory than the compute it replaces holds: autoscale may have grown it past the bottom of its step, and a standby that starts below what the sessions hold is killed as they come)
-  const plan = await sizeFor(d, { atLeast: quantityBytes(oldPod.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory) })
+  const plan = await sizeFor(d, { atLeast: quantityBytes(oldPod.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory), measured: c.carriesHeld })
   c.plan = plan
   const standbySpec = await buildSpec(d, startOf(plan), 'replica', true)
   const dep = ok(await kube('GET', depPath(name)), `read compute-${name}`).json
@@ -782,7 +782,7 @@ export async function resumeRollover(o: any): Promise<void> {
       ctx.oldStopped = true
       // the step the standby was made in (its pod's mark), so that the spec applied is the one it started with
       const made = markOf(standby)
-      ctx.plan = await sizeFor(d, { atLeast: made?.top ?? quantityBytes(standby.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory) })
+      ctx.plan = await sizeFor(d, { atLeast: made?.top ?? quantityBytes(standby.spec?.containers?.find((x: any) => x.name === 'compute')?.resources?.limits?.memory), measured: ctx.carriesHeld })
       ctx.cfg = await buildSpec(d, startOf(ctx.plan), 'primary')
       ctx.oldMax = 0
       await applySpec(ctx)
