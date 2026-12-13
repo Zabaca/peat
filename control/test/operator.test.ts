@@ -595,6 +595,22 @@ describe('what a client of a database needs, in its own namespace', () => {
     expect(r.pruned).toBe(0)
     expect(k.get('v1', 'secrets', 'shop', 'orders-dev-login')).toBeDefined() // the API server's garbage collector removes it, not the operator
   })
+  test('the login also names the pooled address (the same name with -pooled after the database\'s, at the same front door), unless the pooler is off or the platform\'s certificates come from an issuer', async () => {
+    const orders = () => k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 } } })
+    k.put(platform({ gateways: { domain: 'db.example.com' } }))
+    await reconcile(k)
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-orders-login', namespace: 'peat' }, data: { password: Buffer.from('s3cret word').toString('base64') } })
+    orders()
+    await reconcile(k)
+    const login = k.get('v1', 'secrets', 'shop', 'orders-login')
+    expect(decode(login, 'pooledHost')).toBe('orders-pooled.db.example.com')
+    expect(decode(login, 'pooledServiceHost')).toBe('orders-pooled.peat-db.svc')
+    expect(decode(login, 'pooledUrl')).toBe('postgresql://app:s3cret%20word@orders-pooled.db.example.com:5432/app?sslmode=verify-full')
+    // the pooler off: the login names no pooled address
+    k.put(platform({ gateways: { domain: 'db.example.com', pooler: { enabled: false } } }))
+    await reconcile(k)
+    expect(k.get('v1', 'secrets', 'shop', 'orders-login').data.pooledUrl).toBeUndefined()
+  })
   test('a failed list of the Databases stops the pass, and a login not there yet leaves its copy as it is: neither prunes a published copy', async () => {
     k.put(platform())
     await reconcile(k)

@@ -9,7 +9,14 @@
 //   4. replays the ClientHello to it and passes the bytes both ways untouched. TLS therefore ends at the compute.
 // A client that sends no server name, or a name that is no database, gets a TLS alert `unrecognized_name` (the client reports "tlsv1 unrecognized name"); a client that does not use TLS gets a Postgres error saying
 // what is needed. A cancel request cannot be routed (it carries no name) and is closed.
+//
+// A pooled name, `<database>-pooled.<anything>` (pooled.ts), is the one exception to step 4: its TLS ends here, with a certificate the control layer makes for the name (signed by the platform's authority). The ClientHello
+// that was read is given to a TLS server of this program's own (on the pod's loopback), which finishes the handshake; the plain connection that comes out of it is read for its startup message, which is changed (pooled.ts: the
+// database is the one name the pooler knows it by) and handed to the pooler (pgbouncer.ts), with every byte after it. A cancel request that arrives through TLS goes to the pooler as it is.
 import { type Socket, connect, createServer } from 'node:net'
+import { type TlsOptions, createServer as createTlsServer } from 'node:tls'
+import { pooledDatabase } from '../pooling'
+import { CODE, fatal, pooledStartup } from './pooled'
 
 const SSL_REQUEST = Buffer.from([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
 const ALERT_UNRECOGNIZED_NAME = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70])
@@ -111,12 +118,80 @@ export interface FrontOptions {
   /** How long the compute's answer to the SSLRequest may take: a wake is held up to the gateway's own limit (120 s). */
   upstreamMs?: number
   log?: (line: string) => void
+  /** The pooled address (absent: no pooled name is served). */
+  pooled?: {
+    /** Readies the database for a pooled client (wakes it, makes its lookup, lists it in the pooler); `error` is what the client is told. */
+    ensure: (database: string) => Promise<{ ok: true } | { ok: false; error: string }>
+    /** The certificate and key of the pooled name, or null when the database is none. */
+    cert: (database: string) => Promise<{ cert: string; key: string } | null>
+    /** The pooler's address on the pod's loopback. */
+    upstream: { host: string; port: number }
+  }
 }
 
 export function startFront(o: FrontOptions) {
   const log = o.log ?? ((l: string) => console.log(l))
   const upstreamMs = o.upstreamMs ?? 125_000
-  const counts = { accepted: 0, routed: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, failed: 0 }
+  const counts = { accepted: 0, routed: 0, pooled: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, failed: 0 }
+  // ---- the pooled names: TLS ends in a server of this program's own, on the loopback, one for each database (its certificate is the database's: Bun's TLS server takes no per-name certificate callback)
+  const servers = new Map<string, { at: number; port: Promise<number>; server: ReturnType<typeof createTlsServer> | undefined }>()
+  const poolTlsPort = (database: string): Promise<number> => {
+    const hit = servers.get(database)
+    if (hit && Date.now() - hit.at < 3_600_000) return hit.port
+    const entry: { at: number; port: Promise<number>; server: ReturnType<typeof createTlsServer> | undefined } = { at: Date.now(), server: undefined, port: undefined as unknown as Promise<number> }
+    entry.port = (async () => {
+      const c = await o.pooled!.cert(database)
+      if (!c) throw new Error('no such database')
+      const server = createTlsServer({ cert: c.cert, key: c.key, minVersion: 'TLSv1.2', ALPNProtocols: ['postgresql'] } as TlsOptions, (sock) => void servePooled(sock as unknown as Socket & { servername?: string }, database))
+      entry.server = server
+      await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => resolve()) })
+      // the server of the certificate before this one takes no new connection; those it has go on
+      if (hit?.server) setTimeout(() => hit.server!.close(), 1000)
+      return (server.address() as { port: number }).port
+    })()
+    // a certificate that could not be had is asked again at the next connection
+    entry.port.catch(() => { if (servers.get(database) === entry) servers.delete(database) })
+    servers.set(database, entry)
+    return entry.port
+  }
+  const servePooled = async (sock: Socket & { servername?: string }, database: string) => {
+    sock.setNoDelay(true)
+    sock.on('error', () => {})
+    const rd = new Reader(sock)
+    try {
+      if (!o.pooled) { sock.destroy(); return }
+      let head = await rd.take(8, 10_000)
+      // a client already in TLS does not ask again (and, for a cancel, the rest of its message follows)
+      for (let i = 0; i < 2 && (head.readUInt32BE(4) === CODE.ssl || head.readUInt32BE(4) === CODE.gss); i++) { sock.write('N'); head = await rd.take(8, 10_000) }
+      const code = head.readUInt32BE(4)
+      const length = head.readUInt32BE(0)
+      if (length < 8 || length > 10_000) { sock.destroy(); return }
+      const msg = Buffer.concat([head, length > 8 ? await rd.take(length - 8, 10_000) : Buffer.alloc(0)])
+      let out: Buffer = msg
+      if (code !== CODE.cancel) {
+        const r = pooledStartup(msg, database)
+        if (!r.ok) { counts.refusedPlain++; sock.end(fatal('3D000', r.error)); return }
+        const ready = await o.pooled.ensure(database)
+        if (!ready.ok) { counts.failed++; sock.end(fatal('57P03', `the pooled address of ${database} is not ready: ${ready.error}`)); return }
+        out = r.msg
+      }
+      const up = await new Promise<Socket>((resolve, reject) => { const s = connect(o.pooled!.upstream); s.once('connect', () => resolve(s)); s.once('error', reject) })
+      up.setNoDelay(true)
+      up.on('error', () => sock.destroy())
+      rd.stop()
+      up.write(out)
+      const more = rd.rest()
+      if (more.length) up.write(more)
+      counts.pooled++
+      sock.on('data', (d) => up.write(d))
+      up.on('data', (d) => sock.write(d))
+      const done = () => { sock.destroy(); up.destroy() }
+      sock.on('close', done); up.on('close', done)
+    } catch {
+      counts.failed++
+      sock.destroy()
+    }
+  }
   const serve = async (c: Socket) => {
     c.setNoDelay(true)
     c.on('error', () => {})
@@ -139,6 +214,23 @@ export function startFront(o: FrontOptions) {
       const name = serverNameOf(body)
       const database = name?.split('.')[0] ?? ''
       if (!name || !NAME.test(database)) { counts.refusedNoName++; c.end(ALERT_UNRECOGNIZED_NAME); return }
+      // a pooled name: its TLS ends in this program's own server, which is given what was read
+      const pooledOf = pooledDatabase(database)
+      if (pooledOf && o.pooled) {
+        const port = await poolTlsPort(pooledOf).catch(() => 0)
+        if (!port) { counts.refusedUnknown++; c.end(ALERT_UNRECOGNIZED_NAME); return }
+        const inner = connect({ host: '127.0.0.1', port })
+        inner.setNoDelay(true)
+        inner.on('error', () => c.destroy())
+        await new Promise<void>((resolve, reject) => { inner.once('connect', () => resolve()); inner.once('error', reject) })
+        rd.stop()
+        inner.write(Buffer.concat([rec, body, rd.rest()]))
+        c.on('data', (d) => inner.write(d))
+        inner.on('data', (d) => c.write(d))
+        const finished = () => { c.destroy(); inner.destroy() }
+        c.on('close', finished); inner.on('close', finished)
+        return
+      }
       let port = await o.routePort(database)
       if (port === null) { counts.refusedUnknown++; c.end(ALERT_UNRECOGNIZED_NAME); return }
       const dial = () => new Promise<Socket>((resolve, reject) => { const s = connect({ host: o.upstreamHost ?? '127.0.0.1', port: port! }); s.once('connect', () => resolve(s)); s.once('error', reject) })
@@ -175,5 +267,5 @@ export function startFront(o: FrontOptions) {
   }
   const server = createServer((c) => void serve(c))
   server.listen(o.port, '0.0.0.0', () => log(`front door: listening on ${o.port}`))
-  return { counts, server }
+  return { counts, server, close: () => { server.close(); for (const e of servers.values()) e.server?.close() } }
 }

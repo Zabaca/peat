@@ -19,7 +19,7 @@
 //   peat move <db> --pg <version> [--rehearse | --verify counts|full]  move it to a newer Postgres version under its own name, address and login (a rehearsal copies and compares every row, and switches nothing; --verify full has the move compare every row too)
 //   peat move <db> --retry | --back                        try a failed move again; go back to the last move's version while its old copy is kept
 //   peat delete <db> --yes                                 delete it: its compute at once, its data after the platform's hold
-//   peat url <db>                                          its connection URL (from its login Secret)
+//   peat url <db> [--pooled]                               its connection URL (from its login Secret); --pooled: the pooled address's (no state between transactions)
 //   peat ca [<db>]                                         the authority's certificate, for sslmode=verify-full (the one <db>'s status names)
 //   peat status                                            the platform: its phase, its release, every piece
 //   peat retry [<platform>]                                go on with a halted upgrade from the step that halted
@@ -63,7 +63,7 @@ export function parsePg(v: string | undefined): 18 | 19 {
 export function parseArgs(argv: string[]): { words: string[]; opts: Record<string, string | true> } {
   const words: string[] = [], opts: Record<string, string | true> = {}
   const takes = new Set(['n', 'namespace', 'kubeconfig', 'context', 'timeout', 'pg', 'at', 'verify', 'memory', 'request', 'min', 'max'])
-  const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'unlogged', 'in-place', 'parent', 'help', 'h'])
+  const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'unlogged', 'pooled', 'in-place', 'parent', 'help', 'h'])
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
     // -n<value> run together, as kubectl takes it
@@ -351,7 +351,10 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         const secret = o.status?.loginSecret
         if (!secret) throw new Refused(`${a} has no login yet: ${o.status?.message ?? 'it is being made'}`)
         const s = ok(await k.request('GET', `/api/v1/namespaces/${o.metadata.namespace}/secrets/${secret}`), `read ${secret}`).json
-        out.line(Buffer.from(String(s.data?.url ?? ''), 'base64').toString())
+        const field = opts['pooled'] ? 'pooledUrl' : 'url'
+        const url = Buffer.from(String(s.data?.[field] ?? ''), 'base64').toString()
+        if (!url && opts['pooled']) throw new Refused(`${a}'s login has no pooled address: the platform offers none (gateways.pooler.enabled is false, or its certificates come from an issuer), or the login is not yet updated`)
+        out.line(url)
         return 0
       }
       case 'ca': {

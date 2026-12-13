@@ -21,7 +21,8 @@ import { CNS, DB_NS, GW_NS, KEEPER_MACHINES, NS, SK_MAX_ID, SK_SUFFIX } from './
 import { hookTokenOk, kube, ok, scoped, storcon } from './control/cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './control/db-records'
 import { depPath, livePod, PROBE_EVERY_MS } from './control/compute'
-import { ClosedDb, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
+import { poolerLogin, pooledCert, readyForPooling } from './control/pooling'
+import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
 import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts } from './control/watch'
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
 import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
@@ -49,6 +50,9 @@ const CALLER_ROUTES: Record<string, [string, RegExp][]> = {
     ['GET', /^\/pod\/[a-z0-9]([a-z0-9-]{0,250}[a-z0-9])?$/],
     ['POST', /^\/gateway\/lease$/],
     ['POST', /^\/db\/[a-z][a-z0-9-]{0,30}\/(start|stop)$/],
+    // the pooled address: the pooler's login, a pooled name's certificate, a database readied for a pooled client
+    ['GET', /^\/(pooler\/login|pooled-cert\/[a-z][a-z0-9-]{0,30})$/],
+    ['POST', /^\/pooling\/[a-z][a-z0-9-]{0,30}$/],
   ],
   safekeeper: [['GET', /^\/sk\/\d+\/may-start-empty$/]],
   controller: [['PUT', /^\/hook\/[^/]+$/]],
@@ -341,6 +345,11 @@ Bun.serve({
       if (req.method === 'GET' && path === '/services') return json(await routeRows())
       if (req.method === 'GET' && path === '/compute-addrs') return json(await computeAddrs())
       if (req.method === 'GET' && path.startsWith('/route/')) { if (!DB_NAME.test(path.slice('/route/'.length))) return json({ error: 'bad name' }, 400); const d = await getDb(path.slice('/route/'.length)); return d && d.port && !d.closed ? json({ port: d.port }) : d?.closed ? json({ error: `${d.name} is closed` }, 409) : json({ error: 'no such database' }, 404) }
+      // the pooled address (control/pooling.ts): the pooler's login, a pooled name's certificate (made here by the platform's authority, handed to the gateways, never logged), a database made ready
+      if (req.method === 'GET' && path === '/pooler/login') { try { return json(await poolerLogin()) } catch (e) { return json({ error: String((e as any)?.message ?? e) }, 501) } }
+      if (req.method === 'GET' && path.startsWith('/pooled-cert/')) { const n = path.slice('/pooled-cert/'.length); if (!DB_NAME.test(n)) return json({ error: 'bad name' }, 400); const c = await pooledCert(n); return c ? json(c) : json({ error: 'no such database' }, 404) }
+      const pooling = path.match(/^\/pooling\/([a-z][a-z0-9-]{0,30})$/)
+      if (req.method === 'POST' && pooling) { const r = await readyForPooling(pooling[1]!); return r.ok ? json({ port: r.port }) : json({ error: r.error }, r.status) }
       if (req.method === 'GET' && path.startsWith('/pod/')) { if (!POD_NAME.test(path.slice(5))) return json({ error: 'bad name' }, 400); const r = await kube('GET', `/api/v1/namespaces/${CNS}/pods/${path.slice(5)}`); return json(r.json, r.status) }
       // Making a database through the API writes its Database object (in DB_NS, or `namespace`; a branch, a restore and a replica in their
       // parent's) and waits for the acting layer to make it, as the command does: one record, whoever asks.
@@ -426,6 +435,7 @@ void loop('probe machines', PROBE_EVERY_MS, probeNodes)
 void loop('reconcile computes', PROBE_EVERY_MS + 1000, reconcileComputes)
 void loop('reload renewed certificates', 300_000, reloadRenewedCerts)
 void loop('renew the certificates this layer signs', 3_600_000, renewOwnCerts)
+void loop('pooled names', 60_000, reconcilePooledNames)
 void loop('databases', 2000, reconcileDatabases)
 void loop('sizes', 5000, reconcileSizes)
 void loop('restart hours', 60_000, restartStaleComputes)

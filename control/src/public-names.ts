@@ -55,6 +55,7 @@ export const THIRD_PARTY_DOMAINS: Record<string, string> = {
   'ietf.org': 'IETF: RFCs',
   'iana.org': 'IANA: the list of top-level domains this check reads (src/tlds.txt)',
   'rfc-editor.org': 'RFCs',
+  'pgbouncer.org': 'PgBouncer: the release the control image builds the pooler from (the pooled address)',
   'rust-lang.org': 'Rust: the toolchain installer the CI images fetch (static.rust-lang.org)',
 }
 

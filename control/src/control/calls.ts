@@ -1,6 +1,7 @@
 // Part of the control layer's program (src/control.ts says what the program is): the calls that make, branch and remove a database, and the restart of a compute on an older image.
 import { beginMaking, claimPort, type Db, ensureLogin, hold, orphanedTenant, purgeHeld, readRecords } from '../records'
 import { DB_NAME, deleteAfter } from '../databases'
+import { POOLED_SUFFIX } from '../pooling'
 import { ancestorFor, computeImageFor, olderTimelineFor, requestedPgVersion } from '../storage-spec'
 import { randomBytes } from 'node:crypto'
 import { windowAt } from '../quiet-hours'
@@ -9,7 +10,7 @@ import { CNS, COMPUTE_IMAGES, DB_NS, DEFAULT_PG, PORT_BASE, RESTART_HOURS, ROLLO
 import { apply, attachedNode, del, hex32, kube, ok, pageserverHost, scoped, storcon } from './cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './db-records'
 import { depPath } from './compute'
-import { nameService, startCompute, stopCompute, stopThroughDoor, tlsSecret } from './database'
+import { applyNames, startCompute, stopCompute, stopThroughDoor, tlsSecret } from './database'
 import { bump } from './watch'
 import { isLeader } from './leader'
 import { recoveryMarks } from './databases-run'
@@ -31,7 +32,7 @@ export async function createDb(name: string, asked: unknown, namespace: string):
   ok(await storcon('POST', `/v1/tenant/${tenant}/timeline`, { new_timeline_id: timeline, pg_version: pg }), 'create timeline', [409])
   await ensureLogin(RECORDS, name, tenant, () => randomBytes(12).toString('hex'))
   const port = await claimPort(RECORDS, name, timeline, PORT_BASE, await usedPorts())
-  await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
+  await applyNames(name)
   return { name, namespace, tenant, timeline, parent: '', from: '', root: true, mode: 'primary', port, created: new Date().toISOString(), pg, closed: false }
 }
 /** A make that cannot go on until a person acts: the loop writes it as Failed, not tried again in silence. */
@@ -54,7 +55,7 @@ export async function makeBranch(from: string, name: string, at: string | undefi
   const { timeline } = ids
   const point = await createBranchTimeline(parent, timeline, at)
   const port = await claimPort(RECORDS, name, timeline, PORT_BASE, await usedPorts())
-  await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
+  await applyNames(name)
   return { db: { name, namespace, tenant: parent.tenant, timeline, parent: root, from, root: false, mode: 'primary', port, created: new Date().toISOString(), pg: parent.pg, closed: false }, ...point }
 }
 
@@ -118,7 +119,7 @@ export async function makeReplica(from: string, name: string, namespace: string)
   // a replica is a second compute on the parent's own timeline: same tenant and timeline, read only; reached like any database, through the
   // front door by its own name (its own route port and name Service), and woken and put to sleep by the gateways as a primary is
   const port = await claimPort(RECORDS, name, parent.timeline, PORT_BASE, await usedPorts())
-  await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
+  await applyNames(name)
   return { name, namespace, tenant: parent.tenant, timeline: parent.timeline, parent: root, from, root: false, mode: 'replica', port, created: new Date().toISOString(), pg: parent.pg, closed: false }
 }
 
@@ -131,6 +132,7 @@ export async function deleteDb(d: Db, holdData: boolean): Promise<void> {
   await stopCompute(name, true)
   await del(depPath(name))
   await del(`/api/v1/namespaces/${DB_NS}/services/${name}`)
+  await del(`/api/v1/namespaces/${DB_NS}/services/${name}${POOLED_SUFFIX}`)
   await del(`/apis/cert-manager.io/v1/namespaces/${CNS}/certificates/${tlsSecret(name)}`)
   await del(`/api/v1/namespaces/${CNS}/secrets/${tlsSecret(name)}`)
   await del(`/api/v1/namespaces/${CNS}/secrets/compute-${name}`)

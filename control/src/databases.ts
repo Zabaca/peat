@@ -21,7 +21,8 @@ export const DRILL = `${GROUP}/drill`
 export const DRILL_SHARED_BUFFERS = `${GROUP}/drill-shared-buffers`
 /** The buffer every compute starts with (Postgres's `shared_buffers`, read only at start). */
 export const DEFAULT_SHARED_BUFFERS = '128MB'
-export const DB_NAME = /^[a-z][a-z0-9-]{0,30}$/
+// A name that ends in `-pooled` is a database's pooled address (gateway/pooled.ts), so no database may have one: its own name would not be reachable beside it.
+export const DB_NAME = /^(?!.*-pooled$)[a-z][a-z0-9-]{0,30}$/
 
 export interface DbObject {
   metadata: { name: string; namespace: string; creationTimestamp?: string; deletionTimestamp?: string; finalizers?: string[]; annotations?: Record<string, string> }
@@ -94,7 +95,7 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
     const rec = ctx.records?.get(name)
     if (rec && rec.namespace === o.metadata.namespace) return { do: 'rebuild' }
     if (rec) return { do: 'refuse', why: `the name ${name} is taken by the database in ${rec.namespace}: a name is unique across the platform` }
-    if (!DB_NAME.test(name)) return { do: 'refuse', why: `a database's name is 1 to 31 lowercase letters, digits or hyphens, starting with a letter, not ${JSON.stringify(name)}` }
+    if (!DB_NAME.test(name)) return { do: 'refuse', why: `a database's name is 1 to 31 lowercase letters, digits or hyphens, starting with a letter and not ending in -pooled (that is the pooled address's), not ${JSON.stringify(name)}` }
     if (name.startsWith('drill') && o.metadata.annotations?.[DRILL] !== 'true') return { do: 'refuse', why: 'names that begin with drill belong to the platform\'s drills' }
     const holder = others.find((x) => x.metadata.name === name && (made(x) || older(x, o)))
     if (holder) return { do: 'refuse', why: `the name ${name} is taken by the database in ${holder.metadata.namespace}: a name is unique across the platform` }

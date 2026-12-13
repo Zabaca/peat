@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { generateKeyPairSync } from 'node:crypto'
+import { X509Certificate, generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -36,6 +36,11 @@ beforeAll(() => {
   writeFileSync(join(dir, 'auth_private_key.pem'), generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }))
   for (const e of controlEnv(r)) if (e.value !== undefined) set(e.name, e.value)
   set('KEY_DIR', dir)
+  // the platform's own authority, mounted where the control layer reads it (the pooled address is offered when it is there)
+  const authority = newCa()
+  writeFileSync(join(dir, 'tls.crt'), authority.certPem)
+  writeFileSync(join(dir, 'tls.key'), authority.keyPem)
+  set('CA_DIR', dir)
   set('POD_NAME', 'peat-control-test')
 })
 afterAll(() => {
@@ -1272,6 +1277,38 @@ describe('the warm rollover', () => {
     expect(dbObj().status.answered.rollover).toBe('asked-1')
   })
 
+  test('the pooled address: the poolers hold the database\'s transactions once the moment is chosen and before the old compute is stopped, and let them go after the switch, once each', async () => {
+    database()
+    await awake()
+    const order: string[] = []
+    const [realPause, realResume] = [roll.io.pausePool, roll.io.resumePool]
+    const realCtl = roll.io.ctl
+    roll.io.ctl = async (ip, method, path, body, t) => { if (path === '/terminate') order.push('terminate'); if (path === '/promote') order.push('promote'); return realCtl(ip, method, path, body, t) }
+    roll.io.pausePool = async (name, maxMs) => { order.push(`pause ${name} ${maxMs}`); order.push(`door ${dbObj().status.rollover.phase}`); return { poolers: 2, paused: 2, ended: 1, ms: 40, failed: 0 } }
+    roll.io.resumePool = async (name) => { order.push(`resume ${name} ${dbObj().status.rollover.phase}`) }
+    try {
+      await start()
+    } finally { roll.io.ctl = realCtl; roll.io.pausePool = realPause; roll.io.resumePool = realResume }
+    // held with the door shut and the standby caught up, right before the old compute is asked to stop; released once the standby serves
+    expect(order).toEqual(['pause orders 5000', 'door switching', 'terminate', 'promote', 'resume orders done'])
+    // the status tells what the hold did
+    expect(status().message).toContain('the pooled address held its transactions 40 ms (1 still running after 5 s ended)')
+  })
+
+  test('the pooled address: a pooler that cannot be reached does not stop the rollover, and a rollover put off before the old compute was touched releases the hold at once', async () => {
+    database()
+    await awake()
+    const order: string[] = []
+    const [realPause, realResume] = [roll.io.pausePool, roll.io.resumePool]
+    roll.io.pausePool = async () => { order.push('pause'); return null }
+    roll.io.resumePool = async () => { order.push(`resume ${dbObj().status.rollover.phase}`) }
+    try {
+      await start()
+      expect(status().phase).toBe('done')
+      expect(order).toEqual(['pause', 'resume done'])
+    } finally { roll.io.pausePool = realPause; roll.io.resumePool = realResume }
+  })
+
   test('the standby is not the database\'s compute: no row, address, current-compute answer or hook treats it as one while the rollover is under way, and the address of the database is withheld for the switch', async () => {
     database()
     await awake()
@@ -2265,6 +2302,18 @@ describe('the warm rollover', () => {
     roll.io.sleep = async (ms) => { await real(ms); if (left > 0 && --left === 0) await act() }
   }
 
+  test('the pooled address: a standby that cannot catch up is put off before the poolers are held: they are never paused for a rollover that does not switch', async () => {
+    database()
+    await awake()
+    const order: string[] = []
+    const [realPause, realResume, real] = [roll.io.pausePool, roll.io.resumePool, roll.io.sleep]
+    roll.io.sleep = async (ms) => { await real(ms); if (ms === roll.ROLLOVER_SETTLE_MS) world.replay = '0/1000000' }
+    roll.io.pausePool = async () => { order.push('pause'); return null }
+    roll.io.resumePool = async () => { order.push('resume') }
+    try { await start('step') } finally { roll.io.sleep = real; roll.io.pausePool = realPause; roll.io.resumePool = realResume }
+    expect(status().phase).toBe('waiting')
+    expect(order).toEqual([])
+  })
   test('a standby that cannot catch up with the writes that went on while the door was shut is not asked to take over: the old compute is not stopped, the rollover is put off with no failure counted', async () => {
     database()
     await awake()
@@ -3526,5 +3575,100 @@ describe('a reset to the parent and a restore in place', () => {
       expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: s.timeline, repoint: { request: 'r2', state: 'recoverable-failure' } })
       expect(obj('orders-dev').status.message).toContain('had not gone')
     } finally { nodeStates.delete('machine-9'); api.forced.clear() }
+  })
+})
+
+describe('the pooled address, on the control layer\'s side', () => {
+  const tenant = 'e'.repeat(32), timeline = 'f'.repeat(32)
+  let pooling: typeof import('../src/control/pooling')
+  let database: typeof import('../src/control/database')
+  let pooledSuffix = ''
+  let platformNs = ''
+  const dbNs = 'peat-db'
+  const orders = () => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: dbNs }, spec: {}, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, parent: '', from: '', port: 15001 } } })
+  beforeEach(async () => {
+    api = new FakeKube()
+    pooling = await import('../src/control/pooling')
+    database = await import('../src/control/database')
+    pooledSuffix = (await import('../src/pooling')).POOLED_SUFFIX
+    platformNs = (await import('../src/control/config')).NS
+    ;(await import('../src/control/db-records')).forgetDbs()
+    const log = console.log; console.log = () => {}
+    try { await leader.leaderTick() } finally { console.log = log }
+  })
+
+  test('the pooler\'s login is made on the first ask and is the same after, with the authority\'s certificate beside it', async () => {
+    expect(pooling.poolingOffered()).toBe(true)
+    const a = await pooling.poolerLogin()
+    const b = await pooling.poolerLogin()
+    expect(a.password).toMatch(/^[0-9a-f]{48}$/)
+    expect(b).toEqual(a)
+    expect(a.ca).toContain('BEGIN CERTIFICATE')
+    expect(Buffer.from(api.get('v1', 'secrets', platformNs, pooling.POOLER_SECRET).data.password, 'base64').toString()).toBe(a.password)
+  })
+
+  test('a pooled name\'s certificate is the platform authority\'s, for the database\'s pooled names alone, kept in memory (nothing stored), and made for no database that does not exist', async () => {
+    orders()
+    const c = (await pooling.pooledCert('orders'))!
+    const x = new X509Certificate(c.cert)
+    expect(x.subjectAltName).toContain('DNS:orders-pooled.peat-db.svc')
+    expect(x.subjectAltName).not.toContain('DNS:orders.peat-db.svc')
+    const ca = new X509Certificate((await pooling.poolerLogin()).ca)
+    expect(x.verify(ca.publicKey)).toBe(true)
+    expect(await pooling.pooledCert('orders')).toEqual(c)
+    expect(await pooling.pooledCert('nobody')).toBeNull()
+    // no Secret holds it
+    expect(api.all('secrets').some((sec) => JSON.stringify(sec).includes(c.key.slice(40, 80)))).toBe(false)
+  })
+
+  test('a stored verifier is matched to its password, a real one from Postgres; another password or a verifier of another kind is not', () => {
+    const real = 'SCRAM-SHA-256$4096:Ti7ytHdbRBSfTm0nAQiVCQ==$SvVlcKJSBwM8kAo0DW29U8yHsRbzwe63Nw8D4FfUnC8=:UODPuP9UzwcDkND0mRGjmiZ4+cyaoeivOy7ulUd4wqM='
+    expect(pooling.scramMatches('hunter2', real)).toBe(true)
+    expect(pooling.scramMatches('hunter3', real)).toBe(false)
+    expect(pooling.scramMatches('hunter2', 'md5abcdef')).toBe(false)
+  })
+
+  test('the lookup the database\'s own login makes: a role that can only log in and call one function, which reads one user\'s verifier and is callable by no one else', () => {
+    const sql = pooling.lookupSql('abc123').join(';\n')
+    expect(sql).toContain("create role peat_pool login password 'abc123'")
+    expect(sql).toContain('security definer')
+    expect(sql).toContain('revoke all on function peat_pool.lookup(text) from public')
+    expect(sql).toContain('grant execute on function peat_pool.lookup(text) to peat_pool')
+    expect(sql).toContain('where s.usename = u')
+    expect(sql).not.toMatch(/superuser|createrole|createdb/i)
+  })
+
+  test('a database has its two names, and the pooled one goes with it when its database goes', async () => {
+    orders()
+    await database.applyNames('orders')
+    expect(api.get('v1', 'services', dbNs, 'orders').spec.type).toBe('ExternalName')
+    const pooled = api.get('v1', 'services', dbNs, `orders${pooledSuffix}`)
+    expect(pooled.spec.externalName).toBe(api.get('v1', 'services', dbNs, 'orders').spec.externalName)
+    expect(pooled.metadata.labels['peat-pooled']).toBe('true')
+  })
+
+  test('every minute the pooled names are brought to the databases there are: one made for a database without it, one removed whose database is gone', async () => {
+    orders()
+    api.put({ apiVersion: 'v1', kind: 'Service', metadata: { name: `gone${pooledSuffix}`, namespace: dbNs, labels: { 'peat-pooled': 'true' } }, spec: { type: 'ExternalName', externalName: 'x.example.svc' } })
+    await database.reconcilePooledNames()
+    expect(api.get('v1', 'services', dbNs, `orders${pooledSuffix}`)).toBeDefined()
+    expect(api.get('v1', 'services', dbNs, `gone${pooledSuffix}`)).toBeUndefined()
+  })
+
+  test('the poolers are asked to hold a database at every gateway that is Ready, with the bound; one that fails is counted and does not stop the others, and the release goes to all', async () => {
+    const gw = (name: string, ip: string, ready = true) => api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name, namespace: 'peat-gateway', labels: { app: 'peat-gateway' } }, status: { podIP: ip, conditions: [{ type: 'Ready', status: ready ? 'True' : 'False' }] } })
+    gw('g1', '192.0.2.71'); gw('g2', '192.0.2.72'); gw('g3', '192.0.2.73', false)
+    const seen: string[] = []
+    const call = (async (url: string | URL | Request, init?: RequestInit) => {
+      seen.push(`${init?.method} ${String(url)}`)
+      if (String(url).includes('192.0.2.72')) throw new Error('refused')
+      return new Response(JSON.stringify({ paused: true, ended: 2, ms: 30 }))
+    }) as unknown as typeof fetch
+    const r = await pooling.pausePools('orders', 5000, call)
+    expect(r).toMatchObject({ poolers: 2, paused: 1, ended: 2, failed: 1 })
+    expect(seen.sort()).toEqual(['POST http://192.0.2.71:9090/pool/orders/pause?maxMs=5000', 'POST http://192.0.2.72:9090/pool/orders/pause?maxMs=5000'])
+    seen.length = 0
+    await pooling.resumePools('orders', call)
+    expect(seen.sort()).toEqual(['POST http://192.0.2.71:9090/pool/orders/resume', 'POST http://192.0.2.72:9090/pool/orders/resume'])
   })
 })

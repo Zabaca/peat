@@ -10,7 +10,7 @@ import { CACHE_RULE, CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, N
 import { apply, hex32, kube, kubeletSummary, ok, scoped, storcon } from './cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
 import { depPath, followCacheToMemory, livePod, notReadyFor, podReady } from './compute'
-import { lowerStep, nameService, startCompute, stopCompute, stopThroughDoor } from './database'
+import { applyNames, lowerStep, startCompute, stopCompute, stopThroughDoor } from './database'
 import { bump } from './watch'
 import { replacementOpen } from './safekeepers'
 import { isLeader } from './leader'
@@ -45,7 +45,7 @@ export async function reconcileDatabases() {
     if (s && s.mode === 'replica' && !s.port && !o.metadata.deletionTimestamp && recs.has(name)) {
       await (async () => {
         const port = await claimPort(RECORDS, name, s.timeline, PORT_BASE, await usedPorts())
-        await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
+        await applyNames(name)
         await saveDb({ ...s, port })
         console.log(`database: ${key}: a replica given its route (port ${port})`)
       })().catch((e) => console.log(`database ${key}: give the replica its route: ${e}`))

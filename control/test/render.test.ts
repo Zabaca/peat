@@ -291,6 +291,15 @@ describe('the ways out to the cluster itself, and the front door\'s way in', () 
     expect(doorOf(at({}, {}))).toEqual([{ namespaceSelector: {} }, { ipBlock: { cidr: '0.0.0.0/0' } }])
     expect(doorOf(at({ gateways: { allowFrom: ['203.0.113.0/24', '2001:db8::/32'] } }, {}))).toEqual([{ namespaceSelector: {} }, { ipBlock: { cidr: '203.0.113.0/24' } }, { ipBlock: { cidr: '2001:db8::/32' } }])
   })
+  test('the pooled address: the gateway is told its pooler\'s settings, and the control layer may reach a gateway\'s pooler (the one port) to hold a database around a rollover', () => {
+    const env = (ms: Manifest[]) => Object.fromEntries(named(ms, 'Deployment', 'peat-gateway').spec.template.spec.containers[0].env.map((e: any) => [e.name, e.value]))
+    expect(env(at({}, {}))).toMatchObject({ POOLER_ENABLED: 'true', POOLER_POOL_SIZE: '20', POOLER_MAX_CLIENTS: '10000' })
+    expect(env(at({ gateways: { pooler: { enabled: false, poolSize: 50, maxClients: 500 } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false', POOLER_POOL_SIZE: '50', POOLER_MAX_CLIENTS: '500' })
+    const metricsFrom = named(at({}, {}), 'NetworkPolicy', 'peat-gateway').spec.ingress.find((i: any) => i.ports.some((x: any) => x.port === 9090)).from
+    expect(JSON.stringify(metricsFrom)).toContain('peat-control')
+    const toGateways = named(at({}, {}), 'NetworkPolicy', 'peat-control').spec.egress.filter((e: any) => e.ports?.some((x: any) => x.port === 9090))
+    expect(toGateways).toHaveLength(1)
+  })
   test('the operator\'s own way out to the store, in its namespace, at the store\'s port less what the store leaves out', () => {
     const pol = named(at({}, {}), 'NetworkPolicy', 'peat-operator-store', 'peat-system')
     expect(pol.spec).toEqual({ podSelector: { matchLabels: { app: 'peat-operator' } }, policyTypes: ['Egress'], egress: [{ to: [{ ipBlock: { cidr: '0.0.0.0/0', except: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10'] } }], ports: [{ protocol: 'TCP', port: 9000 }] }] })
@@ -347,12 +356,12 @@ describe('policies', () => {
 
 describe('sizes and settings', () => {
   const mem = (m: Manifest, c = 0) => podOf(m).containers[c].resources
-  test('the defaults: a pageserver 768 MiB / 1.5 GiB, the controller 64 / 256, the broker 32 / 128, the control layer 64 / 256, a gateway 48 / 192', () => {
+  test('the defaults: a pageserver 768 MiB / 1.5 GiB, the controller 64 / 256, the broker 32 / 128, the control layer 64 / 256, a gateway 64 / 384', () => {
     expect(mem(named(all, 'StatefulSet', 'pageserver-w1'))).toMatchObject({ requests: { memory: '768Mi' }, limits: { memory: '1536Mi' } })
     expect(mem(named(all, 'Deployment', 'storage-controller'))).toMatchObject({ requests: { memory: '64Mi' }, limits: { memory: '256Mi' } })
     expect(mem(named(all, 'Deployment', 'storage-broker'))).toMatchObject({ requests: { memory: '32Mi' }, limits: { memory: '128Mi' } })
     expect(mem(named(all, 'Deployment', 'peat-control'))).toMatchObject({ requests: { memory: '64Mi' }, limits: { memory: '256Mi' } })
-    expect(mem(named(all, 'Deployment', 'peat-gateway'))).toMatchObject({ requests: { memory: '48Mi' }, limits: { memory: '192Mi' } })
+    expect(mem(named(all, 'Deployment', 'peat-gateway'))).toMatchObject({ requests: { memory: '64Mi' }, limits: { memory: '384Mi' } })
   })
   test('every container of the platform\'s pieces has a memory limit', () => {
     for (const m of workloads(all)) for (const c of podOf(m).containers) expect([m.metadata.name, c.resources?.limits?.memory !== undefined]).toEqual([m.metadata.name, true])

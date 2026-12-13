@@ -104,8 +104,12 @@ One Peat platform: its storage, its control layer, its gateways and how its data
     - **`type`** (`ClusterIP` or `LoadBalancer` or `NodePort`): The Service type. Default: `ClusterIP`.
     - **`annotations`** (group): Annotations of the Service (a load balancer's settings).
   - **`memory`** (group): The memory a gateway asks for and may use.
-    - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `48Mi`.
-    - **`limit`** (text): What it may use before it is killed. Default: `192Mi`.
+    - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `64Mi`.
+    - **`limit`** (text): What it may use before it is killed. Default: `384Mi`.
+  - **`pooler`** (group): The pooled address: beside its own name, each database has a second, `&lt;database&gt;-pooled`, at the same front door. A client of it ends its encryption at the front door and goes through one PgBouncer in transaction mode (one in each gateway), shared by every database, so that thousands of clients share a database's connections and a warm rollover holds their transactions for the length of its switch (one to two seconds) instead of cutting them. No state survives between transactions on it (session settings, temporary tables, session locks, notifications, cursors kept across transactions): an app that needs that uses the direct name. It reaches the database `app`. A platform whose certificates come from an issuer (`certificates.issuer`) has no pooled address.
+    - **`enabled`** (true or false): True (the default): the gateways run the pooler and serve the pooled names. False: they do not (the pooled names answer as no database). Default: `true`.
+    - **`poolSize`** (number): The most connections the pooler keeps open to one database. Keep it below the database's connection limit (100 in its first memory step) with room for the clients of its direct name. Default: `20`.
+    - **`maxClients`** (number): The most client connections one gateway's pooler takes, over every database. Default: `10000`.
   - **`allowFrom`** (list of texts): The address ranges a client outside the cluster may reach the front door from, as CIDRs. Default: all (0.0.0.0/0). A pod of the cluster may always reach it. A client's own address is seen only where the way in keeps it (a Service with externalTrafficPolicy Local, or a load balancer that does): through one that does not, every client comes from a machine's address. Default: `["0.0.0.0/0"]`.
 - **`network`** (group): How the pieces reach the cluster itself.
   - **`apiServer`** (group): Where the control layer and the storage controller (with records kubernetes) may reach the API server. Default: the addresses and ports of the cluster's own endpoint for it (the EndpointSlice kubernetes in default), read at every pass; given here, these instead (a cluster whose pods reach the API server through another address).

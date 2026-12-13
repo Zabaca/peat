@@ -5,7 +5,7 @@ Every database has one user, `app`, one Postgres database, `app`, and a password
 
 | Object | Holds |
 |---|---|
-| Secret `<name>-login` | `username`, `password`, `dbname`, `host`, `serviceHost`, `port` and `url` (a full connection URL) |
+| Secret `<name>-login` | `username`, `password`, `dbname`, `host`, `serviceHost`, `port` and `url` (a full connection URL), and for [the pooled address](#the-pooled-address) `pooledHost`, `pooledServiceHost` and `pooledUrl` |
 | ConfigMap `peat-ca` | `ca.crt`, the certificate authority that signed the database's certificate |
 
 Every connection is over TLS and goes through the front door, which reads the database's name from the connection and routes on it.
@@ -72,6 +72,26 @@ psql "$(peat url orders)&sslrootcert=peat-ca.crt"
 
 `allowFrom` only sees a client's own address where the way in keeps it (a Service with `externalTrafficPolicy: Local`, or a load
 balancer that does). Through one that does not, every client appears to come from a machine of the cluster.
+
+## The pooled address
+
+Beside its own name every database has a second one, `<name>-pooled` (`orders-pooled.peat-db.svc` inside the cluster, `orders-pooled.db.example.com` from outside), at the same front door, the same port,
+the same user and password. The `pooledUrl` in the login Secret is the URL of it, and `peat url <name> --pooled` prints it. Use the same `peat-ca` authority and `sslmode=verify-full`.
+
+A connection to it ends its encryption at the front door and goes through a PgBouncer in transaction mode, shared by every database (one in each gateway pod). That has two effects:
+
+- **Thousands of clients share a database's connections.** The pooler keeps at most `gateways.pooler.poolSize` (20) connections open to one database and lends one to a client for the length of a transaction.
+  A gateway takes up to `gateways.pooler.maxClients` (10,000) client connections.
+- **A warm rollover does not cut a pooled client.** From the moment the switch is chosen, the pooler holds the database's new transactions, lets the running ones finish (one still running 5 s later is ended, and its client
+  sees a closed connection), and lets them go on against the new compute once it serves. A pooled client waits one to two seconds and sees no error; a client of the direct name has its connection cut.
+
+What it costs: **no state survives between transactions.** Session settings (`SET` outside a transaction), temporary tables, session-level advisory locks, `LISTEN`/`NOTIFY`, `WITH HOLD` cursors and anything else kept
+by a connection are not safe on it, as with any PgBouncer in transaction mode. Prepared statements made with the protocol (what most drivers use) are kept. It reaches the database `app`, as every login does; use
+the direct name for a tool that needs the rest (a migration tool that takes a lock for its whole run, `pg_dump`, logical replication). The pooled address is offered when the platform signs its own certificates
+(not with `certificates.issuer`) and `gateways.pooler.enabled` is not `false`.
+
+A pooled database still sleeps and wakes: the pooler closes a connection it has not used for a minute, so a database whose clients are quiet has no session at the front door and sleeps at its idle time;
+the next query of a pooled client wakes it, as a connection to the direct name does (the first query waits while the compute starts).
 
 ## The first connection after a sleep
 

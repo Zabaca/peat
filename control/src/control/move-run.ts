@@ -12,7 +12,8 @@ import { CNS, COMPUTE_IMAGES, DB_NS, NS, PORT_BASE } from './config'
 import { API, apply, del, hex32, kube, ok, SA, storcon } from './cluster'
 import { dbObjects, getDb, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
 import { depPath, livePod, podReady, scram } from './compute'
-import { nameService, startCompute, stopCompute, tlsSecret } from './database'
+import { POOLED_SUFFIX } from '../pooling'
+import { applyNames, startCompute, stopCompute, tlsSecret } from './database'
 import { leading, NotLeading } from './leader'
 import { usedPorts } from './calls'
 import { MOVE_SETTLE_MS } from './databases-run'
@@ -252,7 +253,7 @@ async function finishSwitch(ns: string, name: string): Promise<void> {
     await makeCopyObject(ns, old, name, d.pg, new Date(Date.now() + durationMs(String(o.spec?.keepOldFor ?? '30d'))).toISOString())
     await saveDb(oldRec, { phase: 'Ready', message: `the copy of ${name} on Postgres ${d.pg} its move left, asleep: deleted after keepOldFor` })
     ok(await kube('PATCH', dbObjectPath(ns, old), { metadata: { annotations: { [COPYING]: null } } }, 'application/merge-patch+json'), `release ${old}`)
-    await apply(`/api/v1/namespaces/${DB_NS}/services`, old, nameService(old))
+    await applyNames(old)
     leading(`move ${key}: the switch`)
     await saveDb({ ...d, timeline: mv.toTimeline!, pg: mv.to! })
     // the next start makes the compute again on the new version's image, its spec written afresh
@@ -340,7 +341,7 @@ async function finishMoveBack(ns: string, name: string): Promise<void> {
         const newerRec: Db = { name: newer, namespace: ns, tenant: d.tenant, timeline: mv.newerTimeline!, parent: d.root ? d.name : d.parent, from: name, root: false, mode: 'primary', port: await claimPort(RECORDS, newer, mv.newerTimeline!, PORT_BASE, await usedPorts()), created: new Date().toISOString(), pg: mv.to!, closed: false }
         await saveDb(newerRec, { phase: 'Ready', message: `what ${name} held on Postgres ${mv.to} when it went back to ${mv.from}, asleep: deleted after keepOldFor` })
         ok(await kube('PATCH', dbObjectPath(ns, newer), { metadata: { annotations: { [COPYING]: null } } }, 'application/merge-patch+json'), `release ${newer}`)
-        await apply(`/api/v1/namespaces/${DB_NS}/services`, newer, nameService(newer))
+        await applyNames(newer)
       } else if (step === 'repoint') {
         await saveDb({ ...d, timeline: mv.oldTimeline!, pg: mv.from! })
       } else if (step === 'drop-old') {
@@ -350,6 +351,7 @@ async function finishMoveBack(ns: string, name: string): Promise<void> {
         ok(await kube('PATCH', dbObjectPath(ns, old), { metadata: { finalizers: null } }, 'application/merge-patch+json'), `release ${old}`, [404])
         ok(await kube('DELETE', dbObjectPath(ns, old)), `remove ${old}`, [404])
         await del(`/api/v1/namespaces/${DB_NS}/services/${old}`)
+        await del(`/api/v1/namespaces/${DB_NS}/services/${old}${POOLED_SUFFIX}`)
         if (port) await del(`/api/v1/namespaces/${NS}/configmaps/port-${port}`)
         for (const path of [depPath(old), `/api/v1/namespaces/${CNS}/secrets/compute-${old}`]) await del(path)
       } else {

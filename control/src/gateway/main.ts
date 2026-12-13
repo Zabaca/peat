@@ -6,6 +6,7 @@ import { createGateway } from './gateway'
 import { neonApi } from './neon-api'
 import { startFront } from './front'
 import { gatewaySettings } from './settings'
+import { DEFAULT_POOLER, Pooler, podPoolerIo } from './pgbouncer'
 
 const s = gatewaySettings()
 const CONTROL = s.controlUrl
@@ -56,12 +57,27 @@ const gateway = createGateway({
   stallMs: 300_000,
 })
 gateway.start()
+// The pooler (pgbouncer.ts): one PgBouncer beside the front door, for the pooled names. It is off when POOLER_ENABLED is `false` (the Platform's `gateways.pooler.enabled`).
+const poolerOn = process.env['POOLER_ENABLED'] !== 'false'
+const poolerSettings = { ...DEFAULT_POOLER, poolSize: Number(process.env['POOLER_POOL_SIZE']) || DEFAULT_POOLER.poolSize, maxClients: Number(process.env['POOLER_MAX_CLIENTS']) || DEFAULT_POOLER.maxClients }
+const controlJson = async (url: string, init?: RequestInit): Promise<any> => {
+  const r = await fetch(url, { ...init, signal: AbortSignal.timeout(150_000) })
+  const body = await r.json().catch(() => ({}))
+  return r.ok ? body : { error: body?.error ?? `${r.status}` }
+}
+const pooler = new Pooler(podPoolerIo(poolerSettings, CONTROL, controlJson), poolerSettings)
+if (poolerOn) void pooler.run().catch((e) => console.log(`pooler: ${e}`))
 const ports = new Map<string, { port: number; at: number }>()
 // one read of the routes at a time, shared by every caller that asks for one meanwhile
 let reading: Promise<void> | undefined
 startFront({
   port: s.frontPort,
   refresh: () => (reading ??= gateway.refresh().finally(() => { reading = undefined })),
+  pooled: poolerOn ? {
+    ensure: (database) => pooler.ensure(database),
+    cert: async (database) => { const r = await controlJson(`${CONTROL}/pooled-cert/${encodeURIComponent(database)}`); return r?.cert && r?.key ? { cert: String(r.cert), key: String(r.key) } : null },
+    upstream: { host: '127.0.0.1', port: poolerSettings.port },
+  } : undefined,
   routePort: async (database, fresh) => {
     const hit = ports.get(database)
     if (hit && !fresh && Date.now() - hit.at < 30_000) return hit.port
@@ -82,8 +98,17 @@ setInterval(() => Bun.gc(true), 30_000).unref()
 Bun.serve({
   hostname: '0.0.0.0',
   port: s.metricsPort,
-  fetch: (req) => {
-    if (new URL(req.url).pathname === '/activity') return Response.json(Object.fromEntries([...lastOpen].map(([db, at]) => [db, Date.now() - at])))
+  fetch: async (req) => {
+    const path = new URL(req.url).pathname
+    if (path === '/activity') return Response.json(Object.fromEntries([...lastOpen].map(([db, at]) => [db, Date.now() - at])))
+    // the control layer's pause of a database's pooled transactions around a rollover's switch (control/pooling.ts)
+    const pool = path.match(/^\/pool\/([a-z][a-z0-9-]{0,30})\/(pause|resume)$/)
+    if (pool && req.method === 'POST') {
+      if (!poolerOn) return Response.json({ paused: false, ended: 0, ms: 0, note: 'the pooler is off' })
+      if (pool[2] === 'resume') return Response.json(await pooler.resume(pool[1]!))
+      const maxMs = Math.min(Math.max(Number(new URL(req.url).searchParams.get('maxMs')) || 5000, 100), 60_000)
+      return Response.json(await pooler.pause(pool[1]!, maxMs))
+    }
     return gateway.handle(req)
   },
 })
