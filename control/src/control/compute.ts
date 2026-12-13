@@ -1,7 +1,7 @@
 // Part of the control layer's program (src/control.ts says what the program is): a compute: its spec, the key compute_ctl trusts, and the Deployment of one pod it is.
 import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as edSign } from 'node:crypto'
 import { type Db, dbObjectPath } from '../records'
-import { sharedBuffersOf } from '../databases'
+import { READY_ASLEEP, sharedBuffersOf } from '../databases'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
 import { computeImageFor, placementPatch } from '../storage-spec'
 import { CACHE_RULE, CNS, COMPUTE_IMAGES, CONTROL_URL, LFC_STATE, COMPUTE_SETTINGS_STAMP, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
@@ -375,7 +375,7 @@ export async function replicaCatchup(d: Db, lsn: string | null): Promise<void> {
       if (lsn && took >= REPLICA_CATCHUP_S) {
         console.log(`replica ${d.name}: Ready ${took} s after starting, at the bound, not seen caught up to ${lsn}`)
         await patchDbStatus(d.namespace, d.name, { message: `${CATCHUP_NOTE} (${lsn}) within ${REPLICA_CATCHUP_S} s: a read may miss the newest writes until it catches up (the safekeepers or the pageserver are slow)` })
-      } else if (message.startsWith(CATCHUP_NOTE)) await patchDbStatus(d.namespace, d.name, { message: 'ready: it sleeps until a client connects' })
+      } else if (message.startsWith(CATCHUP_NOTE)) await patchDbStatus(d.namespace, d.name, { message: READY_ASLEEP })
       return
     }
     await new Promise((res) => setTimeout(res, 1000))

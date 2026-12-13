@@ -6,7 +6,7 @@ import { claimPort, type Db, DB_API, dbObjectPath, readRecords } from '../record
 import { computeImageFor, PG_VERSIONS } from '../storage-spec'
 import { randomBytes } from 'node:crypto'
 import { durationMs } from '../api/schema'
-import { COPYING, DELETE_AFTER, FINALIZER } from '../databases'
+import { COPYING, DELETE_AFTER, FINALIZER, READY_ASLEEP } from '../databases'
 import { GROUP } from '../names'
 import { CNS, COMPUTE_IMAGES, DB_NS, NS, PORT_BASE } from './config'
 import { API, apply, del, hex32, kube, ok, SA, storcon } from './cluster'
@@ -114,7 +114,7 @@ export async function runMove(ns: string, name: string): Promise<void> {
     mv = { ...mv, ...m }
     await patchDbStatus(ns, name, { move: withoutPods(mv), ...more })
   }
-  const doorBack = () => (o.spec?.closed ? { phase: 'Closed', message: 'closed: every connection is refused until it is opened' } : { phase: 'Ready', message: 'ready: it sleeps until a client connects' })
+  const doorBack = () => (o.spec?.closed ? { phase: 'Closed', message: 'closed: every connection is refused until it is opened' } : { phase: 'Ready', message: READY_ASLEEP })
   if (!mv.state || MOVE_STATES_DONE.includes(mv.state)) {
     const a = moveAction(o, PG_VERSIONS)
     if (a.do !== 'start') return

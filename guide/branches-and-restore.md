@@ -84,6 +84,15 @@ request was, and would drop what was written since.
 A reset takes the parent's Postgres version with its data: after the parent has moved to a newer version, a reset child is on that
 version too. A child whose own `pgVersion` names another version is refused until it is changed or removed.
 
+When the storage controller cannot make the replacement timeline for a reason of its own (for example, a shard split of the tenant under
+way), the control layer asks again with a growing wait, 2 seconds doubling to 60, and `status.repoint.message` says which try it is of
+8 and when the next ask is. After the eighth the operation ends as refused with that reason, its replacement removed and the database
+serving on its old timeline; ask again once the storage is settled.
+
+If two control layers meet in the middle of a switch (the acting one changed), the record is written only on the version the old one
+read: a write it makes after the new one gave the operation up is refused, so the database's record never names a timeline that was
+removed.
+
 A warm rollover of the database's compute ([rollover.md](rollover.md)) ends first: the switch waits for it, and no rollover
 starts on a database that is being reset or restored.
 

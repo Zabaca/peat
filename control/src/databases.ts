@@ -22,6 +22,13 @@ export const DRILL_SHARED_BUFFERS = `${GROUP}/drill-shared-buffers`
 /** The buffer every compute starts with (Postgres's `shared_buffers`, read only at start). */
 export const DEFAULT_SHARED_BUFFERS = '128MB'
 export const DB_NAME = /^[a-z][a-z0-9-]{0,30}$/
+/**
+ * The message of a database that is made and not yet Ready: its record is written, and its login is still to be published in its own namespace (the operator's, which the control layer cannot read). The
+ * database stays `Creating` with this message until the operator has published the login, and then makes it Ready (reconcile.ts): `Ready` therefore means a client can read its login.
+ */
+export const LOGIN_WAIT = 'made: its login is being published to its namespace'
+/** What a database's status says once it is Ready after a make: it sleeps until a client connects. */
+export const READY_ASLEEP = 'ready: it sleeps until a client connects'
 
 export interface DbObject {
   metadata: { name: string; namespace: string; creationTimestamp?: string; deletionTimestamp?: string; finalizers?: string[]; annotations?: Record<string, string> }
