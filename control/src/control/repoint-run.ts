@@ -83,6 +83,14 @@ const doing = (mark: Mark) => mark.kind === 'reset' ? `resetting from ${mark.sou
 /** What the status says of the operation, whole: a field the last operation wrote and this one has not (its point, its position) is cleared, not kept (the status is merged). */
 const about = (mark: Mark) => ({ kind: mark.kind, request: mark.request, source: mark.source, at: mark.at || null, fromTimeline: mark.oldTimeline, toTimeline: mark.newTimeline, lsn: mark.lsn || null })
 const doorOf = (object: any) => object.spec?.closed === true ? 'Closed' : 'Ready'
+/**
+ * `awake` as the compute's Deployment has it now (one replica). The switch's stop does not write the database asleep (see `repointIo.stop`), so a switch that ends after its stop, failed or given up,
+ * writes it itself, in the status write that says so: else the status keeps `awake: true` with no compute running. Nothing when the Deployment cannot be read (the status is left as it was).
+ */
+const awakeOf = async (name: string): Promise<{ awake?: boolean }> => {
+  const dep = await kube('GET', depPath(name)).catch(() => null)
+  return dep && (dep.status === 200 || dep.status === 404) ? { awake: dep.status === 200 && dep.json.spec?.replicas === 1 } : {}
+}
 
 /** The mark's version as this control layer last read or wrote it: its next write is refused when another wrote the mark since (a leader change in the middle of an operation). */
 const versions = new WeakMap<Mark, string>()
@@ -169,7 +177,7 @@ async function giveUp(ns: string, name: string, object: any, mark: Mark, why: st
   }
   await dropReplacement(mark)
   await patchDbStatus(ns, name, {
-    phase: doorOf(object), message: `${mark.kind} given up: ${why}`,
+    phase: doorOf(object), message: `${mark.kind} given up: ${why}`, ...await awakeOf(name),
     ...(answer ? { answered: { [mark.kind]: mark.request } } : {}),
     repoint: { ...about(mark), state: 'refused', message: `given up: ${why}` },
   })
@@ -352,6 +360,8 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
     if (mark.phase === 'switching') await mendRecord(ns, name, mark).catch((mend) => console.log(`repoint ${key}: its stored record is looked at again on the next pass: ${mend}`))
     // a door this operation shut is opened again while the record still names the old timeline: the database serves on it while the operation waits or is tried again
     const door = mark.phase === 'switching' ? { phase: doorOf(object) } : {}
+    // past the preparing step the compute may have been stopped by an earlier pass or this one: the status says what the Deployment says, in the same write
+    const awake = mark.phase === 'preparing' ? {} : await awakeOf(name)
     // a refusal ends the operation, and its replacement timeline with it: one may exist from an earlier try whose answer was lost. Not removed, the refusal is not written and the mark stays, so
     // the next pass refuses again and removes it then: the mark is the only thing that names the timeline
     if (e instanceof Refused && mark.phase === 'preparing' && await dropReplacement(mark).then(() => true, (drop) => { console.log(`repoint ${key}: the unused replacement timeline of a refused ${mark.kind} is not removed yet: ${drop}`); return false })) {
@@ -362,11 +372,11 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
     // the storage is still making the replacement (an earlier try's creation that outlived its answer): nothing failed, and the next pass asks again for the same timeline
     if (e instanceof StillCreating) e = new Waiting(`${doing(mark)}: the storage is still making the replacement timeline`)
     if (e instanceof Waiting) {
-      await patchDbStatus(ns, name, { ...door, message: e.message, repoint: { ...about(mark), state: mark.phase === 'preparing' ? 'preparing' : 'switching', message: e.message } }).catch((patch) => console.log(`repoint ${key}: record the wait: ${patch}`))
+      await patchDbStatus(ns, name, { ...door, ...awake, message: e.message, repoint: { ...about(mark), state: mark.phase === 'preparing' ? 'preparing' : 'switching', message: e.message } }).catch((patch) => console.log(`repoint ${key}: record the wait: ${patch}`))
       return
     }
     await patchDbStatus(ns, name, {
-      ...door,
+      ...door, ...awake,
       message: `${mark.kind} is recoverable and will be retried: ${String(e).slice(0, 300)}`,
       repoint: { ...about(mark), state: 'recoverable-failure', message: String(e).slice(0, 500) },
     }).catch((patch) => console.log(`repoint ${key}: record failure: ${patch}`))
