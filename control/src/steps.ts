@@ -133,6 +133,8 @@ export interface PlanInput {
   maxStep?: number
   /** The most memory any machine can give a compute (the largest allocatable memory of the platform's machines), in bytes; undefined when not known. A step whose request is more is not started in. */
   placeable?: number
+  /** A rollover's standby never starts with less memory than the compute it replaces holds now (its limit, which autoscale may have grown past its step's bottom): a smaller one would be killed as its sessions come, or shrink what the database was using. Within the range. */
+  atLeast?: number
   now: number
 }
 
@@ -156,7 +158,7 @@ export function planStart(i: PlanInput): StartPlan {
     const start = stepStart(step, most, i.settings)
     // an autoscaled compute starts no lower than its step's bottom (and never goes below it while it runs); the first step has none
     const floor = step.bottom
-    const limit = scale ? Math.max(scale.min, floor) : size
+    const limit = scale ? Math.max(scale.min, floor, Math.min(scale.max, i.atLeast ?? 0)) : size
     const wanted = scale ? scaledRequest(i.spec?.memory?.request, i.platform.request, scale.min) : fixed.request
     // a request above the limit is refused by Kubernetes, so the floor is cut to it
     const request = Math.min(limit, Math.max(quantityBytes(wanted) ?? 0, start.requestFloor))

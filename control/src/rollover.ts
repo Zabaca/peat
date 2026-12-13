@@ -68,6 +68,9 @@ export interface RolloverStatus {
   unlogged?: number
   /** When a release's stale compute was first seen, and when it is rolled at the latest. */
   staleSince?: string
+  /** Step-ups by growth (its memory need passed the top of its step) that ended well in the last day, and when that day began: past `stepUpsPerDay` a database takes no more by itself until the day is over. */
+  stepUps?: number
+  stepUpsSince?: string
   /** What the last rollover measured: how long no compute accepted a connection, how many sessions it cut, what the cache carried. */
   gapMs?: number
   sessionsCut?: number
@@ -90,8 +93,12 @@ export interface RolloverSettings {
   drainWaitMs: number
   /** The platform operator's clearing of the platform-wide stop: failures of a switch before this time (ms since the epoch; 0 for never) are not counted. */
   resumeAfter: number
+  /** The platform's step-up switch: a database whose memory need passes the top of its step rolls over into the step it needs by itself. Off: it takes that step at its next start. Drill databases are stepped whatever it says. */
+  stepUp: boolean
+  /** How many times a day a database steps up by itself (growth): a database that keeps filling whatever memory it is given is not followed up the table for ever. */
+  stepUpsPerDay: number
 }
-export const DEFAULT_ROLLOVER_SETTINGS: RolloverSettings = { enabled: true, longTransactionMs: 5000, waitMs: 120_000, putOffMs: 900_000, failuresPerDay: 3, staleAfterMs: 86_400_000, drainWaitMs: 600_000, resumeAfter: 0 }
+export const DEFAULT_ROLLOVER_SETTINGS: RolloverSettings = { enabled: true, longTransactionMs: 5000, waitMs: 120_000, putOffMs: 900_000, failuresPerDay: 3, staleAfterMs: 86_400_000, drainWaitMs: 600_000, resumeAfter: 0, stepUp: true, stepUpsPerDay: 3 }
 export const rolloverSettingsOf = (env: Record<string, string | undefined>): RolloverSettings => {
   const n = (k: string, f: number) => { const v = Number(env[k]); return env[k] && Number.isFinite(v) && v >= 0 ? v : f }
   const ms = (k: string, f: number) => { try { return env[k] ? durationMs(String(env[k])) : f } catch { return f } }
@@ -104,6 +111,8 @@ export const rolloverSettingsOf = (env: Record<string, string | undefined>): Rol
     staleAfterMs: ms('ROLLOVER_STALE_AFTER', DEFAULT_ROLLOVER_SETTINGS.staleAfterMs),
     drainWaitMs: ms('ROLLOVER_DRAIN_WAIT', DEFAULT_ROLLOVER_SETTINGS.drainWaitMs),
     resumeAfter: Number.isFinite(Date.parse(String(env['ROLLOVER_RESUME_AFTER'] ?? ''))) ? Date.parse(String(env['ROLLOVER_RESUME_AFTER'])) : 0,
+    stepUp: env['ROLLOVER_STEP_UP'] !== 'false',
+    stepUpsPerDay: Math.max(1, Math.floor(n('ROLLOVER_STEP_UPS_PER_DAY', DEFAULT_ROLLOVER_SETTINGS.stepUpsPerDay))),
   }
 }
 
@@ -166,6 +175,8 @@ export interface RolloverFacts {
   command: boolean
   /** The step its owner's range or size gives is above the step the compute runs in. */
   stepUp: boolean
+  /** Why the compute's memory need (held for 15 minutes, counting the data it reads) passes the top of the step it runs in while its owner's most allows a higher one and a machine can place it, or null: the growth trigger. Not asked of a database the platform's step-up switch is off for. */
+  stepGrowth?: string | null
   /** Why the compute is stale, or null. */
   stale: string | null
   /** The machines other rollovers hold. */
@@ -185,7 +196,7 @@ export interface RolloverFacts {
 }
 export type RolloverVerdict =
   | { kind: 'none' }
-  | { kind: 'start'; trigger: RolloverKind; why: string; /** A drain that has waited as long as it will may end a long transaction and empty unlogged tables (the machine is being removed). */ force?: boolean }
+  | { kind: 'start'; trigger: RolloverKind; why: string; /** The step-up is a growth's (its memory need passed its step's top), not its owner's change of size: it counts toward the day's step-ups. */ growth?: boolean; /** A drain that has waited as long as it will may end a long transaction and empty unlogged tables (the machine is being removed). */ force?: boolean }
   | { kind: 'wait'; message: string; until?: number; staleSince?: number }
   | { kind: 'stopped'; message: string }
 
@@ -193,6 +204,11 @@ export type RolloverVerdict =
 export function failuresToday(s: RolloverStatus | undefined, now: number): number {
   const since = Date.parse(String(s?.failuresSince ?? ''))
   return s?.failures && Number.isFinite(since) && now - since < 86_400_000 ? s.failures : 0
+}
+/** The step-ups by growth that ended well in the day that began at `stepUpsSince`. */
+export function stepUpsToday(s: RolloverStatus | undefined, now: number): number {
+  const since = Date.parse(String(s?.stepUpsSince ?? ''))
+  return s?.stepUps && Number.isFinite(since) && now - since < 86_400_000 ? s.stepUps : 0
 }
 const windowText = (w: Window) => `${w.start} to ${w.end}${w.timeZone ? ` ${w.timeZone}` : ' UTC'}`
 
@@ -211,7 +227,8 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
   if (rolloverActive(s)) return { kind: 'none' }
   // a drain is a person's doing (they cordoned the machine): the owner's opt-out does not keep the compute where it must go, and the stops below do not hold it
   if (!f.command && f.optOut && !f.drain) return { kind: 'none' }
-  const trigger: { kind: RolloverKind; why: string } | null = f.command ? { kind: 'command', why: 'asked for with requests.rollover' } : f.drain ? { kind: 'drain', why: f.drain } : f.resizeStuck ? { kind: 'resize', why: f.resizeStuck } : f.stepUp ? { kind: 'step', why: "the memory its owner asks for is above the step its compute runs in" } : f.stale ? { kind: 'release', why: f.stale } : null
+  const growth = !f.command && !f.drain && !f.resizeStuck && !f.stepUp && !!f.stepGrowth
+  const trigger: { kind: RolloverKind; why: string } | null = f.command ? { kind: 'command', why: 'asked for with requests.rollover' } : f.drain ? { kind: 'drain', why: f.drain } : f.resizeStuck ? { kind: 'resize', why: f.resizeStuck } : f.stepUp ? { kind: 'step', why: "the memory its owner asks for is above the step its compute runs in" } : f.stepGrowth ? { kind: 'step', why: f.stepGrowth } : f.stale ? { kind: 'release', why: f.stale } : null
   if (!trigger) return s?.staleSince && !f.stale ? { kind: 'wait', message: '' } : { kind: 'none' }
   // a person's request and a drain go at once, at any hour, and neither is held by the stops or the hour between two automatic rollovers
   const person = f.command || trigger.kind === 'drain'
@@ -219,6 +236,8 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
     // until a rollover of it ends well (a person's request asks for one; one that is only put off does not clear the stop): the stop does not age out
     if (s?.stoppedAt || s?.phase === 'stopped' || failuresToday(s, f.now) >= f.settings.failuresPerDay) return { kind: 'stopped', message: `stopped: ${failuresToday(s, f.now) || f.settings.failuresPerDay} rollovers failed in a day; it starts no more by itself until a person asks for one (peat rollover <name>)` }
     if (f.platformStop) return { kind: 'wait', message: f.platformStop }
+    // a database that has stepped up as often as a day allows is not followed up the table for ever: whatever memory it is given, it fills (a leak, a cache that takes all it is given); a person's request still rolls it
+    if (growth && stepUpsToday(s, f.now) >= f.settings.stepUpsPerDay) return { kind: 'wait', message: `it has stepped up ${stepUpsToday(s, f.now)} times in a day (the most it does by itself, computes.rollover.stepUpsPerDay) and still needs more than its step's top: ${f.stepGrowth}; it takes another step by itself after the day, or when a person asks (peat rollover <name>)`, until: Date.parse(String(s?.stepUpsSince ?? '')) + 86_400_000 }
     // an automatic rollover that ended well an hour ago at most is not followed by another automatic one (a step it cannot reach, a stale mark that does not clear: no loop); a person's request is not one of those
     const done = s?.phase === 'done' && s.kind !== 'command' ? Date.parse(String(s.endedAt ?? '')) : NaN
     if (Number.isFinite(done) && f.now - done < AUTOMATIC_EVERY_MS) return { kind: 'none' }
@@ -229,8 +248,8 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
     const holds = trigger.kind !== 'drain' || s?.kind === 'drain'
     if (holds && Number.isFinite(putOff) && putOff > f.now) return { kind: 'wait', message: String(s?.message ?? 'put off'), until: putOff }
   }
-  // the quiet hours hold the platform's own doing (a stale compute); a person's request and a person's resize go at once
-  const quiet = trigger.kind === 'release' ? windowAt(f.quiet, new Date(f.now)) : null
+  // the quiet hours hold the platform's own doing (a stale compute, a database that grew past its step); a person's request and a person's resize go at once
+  const quiet = trigger.kind === 'release' || growth ? windowAt(f.quiet, new Date(f.now)) : null
   if (quiet) return { kind: 'wait', message: `waits for the end of the platform's quiet hours (${windowText(quiet)})`, until: f.now + 60_000 }
   if (f.node && f.busyNodes.has(f.node)) return { kind: 'wait', message: `waits for another rollover on its machine ${f.node} to end`, until: f.now + 10_000 }
   if (trigger.kind === 'release') {
@@ -240,7 +259,7 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
       if (!windowAt(f.restartHours, new Date(f.now))) return { kind: 'wait', message: `stale (${trigger.why}): rolled in the restart hours`, staleSince: first }
     } else if (f.now - first < f.settings.staleAfterMs) return { kind: 'wait', message: `stale (${trigger.why}): rolled ${Math.round(f.settings.staleAfterMs / 3_600_000)} h after it was first seen`, staleSince: first }
   }
-  return { kind: 'start', trigger: trigger.kind, why: trigger.why, ...(trigger.kind === 'drain' && f.drainRemoval ? { force: true } : {}) }
+  return { kind: 'start', trigger: trigger.kind, why: trigger.why, ...(growth ? { growth: true } : {}), ...(trigger.kind === 'drain' && f.drainRemoval ? { force: true } : {}) }
 }
 
 /** How many databases must have had the switch of an automatic rollover fail, within the window below and since the platform operator last cleared it, for every automatic rollover on the platform to stop: one database failing is its own trouble, two may be chance, three is a pattern (a release that rolls badly), and the cost of stopping early is small (a stale compute takes the settings at its next sleep or in the restart hours, as before). */

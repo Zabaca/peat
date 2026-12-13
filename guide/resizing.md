@@ -66,6 +66,7 @@ up to 1 GiB gets exactly the settings every database had before steps. All the n
 buffer is at worst an eighth of the memory (just above a step's bottom, where the buffer is a quarter of the bottom); with steps four times
 as wide it fell to a sixteenth. The price is twice as many changes of step as a database grows, each one a [warm rollover](rollover.md)
 when it is awake. `computes.steps.width: 4` gives the wider table back (1 to 4, 4 to 16, 16 to 64 GiB).
+A database that grows steadily from under 1 GiB to 64 GiB steps up six times in its life (at 1, 2, 4, 8, 16 and 32 GiB), once for each doubling of what it needs: one that grows by a tenth a month rolls about every seven months, one that doubles every day rolls daily (and no more than three times a day), and one that jumps over several steps at once, a bulk load, rolls once, into the step that holds it.
 
 **A change of the width moves no running compute at once.** A compute is judged against the step it started in (its pod records the step's
 bottom and top), never against the table of now, so the change starts no rollover by itself and the owner's own resize is judged the same
@@ -103,10 +104,12 @@ rolled for a step either: it is stale, and the same restart hours replace it.
 A database takes its step **at its next start**, not while it runs; a running database keeps the settings it started with. The one
 exception is its owner's size: when you give an awake database a size or a range whose least is in a higher step than its compute started
 in, the platform replaces its compute by a [warm rollover](rollover.md), so that it has the higher step's buffer and connection limit
-within seconds, with no cold start. Growth by autoscale never does (it keeps its step until it next starts). The
+within seconds, with no cold start. A database with a range whose memory need has passed the top of its step for 15 minutes in a row takes the
+step it needs by a warm rollover too, outside the quiet hours and at most once an hour and three times a day ([when it starts](rollover.md#when-it-starts));
+`peat show` and `status.step.next` say that it is coming, or what holds it. Stepping down never happens while it is awake: the next start takes the smaller step. The
 Database's `status.step` says the step it started in and why: its bottom and top, the buffer and connection limit, the cache's largest
 size, and `held`, the most it needed for 15 minutes in a row (the data it read counts for no more than the memory it had). `held` is kept
-through the next start and cleared once that compute is Ready (as is `cap`). The step is Peat's choice and is never written into the Database's spec.
+through the next start and cleared once that compute is Ready (as is `cap`); a warm rollover carries it to the compute that takes over, because a rollover goes on with the same awake period, so a database that stepped up and goes to sleep soon after wakes in the step it grew into. The step is Peat's choice and is never written into the Database's spec.
 
 ## When a size cannot be given
 

@@ -61,10 +61,28 @@ old compute is not touched.
   below, only when it ends well: a request that is put off (no room, a long transaction, unlogged rows) clears nothing.
 - **Its size is in a higher step than its compute runs in**, because you gave it a larger fixed size or a higher range: your resize
   goes at once, at any hour, too. The new compute has the higher step's buffer and connection limit. A size that no machine can
-  hold does not count (the compute runs in the highest step a machine can place, and that is the step it is judged against), growth
-  by autoscale never starts one (a database that grows by itself keeps its step until it next starts), and a lower size never does. A compute
+  hold does not count (the compute runs in the highest step a machine can place, and that is the step it is judged against), and a lower size never does. A compute
   with no step recorded (made by a release older than the memory steps) is never rolled for one: it is stale, and the restart hours replace
   it (and the new compute records its step). An upgrade therefore replaces no database at once.
+- **Its memory need has passed the top of its step** (a database with a range, `--min` and `--max`): autoscale gives it memory in place,
+  but the buffer and the connection limit are fixed when its compute starts, so a database that needs more than its step's top for
+  15 minutes in a row (what its sessions hold, or the data it reads when that is more) is rolled warm into the step that holds what it
+  needs, within its most: a jump of several steps is one rollover. It is the platform's own doing, so it follows the rules a stale compute
+  does: never inside `upgrades.quietHours`, one automatic rollover an hour, not for a database whose owner turned automatic rollovers off,
+  one machine at a time, and only where a machine has room for the standby. The standby never starts with less memory than the compute it
+  replaces holds now. **Stepping down never happens while the database is awake:** the next start (a wake, or a rollover for any other
+  reason that starts a fresh period) takes the step of what the database held. Three things keep it from going round in a circle:
+  the rollover carries what the old compute held to the new one, so a sleep soon after the step-up wakes it in the step it grew
+  into and not the one it grew out of (no up, sleep, down, up again); it needs 15 minutes in a row above the step's top in the new
+  compute's own period; and a database steps up by itself at most `computes.rollover.stepUpsPerDay` times in a day (3), after which it
+  keeps its step until the day is over, or until you ask for a rollover (`peat rollover <db>`, which takes the step it needs). That
+  last one is what stops a database that fills whatever memory it is given (a leak, a cache that takes everything) from being followed
+  up the table for ever. Peat cannot tell such a database from one that truly grows, from its memory reading alone. `computes.rollover.stepUp: false`
+  turns the automatic step-up off for the platform (the database takes the step at its next start); a database whose name begins
+  `drill` is stepped whatever it says. `peat show` and `status.step.next` say what an owner needs to know: that the database needs
+  more than its step's top, that a step-up is coming, and when and what holds it (quiet hours, no room for the standby, the hour
+  between two rollovers, the day's step-ups, the switch, the opt-out, no machine that can hold the step above). A step-up counts the same as any other
+  rollover for the failures of a database and of the platform.
 - **Its machine is being emptied** (a drain): the machine its compute runs on is cordoned (`kubectl drain` does that first) or
   carries a taint that a tool puts on a machine it is about to remove (the cluster autoscaler's, Karpenter's). The compute rolls
   to another machine at once, at any hour, and the drain goes on once the old pod is gone. See [Drains](#drains) below.
@@ -121,7 +139,7 @@ twice the wait the budget is lifted whatever the rollover does. Meanwhile:
   not rolled when the wait ends are evicted as above.
 
 **When the control layer is down,** nothing rolls the computes and nothing lifts the budgets, and a drain would wait for ever. The operator
-takes the budgets back when no control layer has renewed its lease (`peat-control-leader`) for 3 minutes; the control layer makes them again
+takes the budgets back when the control layer's lease (`peat-control-leader`) has not changed for 3 minutes by the operator's own clock (it judges by whether the lease was written again, never by the time the lease says); the control layer makes them again
 when it acts. To end the wait by hand, delete them: `kubectl -n peat-compute delete poddisruptionbudget -l peat-compute-budget=true`. A budget is
 owned by its compute's Deployment, so it goes with the compute, and with the compute namespace when a platform is [removed](removing.md).
 

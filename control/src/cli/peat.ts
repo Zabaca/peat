@@ -125,6 +125,9 @@ const describe = (o: any): string => {
     ...(o.spec?.parent ? [`  made from ${o.spec.parent}${o.spec.at ? ` at ${o.spec.at}` : ''}`] : []),
     ...(o.spec?.replicaOf ? [`  a replica of ${o.spec.replicaOf}`] : []),
     ...(s.message ? [`  ${s.message}`] : []),
+    // what an awake database runs in, and what becomes of it when it needs more than the step's top
+    ...(s.awake && s.step?.top ? [`  memory step ${s.step.bottom} to ${s.step.top}: buffer ${s.step.sharedBuffers}, ${s.step.maxConnections} connections${s.memory?.limit ? `; its memory now ${s.memory.limit}` : ''}`] : []),
+    ...(s.awake && s.step?.next ? [`  ${s.step.next}`] : []),
     ...(s.move?.state ? [`  ${s.move.rehearsal ? 'rehearsal' : 'move'} to Postgres ${s.move.to}: ${s.move.state}${s.move.seconds ? ` (copied in ${s.move.seconds} s)` : ''}${s.move.oldDatabase && s.move.state === 'done' ? `; the old copy ${s.move.oldDatabase} is kept until ${s.move.deleteOldAfter}` : ''}`] : []),
   ].join('\n')
 }
