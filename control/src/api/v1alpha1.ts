@@ -18,8 +18,8 @@ export type PgVersion = (typeof PG_VERSIONS)[number]
 /** A size as a Kubernetes quantity of bytes (1Gi, 512Mi, 2G): what usage.ts's quantityBytes reads. */
 const QUANTITY = '^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$'
 
-const memory = (what: string, request: string, limit: string): Schema =>
-  obj(`The memory ${what} asks for and may use.`, {
+const memory = (what: string, request: string, limit: string, rule = ''): Schema =>
+  obj(`The memory ${what} asks for and may use.${rule}`, {
     request: str('What the pod asks for (a Kubernetes quantity).', { default: request, pattern: QUANTITY }),
     limit: str('What it may use before it is killed.', { default: limit, pattern: QUANTITY }),
   }, { default: { request, limit } })
@@ -108,7 +108,7 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
   pageservers: obj('The pageservers: where the databases\' pages are kept and served.', {
     count: int('How many; default 2, and 1 with spread none (which allows no more: two would share one machine\'s directory).', { minimum: 1, maximum: 64 }),
     machines: list('The machine of each, by node name, in order; default the operator chooses from the labelled machines.', str('A node name.')),
-    memory: memory('a pageserver', '768Mi', '1536Mi'),
+    memory: memory('a pageserver', '768Mi', '1536Mi', ' The pageserver\'s own settings follow the limit, so that it is not killed under load: the size of the layers it writes (a thirty-second of the limit, 48 MiB at the default, from 16 MiB to Neon\'s 256 MiB), how many wait before it merges them (4 at the default, from 2 to Neon\'s 10), at most twice that many before writes are slowed, and a page cache of a sixteenth of the limit (at most 64 MiB). One merge then holds a quarter of the limit at most. Raise the limit and they grow with it.'),
     storage: storage('the pageservers', '/var/lib/peat/pageserver'),
   }, { default: {} }),
   safekeepers: obj('The safekeepers: the write-ahead log, kept on a majority before a commit is acknowledged.', {

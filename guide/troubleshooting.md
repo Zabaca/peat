@@ -52,6 +52,19 @@ spec:
 `peat show <db>` gives the reason. The usual ones: the platform itself is not Ready; no machine has memory for the compute
 (`kubectl -n peat-compute get pods`); or it was made from a parent that does not exist in that namespace.
 
+## A pageserver is killed for memory
+
+`kubectl -n peat get pods` shows a pageserver restarting, and `kubectl -n peat describe pod <pageserver pod>` says `OOMKilled`
+(its last state), usually some gigabytes into a heavy write load or a large restore. The pageserver merges its newest layers in
+one pass, and a pass holds about as much memory as the layers it merges. Peat sets the size of those layers, how many it merges
+and how many may wait from the pageserver's memory limit (`spec.pageservers.memory.limit`, 1.5 GiB by default), so that one pass
+holds a quarter of the limit at most: 48 MiB layers, 4 merged at a time, a page cache of 64 MiB, at the default. A platform
+installed before this was set runs Neon's defaults (10 layers of 256 MiB, 2.5 GiB for one pass) until its pageservers are
+restarted by an upgrade to a release that has it.
+
+If it is still killed, raise `spec.pageservers.memory.limit` (the settings follow it) and check that the machine has the room. The
+pageserver also holds one Postgres process for each database it serves, so many databases on a pageserver want a larger limit.
+
 ## An upgrade halted
 
 `peat status` names the step and the failed check. Fix the cause and `peat retry`, or set the earlier release back.
