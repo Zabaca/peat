@@ -93,12 +93,15 @@ export async function createBranchTimeline(parent: Db, timeline: string, at?: st
   if (created.status === 429) throw new StillCreating(`the storage is still making timeline ${timeline}: ${said}`)
   if (created.status === 409) {
     // The storage controller answers 409 for every refusal a pageserver gives it, with the pageserver's own status in the text: 429 (still making this timeline), 406 (the point is not in the
-    // history: below the branch point, or a log position that did not arrive within the pageserver's wait) and 409 (a timeline of this id exists). So a 409 does not say the timeline exists:
-    // the pageserver is asked. A branch taken for made when it was not would be the timeline a database is switched to.
+    // history: below the branch point, or a log position that did not arrive within the pageserver's wait) and 409 (a timeline of this id exists), and for conflicts of its own. So a 409 does
+    // not say the timeline exists: the pageserver is asked. A branch taken for made when it was not would be the timeline a database is switched to.
     const there = await fetch(`${await attachedPageserverApi(parent.tenant)}/v1/tenant/${parent.tenant}/timeline/${timeline}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(10_000) })
     if (there.ok) return { lsn, ancestor, ...(kind ? { kind } : {}) }
     if (there.status !== 404) throw new Error(`create branch timeline: ${said}, and the pageserver did not say whether timeline ${timeline} exists: ${there.status} ${(await there.text()).slice(0, 200)}`)
     if (/\b429\b/.test(said.slice(4))) throw new StillCreating(`the storage is still making timeline ${timeline}: ${said}`)
+    // a refusal is a pageserver's, passed on with its status in the text (`<node> 406 Not Acceptable: ...`). A 409 with none is the storage controller's own (a shard split under way, another
+    // change of the tenant in its way): nothing is wrong with what was asked, and it is asked again
+    if (!/\b4\d\d [A-Z][a-z]/.test(said.slice(4))) throw new Error(`create branch timeline: the storage controller cannot make timeline ${timeline} now (asked again): ${said}`)
     throw new Refused(`the restore point is unavailable: ${said}`)
   }
   if (created.status >= 400 && created.status < 500) throw new Refused(`the restore point is unavailable: ${said}`)

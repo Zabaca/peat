@@ -543,7 +543,8 @@ echo "  orders-ro answered through the front door ${ro_first_s} s after it was R
 # up to the safekeepers' position at the wake)
 ro_stop() { curl -fsS -X POST "localhost:18080/db/$1/stop" >/dev/null || fail "$1 was not stopped"; t0=$(date +%s); while k -n peat-compute get pods -l "compute=$1" -o name 2>/dev/null | grep -q .; do [ "$(since "$t0")" -lt 120 ] || fail "$1 did not stop"; sleep 2; done; }
 ro_stop orders-ro
-[ "$(k -n shop get database orders-ro -o jsonpath='{.status.awake}')" = false ] || fail 'a stopped replica reads awake'
+# asleep is written by the control layer once it has seen the pods gone (its next look, half a second apart): the status is waited for, not read the moment the pods are gone
+t0=$(date +%s); until [ "$(k -n shop get database orders-ro -o jsonpath='{.status.awake}')" = false ]; do [ "$(since "$t0")" -lt 30 ] || fail 'a stopped replica reads awake 30 s after its pods were gone'; sleep 0.5; done
 shop 'insert into items values (3002)' "$shop_host"
 t0=$(date +%s)
 [ "$(shop 'select count(*) from items where id = 3002' "$ro")" = 1 ] || fail "the replica's first read after a wake does not see a row its primary wrote while it slept"
