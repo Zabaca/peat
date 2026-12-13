@@ -1,6 +1,6 @@
 // Part of the control layer's program (src/control.ts says what the program is): the Database objects acted on, and a database recovered under its own name.
 import { claimPort, dbObjectPath, endMaking, hold, purgeHeld, readRecords, unfinishedMake, writeRecord } from '../records'
-import { COPYING, databaseAction, FINALIZER, requestId } from '../databases'
+import { COPYING, databaseAction, FINALIZER, LOGIN_WAIT, READY_ASLEEP, requestId } from '../databases'
 import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
 import { rolloverOwns } from '../rollover'
 import { autoscaleOf, desiredMemory, growNow, scaledRequest, liveResize, mi, quantityBytes, resizeMissing, resizeNote, type ScaleState, scaleStep } from '../usage'
@@ -105,7 +105,8 @@ export async function reconcileDatabases() {
       } else if (act.do === 'make') {
         if (o.status?.phase !== 'Failed') await patchDbStatus(ns, name, { phase: 'Creating', message: `making a ${act.kind === 'root' ? 'new database' : act.kind === 'branch' ? (act.at ? `restore of ${act.from} at ${act.at}` : `branch of ${act.from}`) : `replica of ${act.from}`}` })
         const d = act.kind === 'root' ? await createDb(name, act.pg, ns) : act.kind === 'branch' ? (await makeBranch(act.from!, name, act.at, ns)).db : await makeReplica(act.from!, name, ns)
-        await saveDb(d, { phase: 'Ready', message: 'ready: it sleeps until a client connects', awake: false })
+        // not Ready until its login is published in its own namespace (the operator makes it Ready then, reconcile.ts): a client reads the login the moment the database says Ready
+        await saveDb(d, { phase: 'Creating', message: LOGIN_WAIT, awake: false })
         await endMaking(RECORDS, name).catch((e) => console.log(`database ${key}: release its claim: ${e}`)) // the database works: a claim left behind goes with its delete
         console.log(`database: ${key} made (${act.kind}${act.from ? ` of ${act.from}` : ''})`)
       } else if (act.do === 'delete') {
@@ -132,7 +133,7 @@ export async function reconcileDatabases() {
         await stopCompute(name)
         await patchDbStatus(ns, name, { awake: false })
       } else if (act.do === 'open') {
-        await patchDbStatus(ns, name, { phase: 'Ready', message: 'ready: it sleeps until a client connects' })
+        await patchDbStatus(ns, name, { phase: 'Ready', message: READY_ASLEEP })
       }
     } catch (e) {
       console.log(`database ${key}: ${act.do}: ${e}`)

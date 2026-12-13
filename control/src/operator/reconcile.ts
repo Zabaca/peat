@@ -18,6 +18,7 @@ import { piecesOf, podReady, runStep, safekeeperMisplaced, safekeeperPlacementOp
 import { differences } from './differences'
 import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
 import { moveExecPods, moveExecRole } from '../move'
+import { LOGIN_WAIT, READY_ASLEEP } from '../databases'
 import { BUDGET_LABEL, platformStop, rolloverExecPods } from '../rollover'
 import { quantityBytes } from '../usage'
 import { mayBePooled, pooledName } from '../pooling'
@@ -575,8 +576,12 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const loginsWritten = new Set(pub.manifests.filter((m) => m.kind === 'Secret').map(key).filter((k2) => !refused.some((x) => x.startsWith(`${k2} `))))
   for (const d of pub.dbs) {
     if (!loginsWritten.has(`Secret/${d.metadata.namespace}/${d.metadata.name}-login`)) continue
-    if (!d.status?.tenant || d.metadata.deletionTimestamp || (d.status.loginSecret && (d.status.caConfigMap || !caPublished))) continue
-    await k.request('PATCH', `/apis/${API_VERSION}/namespaces/${d.metadata.namespace}/databases/${d.metadata.name}/status`, { status: { loginSecret: `${d.metadata.name}-login`, ...(caPublished ? { caConfigMap: CA_CONFIG_MAP } : {}) } }, 'application/merge-patch+json')
+    if (!d.status?.tenant || d.metadata.deletionTimestamp) continue
+    // a database the control layer made and left `Creating` until its login is here is Ready now: on the version read, so that a close or a delete that came meanwhile is not written over
+    const waiting = d.status.phase === 'Creating' && d.status.message === LOGIN_WAIT && Boolean(d.status.record)
+    const listed = Boolean(d.status.loginSecret && (d.status.caConfigMap || !caPublished))
+    if (listed && !waiting) continue
+    await k.request('PATCH', `/apis/${API_VERSION}/namespaces/${d.metadata.namespace}/databases/${d.metadata.name}/status`, { ...(waiting ? { metadata: { resourceVersion: d.metadata.resourceVersion } } : {}), status: { loginSecret: `${d.metadata.name}-login`, ...(caPublished ? { caConfigMap: CA_CONFIG_MAP } : {}), ...(waiting ? { phase: 'Ready', message: READY_ASLEEP } : {}) } }, 'application/merge-patch+json')
   }
 
   // what the operator made and no longer renders, by its record: removed only inside the platform's namespaces, or cluster-scoped and still

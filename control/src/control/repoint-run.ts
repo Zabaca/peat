@@ -12,15 +12,17 @@
 // by what the database's record names. On the old timeline nothing of the database has changed, however far the mark says it got, and it is given up (its unused timeline removed); on the new
 // one only its end is left, and that is carried out. A mark left over is therefore never the timeline a later request switches the database to.
 // Two control layers may hold one mark for a moment (a lead lost in the middle): the mark is written and removed only on the version it was read at, a give-up claims it before it removes
-// anything, and the switch writes it once more just before the record, so only one of them goes on. (A record write already on its way when the other reads the mark is not fenced by this.)
-import { type Db, dbObjectPath, hold, readRecords, writeRecord } from '../records'
+// anything, and the switch writes it once more just before the record, so only one of them goes on. A record write already on its way when the other reads the mark is fenced by the versions of
+// the two records: the switch reads them before it writes the mark and writes the record only on them, and a give-up writes both forward after it holds the mark and before it reads them
+// or removes anything (`fenceDb`). The old one's write is then refused (`Fenced`), or was made before the give-up looked, and the give-up sees it.
+import { type Db, dbObjectPath, Fenced, hold, readFence, readRecords, writeRecord } from '../records'
 import { deleteAfter, repointPending } from '../databases'
 import { rolloverActive } from '../rollover'
 import { NS } from './config'
 import { hex32, kube, ok, storcon } from './cluster'
-import { createBranchTimeline, DELETE_HOLD, Refused, StillCreating } from './calls'
+import { createBranchTimeline, DELETE_HOLD, Refused, StillCreating, StorageBusy } from './calls'
 import { depPath, storedTimeline } from './compute'
-import { forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
+import { fenceDb, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
 import { startCompute, stopCompute } from './database'
 import { leading, NotLeading } from './leader'
 
@@ -154,6 +156,8 @@ async function giveUp(ns: string, name: string, object: any, mark: Mark, why: st
   // the mark is claimed first, on the version it was read at, and says so from here on: a control layer that lost the lead in the middle of this operation cannot switch the record after it
   // (its own write of the mark, just before the record, is refused), and a give-up that stops half way is finished by the next pass, never gone on with as an operation
   if (!mark.givenUp) await advance(name, mark, { givenUp: why, quiet: String(!answer) })
+  // a control layer that is writing the record on versions it read before this claim is refused from here on; one that wrote first is seen by the read below
+  await fenceDb(ns, name, `${mark.kind} given up: ${why}`)
   // the database as it is now, not as it was read when this was decided: one that names the replacement was switched, and is not given up
   const now = await mendRecord(ns, name, mark)
   if (now?.timeline === mark.newTimeline) {
@@ -271,7 +275,8 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
       const asked = Number(object.spec?.pgVersion)
       if (source.pg !== old.pg && asked && asked !== source.pg) throw new Refused(`${name}'s spec names Postgres ${asked} and its parent ${mark.source} is on ${source.pg}: a reset takes the parent's version, so set its pgVersion to ${source.pg} (or remove it) and ask again`)
       leading(`repoint ${key}: the replacement`)
-      const point = await createBranchTimeline(source, mark.newTimeline, mark.at || undefined)
+      // the storage controller's own refusal is asked again with a growing wait, a few times: then the operation ends refused, with the reason (and its replacement removed), for a person to ask again
+      const point = await createBranchTimeline(source, mark.newTimeline, mark.at || undefined).catch((e) => { throw e instanceof StorageBusy && e.exhausted ? new Refused(`${e.message}; ask again once its shards are settled`) : e })
       await advance(name, mark, { ...(point.lsn ? { lsn: point.lsn } : {}), ancestor: point.ancestor, pg: String(source.pg), phase: 'switching' })
     }
 
@@ -295,8 +300,10 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
       leading(`repoint ${key}: the switch`)
       // the mark is written, on the version read, just before the record: a control layer that took the lead meanwhile and gave this operation up (its replacement removed) wrote the mark
       // first, so this write is refused and the record is never switched to a timeline that is gone
+      // the versions of the two records are read before it, and the record is written only on them: a give-up that claims the mark after this write moves both forward before it reads or removes anything
+      const fence = await readFence(RECORDS, ns, name)
       await advance(name, mark, { switchAt: new Date().toISOString() })
-      await saveDb(next, { phase: shutPhase(mark.kind), awake: false, repoint: { ...about(mark), state: 'switching', message: 'the database now names the replacement timeline' } })
+      await saveDb(next, { phase: shutPhase(mark.kind), awake: false, repoint: { ...about(mark), state: 'switching', message: 'the database now names the replacement timeline' } }, fence)
       await advance(name, mark, { phase: 'switched' })
     }
 
@@ -328,6 +335,13 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
   } catch (e) {
     // a pod that lost the lease touches nothing more: the acting one goes on from the mark
     if (e instanceof NotLeading) { console.log(`repoint ${key}: ${e.message}`); return }
+    // the record was written by another control layer since this one read it (one that took the operation and gave it up, or any other write of it): nothing of this operation is written from here; a stored
+    // record that was written before the refusal is written again from the status, and the next pass reads the mark again
+    if (e instanceof Fenced) {
+      console.log(`repoint ${key}: ${e.message}: this switch is not made; the mark is read again on the next pass`)
+      await mendRecord(ns, name, mark).catch((mend) => console.log(`repoint ${key}: its stored record is looked at again on the next pass: ${mend}`))
+      return
+    }
     if (published) {
       await forgetMark(name, mark).catch((remove) => console.log(`repoint ${key}: the completed operation's mark is removed on the next request: ${remove}`))
       return

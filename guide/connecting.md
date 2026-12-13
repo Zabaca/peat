@@ -8,6 +8,9 @@ Every database has one user, `app`, one Postgres database, `app`, and a password
 | Secret `<name>-login` | `username`, `password`, `dbname`, `host`, `serviceHost`, `port` and `url` (a full connection URL), and for [the pooled address](#the-pooled-address) `pooledHost`, `pooledServiceHost` and `pooledUrl` |
 | ConfigMap `peat-ca` | `ca.crt`, the certificate authority that signed the database's certificate |
 
+A new database reads `Creating` (its message says its login is being published) until the Secret and ConfigMap are in its namespace, and
+`Ready` from then on: `Ready` means a client can read its login. `peat make` waits for exactly that.
+
 Every connection is over TLS and goes through the front door, which reads the database's name from the connection and routes on it.
 So a client must connect **by the database's name**, not by an IP address, and should check the certificate with
 `sslmode=verify-full`.

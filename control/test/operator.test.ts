@@ -627,6 +627,39 @@ describe('what a client of a database needs, in its own namespace', () => {
     for (const n of ['legacy-pooled', 'legacy', 'pgbouncer']) expect(k.get('v1', 'secrets', 'shop', `${n}-login`).data.pooledUrl).toBeUndefined()
     expect(decode(k.get('v1', 'secrets', 'shop', 'orders-login'), 'pooledHost')).toBe('orders-pooled.db.example.com')
   })
+  test('a database the control layer made and left Creating until its login is published is Ready once the login is there, and not before; a close that came meanwhile is not written over', async () => {
+    k.put(platform({ gateways: { domain: 'db.example.com' } }))
+    await reconcile(k)
+    const DB = 'peat.zabaca.com/v1alpha1'
+    const made = (name: string, more: Record<string, unknown> = {}) => k.put({ apiVersion: DB, kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Creating', message: 'made: its login is being published to its namespace', record: { mode: 'primary', root: true, parent: '', port: 15010 }, ...more } })
+    const status = (name: string) => k.get(DB, 'databases', 'shop', name).status
+    made('orders')
+    // the platform's login is not there yet: nothing is published, and the database is not Ready
+    await reconcile(k)
+    expect(status('orders')).toMatchObject({ phase: 'Creating', message: 'made: its login is being published to its namespace' })
+    expect(status('orders').loginSecret).toBeUndefined()
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-orders-login', namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    await reconcile(k)
+    expect(status('orders')).toMatchObject({ phase: 'Ready', message: 'ready: it sleeps until a client connects', loginSecret: 'orders-login', caConfigMap: 'peat-ca' })
+    // a database that is Creating for another reason (its make failed, tried again) is not made Ready by a login
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-late-login', namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    made('late', { message: 'making it failed, tried again: boom' })
+    await reconcile(k)
+    expect(status('late')).toMatchObject({ phase: 'Creating', message: 'making it failed, tried again: boom' })
+    // a close that lands between the operator's read and its write: the write is refused, and the next pass sees the database Closed
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-shut-login', namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    made('shut')
+    const real = k.request.bind(k)
+    let closed = false
+    k.request = async (m: string, path: string, body?: unknown, ct?: string) => {
+      if (!closed && m === 'PATCH' && path.endsWith('/databases/shut/status')) { closed = true; await real('PATCH', path, { status: { phase: 'Closed', message: 'closed: every connection is refused until it is opened' } }, 'application/merge-patch+json') }
+      return real(m, path, body, ct)
+    }
+    await reconcile(k)
+    k.request = real
+    expect(closed).toBe(true)
+    expect(status('shut')).toMatchObject({ phase: 'Closed' })
+  })
   test('a failed list of the Databases stops the pass, and a login not there yet leaves its copy as it is: neither prunes a published copy', async () => {
     k.put(platform())
     await reconcile(k)

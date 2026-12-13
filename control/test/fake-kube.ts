@@ -101,11 +101,15 @@ export class FakeKube implements Kube {
     }
     if (method === 'PATCH' && sub === 'status') {
       if (!live) return { status: 404, json: { message: 'not found' } }
+      // a status patch that names a resourceVersion is made only on that version of the object (the API server's precondition); every status write is a new version
+      const at = (parsed as any).metadata?.resourceVersion
+      if (at && at !== live.metadata.resourceVersion) return { status: 409, json: { message: 'the object has been modified' } }
       const next = merge(live.status ?? {}, (parsed as any).status)
       // the API server keeps only the fields a kind's status schema names (it prunes the rest): here a field it would drop is an error, so a test sees it
       const kind = KINDS[live.kind as keyof typeof KINDS]
       if (kind) { const unknown = check(kind.status, next).filter((e) => e.endsWith('is not a field')); if (unknown.length) throw new Error(`the API server would drop these status fields of ${live.kind} ${live.metadata.name}: ${unknown.join(', ')}`) }
       live.status = next
+      live.metadata.resourceVersion = String(this.rv++)
       return { status: 200, json: clone(live) }
     }
     // a Job's pod template cannot change, as the API server has it (422)

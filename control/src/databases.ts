@@ -26,6 +26,13 @@ export const DB_NAME = /^[a-z][a-z0-9-]{0,30}$/
 // A name that ends in `-pooled` is the pooled address of the database before it (gateway/pooled.ts), and `pgbouncer` is the pooler's admin console's: a database may not be made with either.
 // Databases made before that keep their names and their direct addresses, and have no pooled address.
 export const NEW_DB_NAME = /^(?!.*-pooled$)(?!pgbouncer$)[a-z][a-z0-9-]{0,30}$/
+/**
+ * The message of a database that is made and not yet Ready: its record is written, and its login is still to be published in its own namespace (the operator's, which the control layer cannot read). The
+ * database stays `Creating` with this message until the operator has published the login, and then makes it Ready (reconcile.ts): `Ready` therefore means a client can read its login.
+ */
+export const LOGIN_WAIT = 'made: its login is being published to its namespace'
+/** What a database's status says once it is Ready after a make: it sleeps until a client connects. */
+export const READY_ASLEEP = 'ready: it sleeps until a client connects'
 
 export interface DbObject {
   metadata: { name: string; namespace: string; creationTimestamp?: string; deletionTimestamp?: string; finalizers?: string[]; annotations?: Record<string, string> }
