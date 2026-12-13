@@ -1,4 +1,4 @@
-// An API server in memory, enough of one for the operator's tests: objects by path, lists by label (equality only), create, replace,
+// An API server in memory, enough of one for the operator's tests: objects by path, lists by label (a value, or the label's presence), create, replace,
 // server-side apply (as a whole-object replace that keeps status and the server's metadata), merge patch, status patch, delete.
 import { check } from '../src/api/schema'
 import { KINDS } from '../src/api/v1alpha1'
@@ -73,7 +73,8 @@ export class FakeKube implements Kube {
     if (method === 'GET' && !name) {
       const sel = (q.get('labelSelector') ?? '').split(',').filter(Boolean).map((x) => x.split('=') as [string, string])
       const items = [...this.objects.entries()].filter(([key]) => { const [g, n, pl] = key.split('|'); return g === group && pl === plural && (ns === null || n === ns) }).map(([, v]) => v)
-        .filter((o) => sel.every(([a, b]) => o.metadata?.labels?.[a] === b))
+        // `key=value`, or a key alone: every object that carries the label, whatever its value
+        .filter((o) => sel.every(([a, b]) => b === undefined ? o.metadata?.labels?.[a] !== undefined : o.metadata?.labels?.[a] === b))
       return { status: 200, json: { items: clone(items) } }
     }
     const live = this.objects.get(k)

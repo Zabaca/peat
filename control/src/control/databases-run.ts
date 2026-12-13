@@ -1,6 +1,6 @@
 // Part of the control layer's program (src/control.ts says what the program is): the Database objects acted on, and a database recovered under its own name.
 import { claimPort, dbObjectPath, endMaking, hold, purgeHeld, readRecords, unfinishedMake, writeRecord } from '../records'
-import { COPYING, databaseAction, FINALIZER } from '../databases'
+import { COPYING, databaseAction, FINALIZER, requestId } from '../databases'
 import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
 import { rolloverOwns } from '../rollover'
 import { autoscaleOf, desiredMemory, growNow, scaledRequest, liveResize, mi, quantityBytes, resizeMissing, resizeNote, type ScaleState, scaleStep } from '../usage'
@@ -16,7 +16,7 @@ import { replacementOpen } from './safekeepers'
 import { isLeader } from './leader'
 import { attachedPageserverApi, createDb, deleteDb, makeBranch, makeReplica, notDeleting, Refused, usedPorts } from './calls'
 import { cleanupMove, deleteOldCopies, MOVE_STATES_DONE, movesRunning, runMove, runMoveBack, stopsRunning, WOKEN_AFTER_STOP } from './move-run'
-import { repointsRunning, runRepoint } from './repoint-run'
+import { dropRepoint, repointsRunning, runRepoint } from './repoint-run'
 
 // ---- the Database objects: made, closed, opened, stopped and deleted as they ask (databaseAction, databases.ts, decides)
 const finalize = (o: any) => kube('PATCH', dbObjectPath(o.metadata.namespace, o.metadata.name), { metadata: { finalizers: [...(o.metadata.finalizers ?? []), FINALIZER] } }, 'application/merge-patch+json')
@@ -71,10 +71,11 @@ export async function reconcileDatabases() {
       stopsRunning.set(key, run)
       continue
     }
-    if (act.do === 'reset' || act.do === 'restore') {
-      const request = act.do === 'reset' ? { kind: 'reset' as const, request: act.request, source: act.source } : { kind: 'restore' as const, request: act.request, source: act.source, at: act.at }
+    // a reset or a restore in place runs in the background too (its door's settle, a rollover it waits for); `settleRepoint` ends one a newer request met under way
+    if (act.do === 'reset' || act.do === 'restore' || act.do === 'settleRepoint') {
+      const request = act.do === 'reset' ? { kind: 'reset' as const, request: act.request, source: act.source } : act.do === 'restore' ? { kind: 'restore' as const, request: act.request, source: act.source, at: act.at } : null
       const run = runRepoint(ns, name, request).catch((e) => console.log(`repoint ${key}: ${e}`)).finally(() => repointsRunning.delete(key))
-      repointsRunning.add(key)
+      repointsRunning.set(key, run)
       continue
     }
     working.add(key)
@@ -84,14 +85,15 @@ export async function reconcileDatabases() {
         phase: o.spec?.closed ? 'Closed' : 'Ready',
         message: `${act.kind} refused: ${act.why}`,
         answered: { ...(o.status?.answered ?? {}), [act.kind]: act.request },
-        repoint: { kind: act.kind, request: act.request, state: 'refused', message: act.why },
+        repoint: { kind: act.kind, request: act.request, state: 'refused', message: act.why, source: null, at: null, fromTimeline: null, toTimeline: null, lsn: null },
       })
       else if (act.do === 'refuse') { if (o.status?.message !== act.why) await patchDbStatus(ns, name, s ? { message: act.why } : { phase: 'Failed', message: act.why }) }
       else if (act.do === 'wait') { if (o.status?.message !== act.why) await patchDbStatus(ns, name, { ...(s ? {} : { phase: 'Creating' }), message: act.why }) }
       else if (act.do === 'rebuild') {
         // the requests its spec holds now count as answered: the status that said so is gone, and a stop answered before the wipe is not
         // run again on a database a client may be using (a request not yet answered when the status went is dropped: ask again)
-        const answered = Object.fromEntries(Object.entries(o.spec?.requests ?? {}).filter(([, v]) => typeof v === 'string' && v))
+        // (a restore in place is answered by its id: left unanswered, the rebuilt database would be restored to that point a second time)
+        const answered = Object.fromEntries(Object.entries(o.spec?.requests ?? {}).map(([k, v]) => [k, requestId(v)]).filter(([, v]) => v))
         await saveDb(recs.get(name)!.db, { ...(o.spec?.closed ? { phase: 'Closed', message: "closed: its status was written again from the platform's record of it" } : { phase: 'Ready', message: "ready: its status was written again from the platform's record of it" }), ...(Object.keys(answered).length ? { answered } : {}) })
         await endMaking(RECORDS, name).catch((e) => console.log(`database ${key}: release its claim: ${e}`))
         console.log(`database: ${key}: its status written again from its record`)
@@ -107,6 +109,8 @@ export async function reconcileDatabases() {
         if (mv?.state && !MOVE_STATES_DONE.includes(mv.state) && mv.state !== 'going-back') await cleanupMove(ns, name, mv, `${ns}.${name}`).catch((e) => console.log(`database ${key}: clean up its move: ${e}`))
         const rec = recs.get(name)?.db
         const d = s ?? (rec && rec.namespace === ns ? rec : null)
+        // a reset or a restore left under way goes with it: its unused replacement timeline, or the hold of the timeline it had already left
+        await dropRepoint(name, d).catch((e) => console.log(`database ${key}: end its reset or restore: ${e}`))
         await patchDbStatus(ns, name, { phase: 'Deleting', message: 'deleting' }).catch(() => {})
         if (d) await deleteDb(d, act.holdData)
         else {
@@ -138,7 +142,7 @@ export async function reconcileDatabases() {
 // record: its name, route, port, certificate and login are the same, so a client sees an outage and reconnects. The old timeline stays as the new one's ancestor and nothing in the object store is deleted (not by this code:
 // the branch is made by the storage controller's ordinary create, and the old timeline is never deleted). Decisions: `recoverDecision`, `recoveryPoint`, `recoveryScope`, `recoverStep` (storage-spec.ts).
 const recovering = new Set<string>()
-/** The recoveries' marks of one tenant (`recovered-<old timeline>`, label `peat-recovered`): what a restore from before a recovery and a recovery left half way read. */
+/** The recoveries' marks of one tenant (`recovered-<old timeline>`, label `peat-recovered`), and those of its restores in place (`restored-<new timeline>`, the same label and fields: runRepoint): what a restore from before a recovery or an earlier restore, and a recovery left half way, read. */
 export async function recoveryMarks(tenant: string): Promise<RecoveryMark[]> {
   const r = ok(await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-recovered`), 'list recoveries')
   return (r.json.items as any[]).filter((i) => i.data?.tenant === tenant).map((i) => ({ name: i.metadata.name as string, tenant: i.data.tenant, from: i.data.from, to: i.data.to, lsn: i.data.lsn, state: i.data.state ?? '' }))

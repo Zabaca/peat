@@ -56,12 +56,12 @@ export async function makeBranch(from: string, name: string, at: string | undefi
   return { db: { name, namespace, tenant: parent.tenant, timeline, parent: root, from, root: false, mode: 'primary', port, created: new Date().toISOString(), pg: parent.pg, closed: false }, ...point }
 }
 
-/** Creates a timeline from `parent`, resolving a requested timestamp or LSN first. */
-export async function createBranchTimeline(parent: Db, timeline: string, at?: string): Promise<{ lsn: string | null; kind?: string }> {
+/** Creates a timeline from `parent`, resolving a requested timestamp or LSN first. Answers the position it branches at (null: the head) and the timeline it branches from (an older one of the database's when the point is before a recovery or an earlier restore in place). */
+export async function createBranchTimeline(parent: Db, timeline: string, at?: string): Promise<{ lsn: string | null; ancestor: string; kind?: string }> {
   if (at && !/^[0-9A-F]+\/[0-9A-F]+$/i.test(at) && !Number.isFinite(Date.parse(at))) throw new Refused(`restore point ${JSON.stringify(at)} is neither a time nor a log position`)
   let lsn: string | null = null
   let kind: string | undefined
-  // a database recovered under its own name (recoverDatabase) starts its timeline at the recovery point: a moment before it is on the old timeline the recovery kept (the pageserver refuses a branch below a timeline's branch point)
+  // a database recovered under its own name (recoverDatabase), or restored in place (runRepoint), starts its timeline at that point: a moment before it is on the old timeline that was kept (the pageserver refuses a branch below a timeline's branch point)
   let ancestor = parent.timeline
   const recoveries = at ? await recoveryMarks(parent.tenant) : []
   if (at) {
@@ -88,7 +88,7 @@ export async function createBranchTimeline(parent: Db, timeline: string, at?: st
   const created = await storcon('POST', `/v1/tenant/${parent.tenant}/timeline`, { new_timeline_id: timeline, ancestor_timeline_id: ancestor, ...(lsn ? { ancestor_start_lsn: lsn } : {}), pg_version: parent.pg })
   if (created.status >= 400 && created.status < 500 && created.status !== 409) throw new Refused(`the restore point is unavailable: ${created.status} ${JSON.stringify(created.json).slice(0, 300)}`)
   ok(created, 'create branch timeline', [409])
-  return { lsn, ...(kind ? { kind } : {}) }
+  return { lsn, ancestor, ...(kind ? { kind } : {}) }
 }
 
 export async function makeReplica(from: string, name: string, namespace: string): Promise<Db> {
