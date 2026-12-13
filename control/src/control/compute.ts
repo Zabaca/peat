@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): a compute: its spec, the key compute_ctl trusts, and the Deployment of one pod it is.
-import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, randomBytes, sign as edSign } from 'node:crypto'
+import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sync, sign as edSign } from 'node:crypto'
 import { type Db, dbObjectPath } from '../records'
 import { sharedBuffersOf } from '../databases'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
@@ -16,8 +16,11 @@ import { endpointOf, lfcConfLine, lfcSpecLines } from '../lfc'
 // The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
 
 // ---- the compute's spec, as neon_local writes one for an endpoint (control_plane/src/endpoint.rs), reduced to what a pod needs
+// The salt is derived from the password (HMAC-SHA256, keyed by it), not drawn at random: a database's stored verifier is then the same at every start of its compute, as the password is. The pooled address needs that:
+// the pooler keeps the keys a client's login proved and logs in to the compute with them, which a compute that was started again with a new salt would refuse. The passwords are 96 random bits each, so a salt derived
+// from one is no weaker against a precomputed table than a random one is.
 export function scram(password: string, iterations = 4096): string {
-  const salt = randomBytes(16)
+  const salt = createHmac('sha256', password).update('peat scram salt').digest().subarray(0, 16)
   const salted = pbkdf2Sync(password, salt, iterations, 32, 'sha256')
   const clientKey = createHmac('sha256', salted).update('Client Key').digest()
   const storedKey = createHash('sha256').update(clientKey).digest()

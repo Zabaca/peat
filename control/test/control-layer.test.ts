@@ -3692,6 +3692,15 @@ describe('the pooled address, on the control layer\'s side', () => {
     expect(api.all('secrets').some((sec) => JSON.stringify(sec).includes(c.key.slice(40, 80)))).toBe(false)
   })
 
+  test('a database\'s verifier is the same at every start of its compute (the pooler keeps keys a client\'s login proved, which a verifier with a new salt would refuse), and differs between passwords', async () => {
+    const { scram } = await import('../src/control/compute')
+    expect(scram('hunter2')).toBe(scram('hunter2'))
+    expect(scram('hunter2')).not.toBe(scram('hunter3'))
+    expect(scram('hunter2')).toMatch(/^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]{24}\$[A-Za-z0-9+/=]{44}:[A-Za-z0-9+/=]{44}$/)
+    // the one the pooler's lookup returns for a client is matched to its password as any verifier is
+    expect(pooling.scramMatches('hunter2', scram('hunter2'))).toBe(true)
+  })
+
   test('a stored verifier is matched to its password, a real one from Postgres; another password or a verifier of another kind is not', () => {
     const real = 'SCRAM-SHA-256$4096:Ti7ytHdbRBSfTm0nAQiVCQ==$SvVlcKJSBwM8kAo0DW29U8yHsRbzwe63Nw8D4FfUnC8=:UODPuP9UzwcDkND0mRGjmiZ4+cyaoeivOy7ulUd4wqM='
     expect(pooling.scramMatches('hunter2', real)).toBe(true)
