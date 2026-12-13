@@ -2221,6 +2221,22 @@ describe('a reset to the parent and a restore in place', () => {
     expect(world.starts.map((d) => d.timeline)).toEqual([replacement])
   })
 
+  test('a door that could not be shut (the status was not written) stops the switch there: the compute is not stopped and the record is not switched', async () => {
+    family({ awake: true })
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+    // the first write of the status (preparing) goes through, the second (the door) does not
+    const real = api.request.bind(api)
+    let writes = 0
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => m === 'PATCH' && path.endsWith('/databases/orders-dev/status') && (body as any)?.status?.phase === 'Resetting' && writes++ === 0 ? { status: 500, json: { message: 'the API server is away' } } : real(m, path, body, ct)
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    expect(world.stops).toEqual([])
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', timeline: childTl, repoint: { state: 'recoverable-failure' } })
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ phase: 'Ready', answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(world.doorAtStop).toEqual(['Resetting'])
+  })
+
   test('a reset after the parent moved to Postgres 19: the child takes the parent\'s version with its data (its record, and its compute made anew), never an 18 compute on a 19 timeline', async () => {
     family({ pgVersion: 18, awake: true }, { pgVersion: 19 })
     api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '18' } }, spec: { replicas: 1 } })

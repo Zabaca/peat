@@ -169,7 +169,11 @@ export async function runRepoint(ns: string, name: string, request: RepointReque
 async function carry(ns: string, name: string, object: any, current: Db, mark: Mark): Promise<void> {
   const key = `${ns}/${name}`
   const old = JSON.parse(mark.oldRecord) as Db
-  const say = (state: string, message: string, more: Record<string, unknown> = {}) => patchDbStatus(ns, name, { message: `${doing(mark)}: ${message}`, repoint: { ...about(mark), state, message }, ...more })
+  // a write of the status that fails stops the operation there (patchDbStatus does not say): the switch must not go on past a door that was not shut
+  const say = async (state: string, message: string, more: Record<string, unknown> = {}) => {
+    ok(await kube('PATCH', `${dbObjectPath(ns, name)}/status`, { status: { message: `${doing(mark)}: ${message}`, repoint: { ...about(mark), state, message }, ...more } }, 'application/merge-patch+json'), `write the status of ${name}`)
+    forgetDbs()
+  }
   let published = false
   try {
     leading(`repoint ${key}`)
