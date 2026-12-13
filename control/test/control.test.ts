@@ -1507,6 +1507,14 @@ describe('a database\'s Postgres version: 19 by default since 2026-11-26, 18 for
   })
 })
 
+describe('the size loop does not wait on a step down', () => {
+  test('reconcileSizes starts the step downs and goes on: a stop and a start per database would stall every other database\'s autoscale', () => {
+    const run = readFileSync(join(import.meta.dir, '../src/control/databases-run.ts'), 'utf8')
+    expect(run).toContain('void stepDownStuck(allPods, objects)')
+    expect(run).not.toContain('await stepDownStuck(')
+  })
+})
+
 describe('the control layer loads as the image starts it', () => {
   test('its modules import each other without reading a constant before it is set (a ring)', () => {
     const keys = mkdtempSync(join(tmpdir(), 'peat-keys-'))

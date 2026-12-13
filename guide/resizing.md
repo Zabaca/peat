@@ -70,11 +70,17 @@ up to 1 GiB gets exactly the settings every database had before steps. All the n
   bottom (it sits at the bottom), and for a fixed one given a smaller `--memory`: the lowering is applied at the next start, and
   `status.resize` says so. A database that never idles has no next start of its own: `peat stop orders` puts it to sleep now, and the
   next connection wakes it with the new size.
-- **A wake is not refused for the step.** A step whose request no machine could ever give is not started in, and a step the machines
-  have no room for now is not kept: a start that is refused for room, or whose pod is not placed within 30 seconds or never becomes
-  Ready, is started again one step down, and again, down to the first. When the time of the wake lasts, that happens within the wake;
-  otherwise the next start does it (`status.step.cap` names the highest step it may take, and `status.step.because` says why it took
-  the step it did). A wake is still refused when even the first step has no room: that is a full cluster, not a step.
+- **A wake is not refused for the step.** A step whose request no machine could ever give is not started in. A step the machines
+  have no memory for now is not kept either: a start whose pod the scheduler cannot place for want of memory is started again one
+  step down, and again, down to the first. That happens within the wake when its time lasts, and after 30 seconds unplaced otherwise;
+  `status.step.cap` names the highest step the next start may take, and `status.step.because` says why it took the step it did. The
+  step it comes up in is then kept until its next start (a database that never idles: `peat stop` and a connection start it again),
+  and what it held before is not remembered: its next start takes the step of what it holds from then on. A start that fails for another
+  reason (a taint, an affinity rule, too little CPU, an image being pulled, a pageserver out of reach) is not stepped down: a smaller
+  step would not mend it. A wake is still refused when even the first step has no room: that is a full cluster, not a step.
+- **With a cluster autoscaler,** a start that finds no memory is stepped down within seconds, before a new machine can arrive. Keep
+  room on the machines for the steps of your databases (a machine kept running beyond the pods now on it) to avoid it; there is no
+  setting for the wait yet.
 - **A replica** takes at least its primary's connection limit.
 
 A database takes its step **at its next start**, not while it runs; a running database keeps the settings it started with. The

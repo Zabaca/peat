@@ -4,11 +4,11 @@ import { COPYING, databaseAction, FINALIZER } from '../databases'
 import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
 import { autoscaleOf, desiredMemory, growNow, scaledRequest, liveResize, mi, quantityBytes, resizeMissing, resizeNote, type ScaleState, scaleStep } from '../usage'
 import { cacheCeilingMb, type HeldState, heldNeed, heldSample, markOf, ownWithStep, readBytes, readsCounted, scaleBounds, stepFloor, stepIndexOf, stepRequest, wholeHeld } from '../steps'
-import { type MemberProbe, ownMemberProbe, placementVerdict, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
+import { type MemberProbe, ownMemberProbe, refusedForMemory, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
 import { CACHE_RULE, CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE, STEP_SETTINGS } from './config'
 import { apply, hex32, kube, kubeletSummary, ok, scoped, storcon } from './cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
-import { depPath, followCacheToMemory, livePod, notReadyFor, podReady, STUCK_S } from './compute'
+import { depPath, followCacheToMemory, livePod, notReadyFor, podReady } from './compute'
 import { lowerStep, nameService, startCompute, stopCompute, stopThroughDoor } from './database'
 import { bump } from './watch'
 import { replacementOpen } from './safekeepers'
@@ -295,37 +295,43 @@ async function scaledMemory(p: any, o: any, scale: { min: number; max: number })
   if (step.limit !== limit) return { own, said: `${step.limit > limit ? 'grown' : 'shrunk'} from ${mi(limit)} to ${mi(step.limit)}: ${step.why}` }
   return { own, ...(step.why ? { said: step.why } : {}) }
 }
-// ---- a start that does not come up: the step below
-// A start that was refused for room (and not retried in its wake, or not in time), or whose pod never reached Ready, takes the step below at the next start: `status.step.cap`, one step under the
-// one that could not be started. Here for a pod that stays Pending for room, or never Ready, and was started in a step above the first: it is stopped and started again, in the step below (its
-// pod never served, so no session is lost). The cap is cleared once the compute started with it is Ready.
+// ---- a start that no machine has the memory for: the step below
+// A start the wake itself could not step down in time (`look`, control/database.ts) is taken up here: a pod that stays Pending for want of memory (the scheduler's own word, `refusedForMemory`) for
+// 30 s, in a step above the first, is stopped and started again in the step below (its pod never served, so no session is lost): `status.step.cap` is one step under the one that could not be started, and
+// is cleared once the compute started with it is Ready. A pod that is not Ready for any other cause (an image being pulled, a pageserver out of reach, an OOM kill) is not stepped down: a smaller step
+// cannot mend it, and would keep its smaller buffer and connection limit until the database's next start.
 export const STEP_DOWN_UNSCHEDULED_S = Number(process.env['STEP_DOWN_UNSCHEDULED_S'] ?? '30')
-// read when used, not at load: the modules import each other in a ring, and STUCK_S is not set yet when this one loads first
-export const stepDownNotReadyS = (): number => Number(process.env['STEP_DOWN_NOT_READY_S'] ?? String(Math.floor(STUCK_S * 0.75)))
 const steppingDown = new Set<string>()
-/** A pod whose Ready condition never turned: it is as old as it has been not Ready (a compute that served and lost Ready is not this case). */
+/** A pod that never became Ready: it is as old as it has been not Ready (a compute that served and lost Ready is not this case). */
 export const neverReady = (p: any, nowMs = Date.now()): boolean => !podReady(p) && (nowMs - Date.parse(String(p?.metadata?.creationTimestamp ?? ''))) / 1000 - notReadyFor(p, nowMs) < 15
-export async function stepDownStuck(pods: any[], objects: Map<string, any>): Promise<void> {
+/**
+ * Starts the step-down of each pod that needs one and resolves when they are all done. The size loop does not wait for it (a stop and a start of a database take seconds, and a pass that waited would stall the
+ * autoscale and the cache follow of every other database): a pod is marked as being stepped down first, so the next pass does not start it again.
+ */
+export function stepDownStuck(pods: any[], objects: Map<string, any>): Promise<void> {
+  const work: Promise<void>[] = []
   for (const p of pods) {
     if (p.metadata.deletionTimestamp || p.metadata.labels?.[MOVE_TARGET_LABEL] === 'target') continue
     const uid = String(p.metadata.uid)
-    if (steppingDown.has(uid) || stepIndexOf(markOf(p), STEP_SETTINGS) <= 0 || !neverReady(p)) continue
-    const unplaced = placementVerdict(p).kind === 'refused'
-    if (notReadyFor(p) <= (unplaced ? STEP_DOWN_UNSCHEDULED_S : stepDownNotReadyS())) continue
+    if (steppingDown.has(uid) || stepIndexOf(markOf(p), STEP_SETTINGS) <= 0 || !neverReady(p) || !refusedForMemory(p) || notReadyFor(p) <= STEP_DOWN_UNSCHEDULED_S) continue
     const o = objects.get(String(p.metadata.labels?.compute))
     if (!o || o.metadata.deletionTimestamp || (o.status?.move?.state && !MOVE_STATES_DONE.includes(o.status.move.state))) continue
     steppingDown.add(uid)
-    const d = await getDb(String(o.metadata.name))
-    if (!d) continue
-    const lower = await lowerStep(d, [p], unplaced)
-    if (!lower) continue
-    await patchDbStatus(o.metadata.namespace, o.metadata.name, { step: { cap: lower.cap } })
-    await stopCompute(d.name, true, false)
-    await startCompute(d, { maxStep: lower.cap })
-    bump('start_stepped_down_total')
-    console.log(`database: ${o.metadata.namespace}/${o.metadata.name}: its compute ${unplaced ? 'was not placed' : 'did not become Ready'} in ${Math.round(notReadyFor(p))} s in the memory step it started in: started again one step down (asking ${lower.request})`)
+    work.push(stepDown(p, o).catch((e) => console.log(`database ${o.metadata.namespace}/${o.metadata.name}: its step down: ${e}`)))
   }
   for (const uid of steppingDown) if (!pods.some((p) => p.metadata.uid === uid)) steppingDown.delete(uid)
+  return Promise.all(work).then(() => undefined)
+}
+async function stepDown(p: any, o: any): Promise<void> {
+  const d = await getDb(String(o.metadata.name))
+  if (!d) return
+  const lower = await lowerStep(d, [p], false)
+  if (!lower) return
+  await patchDbStatus(o.metadata.namespace, o.metadata.name, { step: { cap: lower.cap } })
+  await stopCompute(d.name, true, false)
+  await startCompute(d, { maxStep: lower.cap })
+  bump('start_stepped_down_total')
+  console.log(`database: ${o.metadata.namespace}/${o.metadata.name}: its compute was not placed for want of memory in ${Math.round(notReadyFor(p))} s in the memory step it started in: started again one step down (asking ${lower.request})`)
 }
 /** The cap a start was given is spent once the compute started with it is Ready: the next start takes the step of what the database held again. */
 export async function clearSpentCap(p: any, o: any): Promise<void> {
@@ -395,7 +401,7 @@ export async function reconcileSizes() {
       if (quantityBytes(was.request) !== quantityBytes(memory.request) || quantityBytes(was.limit) !== quantityBytes(memory.limit) || (o.status?.resize ?? '') !== note || o.status?.sizedAt !== sizedAt) await patchDbStatus(ns, name, { memory, resize: note || null, sizedAt })
     } catch (e) { console.log(`database ${ns}/${name}: its size: ${e}`) }
   }
-  await stepDownStuck(allPods, objects).catch((e) => console.log(`reconcile: the step of a start that did not come up: ${e}`))
+  void stepDownStuck(allPods, objects) // not waited for: see stepDownStuck
 }
 
 // ---- a compute that asks for room (`POST /compute/grow`, from its own watcher: watcherScript, usage.ts)

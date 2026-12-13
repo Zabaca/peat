@@ -910,7 +910,7 @@ describe('startCompute: the stored spec a new compute is started from', () => {
    * A scheduler for the tests: a Deployment at one replica with no pod gets one, placed when the memory it asks for is no more than `free` bytes (the machine's room), else Pending and
    * Unschedulable as the real scheduler leaves it. Stopped by the returned function.
    */
-  const scheduler = (free: number) => {
+  const scheduler = (free: number, why = '0/1 nodes are available: 1 Insufficient memory.') => {
     let n = 0
     const timer = setInterval(() => {
       for (const dep of api.all('deployments').filter((x) => x.metadata.namespace === cns)) {
@@ -922,7 +922,7 @@ describe('startCompute: the stored spec a new compute is started from', () => {
         api.put({
           apiVersion: 'v1', kind: 'Pod', metadata: { name: `${dep.metadata.name}-p${++n}`, namespace: cns, labels: t.metadata.labels, annotations: t.metadata.annotations },
           spec: { ...t.spec, ...(fits ? { nodeName: 'machine-1' } : {}) },
-          status: fits ? { phase: 'Running', conditions: [] } : { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable', message: '0/1 nodes are available: 1 Insufficient memory.' }] },
+          status: fits ? { phase: 'Running', conditions: [] } : { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable', message: why }] },
         })
       }
     }, 40)
@@ -961,13 +961,23 @@ describe('startCompute: the stored spec a new compute is started from', () => {
   test('a wake that cannot be placed even in the first step is refused as it was: nothing is stepped down to a request that is no smaller', async () => {
     database('crowded', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } } })
     const stop = scheduler(100 * 2 ** 20)
-    const had = process.env['START_LOOK_S']
     try {
       const r = await wake('crowded')
       expect('refused' in r).toBe(true)
       expect(statusOf('crowded').step.cap).toBeUndefined()
-    } finally { stop(); if (had === undefined) delete process.env['START_LOOK_S'] }
-  })
+    } finally { stop() }
+    // a refusal comes at the end of the look (START_LOOK_S, read once at load), so the test waits past it
+  }, 20000)
+
+  test('a wake refused for a taint, not for memory, is not stepped down: a smaller step would be refused as well', async () => {
+    database('tainted', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '5120Mi' } } })
+    const stop = scheduler(100 * 2 ** 20, '0/1 nodes are available: 1 node(s) had untolerated taint {peat: only}. preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.')
+    try {
+      const r = await wake('tainted')
+      expect('refused' in r).toBe(true)
+      expect(statusOf('tainted').step.cap).toBeUndefined()
+    } finally { stop() }
+  }, 20000)
 
   test('the next start is capped at the step below the one that could not be started, and a cap is the planner\'s only: the step of what the database held is taken once it is cleared', async () => {
     const { sizeFor } = await import('../src/control/compute')
@@ -1006,6 +1016,21 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     expect(statusOf('waiting').step.cap).toBe(1)
     expect(statusOf('waiting').step.because).toContain('could not be started for room')
     // a pod that was Ready and lost it is the stuck check's, not a step's: left alone however long
+    // a pod unplaced for a taint (not memory) is not stepped down however long
+    database('taint', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '5120Mi' } } })
+    await start('taint')
+    pendingPod('taint', 600, [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable', message: '0/1 nodes are available: 1 node(s) had untolerated taint {peat: only}.' }])
+    await quiet(() => run.stepDownStuck(api.all('pods').filter((p) => p.metadata.labels?.compute === 'taint'), new Map([['taint', api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'taint')]])))
+    expect(podSpec('taint').spec.containers[0].resources.requests.memory).toBe('2048Mi')
+    expect(statusOf('taint').step.cap).toBeUndefined()
+    // a placed pod that never becomes Ready (an image being pulled, a pageserver out of reach) is not stepped down however long
+    database('pulling', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '5120Mi' } } })
+    await start('pulling')
+    pendingPod('pulling', 600, [{ type: 'PodScheduled', status: 'True' }, { type: 'Ready', status: 'False' }], { phase: 'Pending' })
+    await quiet(() => run.stepDownStuck(api.all('pods').filter((p) => p.metadata.labels?.compute === 'pulling'), new Map([['pulling', api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'pulling')]])))
+    expect(podSpec('pulling').spec.containers[0].resources.requests.memory).toBe('2048Mi')
+    expect(statusOf('pulling').step.cap).toBeUndefined()
+    // a pod that served and lost Ready is left alone however long
     database('served', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '5120Mi' } } })
     await start('served')
     pendingPod('served', 600, [{ type: 'Ready', status: 'False', lastTransitionTime: new Date(Date.now() - 200_000).toISOString() }], { podIP: '192.0.2.9' })

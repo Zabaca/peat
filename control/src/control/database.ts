@@ -174,10 +174,10 @@ async function look(d: Db, name: string, requestAt: number): Promise<{ pod: stri
     const v = startVerdict({ mine, pods, refusedLooks, lookEnded: Date.now() + LOOK_EVERY_MS >= lookEnds, refuseAfter: REFUSE_AFTER_LOOKS })
     refusedLooks = v.refusedLooks
     if (v.kind === 'placed') return { pod: name }
-    // a wake is not refused for the step: a pod the scheduler could not place at STEP_DOWN_AFTER_LOOKS looks in a row (and no compute is on its way out, whose memory would free) is started again one step down, and
+    // a wake is not refused for the step: a pod the scheduler could not place for want of memory (not for a taint, an affinity rule or CPU, which a smaller step cannot mend) at STEP_DOWN_AFTER_LOOKS looks in a row (and no compute is on its way out, whose memory would free) is started again one step down, and
     // again, down to the first, while the time of the wake lasts; a step whose request is no smaller would be refused as well. What is left is refused as it was, at the end of the look.
     const early = startVerdict({ mine, pods, refusedLooks: v.refusedLooks - 1, lookEnded: true, refuseAfter: STEP_DOWN_AFTER_LOOKS })
-    if (early.kind === 'refused' && hardEnds - Date.now() >= 3 * STOP_RESERVE_MS) {
+    if (early.kind === 'refused' && /insufficient memory/i.test(early.reason) && hardEnds - Date.now() >= 3 * STOP_RESERVE_MS) {
       const lower = await bounded(lowerStep(d, mine))
       if (lower !== null) {
         console.log(`start ${d.name}: no machine has room for its memory step (${early.reason}); started again one step down, asking ${lower.request}`)
