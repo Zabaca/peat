@@ -71,6 +71,9 @@ export interface RolloverStatus {
   /** Step-ups by growth (its memory need passed the top of its step) that ended well in the last day, and when that day began: past `stepUpsPerDay` a database takes no more by itself until the day is over. */
   stepUps?: number
   stepUpsSince?: string
+  /** Set while a rollover is under way: it is a step-up by growth (it counts toward the day's, and is told so), and it carries the need the size loop held to the new compute, so a layer that takes it over ends it as the first would have. */
+  growth?: boolean
+  carriesHeld?: boolean
   /** What the last rollover measured: how long no compute accepted a connection, how many sessions it cut, what the cache carried. */
   gapMs?: number
   sessionsCut?: number

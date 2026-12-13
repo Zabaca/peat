@@ -2552,6 +2552,54 @@ describe('the warm rollover', () => {
       const next = await compute.sizeFor({ namespace: 'peat-db', name: 'orders' })
       expect(next.step.step).toMatchObject({ bottom: 1024 ** 3, top: 2 * 1024 ** 3 })
     })
+    test('a rollover of a compute autoscale grew to 3 GiB (nothing held yet): the standby is made in the step that holds it, and nothing steps it up again', async () => {
+      await ranged({ min: '512Mi', max: '8Gi' }, null)
+      const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
+      api.put({ ...made, spec: { ...made.spec, containers: made.spec.containers.map((c: any) => ({ ...c, resources: { requests: c.resources?.requests, limits: { memory: '3Gi' } } })) } })
+      await start('command')
+      expect(status()).toMatchObject({ phase: 'done', kind: 'command' })
+      const tpl = deployment().spec.template
+      expect(tpl.spec.containers[0].resources.limits.memory).toBe('3072Mi')
+      expect(JSON.parse(tpl.metadata.annotations['peat.zabaca.com/memory-step'])).toMatchObject({ bottom: 2 * 1024 ** 3, top: 4 * 1024 ** 3 })
+      expect(dbObj().status.step).toMatchObject({ bottom: '2048Mi', top: '4096Mi' })
+      expect(stored().spec.cluster.postgresql_conf).not.toContain('shared_buffers=128MB')
+      // the compute it made needs nothing above its step: no second rollover
+      const o = dbObj()
+      api.put({ ...o, status: { ...o.status, step: { ...o.status.step, held: '3Gi', heldAt: o.status.step.at } } })
+      ;(await import('../src/control/db-records')).forgetDbs()
+      clock += 2 * 3_600_000
+      expect(await verdict()).toEqual({ kind: 'none' })
+    })
+    test('a step-up ended by another control layer than the one that began it still counts toward the day\'s and carries the need', async () => {
+      await ranged()
+      const mark = JSON.parse(podsNow().find((p) => p.metadata.name === 'compute-orders-old')!.metadata.annotations['peat.zabaca.com/memory-step'])
+      const standby = JSON.stringify({ at: new Date(clock).toISOString(), bottom: 1024 ** 3, requestFloor: 0, top: 2 * 1024 ** 3 })
+      api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-sb', namespace: cns, labels: { app: 'peat-compute', compute: 'orders', tenant, 'peat.zabaca.com/roll': 'r-bbbbbbbbbbbb' }, annotations: { 'peat.zabaca.com/memory-step': standby }, uid: 'uid-sb', creationTimestamp: new Date(clock).toISOString() }, spec: { nodeName: 'machine-2', containers: [{ name: 'compute', resources: { limits: { memory: '1024Mi' } } }] }, status: { phase: 'Running', podIP: NEW_IP, conditions: [{ type: 'Ready', status: 'True' }] } })
+      const o = dbObj()
+      api.put({ ...o, status: { ...o.status, rollover: { id: 'r-bbbbbbbbbbbb', kind: 'step', phase: 'switching', oldPod: 'compute-orders-old', standbyPod: 'compute-orders-sb', terminateAskedAt: new Date(clock).toISOString(), growth: true, carriesHeld: true, stepUps: 1, stepUpsSince: new Date(clock - 3_600_000).toISOString() } } })
+      ;(await import('../src/control/db-records')).forgetDbs()
+      await quietly(() => roll.resumeRollover(dbObj()))
+      expect(status()).toMatchObject({ phase: 'done', stepUps: 2 })
+      expect(status().growth ?? null).toBeNull()
+      expect(Date.parse(status().stepUpsSince)).toBe(clock - 3_600_000)
+      const step = dbObj().status.step
+      expect(step).toMatchObject({ bottom: '1024Mi', top: '2048Mi', held: '1280Mi' })
+      expect(step.heldAt).toBe(step.at)
+      expect(mark.at).not.toBe(step.at)
+    })
+    test('a drill database is stepped whatever the switch says: by its marked name and annotation, not by a name that only begins drill', async () => {
+      const { ROLLOVER } = await import('../src/control/config')
+      ROLLOVER.stepUp = false
+      try {
+        await ranged()
+        const o = dbObj(), pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
+        const named = { ...o, metadata: { ...o.metadata, name: 'drill-x' } }
+        const marked = { ...named, metadata: { ...named.metadata, annotations: { ...(o.metadata.annotations ?? {}), 'peat.zabaca.com/drill': 'true' } } }
+        const nodes = new Map(api.all('nodes').map((n) => [n.metadata.name, n]))
+        expect(roll.verdictFor(named, pod, [named], clock, { nodes })).toEqual({ kind: 'none' })
+        expect(roll.verdictFor(marked, pod, [marked], clock, { nodes })).toMatchObject({ kind: 'start', growth: true })
+      } finally { ROLLOVER.stepUp = true }
+    })
     test('a day\'s step-ups: the third is the last, the day\'s count starts at the first, and the status says why the fourth waits', async () => {
       const { ROLLOVER } = await import('../src/control/config')
       await ranged({ min: '512Mi', max: '64Gi' }, 1280)
