@@ -63,14 +63,52 @@ old compute is not touched.
   goes at once, at any hour, too. The new compute has the higher step's buffer and connection limit. A size that no machine can
   hold does not count (the compute runs in the highest step a machine can place, and that is the step it is judged against), growth
   by autoscale never starts one (a database that grows by itself keeps its step until it next starts), and a lower size never does.
+- **Its machine is being emptied** (a drain): the machine its compute runs on is cordoned (`kubectl drain` does that first) or
+  carries a taint that a tool puts on a machine it is about to remove (the cluster autoscaler's, Karpenter's). The compute rolls
+  to another machine at once, at any hour, and the drain goes on once the old pod is gone. See [Drains](#drains) below.
+- **Its resize does not fit its machine:** the size its owner asked for is one its machine can never hold (the kubelet says the
+  resize is infeasible there). The compute rolls to a machine that can hold it, at once, and the new compute has the new size. A
+  resize that only waits for room on its machine is left to wait, as before.
 - **Its compute is older than the platform:** a new compute image, or new settings that a start fixes (the steps, the cache rules).
   Inside `upgrades.restartHours` when you set them, else a day (`computes.rollover.staleAfter`) after the platform first saw it. It
   never switches inside `upgrades.quietHours`: one that is preparing when they begin is put off and its standby is removed (it
   is not kept running for hours), and it is tried again after they end. A compute made by a release before the rollover is rolled
   the same way. A plain upgrade replaces no running compute at once.
 
-Automatic rollovers (the last two) happen at most once an hour for a database, counted from the end of the last automatic one; a
+Automatic rollovers (a larger size, a resize that does not fit, a stale compute) happen at most once an hour for a database, counted from the end of the last automatic one; a
 person's own rollover does not hold your resize's.
+
+## Drains
+
+Each awake compute has a **disruption budget** (a `PodDisruptionBudget` named `compute-<db>`, one pod always available) that
+refuses its eviction, so `kubectl drain <machine>` waits at the compute instead of cutting it. The control layer sees the machine
+cordoned, rolls the compute warm to another machine, and the drain goes on by itself when the old pod is gone. A drain is a
+person's doing: it is not held by the owner's opt-out, by the quiet hours, by the stops below, or by the hour between two
+automatic rollovers. A sleeping database has no compute, so a drain of its machine starts nothing and the budget is not in the
+way.
+
+A drain is **never held for ever**. If the compute is still on the machine `computes.rollover.drainWait` (10 minutes) after the
+machine was first seen emptied (`status.rollover.drainSince`), the budget is lifted and the drain evicts the compute as it would
+any pod: its sessions are cut and it starts again, cold, on another machine. An event on the Database (`DrainGoesOn`) says so. A
+rollover that is under way at that moment is let finish first (lifting the budget in the middle of the switch would evict the old
+compute while the standby is promoted), and at twice the wait the budget is lifted whatever the rollover does. Meanwhile:
+
+- a rollover that cannot run (no machine has room for the standby, a transaction is open, unlogged tables hold rows) is put off
+  and `status.rollover.message` says why and until when the drain waits; for a drain it is tried again within a minute, not after
+  15 minutes;
+- once the drain has waited its 10 minutes a long transaction no longer holds the rollover, and neither do unlogged tables: the
+  compute is going anyway, and the rollover ends the transaction at the switch where the eviction would have ended the whole
+  compute;
+- one rollover at a time on a machine still holds, so a machine with many awake databases is emptied one database after
+  another; those not rolled when the wait ends are evicted as above.
+
+What a drain does not cover: a taint with the effect `NoExecute` (Kubernetes ends the pods that do not tolerate it at once,
+with no budget to wait for, so no rollover can be ready before it), and taints that people put for their own reasons
+(`NoSchedule` means "nothing new here", and the computes stay). Cordon first (`kubectl cordon`, which `kubectl drain` does), or
+use a taint a removal tool puts, to have the computes rolled.
+
+The budget is made by the control layer and needs the permission to make it: an installation made before this change needs its
+install file applied again (see [Upgrading](upgrading.md)).
 
 ## When it waits
 
@@ -84,25 +122,40 @@ A rollover does not start, or waits, when:
 - a transaction is open: the switch waits up to `computes.rollover.wait` (2 minutes) for it to end and then puts the rollover off,
   without counting a failure. A long transaction is never cut for growth;
 - the standby cannot catch up with the writes (above): put off, no failure counted.
+- the database is stopped meanwhile (`peat stop`, the gateways' idle sleep), at any moment, the door shut or not: the rollover ends at once (it
+  does not wait out its calls to pods the stop removed), the door opens, and no compute is made for it; the next connection wakes the
+  database as after any stop. No failure is counted.
 
 ## When it stops
 
-Only a failure of the **switch** counts: the door was shut, the old compute was asked to stop, and the standby did not take over. A
-check that could not be made, a standby that was not made, no room, a long transaction, a standby that could not catch up and quiet
-hours beginning are put-offs: they count against nothing, because a tenant can bring each of them about and none of them cuts a
-session.
+Two kinds of failure count, and each counts against a different thing.
 
-- A database whose automatic rollovers failed `computes.rollover.failuresPerDay` (3) times in a day stops starting them by itself,
-  and says so in `status.rollover` (`phase: stopped`, `stoppedAt`) and in an event on the Database. The stop does not age out. A
-  person asks for a rollover (`peat rollover <db>`), which also runs it, and **it clears the stop only when it ends well**: a
-  request that is merely put off leaves it.
-- When the switch of an automatic rollover (a release's or a resize's) has failed on three different databases, **every**
-  automatic rollover on the platform stops and the Platform's `status.rollover` says so. Three is the least that is a pattern and
-  not one database's own trouble (a release that rolls badly), and stopping costs little: a stale compute takes the new settings at
-  its next sleep or in the restart hours, as before. A rollover that ends well, a person's included, does not clear it, because
-  the person could be the tenant who caused it. **Only the platform operator clears it**, by setting the Platform's
-  `computes.rollover.resumeAfter` to the time now: failures before that time are not counted. (A person's own request still
-  runs while the platform is stopped.)
+- A failure of the **switch**: the door was shut, the old compute was asked to stop, and the standby did not take over. It counts
+  against the database and, when the rollover was automatic, against the platform.
+- A **standby that never ran** (an image that cannot be pulled, a compute that crashes at its start, nothing running in 5
+  minutes): no session was cut and the old compute was not touched, so it is not a failure of the switch, but a database that
+  does it every 15 minutes for ever is a fault to look at. It counts against **that database only**, never against the platform.
+
+A check that could not be made, no room, a long transaction, a standby that could not catch up and quiet hours beginning are
+put-offs: they count against nothing, because a tenant can bring each of them about and none of them cuts a session.
+
+- A database whose rollovers failed `computes.rollover.failuresPerDay` (3) times in a day (either kind above, a person's own
+  request included) stops starting them by itself, and says so in `status.rollover` (`phase: stopped`, `stoppedAt`) and in an event
+  on the Database (`RolloverStopped`, raised once). The stop does not age out. A person asks for a rollover
+  (`peat rollover <db>`), which also runs it, and **it clears the stop only when it ends well**: a request that is merely put off
+  leaves it. A person's own failed switch counts toward that database's stop, but **not toward the platform's**: it never
+  stops anyone else's rollovers.
+- When the switch of an automatic rollover (a release's or a resize's) has failed on three different databases **within a day**,
+  **every** automatic rollover on the platform stops, the Platform's `status.rollover` says so, and an event on the Platform
+  (`RolloverStopped`, raised once when it trips) tells the operator. Three is the least that is a pattern and not one database's
+  own trouble (a release that rolls badly), and stopping costs little: a stale compute takes the new settings at its next sleep
+  or in the restart hours, as before. The window is a day, not the current release: a release that rolls badly shows itself
+  within the day (a stale compute is rolled in the restart hours or a day after it was first seen), and three failures of
+  unrelated causes months apart are not a pattern and must not stop every rollover for ever with no one the wiser. The stop
+  therefore ends by itself a day after the last of the three, and the operator can end it sooner: **only the platform operator
+  clears it**, by setting the Platform's `computes.rollover.resumeAfter` to the time now, and failures before that time are not
+  counted. A rollover that ends well, a person's included, does not clear it, because the person could be the tenant who caused
+  it. (A person's own request still runs while the platform is stopped, and a drain is not held by it.)
 - The owner of a database can opt it out of automatic rollovers, for a database that must not be touched this way:
   `spec.rollover.automatic: false`. It is then replaced at its next sleep or in the restart hours as before, and a person's
   request still rolls it.
@@ -131,6 +184,6 @@ connections as its primary).
 
 ## Settings
 
-`computes.rollover` on the Platform: `enabled`, `longTransaction`, `wait`, `putOff`, `failuresPerDay`, `staleAfter`, `resumeAfter`. With
+`computes.rollover` on the Platform: `enabled`, `longTransaction`, `wait`, `putOff`, `failuresPerDay`, `staleAfter`, `drainWait`, `resumeAfter`. With
 `enabled: false` nothing starts by itself and `peat rollover` still works. `spec.rollover.automatic: false` on a Database opts it out;
 see [Settings](settings.md).

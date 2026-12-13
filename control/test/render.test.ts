@@ -132,7 +132,7 @@ describe('volumes', () => {
     // the cache's ceiling is each database's own most; `computes.cache` reaches the control layer only at 0 (off), and `computes.cacheMax` is the optional bound
     expect(env['COMPUTE_CACHE']).toBeUndefined()
     expect(env['COMPUTE_CACHE_MAX']).toBeUndefined()
-    expect(['COMPUTE_STEP_WIDTH', 'COMPUTE_STEP_BUFFER_SHARE', 'COMPUTE_STEP_CONNECTIONS_PER_GIB', 'COMPUTE_STEP_MAX_CONNECTIONS', 'COMPUTE_STEP_REQUEST_BUFFERS'].map((k) => env[k])).toEqual(['4', '0.25', '100', '4000', '2'])
+    expect(['COMPUTE_STEP_WIDTH', 'COMPUTE_STEP_BUFFER_SHARE', 'COMPUTE_STEP_CONNECTIONS_PER_GIB', 'COMPUTE_STEP_MAX_CONNECTIONS', 'COMPUTE_STEP_REQUEST_BUFFERS'].map((k) => env[k])).toEqual(['2', '0.25', '100', '4000', '2'])
   })
   test('the cache is off at computes.cache 0, a stored value is never handed over, the bound and the step rules are', () => {
     const envOf = (computes: Record<string, unknown>) => {
@@ -203,6 +203,8 @@ describe('the control layer\'s account', () => {
       { group: '', resource: 'secrets', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'apps', resource: 'deployments', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'cert-manager.io', resource: 'certificates', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
+      // a disruption budget on each awake compute, so that a drain waits for its rollover (and made and lifted by nothing else)
+      { group: 'policy', resource: 'poddisruptionbudgets', verbs: ['get', 'list', 'create', 'delete'] },
     ],
     'peat-db': [{ group: '', resource: 'services', verbs: ['get', 'list', 'create', 'update', 'delete'] }],
     'peat-gateway': [{ group: '', resource: 'pods', verbs: ['get', 'list', 'delete'] }],
@@ -371,10 +373,10 @@ describe('sizes and settings', () => {
     expect(defaults['ROLLOVER_WAIT']).toBe('2m')
     expect(defaults['ROLLOVER_FAILURES_PER_DAY']).toBe('3')
     expect(defaults['QUIET_HOURS']).toBe('[]')
-    const set = env(render(resolved({ computes: { rollover: { enabled: false, longTransaction: '9s', wait: '1m', putOff: '30m', failuresPerDay: 5, staleAfter: '48h', resumeAfter: '2026-12-01T00:00:00Z' } }, upgrades: { quietHours: quiet } }), KEPT))
+    const set = env(render(resolved({ computes: { rollover: { enabled: false, longTransaction: '9s', wait: '1m', putOff: '30m', failuresPerDay: 5, staleAfter: '48h', drainWait: '3m', resumeAfter: '2026-12-01T00:00:00Z' } }, upgrades: { quietHours: quiet } }), KEPT))
     expect(set['ROLLOVER_RESUME_AFTER']).toBe('2026-12-01T00:00:00Z')
     expect(defaults['ROLLOVER_RESUME_AFTER']).toBeUndefined()
-    expect(set).toMatchObject({ ROLLOVER_ENABLED: 'false', ROLLOVER_LONG_TRANSACTION: '9s', ROLLOVER_WAIT: '1m', ROLLOVER_PUT_OFF: '30m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h' })
+    expect(set).toMatchObject({ ROLLOVER_ENABLED: 'false', ROLLOVER_LONG_TRANSACTION: '9s', ROLLOVER_WAIT: '1m', ROLLOVER_PUT_OFF: '30m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h', ROLLOVER_DRAIN_WAIT: '3m' })
     expect(JSON.parse(set['QUIET_HOURS']!)).toEqual(quiet)
   })
   test('a one-pageserver platform keeps no secondary copy (the controller could not place one)', () => {

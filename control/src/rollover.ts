@@ -33,7 +33,7 @@ export function faultFor(setting: string | undefined, db: string): string | unde
 }
 
 export type RolloverPhase = 'waiting' | 'preparing' | 'switching' | 'done' | 'failed' | 'stopped'
-export type RolloverKind = 'command' | 'step' | 'release'
+export type RolloverKind = 'command' | 'step' | 'release' | 'drain' | 'resize'
 export interface RolloverStatus {
   id?: string
   kind?: RolloverKind
@@ -54,6 +54,8 @@ export interface RolloverStatus {
   failuresSince?: string
   /** Set when the database's own automatic rollovers were stopped by its failures; kept until a rollover of it ends well (a person's request that is put off does not clear it, and nothing ages it out). */
   stoppedAt?: string
+  /** When a drain (or a taint it does not tolerate) was first seen on the machine its compute runs on: the drain waits for the rollover until `drainWait` after this, then goes on and cuts the compute. */
+  drainSince?: string
   /** When the switch of an automatic rollover of this database last failed. Kept through later rollovers that end well, so the platform's stop cannot be undone by one: only the platform operator clears that stop. */
   switchFailedAt?: string
   /** The id of the last rollover that ended with the standby serving: a standby pod of this id starts as the primary when it is started again. */
@@ -84,10 +86,12 @@ export interface RolloverSettings {
   failuresPerDay: number
   /** Without restart hours, how long a compute that runs an old release or old settings is left before it is rolled. */
   staleAfterMs: number
+  /** How long a drain waits for the rollover of the compute it holds before it goes on and cuts it (the disruption budget is lifted then), and the age at which a rollover for a drain no longer waits for a long transaction. */
+  drainWaitMs: number
   /** The platform operator's clearing of the platform-wide stop: failures of a switch before this time (ms since the epoch; 0 for never) are not counted. */
   resumeAfter: number
 }
-export const DEFAULT_ROLLOVER_SETTINGS: RolloverSettings = { enabled: true, longTransactionMs: 5000, waitMs: 120_000, putOffMs: 900_000, failuresPerDay: 3, staleAfterMs: 86_400_000, resumeAfter: 0 }
+export const DEFAULT_ROLLOVER_SETTINGS: RolloverSettings = { enabled: true, longTransactionMs: 5000, waitMs: 120_000, putOffMs: 900_000, failuresPerDay: 3, staleAfterMs: 86_400_000, drainWaitMs: 600_000, resumeAfter: 0 }
 export const rolloverSettingsOf = (env: Record<string, string | undefined>): RolloverSettings => {
   const n = (k: string, f: number) => { const v = Number(env[k]); return env[k] && Number.isFinite(v) && v >= 0 ? v : f }
   const ms = (k: string, f: number) => { try { return env[k] ? durationMs(String(env[k])) : f } catch { return f } }
@@ -98,6 +102,7 @@ export const rolloverSettingsOf = (env: Record<string, string | undefined>): Rol
     putOffMs: ms('ROLLOVER_PUT_OFF', DEFAULT_ROLLOVER_SETTINGS.putOffMs),
     failuresPerDay: Math.max(1, Math.floor(n('ROLLOVER_FAILURES_PER_DAY', DEFAULT_ROLLOVER_SETTINGS.failuresPerDay))),
     staleAfterMs: ms('ROLLOVER_STALE_AFTER', DEFAULT_ROLLOVER_SETTINGS.staleAfterMs),
+    drainWaitMs: ms('ROLLOVER_DRAIN_WAIT', DEFAULT_ROLLOVER_SETTINGS.drainWaitMs),
     resumeAfter: Number.isFinite(Date.parse(String(env['ROLLOVER_RESUME_AFTER'] ?? ''))) ? Date.parse(String(env['ROLLOVER_RESUME_AFTER'])) : 0,
   }
 }
@@ -171,6 +176,10 @@ export interface RolloverFacts {
   optOut?: boolean
   /** Why every automatic rollover on the platform is stopped (`platformStop`), or null. */
   platformStop?: string | null
+  /** Why the machine the compute is on is being emptied (cordoned, or tainted so that the compute must go), or null. */
+  drain?: string | null
+  /** The compute asked for a size its machine cannot hold (the kubelet's resize is Infeasible there), or null. */
+  resizeStuck?: string | null
 }
 export type RolloverVerdict =
   | { kind: 'none' }
@@ -198,16 +207,21 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
   const s = f.status
   if (!f.settings.enabled && !f.command) return { kind: 'none' }
   if (rolloverActive(s)) return { kind: 'none' }
-  if (!f.command && f.optOut) return { kind: 'none' }
-  const trigger: { kind: RolloverKind; why: string } | null = f.command ? { kind: 'command', why: 'asked for with requests.rollover' } : f.stepUp ? { kind: 'step', why: "the memory its owner asks for is above the step its compute runs in" } : f.stale ? { kind: 'release', why: f.stale } : null
+  // a drain is a person's doing (they cordoned the machine): the owner's opt-out does not keep the compute where it must go, and the stops below do not hold it
+  if (!f.command && f.optOut && !f.drain) return { kind: 'none' }
+  const trigger: { kind: RolloverKind; why: string } | null = f.command ? { kind: 'command', why: 'asked for with requests.rollover' } : f.drain ? { kind: 'drain', why: f.drain } : f.resizeStuck ? { kind: 'resize', why: f.resizeStuck } : f.stepUp ? { kind: 'step', why: "the memory its owner asks for is above the step its compute runs in" } : f.stale ? { kind: 'release', why: f.stale } : null
   if (!trigger) return s?.staleSince && !f.stale ? { kind: 'wait', message: '' } : { kind: 'none' }
-  if (!f.command) {
+  // a person's request and a drain go at once, at any hour, and neither is held by the stops or the hour between two automatic rollovers
+  const person = f.command || trigger.kind === 'drain'
+  if (!person) {
     // until a rollover of it ends well (a person's request asks for one; one that is only put off does not clear the stop): the stop does not age out
     if (s?.stoppedAt || s?.phase === 'stopped' || failuresToday(s, f.now) >= f.settings.failuresPerDay) return { kind: 'stopped', message: `stopped: ${failuresToday(s, f.now) || f.settings.failuresPerDay} rollovers failed in a day; it starts no more by itself until a person asks for one (peat rollover <name>)` }
     if (f.platformStop) return { kind: 'wait', message: f.platformStop }
     // an automatic rollover that ended well an hour ago at most is not followed by another automatic one (a step it cannot reach, a stale mark that does not clear: no loop); a person's request is not one of those
     const done = s?.phase === 'done' && s.kind !== 'command' ? Date.parse(String(s.endedAt ?? '')) : NaN
     if (Number.isFinite(done) && f.now - done < AUTOMATIC_EVERY_MS) return { kind: 'none' }
+  }
+  if (!f.command) {
     const putOff = Date.parse(String(s?.putOffUntil ?? ''))
     if (Number.isFinite(putOff) && putOff > f.now) return { kind: 'wait', message: String(s?.message ?? 'put off'), until: putOff }
   }
@@ -225,21 +239,47 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
   return { kind: 'start', trigger: trigger.kind, why: trigger.why }
 }
 
-/** How many databases must have had the switch of an automatic rollover fail, since the platform operator last cleared it, for every automatic rollover on the platform to stop: one database failing is its own trouble, two may be chance, three is a pattern (a release that rolls badly), and the cost of stopping early is small (a stale compute takes the settings at its next sleep or in the restart hours, as before). */
+/** How many databases must have had the switch of an automatic rollover fail, within the window below and since the platform operator last cleared it, for every automatic rollover on the platform to stop: one database failing is its own trouble, two may be chance, three is a pattern (a release that rolls badly), and the cost of stopping early is small (a stale compute takes the settings at its next sleep or in the restart hours, as before). */
 export const PLATFORM_STOP_AFTER = 3
+/**
+ * How recent those failures must be: a day. A release that rolls badly shows itself within a day (its stale computes are rolled inside the restart hours, or a day after they were first seen), and
+ * three failures of unrelated causes months apart are not a pattern: they would stop every automatic rollover for ever with no one the wiser. The stop therefore ends by itself a day after the failure
+ * that made it three, if the operator did not clear it sooner, and the operator is told when it trips (an event on the Platform, and its status).
+ */
+export const PLATFORM_STOP_WINDOW_MS = 86_400_000
 /** The Platform's field that clears the stop: set it to the time now (`computes.rollover.resumeAfter`), and failures before it are not counted. Named in the guide and in the stop's own message. */
 export const RESUME_FIELD = 'computes.rollover.resumeAfter'
 /**
- * Whether automatic rollovers are stopped for the whole platform: the switch of an automatic rollover (a release's, an owner's step) failed on `after` different databases since `resumeAfter`. Only a failure of the
+ * Whether automatic rollovers are stopped for the whole platform: the switch of an automatic rollover (a release's, an owner's step) failed on `after` different databases within the last day and since `resumeAfter`. Only a failure of the
  * switch itself counts (the old compute was asked to stop and the standby did not take over): a check that failed, a put-off, a standby that was not made, none of them, so that a tenant who makes a check
  * fail on purpose cannot stop the platform. A rollover that ends well, a person's too, clears nothing: `switchFailedAt` of a database is kept, and only the platform operator clears the stop, by setting
- * the Platform's `computes.rollover.resumeAfter`. It is read from the Databases' statuses, by every layer and by the operator for the Platform's status, so it needs no record of its own.
+ * the Platform's `computes.rollover.resumeAfter`; otherwise it ends when the failures age out of the window. It is read from the Databases' statuses, by every layer and by the operator for the Platform's status, so it needs no record of its own.
  */
-export function platformStop(databases: { metadata: { name: string }; status?: { rollover?: RolloverStatus } }[], resumeAfter = 0, after = PLATFORM_STOP_AFTER): { message: string; databases: string[] } | null {
-  const failed = databases.filter((o) => { const t = Date.parse(String(o.status?.rollover?.switchFailedAt ?? '')); return Number.isFinite(t) && t > resumeAfter }).map((o) => o.metadata.name)
+export function platformStop(databases: { metadata: { name: string }; status?: { rollover?: RolloverStatus } }[], resumeAfter = 0, now = Date.now(), after = PLATFORM_STOP_AFTER, windowMs = PLATFORM_STOP_WINDOW_MS): { message: string; databases: string[] } | null {
+  const failed = databases.filter((o) => { const t = Date.parse(String(o.status?.rollover?.switchFailedAt ?? '')); return Number.isFinite(t) && t > resumeAfter && now - t < windowMs }).map((o) => o.metadata.name)
   const names = [...new Set(failed)].sort()
   if (names.length < after) return null
-  return { databases: names, message: `every automatic rollover is stopped: the switch of an automatic rollover failed on ${names.length} databases (${names.slice(0, 5).join(', ')}); only the platform operator starts them again, by setting the Platform's ${RESUME_FIELD} to the time now` }
+  return { databases: names, message: `every automatic rollover is stopped: the switch of an automatic rollover failed on ${names.length} databases (${names.slice(0, 5).join(', ')}) within a day; it ends a day after the last of them, or when the platform operator sets the Platform's ${RESUME_FIELD} to the time now` }
+}
+
+/** The taints that tools put on a machine they are about to empty (the cluster autoscaler's, Karpenter's): they come before the evictions, which the disruption budget holds. Any other taint is a person's way of saying "nothing new here", and the computes on the machine stay. */
+export const REMOVAL_TAINTS = ['ToBeDeletedByClusterAutoscaler', 'karpenter.sh/disrupted', 'node.kubernetes.io/unschedulable']
+/**
+ * Why a machine is being emptied, for a compute that runs on it, or null: the machine is cordoned (`kubectl cordon`, which `kubectl drain` does first), or it carries a taint a tool puts on a machine it is about to remove (REMOVAL_TAINTS) that the compute
+ * does not tolerate. The conditions Kubernetes puts on a machine itself (not ready, unreachable, pressure) and the platform's own dead-machine taint are not a drain: the reconciler replaces a compute on a dead machine at once. A NoExecute taint
+ * is left out on purpose: Kubernetes ends the pods that do not tolerate it at once, with no disruption budget to wait for, so no rollover can be ready before it.
+ */
+export function drainReason(node: { metadata?: { name?: string }; spec?: { unschedulable?: boolean; taints?: { key: string; value?: string; effect: string }[] } } | undefined, tolerations: { key?: string; operator?: string; effect?: string }[] | undefined = []): string | null {
+  if (!node) return null
+  const name = node.metadata?.name ?? 'its machine'
+  if (node.spec?.unschedulable) return `its machine ${name} is cordoned (being emptied)`
+  const t = (node.spec?.taints ?? []).find((x) => x.effect === 'NoSchedule' && REMOVAL_TAINTS.includes(x.key) && !tolerations.some((o) => (o.operator === 'Exists' && !o.key) || (o.key === x.key && (!o.effect || o.effect === x.effect))))
+  return t ? `its machine ${name} is tainted ${t.key} (being removed)` : null
+}
+/** Why a running compute's resize does not fit its machine, or null: the kubelet says the new size is Infeasible there (it needs more than the machine has), which no wait mends. */
+export function resizeStuckReason(pod: any): string | null {
+  const c = (pod?.status?.conditions ?? []).find((x: any) => x.type === 'PodResizePending' && x.status === 'True' && x.reason === 'Infeasible')
+  return c ? `its new size does not fit its machine: ${String(c.message ?? '').replace(/\s+/g, ' ').slice(0, 160)}` : null
 }
 
 /** The SQL that says whether the moment is quiet: how many client sessions there are, and the age in ms of the oldest open transaction (0 for none). One line: `sessions|oldest_ms`. */

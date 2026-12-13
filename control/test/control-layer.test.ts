@@ -791,7 +791,7 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     database('plain', {}, undefined)
     for (const n of ['orders', 'drill-buffers', 'plain']) await start(n)
     const orders = stored('orders'), drill = stored('drill-buffers'), plain = stored('plain')
-    // 2 GiB is in the step of 1 to 4 GiB: a quarter of its bottom, 256MB, and 100 connections for each GiB it may use; the platform's own 1 GiB is in the first step, today's 128MB and 100
+    // 2 GiB is in the step of 1 to 2 GiB: a quarter of its bottom, 256MB, and 100 connections for each GiB it may use; the platform's own 1 GiB is in the first step, today's 128MB and 100
     expect(orders).toContain('shared_buffers=256MB\n')
     expect(orders).toContain('max_connections=200\n')
     expect(orders).not.toContain('shared_buffers=1024MB')
@@ -801,7 +801,7 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     expect(plain).toContain('max_connections=100\n')
     // the cache: its largest is the database's step's top for a fixed size, the size in use the memory the database asks for (the platform's own memory when it asks for none)
     expect(orders).toContain(`${mark}\n`)
-    expect(orders).toMatch(/neon\.max_file_cache_size=4096MB\nneon\.file_cache_size_limit=2048MB\n/)
+    expect(orders).toMatch(/neon\.max_file_cache_size=2048MB\nneon\.file_cache_size_limit=2048MB\n/)
     expect(drill).toMatch(/neon\.max_file_cache_size=4096MB\nneon\.file_cache_size_limit=4096MB\n/)
     expect(plain).toMatch(/neon\.max_file_cache_size=1024MB\nneon\.file_cache_size_limit=1024MB\n/)
     // and the Deployment each was made with has that memory
@@ -833,39 +833,39 @@ describe('startCompute: the stored spec a new compute is started from', () => {
   })
 
   test('an autoscaled database whose range is inside one step starts with that step\'s settings, at no less than its bottom', async () => {
-    database('mid', {}, undefined, { spec: { autoscale: { min: '2Gi', max: '3Gi' } } })
+    database('mid', {}, undefined, { spec: { autoscale: { min: '3Gi', max: '4Gi' } } })
     await start('mid')
-    // 2 GiB is in the step of 1 to 4 GiB; its most is 3 GiB, so 300 connections; 256MB of buffer; it asks its machine for at least 512Mi, which is under its 2Gi least anyway
-    expect(stored('mid')).toContain('shared_buffers=256MB\n')
-    expect(stored('mid')).toContain('max_connections=300\n')
-    expect(stored('mid')).toMatch(/neon\.max_file_cache_size=3072MB\nneon\.file_cache_size_limit=2048MB\n/)
-    expect(statusOf('mid').step).toMatchObject({ bottom: '1024Mi', top: '4096Mi', sharedBuffers: '256MB', maxConnections: 300, cache: '3072Mi' })
-    expect(stepMark('mid')).toMatchObject({ bottom: 1024 * 2 ** 20, requestFloor: 512 * 2 ** 20 })
+    // 3 to 4 GiB is inside the step of 2 to 4 GiB: 512MB of buffer, 400 connections (100 for each GiB of its most); it asks its machine for at least 1024Mi, which is under its 3Gi least
+    expect(stored('mid')).toContain('shared_buffers=512MB\n')
+    expect(stored('mid')).toContain('max_connections=400\n')
+    expect(stored('mid')).toMatch(/neon\.max_file_cache_size=4096MB\nneon\.file_cache_size_limit=3072MB\n/)
+    expect(statusOf('mid').step).toMatchObject({ bottom: '2048Mi', top: '4096Mi', sharedBuffers: '512MB', maxConnections: 400, cache: '4096Mi' })
+    expect(stepMark('mid')).toMatchObject({ bottom: 2048 * 2 ** 20, top: 4096 * 2 ** 20, requestFloor: 1024 * 2 ** 20 })
     expect(stepMark('mid').at).toBe(statusOf('mid').step.at)
   })
 
   test('a database that held more than a step\'s top for 15 minutes in its last awake period starts in the higher step: its bottom, its buffer, its connection limit, and a request of twice its buffer', async () => {
     database('grown', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '5120Mi', at: '2026-12-12T00:00:00.000Z' } } })
     await start('grown')
-    // 5 GiB is in the step of 4 to 16 GiB: a 1 GiB buffer, 1,600 connections, a request of 2 GiB; it starts at the step's bottom, 4 GiB
+    // 5 GiB is in the step of 4 to 8 GiB: a 1 GiB buffer, 800 connections, a request of 2 GiB; it starts at the step's bottom, 4 GiB
     expect(stored('grown')).toContain('shared_buffers=1024MB\n')
-    expect(stored('grown')).toContain('max_connections=1600\n')
+    expect(stored('grown')).toContain('max_connections=800\n')
     expect(podSpec('grown').spec.containers[0].resources).toMatchObject({ requests: { memory: '2048Mi' }, limits: { memory: '4096Mi' } })
     expect(stored('grown')).toMatch(/neon\.max_file_cache_size=65536MB\nneon\.file_cache_size_limit=4096MB\n/)
     expect(podSpec('grown').spec.volumes.find((v: any) => v.name === 'cache').emptyDir.sizeLimit).toBe('72090Mi')
     expect(stepMark('grown')).toMatchObject({ bottom: 4 * 2 ** 30, requestFloor: 2 * 2 ** 30 })
     // the last period's reading is read at this start and left in the status until the new compute is Ready
     expect(statusOf('grown').step.held).toBe('5120Mi') // kept: the size loop clears it once the compute is Ready, so a start that fails does not lose it
-    expect(statusOf('grown').step).toMatchObject({ bottom: '4096Mi', top: '16384Mi', sharedBuffers: '1024MB', maxConnections: 1600, request: '2048Mi' })
+    expect(statusOf('grown').step).toMatchObject({ bottom: '4096Mi', top: '8192Mi', sharedBuffers: '1024MB', maxConnections: 800, request: '2048Mi' })
   })
 
   test('a held memory outside its range is cut to the range: never a step past its most, never below its least', async () => {
     database('capped', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '3Gi' } }, status: { step: { held: '40Gi' } } })
     database('floored', {}, undefined, { spec: { autoscale: { min: '5Gi', max: '9Gi' } }, status: { step: { held: '700Mi' } } })
     await start('capped'); await start('floored')
-    expect(statusOf('capped').step).toMatchObject({ bottom: '1024Mi', top: '4096Mi', sharedBuffers: '256MB', maxConnections: 300 })
-    expect(podSpec('capped').spec.containers[0].resources.limits.memory).toBe('1024Mi')
-    expect(statusOf('floored').step).toMatchObject({ bottom: '4096Mi', top: '16384Mi', sharedBuffers: '1024MB', maxConnections: 900 })
+    expect(statusOf('capped').step).toMatchObject({ bottom: '2048Mi', top: '4096Mi', sharedBuffers: '512MB', maxConnections: 300 })
+    expect(podSpec('capped').spec.containers[0].resources.limits.memory).toBe('2048Mi')
+    expect(statusOf('floored').step).toMatchObject({ bottom: '4096Mi', top: '8192Mi', sharedBuffers: '1024MB', maxConnections: 800 })
     expect(podSpec('floored').spec.containers[0].resources.limits.memory).toBe('5120Mi')
   })
 
@@ -876,23 +876,23 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     expect(stored('fixed-big')).toContain('max_connections=600\n')
     // it asks its machine for at least 2 GiB: the platform's own 512Mi request is raised to it
     expect(podSpec('fixed-big').spec.containers[0].resources).toMatchObject({ requests: { memory: '2048Mi' }, limits: { memory: '6Gi' } })
-    expect(stored('fixed-big')).toMatch(/neon\.max_file_cache_size=16384MB\nneon\.file_cache_size_limit=6144MB\n/)
+    expect(stored('fixed-big')).toMatch(/neon\.max_file_cache_size=8192MB\nneon\.file_cache_size_limit=6144MB\n/)
   })
   test('a step no machine can place is not started in: the wake takes the step below, whatever the database held', async () => {
     const { sizeFor } = await import('../src/control/compute')
     const { PEAT_LABEL, PEAT_LABEL_VALUE } = await import('../src/control/config')
     database('wide', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '20480Mi' } } })
-    // no machine is read: the step it held (16 to 64 GiB: a request of 8 GiB)
+    // no machine is read: the step it held (16 to 32 GiB: a request of 8 GiB)
     expect((await sizeFor({ namespace: 'peat-db', name: 'wide' })).memory).toEqual({ request: '8192Mi', limit: '16384Mi' })
-    // machines of 7 GiB: the step of 4 to 16 GiB
+    // machines of 7 GiB: the step of 8 to 16 GiB, whose request is 4 GiB (the step above asks for 8 GiB)
     api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'm1', labels: { [PEAT_LABEL]: PEAT_LABEL_VALUE } }, status: { allocatable: { memory: '7340032Ki' } } })
     api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'm2', labels: { [PEAT_LABEL]: PEAT_LABEL_VALUE } }, status: { allocatable: { memory: '3670016Ki' } } })
     const plan = await sizeFor({ namespace: 'peat-db', name: 'wide' })
-    expect(plan.memory).toEqual({ request: '2048Mi', limit: '4096Mi' })
+    expect(plan.memory).toEqual({ request: '4096Mi', limit: '8192Mi' })
     expect(plan.record.because).toContain('no machine can place the step above')
     // a machine that is not the platform's is not counted
     api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'other', labels: {} }, status: { allocatable: { memory: '67108864Ki' } } })
-    expect((await sizeFor({ namespace: 'peat-db', name: 'wide' })).memory.limit).toBe('4096Mi')
+    expect((await sizeFor({ namespace: 'peat-db', name: 'wide' })).memory.limit).toBe('8192Mi')
   })
 
   test('a replica is started with at least its primary\'s connection limit', async () => {
@@ -943,13 +943,13 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     try {
       const r = await wake('busy')
       expect(r).toEqual({ pod: 'compute-busy' })
-      // the step of 5 GiB (4 to 16 GiB) asks for 2 GiB: not placed; the step below (1 to 4 GiB) asks for 512Mi and starts at 1 GiB
-      expect(podSpec('busy').spec.containers[0].resources).toMatchObject({ requests: { memory: '512Mi' }, limits: { memory: '1024Mi' } })
-      expect(stored('busy')).toContain('shared_buffers=256MB\n')
-      expect(statusOf('busy').step.bottom).toBe('1024Mi')
+      // the step of 5 GiB (4 to 8 GiB) asks for 2 GiB: not placed; the step below (2 to 4 GiB) asks for 1024Mi and starts at 2 GiB
+      expect(podSpec('busy').spec.containers[0].resources).toMatchObject({ requests: { memory: '1024Mi' }, limits: { memory: '2048Mi' } })
+      expect(stored('busy')).toContain('shared_buffers=512MB\n')
+      expect(statusOf('busy').step.bottom).toBe('2048Mi')
       expect(statusOf('busy').step.because).toBe('it held 5120Mi for 15 minutes in its last awake period; the step above could not be started for room, so this one')
       // the next start is capped too, until a compute started with the cap is Ready; the held is kept
-      expect(statusOf('busy').step.cap).toBe(1)
+      expect(statusOf('busy').step.cap).toBe(2)
       expect(statusOf('busy').step.held).toBe('5120Mi')
       // the pod the scheduler left Pending is gone, the placed one is there
       const pods = api.all('pods').filter((p) => p.metadata.labels?.compute === 'busy')
@@ -985,7 +985,7 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     expect((await sizeFor({ namespace: 'peat-db', name: 'capped2' })).step.step.index).toBe(1)
     expect((await sizeFor({ namespace: 'peat-db', name: 'capped2' }, { maxStep: 0 })).step.step.index).toBe(0)
     database('uncapped', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '20480Mi' } } })
-    expect((await sizeFor({ namespace: 'peat-db', name: 'uncapped' })).step.step.index).toBe(3)
+    expect((await sizeFor({ namespace: 'peat-db', name: 'uncapped' })).step.step.index).toBe(5)
   })
 
   const pendingPod = (name: string, ageS: number, conditions: any[], more: Record<string, unknown> = {}) => {
@@ -1012,8 +1012,8 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     // 60 seconds unplaced: started again one step down
     pendingPod('waiting', 60, unschedulable)
     await quiet(() => run.stepDownStuck(api.all('pods').filter((p) => p.metadata.labels?.compute === 'waiting'), objects()))
-    expect(podSpec('waiting').spec.containers[0].resources).toMatchObject({ requests: { memory: '512Mi' }, limits: { memory: '1024Mi' } })
-    expect(statusOf('waiting').step.cap).toBe(1)
+    expect(podSpec('waiting').spec.containers[0].resources).toMatchObject({ requests: { memory: '1024Mi' }, limits: { memory: '2048Mi' } })
+    expect(statusOf('waiting').step.cap).toBe(2)
     expect(statusOf('waiting').step.because).toContain('could not be started for room')
     // a pod that was Ready and lost it is the stuck check's, not a step's: left alone however long
     // a pod unplaced for a taint (not memory) is not stepped down however long
@@ -1176,6 +1176,7 @@ describe('the warm rollover', () => {
       return Promise.reject(new Error(`no network in this test: ${u}`))
     }) as unknown as typeof fetch
     roll.io.now = () => clock
+    roll.io.watchMs = 1000
     roll.io.sleep = async (ms: number) => { clock += ms; worldStep() }
     roll.io.crash = () => { throw new Error('the control layer ended here') }
     roll.io.ctl = async (ip, method, path, body) => {
@@ -1215,7 +1216,7 @@ describe('the warm rollover', () => {
   const verdict = async (extra: Record<string, unknown> = {}) => {
     const o = dbObj()
     const pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
-    return roll.verdictFor({ ...o, spec: { ...o.spec, ...extra } }, pod, [o], clock)
+    return roll.verdictFor({ ...o, spec: { ...o.spec, ...extra } }, pod, [o], clock, { nodes: new Map(api.all('nodes').map((n) => [n.metadata.name, n])) })
   }
   const start = async (trigger: 'command' | 'step' | 'release' = 'command') => {
     const o = dbObj()
@@ -1329,17 +1330,19 @@ describe('the warm rollover', () => {
     expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-ro').spec.replicas).toBe(0)
   })
 
-  test('the standby never runs: the rollover is put back after the wait, the Deployment is as it was, the old compute was never touched, and nothing is counted (it is not a failure of the switch)', async () => {
+  test('the standby never runs: the rollover is put back after the wait, the Deployment is as it was, the old compute was never touched, and it counts toward the database\'s own stop only, never the platform\'s', async () => {
     database()
     await awake()
     world.standbyAppears = false
     const before = structuredClone(deployment().spec)
     await start('step')
-    expect(status().phase).toBe('waiting')
-    expect(status().failures).toBeUndefined()
+    expect(status().phase).toBe('failed')
+    expect(status().failures).toBe(1)
+    // not a failure of the switch: the platform's stop reads this, and it is not there
     expect(status().switchFailedAt).toBeUndefined()
-    expect(events()).toEqual([])
-    expect(status().message).toContain('put off: the standby was not running in 30 s')
+    expect(events().map((e) => e.reason)).toEqual(['RolloverFailed'])
+    expect(status().message).toContain('the standby was not running in 30 s')
+    expect(status().message).toContain("counts toward this database's own stop (1 of 3 in a day), not the platform's")
     expect(deployment().spec.template).toEqual(before.template)
     expect(deployment().spec.strategy).toEqual(before.strategy)
     expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
@@ -1347,6 +1350,31 @@ describe('the warm rollover', () => {
     expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
     expect(status().pods).toBeUndefined()
     expect(Date.parse(status().putOffUntil)).toBeGreaterThan(clock)
+  })
+
+  test('a standby that never runs, three times in a day, stops the database\'s own automatic rollovers and says so once as an event; the platform is not stopped by it, and a person can still ask', async () => {
+    database()
+    await awake()
+    world.standbyAppears = false
+    for (let i = 0; i < 3; i++) {
+      // each failed try is put off; the next one starts after the put-off
+      clock += 16 * 60_000
+      await start('step')
+    }
+    expect(status()).toMatchObject({ phase: 'failed', failures: 3 })
+    expect(status().switchFailedAt).toBeUndefined()
+    expect((await verdict())).toMatchObject({ kind: 'stopped' })
+    // told once, though the loop reads the list twice before its own write shows
+    const o = dbObj(), pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
+    const v = await verdict()
+    const stale = structuredClone(o)
+    await quietly(async () => { await roll.noteWaiting(stale, v as any); await roll.noteWaiting(stale, v as any) })
+    expect(events().filter((e) => e.reason === 'RolloverStopped')).toHaveLength(1)
+    expect(dbObj().status.rollover.stoppedAt).toBeDefined()
+    expect(rollover.platformStop([dbObj()], 0, clock)).toBeNull()
+    // a person's request goes on: the stop is for what starts by itself
+    expect(await verdict({ requests: { rollover: 'asked-2' } })).toMatchObject({ kind: 'start', trigger: 'command' })
+    void pod
   })
 
   test('a promotion that fails after the old compute was stopped: the standby is removed, the old pod is deleted so that a new compute is made from the stored spec, and the status says so', async () => {
@@ -1560,6 +1588,177 @@ describe('the warm rollover', () => {
     roll.io.psql = async (pod, sql, t, db) => (sql.includes('pg_stat_activity') && ++n < 4 ? '3|60000\n' : realPsql(pod, sql, t, db))
     await start()
     expect(status().phase).toBe('done')
+  })
+
+  /** The platform's machine as the cluster has it, cordoned or not (the label the control layer lists machines by). */
+  const machine = async (name: string, spec: Record<string, unknown> = {}) => {
+    const { PEAT_LABEL, PEAT_LABEL_VALUE } = await import('../src/control/config')
+    api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name, labels: { [PEAT_LABEL]: PEAT_LABEL_VALUE } }, spec, status: { addresses: [{ type: 'InternalIP', address: '192.0.2.50' }], allocatable: { memory: '64Gi' } } })
+  }
+  const budgets = () => api.all('poddisruptionbudgets')
+  const tick = async () => { await quietly(() => roll.reconcileRollovers()); await Promise.all([...roll.rolloversRunning.values()]); ;(await import('../src/control/db-records')).forgetDbs() }
+
+  test('a drain: the machine the compute is on is cordoned; each awake compute has a disruption budget that refuses its eviction, the compute rolls warm to another machine at once, with no wait for the hour or for the stops, and no event is raised', async () => {
+    database({ memory: { limit: '768Mi' }, rollover: { automatic: false } })
+    await awake()
+    await machine('machine-1')
+    // the budget is made as soon as the compute is awake, before any drain
+    await tick()
+    expect(budgets().map((b) => b.metadata.name)).toEqual(['compute-orders'])
+    expect(budgets()[0].spec).toEqual({ minAvailable: 1, selector: { matchLabels: { app: 'peat-compute', compute: 'orders' } } })
+    expect(status()?.phase).toBeUndefined()
+    // kubectl drain: the machine is cordoned first. An opt-out of automatic rollovers, a platform stop and a rollover that ended well a minute ago do not hold it: a person is emptying the machine
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { phase: 'done', kind: 'release', endedAt: new Date(clock - 60_000).toISOString(), switchFailedAt: new Date(clock).toISOString() } } })
+    await machine('machine-1', { unschedulable: true })
+    await tick()
+    expect(status()).toMatchObject({ phase: 'done', kind: 'drain' })
+    expect(status().why).toContain('its machine machine-1 is cordoned')
+    expect(status().drainSince).toBeDefined()
+    expect(ctlCalls.filter((c) => c.method === 'POST').map((c) => `${c.ip} ${c.path}`)).toEqual([`${NEW_IP} /lfc/prewarm`, `${OLD_IP} /terminate`, `${NEW_IP} /promote`])
+    expect(events()).toEqual([])
+    // the budget is still there: the drain goes on by itself once the old pod is gone
+    expect(budgets()).toHaveLength(1)
+  })
+
+  test('a drain with no machine that has room: the owner reads why in the status, it is tried again within a minute, and at the end of the drain wait the budget is lifted, an event says so, and the drain goes on', async () => {
+    database()
+    await awake()
+    await machine('machine-1', { unschedulable: true })
+    world.standbyPending = true
+    await tick()
+    expect(status()).toMatchObject({ phase: 'waiting', kind: 'drain' })
+    expect(status().message).toContain('no machine has room for the standby')
+    expect(status().message).toContain('the drain of its machine waits for it until')
+    expect(status().failures).toBeUndefined()
+    expect(Date.parse(status().putOffUntil) - clock).toBeLessThanOrEqual(60_000)
+    expect(budgets()).toHaveLength(1)
+    // tried again within the minute: the verdict is a start after it, with the long wait, put-off and hour guards no part of it
+    clock += 61_000
+    expect(await verdict()).toMatchObject({ kind: 'start', trigger: 'drain' })
+    // at the end of the wait (10 minutes since the machine was first seen emptied) the budget is lifted once no rollover of it is under way
+    const since = Date.parse(status().drainSince)
+    clock = since + 10 * 60_000 + 1000
+    world.standbyPending = false
+    world.standbyAppears = false
+    await tick()
+    expect(budgets()).toHaveLength(0)
+    expect(events().filter((e) => e.reason === 'DrainGoesOn')).toHaveLength(1)
+    expect(events().find((e) => e.reason === 'DrainGoesOn')!.message).toContain('goes on now')
+    // not made again while the drain is still there
+    await tick()
+    expect(budgets()).toHaveLength(0)
+    // the drain over (the machine is open again): the budget comes back, and the mark is cleared
+    await machine('machine-1')
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { ...dbObj().status.rollover, phase: 'waiting', putOffUntil: null } } })
+    await tick()
+    expect(budgets()).toHaveLength(1)
+    expect(status().drainSince).toBeUndefined()
+  })
+
+  test('a drain that has waited its time ends a long transaction: the rollover that was put off for one goes on, ending it', async () => {
+    database()
+    await awake()
+    await machine('machine-1', { unschedulable: true })
+    world.quiet = '3|60000'
+    await tick()
+    // a transaction open for a minute: put off, as for any rollover, and the drain keeps waiting
+    expect(status()).toMatchObject({ phase: 'waiting', kind: 'drain' })
+    expect(status().message).toContain('a transaction has been open for 60 s')
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+    // past the wait it goes on: the transaction is ended by the switch (the old compute is stopped)
+    clock = Date.parse(status().drainSince) + 10 * 60_000 + 1000
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { ...dbObj().status.rollover, putOffUntil: null } } })
+    await tick()
+    expect(status().phase).toBe('done')
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(true)
+  })
+
+  test('a drain of a machine with a sleeping database on it starts nothing, makes no budget and writes nothing to its status', async () => {
+    database()
+    await machine('machine-1', { unschedulable: true })
+    await tick()
+    expect(budgets()).toHaveLength(0)
+    expect(dbObj().status.rollover).toBeUndefined()
+    expect(podsNow()).toEqual([])
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders')).toBeUndefined()
+  })
+
+  test('a budget of a database that is gone goes with it', async () => {
+    database()
+    await awake()
+    await machine('machine-1')
+    await tick()
+    expect(budgets()).toHaveLength(1)
+    api.objects.delete(['peat.zabaca.com/v1alpha1', 'peat-db', 'databases', 'orders'].join('|'))
+    ;(await import('../src/control/db-records')).forgetDbs()
+    await tick()
+    expect(budgets()).toHaveLength(0)
+  })
+
+  // a stop that comes while the door is shut: the pods it removes do not answer, and a call to one waits for its own timeout (a minute) with every connection held at the gateway
+  const stopsSoon = () => setTimeout(() => { const d = deployment(); api.put({ ...d, spec: { ...d.spec, replicas: 0 } }) }, 30)
+
+  test('a stop while the door is shut and the old compute is being asked to stop ends the rollover at once: the door opens, and no compute is made for it', async () => {
+    database()
+    await awake()
+    roll.io.watchMs = 20
+    const real = roll.io.ctl
+    roll.io.ctl = async (ip, method, path, body, t) => {
+      if (path !== '/terminate') return real(ip, method, path, body, t)
+      ctlCalls.push({ ip, method, path, body })
+      stopsSoon()
+      return new Promise(() => {})
+    }
+    const t0 = Date.now()
+    await start('step')
+    expect(Date.now() - t0).toBeLessThan(5000)
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('its compute was stopped')
+    expect(status().message).not.toContain('a new one is started')
+    expect(status().failures).toBeUndefined()
+    expect(podsNow()).toEqual([])
+    // the next connection wakes it: the rollover did not
+    expect(deployment().spec.replicas).toBe(0)
+    expect(ctlCalls.some((c) => c.path === '/promote')).toBe(false)
+  })
+
+  test('a stop while the door is shut and the standby catches up ends the rollover at once, before the old compute is asked to stop', async () => {
+    database()
+    await awake()
+    roll.io.watchMs = 20
+    const real = roll.io.psql
+    roll.io.psql = async (pod, sql, t, db) => {
+      if (!sql.includes('pg_last_wal_replay_lsn') || status()?.phase !== 'switching') return real(pod, sql, t, db)
+      stopsSoon()
+      return new Promise<string>(() => {})
+    }
+    const t0 = Date.now()
+    await start('step')
+    expect(Date.now() - t0).toBeLessThan(5000)
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('its compute was stopped')
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+    expect(deployment().spec.replicas).toBe(0)
+  })
+
+  test('a stop while the standby carries the cache ends the rollover at once, whatever the calls to the pods it removed would have taken', async () => {
+    database()
+    await awake()
+    roll.io.watchMs = 20
+    const real = roll.io.psql
+    roll.io.psql = async (pod, sql, t, db) => {
+      if (!sql.includes('get_local_cache_state')) return real(pod, sql, t, db)
+      stopsSoon()
+      return new Promise<string>(() => {})
+    }
+    const t0 = Date.now()
+    await start('step')
+    expect(Date.now() - t0).toBeLessThan(5000)
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('its compute was stopped')
+    expect(status().message).not.toContain('the cache was not carried')
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+    expect(deployment().spec.replicas).toBe(0)
   })
 
   test('a lagging standby is waited for like a long transaction', async () => {
@@ -1995,6 +2194,32 @@ describe('the warm rollover', () => {
     } finally { QUIET_HOURS.length = 0 }
   })
 
+  test('a compute started under the 4 times wider steps is not replaced when the default becomes 2: it is judged against the step it started in, and takes its new step at its next start or when its owner asks for more than that step holds', async () => {
+    const config = await import('../src/control/config')
+    const { STEP_ANNOTATION } = await import('../src/steps')
+    const Gi = 1024 ** 3
+    database({ memory: { limit: '3Gi' } })
+    await awake()
+    // the compute as the 4x table made it: 1 to 4 GiB, a mark that does not name its top (marks did not then)
+    const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
+    const legacy = { at: new Date(clock).toISOString(), bottom: 1 * Gi, requestFloor: 512 * 1024 ** 2 }
+    api.put({ ...made, metadata: { ...made.metadata, annotations: { ...made.metadata.annotations, [STEP_ANNOTATION]: JSON.stringify(legacy), [rollover.SETTINGS_ANNOTATION]: config.COMPUTE_SETTINGS_STAMP } } })
+    expect(config.STEP_SETTINGS.width).toBe(2)
+    // 3 GiB is step 3 of today's table (2 to 4), above the legacy compute's own bottom, and it is not above the step the compute runs in: nothing starts
+    expect(await verdict()).toEqual({ kind: 'none' })
+    await quietly(() => roll.reconcileRollovers())
+    await Promise.all(roll.rolloversRunning.values())
+    expect(dbObj().status.rollover).toBeUndefined()
+    expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    // more than that step holds: the owner's resize goes as it always did
+    expect(await verdict({ memory: { limit: '5Gi' } })).toMatchObject({ kind: 'start', trigger: 'step' })
+    // a compute started under 2x names its top, and is judged the same way
+    api.put({ ...podsNow()[0], metadata: { ...podsNow()[0].metadata, annotations: { ...podsNow()[0].metadata.annotations, [STEP_ANNOTATION]: JSON.stringify({ ...legacy, bottom: 2 * Gi, top: 4 * Gi }) } } })
+    expect(await verdict()).toEqual({ kind: 'none' })
+    expect(await verdict({ memory: { limit: '5Gi' } })).toMatchObject({ kind: 'start', trigger: 'step' })
+    expect(await verdict({ memory: { limit: '4Gi' } })).toEqual({ kind: 'none' })
+  })
+
   test('a larger size no machine can place is not the owner\'s step: the compute started in the step that fits is in it, and no rollover starts for the step above, not once and not again', async () => {
     const config = await import('../src/control/config')
     // one machine of 3 GiB
@@ -2005,12 +2230,12 @@ describe('the warm rollover', () => {
     const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
     api.put({ ...made, metadata: { ...made.metadata, annotations: { ...made.metadata.annotations, [rollover.SETTINGS_ANNOTATION]: config.COMPUTE_SETTINGS_STAMP } } })
     const o = dbObj(), pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
-    const { ownersStepIndex } = roll
-    const { stepIndexOf, markOf } = await import('../src/steps')
-    const running = stepIndexOf(markOf(pod), config.STEP_SETTINGS)
+    const { ownersStepBottom } = roll
+    const { markOf, startedTop } = await import('../src/steps')
+    const running = markOf(pod)!.bottom
     // the step its owner's size gives where it is placed is the one it runs in; the step above is only the owner's where no machine limits it
-    expect(ownersStepIndex(o, 3 * 1024 ** 3)).toBe(running)
-    expect(ownersStepIndex(o)).toBeGreaterThan(running)
+    expect(ownersStepBottom(o, 3 * 1024 ** 3)).toBe(running)
+    expect(ownersStepBottom(o)).toBeGreaterThanOrEqual(startedTop(markOf(pod)))
     expect(roll.verdictFor(o, pod, [o], clock, { placeable: 3 * 1024 ** 3 })).toEqual({ kind: 'none' })
     // the loop, as it runs (it reads the machines itself), starts nothing
     await quietly(() => roll.reconcileRollovers())

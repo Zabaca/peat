@@ -75,6 +75,8 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
         { apiGroups: [''], resources: ['nodes/stats'], verbs: ['get'] },
         // an event on a Database (the control layer's, when a rollover fails or stops): held so that it can be given
         { apiGroups: [''], resources: ['events'], verbs: ['create'] },
+        // a disruption budget on each awake compute, so that a drain waits for its rollover (the control layer's grant, held so it can be given); an event on the Platform, when every automatic rollover stops
+        { apiGroups: ['policy'], resources: ['poddisruptionbudgets'], verbs: ['get', 'list', 'create', 'delete'] },
         { apiGroups: ['apps'], resources: ['deployments', 'statefulsets'], verbs: ALL },
         { apiGroups: ['batch'], resources: ['jobs'], verbs: ALL },
         { apiGroups: ['networking.k8s.io'], resources: ['networkpolicies'], verbs: ALL },

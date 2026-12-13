@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test'
-import { cacheCeilingMb, cacheRuleOf, DEFAULT_STEP_SETTINGS, heldNeed, readsCounted, stepFloor, heldSample, markOf, ownWithStep, pickStep, planStart, readBytes, readPages, scaleBounds, STEP_ANNOTATION, stepAt, stepOf, stepRequest, stepStart, wholeHeld, type StepSettings } from '../src/steps'
+import { startedTop, LEGACY_STEP_WIDTH, cacheCeilingMb, cacheRuleOf, DEFAULT_STEP_SETTINGS, heldNeed, readsCounted, stepFloor, heldSample, markOf, ownWithStep, pickStep, planStart, readBytes, readPages, scaleBounds, STEP_ANNOTATION, stepAt, stepOf, stepRequest, stepStart, wholeHeld, type StepSettings } from '../src/steps'
 import { scaleStep } from '../src/usage'
 
 const Mi = 2 ** 20, Gi = 2 ** 30
-const four = DEFAULT_STEP_SETTINGS
+const four: StepSettings = { ...DEFAULT_STEP_SETTINGS, width: 4 }
 const two: StepSettings = { ...four, width: 2 }
 const platform = { request: '512Mi', limit: '1Gi' }
 const noRule = { off: false, boundMb: 0 }
@@ -87,7 +87,7 @@ test("an autoscaled database starts no lower than its step's bottom and asks for
   expect(p.memory).toEqual({ request: '2048Mi', limit: '4096Mi' })
   expect(p.sharedBuffers).toBe('1024MB')
   expect(p.maxConnections).toBe(1600)
-  expect(p.mark).toEqual({ at: '2026-12-12T00:00:00.000Z', bottom: 4 * Gi, requestFloor: 2 * Gi })
+  expect(p.mark).toEqual({ at: '2026-12-12T00:00:00.000Z', bottom: 4 * Gi, requestFloor: 2 * Gi, top: 16 * Gi })
   // a least above the bottom is the start, and a request under the floor is raised to it but not past the limit
   expect(plan({ autoscale: { min: '6Gi', max: '9Gi' } }).memory).toEqual({ request: '2048Mi', limit: '6144Mi' })
   expect(plan({ autoscale: { min: '4Gi', max: '9Gi' }, memory: { request: '3Gi' } }, { held: 5 * Gi }).memory).toEqual({ request: '3072Mi', limit: '4096Mi' })
@@ -317,4 +317,32 @@ test('a cap lowers the step a start takes, whatever the database held, down to t
   expect(plan(spec, { held, maxStep: 5 })).toEqual(free)
   // a fixed size is capped as well
   expect(plan({ memory: { limit: '6Gi' } }, { maxStep: 1 }).step.step.index).toBe(1)
+})
+
+test('the default step is twice the one below: up to 1 GiB, 1 to 2, 2 to 4, 4 to 8 and so on to 64 GiB, and 4 stays settable', () => {
+  expect(DEFAULT_STEP_SETTINGS.width).toBe(2)
+  const table = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => { const s = stepAt(i, DEFAULT_STEP_SETTINGS); const x = stepStart(s, Infinity, DEFAULT_STEP_SETTINGS); return [s.bottom / Gi, s.top / Gi, x.sharedBuffersMb, x.maxConnections, x.requestFloor / Mi] })
+  expect(table).toEqual([
+    [0, 1, 128, 100, 0],
+    [1, 2, 256, 200, 512],
+    [2, 4, 512, 400, 1024],
+    [4, 8, 1024, 800, 2048],
+    [8, 16, 2048, 1600, 4096],
+    [16, 32, 4096, 3200, 8192],
+    [32, 64, 8192, 4000, 16384],
+    [64, 128, 16384, 4000, 32768],
+  ])
+  expect(stepOf(3 * Gi, DEFAULT_STEP_SETTINGS).index).toBe(2)
+  expect(stepOf(3 * Gi, four).index).toBe(1)
+})
+
+test('the step a compute started in is its own mark\'s: a mark that names its top, or an older one, which was made when every table was 4 times wide; a change of the width moves no running compute', () => {
+  const at = '2026-12-12T00:00:00.000Z'
+  expect(startedTop({ at, bottom: 4 * Gi, requestFloor: 2 * Gi, top: 8 * Gi })).toBe(8 * Gi)
+  expect(startedTop({ at, bottom: 1 * Gi, requestFloor: Gi / 2 })).toBe(LEGACY_STEP_WIDTH * Gi)
+  expect(startedTop({ at, bottom: 0, requestFloor: 0 })).toBe(1 * Gi)
+  expect(startedTop(undefined)).toBe(1 * Gi)
+  const p = planStart({ spec: { memory: { limit: '3Gi' } }, platform, settings: DEFAULT_STEP_SETTINGS, cache: noRule, now: Date.parse('2026-12-12T00:00:00Z') })
+  expect(p.mark).toMatchObject({ bottom: 2 * Gi, top: 4 * Gi })
+  expect(markOf({ metadata: { annotations: { [STEP_ANNOTATION]: JSON.stringify(p.mark) } } })).toEqual(p.mark)
 })

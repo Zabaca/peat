@@ -462,6 +462,13 @@ describe('the Platform\'s status says when every automatic rollover is stopped',
     expect(said).toMatchObject({ stopped: true, databases: ['a', 'b', 'c'] })
     expect(said.message).toContain('every automatic rollover is stopped')
     expect(said.message).toContain('computes.rollover.resumeAfter')
+    // told as an event on the Platform, once: the status written with it is what the next pass reads
+    const told = () => k.all('events').filter((e: any) => e.involvedObject?.kind === 'Platform' && e.reason === 'RolloverStopped')
+    expect(told()).toHaveLength(1)
+    expect(told()[0].message).toBe(said.message)
+    expect(told()[0].involvedObject.name).toBe('peat')
+    await reconcile(k)
+    expect(told()).toHaveLength(1)
     // a rollover that ended well after them, on another database or on one of theirs, does not clear it
     const ok = failed('d', 0)
     ;(ok.status.rollover as any).phase = 'done'
@@ -477,6 +484,22 @@ describe('the Platform\'s status says when every automatic rollover is stopped',
     k.put({ ...p, spec: { ...p.spec, computes: { ...(p.spec.computes ?? {}), rollover: { resumeAfter: new Date().toISOString() } } } })
     await reconcile(k)
     expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toBeUndefined()
+  })
+})
+
+describe('the platform\'s stop of automatic rollovers ends by itself', () => {
+  const failedAgo = (name: string, hours: number) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {},
+    status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 18, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 }, rollover: { phase: 'failed', kind: 'release', endedAt: new Date(Date.now() - hours * 3_600_000).toISOString(), switchFailedAt: new Date(Date.now() - hours * 3_600_000).toISOString() } } })
+  test('three failed switches weeks apart are not a stop, and no event says so; three within a day are', async () => {
+    k.put(platform())
+    for (const [n, h] of [['a', 24 * 30], ['b', 24 * 10], ['c', 1]] as const) k.put(failedAgo(n, h))
+    await reconcile(k)
+    expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toBeUndefined()
+    expect(k.all('events').filter((e: any) => e.reason === 'RolloverStopped')).toHaveLength(0)
+    k.put(failedAgo('a', 5)); k.put(failedAgo('b', 3))
+    await reconcile(k)
+    expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toMatchObject({ stopped: true })
+    expect(k.all('events').filter((e: any) => e.reason === 'RolloverStopped')).toHaveLength(1)
   })
 })
 

@@ -63,6 +63,16 @@ async function writeStatus(k: Kube, p: Platform, status: Record<string, unknown>
   await k.request('PATCH', `${platformsPath}/${p.metadata.name}/status`, { status: next }, 'application/merge-patch+json')
 }
 
+/** An event on the Platform (it has no namespace, so the event is in `default`): best effort, never a reason for a pass to fail. */
+async function tellPlatform(k: Kube, p: Platform, reason: string, message: string): Promise<void> {
+  const now = new Date().toISOString()
+  await k.request('POST', '/api/v1/namespaces/default/events', {
+    apiVersion: 'v1', kind: 'Event', metadata: { generateName: `${p.metadata.name}.`, namespace: 'default' },
+    involvedObject: { apiVersion: `${GROUP}/v1alpha1`, kind: 'Platform', name: p.metadata.name, uid: p.metadata.uid },
+    reason, message: message.slice(0, 1000), type: 'Warning', source: { component: 'peat-operator' }, firstTimestamp: now, lastTimestamp: now, count: 1,
+  }).catch(() => undefined)
+}
+
 /** The machines that carry the platform's label. */
 async function labelledMachines(k: Kube, r: { key: string; value: string }): Promise<{ names: string[]; nodes: any[] }> {
   const nodes = ok(await k.request('GET', `/api/v1/nodes?labelSelector=${sel({ [r.key]: r.value })}`), 'list the machines').json.items as any[]
@@ -564,6 +574,8 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const counts = { applied: applied.length, pruned, refused }
   // every automatic rollover stopped for the platform (rollover.ts: platformStop) is said here, where a person looks first
   const rolloversStopped = platformStop(pub.dbs, Date.parse(String(r.spec.computes.rollover.resumeAfter ?? '')) || 0)
+  // told when it trips, once (the status written below carries `stopped`, so the next pass does not tell it again): `kubectl describe platform` and `kubectl get events` show it
+  if (rolloversStopped && !status.rollover?.stopped) await tellPlatform(k, p, 'RolloverStopped', rolloversStopped.message)
   const more = { pieces: ps, survives: r.survives, rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}) }
   // while an upgrade is under way no one release is what every piece runs: status.release is cleared until it ends (the upgrade holds both ends)
   const midway = live ? { release: null, images: null } : {}
