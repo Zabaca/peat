@@ -108,6 +108,8 @@ export class FakeKube implements Kube {
       // the API server keeps only the fields a kind's status schema names (it prunes the rest): here a field it would drop is an error, so a test sees it
       const kind = KINDS[live.kind as keyof typeof KINDS]
       if (kind) { const unknown = check(kind.status, next).filter((e) => e.endsWith('is not a field')); if (unknown.length) throw new Error(`the API server would drop these status fields of ${live.kind} ${live.metadata.name}: ${unknown.join(', ')}`) }
+      // a write that changes nothing is not a new version, as the API server has it
+      if (JSON.stringify(next) === JSON.stringify(live.status ?? {})) return { status: 200, json: clone(live) }
       live.status = next
       live.metadata.resourceVersion = String(this.rv++)
       return { status: 200, json: clone(live) }
@@ -146,6 +148,8 @@ export class FakeKube implements Kube {
       // a merge patch that changes the spec is a new generation, as the API server counts it
       const merged = merge(live, p)
       merged.metadata = { ...merged.metadata, generation: (live.metadata.generation ?? 1) + (JSON.stringify(live.spec) === JSON.stringify(merged.spec) ? 0 : 1) }
+      // a write that changes nothing is not a new version, as the API server has it
+      if (JSON.stringify(merged) === JSON.stringify(live)) return { status: 200, json: clone(live) }
       return { status: 200, json: clone(this.put(merged)) }
     }
     if (method === 'DELETE') {

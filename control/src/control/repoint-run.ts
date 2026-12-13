@@ -69,7 +69,8 @@ export const repointIo = {
   sleep: (ms: number) => new Promise<void>((res) => setTimeout(res, ms)),
   now: () => Date.now(),
   stop: async (name: string): Promise<void> => {
-    if (!(await stopCompute(name, true))) throw new Error(`${name}'s compute had not gone when the wait for it was over: its timeline is not switched while a pod of it may still write`)
+    // not marked asleep here: that write is not awaited and can land after the record versions are read (the switch would fence itself); the switch's own save writes `awake: false`
+    if (!(await stopCompute(name, true, false))) throw new Error(`${name}'s compute had not gone when the wait for it was over: its timeline is not switched while a pod of it may still write`)
   },
   start: (d: Db) => startCompute(d, { evenClosed: true }),
 }
@@ -157,7 +158,8 @@ async function giveUp(ns: string, name: string, object: any, mark: Mark, why: st
   // (its own write of the mark, just before the record, is refused), and a give-up that stops half way is finished by the next pass, never gone on with as an operation
   if (!mark.givenUp) await advance(name, mark, { givenUp: why, quiet: String(!answer) })
   // a control layer that is writing the record on versions it read before this claim is refused from here on; one that wrote first is seen by the read below
-  await fenceDb(ns, name, `${mark.kind} given up: ${why}`)
+  // (the status says nothing of a give-up yet: the read below may find the switch was made, and then it was not given up. The fence needs only a write that changes the status' version)
+  await fenceDb(ns, name, `${mark.kind} is being settled by this control layer`)
   // the database as it is now, not as it was read when this was decided: one that names the replacement was switched, and is not given up
   const now = await mendRecord(ns, name, mark)
   if (now?.timeline === mark.newTimeline) {

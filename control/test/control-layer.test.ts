@@ -3016,6 +3016,25 @@ describe('a reset to the parent and a restore in place', () => {
     expect(world.created).toHaveLength(1)
   })
 
+  test('an awake database\'s switch, with the real stop of its compute, is made in one pass: the stop does not write the database asleep on its own, after the record versions were read', async () => {
+    family({ awake: true })
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-dev', namespace: cns, labels: { 'peat-pg': '19' } }, spec: { replicas: 1 } })
+    repoint.repointIo.stop = realIo.stop
+    // a write of `awake: false` alone is the stop's own, made without waiting: it can land between the reading of the record versions and the record's write, which then fences itself
+    const real = api.request.bind(api)
+    const alone: unknown[] = []
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => { if (m === 'PATCH' && path.endsWith('/databases/orders-dev/status') && JSON.stringify(body) === '{"status":{"awake":false}}') alone.push(body); return real(m, path, body, ct) }
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    api.request = real
+    expect(alone).toEqual([])
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(s.timeline).not.toBe(childTl)
+    expect(world.deleted).toEqual([])
+    expect(held()).toEqual([`orders-dev@${childTl}`])
+  })
+
   test('a reset asked again while the first is being tried again: the first is given up (its unused timeline removed), the second runs, and the database is never left shut', async () => {
     family()
     world.createStatus = 500
@@ -3069,6 +3088,29 @@ describe('a reset to the parent and a restore in place', () => {
     expect(s).toMatchObject({ phase: 'Ready', answered: { reset: 'r2' }, repoint: { request: 'r2', state: 'done', fromTimeline: childTl } })
     expect(s.timeline).not.toBe(first)
     expect(held()).toEqual([`orders-dev@${childTl}`])
+  })
+
+  test('a give-up that finds the switch was made says nothing of a give-up in the status: its claim is taken back and the operation is carried to its end', async () => {
+    family()
+    world.stopFails = true
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const first = cm('repoint-orders-dev').data.newTimeline
+    ask('orders-dev', { reset: 'r2' })
+    world.stopFails = false
+    // the first operation's switch lands between the give-up's claim and its read of the record
+    const real = api.request.bind(api)
+    let switched = false
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => {
+      if (!switched && m === 'PATCH' && path.endsWith('/databases/orders-dev/status') && /settled|given up/.test(String((body as any)?.status?.message ?? ''))) { switched = true; await real('PATCH', path, { status: { timeline: first } }, ct) }
+      return real(m, path, body, ct)
+    }
+    await pass()
+    api.request = real
+    expect(switched).toBe(true)
+    expect(obj('orders-dev').status.message).not.toContain('given up')
+    expect(cm('repoint-orders-dev').data.givenUp ?? '').toBe('')
+    expect(world.deleted).toEqual([])
   })
 
   test('a request asked once the record names the new timeline waits: the one under way is carried to its end first (the timeline it left held, its compute, its answer), then the newer one runs', async () => {

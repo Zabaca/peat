@@ -574,10 +574,11 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     if (!loginsWritten.has(`Secret/${d.metadata.namespace}/${d.metadata.name}-login`)) continue
     if (!d.status?.tenant || d.metadata.deletionTimestamp) continue
     // a database the control layer made and left `Creating` until its login is here is Ready now: on the version read, so that a close or a delete that came meanwhile is not written over
-    const waiting = d.status.phase === 'Creating' && d.status.message === LOGIN_WAIT && Boolean(d.status.record)
+    // by its phase and its record, not its message: a stop's answer, a replica's catch-up note or a refusal written meanwhile replaces the message, and the database would stay Creating for good
+    const waiting = d.status.phase === 'Creating' && Boolean(d.status.record)
     const listed = Boolean(d.status.loginSecret && (d.status.caConfigMap || !caPublished))
     if (listed && !waiting) continue
-    await k.request('PATCH', `/apis/${API_VERSION}/namespaces/${d.metadata.namespace}/databases/${d.metadata.name}/status`, { ...(waiting ? { metadata: { resourceVersion: d.metadata.resourceVersion } } : {}), status: { loginSecret: `${d.metadata.name}-login`, ...(caPublished ? { caConfigMap: CA_CONFIG_MAP } : {}), ...(waiting ? { phase: 'Ready', message: READY_ASLEEP } : {}) } }, 'application/merge-patch+json')
+    await k.request('PATCH', `/apis/${API_VERSION}/namespaces/${d.metadata.namespace}/databases/${d.metadata.name}/status`, { ...(waiting ? { metadata: { resourceVersion: d.metadata.resourceVersion } } : {}), status: { loginSecret: `${d.metadata.name}-login`, ...(caPublished ? { caConfigMap: CA_CONFIG_MAP } : {}), ...(waiting ? { phase: 'Ready', ...(d.status.message === LOGIN_WAIT ? { message: READY_ASLEEP } : {}) } : {}) } }, 'application/merge-patch+json')
   }
 
   // what the operator made and no longer renders, by its record: removed only inside the platform's namespaces, or cluster-scoped and still

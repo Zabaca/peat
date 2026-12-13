@@ -650,7 +650,7 @@ describe('a caller handed over by the front door, inside the process', () => {
     await until(() => upstream.length === 1 && sample(gateway, 'pg_gateway_sessions_open') === 1)
     await sleep(100)
     expect(sample(gateway, 'pg_gateway_sessions_open')).toBe(1)
-    await until(() => sample(gateway, 'pg_gateway_sessions_open') === 0, 3000)
+    await until(() => sample(gateway, 'pg_gateway_sessions_open') === 0 && upstream.every((s) => s.destroyed) && c.over, 3000)
     expect(sample(gateway, 'pg_gateway_sessions_open')).toBe(0)
     expect(upstream.every((s) => s.destroyed)).toBe(true)
     expect(c.over).toBe(true)
