@@ -2,6 +2,7 @@
 import { claimPort, dbObjectPath, endMaking, hold, purgeHeld, readRecords, unfinishedMake, writeRecord } from '../records'
 import { COPYING, databaseAction, FINALIZER } from '../databases'
 import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
+import { rolloverOwns } from '../rollover'
 import { autoscaleOf, desiredMemory, growNow, scaledRequest, liveResize, mi, quantityBytes, resizeMissing, resizeNote, type ScaleState, scaleStep } from '../usage'
 import { cacheCeilingMb, type HeldState, heldNeed, heldSample, markOf, ownWithStep, readBytes, readsCounted, scaleBounds, stepFloor, stepIndexOf, stepRequest, wholeHeld } from '../steps'
 import { type MemberProbe, ownMemberProbe, refusedForMemory, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
@@ -345,7 +346,7 @@ export async function reconcileSizes() {
   const objects = new Map((await dbObjects()).map((o) => [String(o.metadata.name), o]))
   const allPods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
   const pods = allPods
-    .filter((p) => !p.metadata.deletionTimestamp && p.status?.phase === 'Running' && p.metadata.labels?.[MOVE_TARGET_LABEL] !== 'target')
+    .filter((p) => !p.metadata.deletionTimestamp && p.status?.phase === 'Running' && p.metadata.labels?.[MOVE_TARGET_LABEL] !== 'target' && !rolloverOwns(p, objects.get(String(p.metadata.labels?.compute))?.status?.rollover))
   for (const k of resizeTried.keys()) if (!pods.some((p) => k.startsWith(`${p.metadata.uid}:`))) resizeTried.delete(k)
   for (const k of scaleStates.keys()) if (!pods.some((p) => p.metadata.uid === k)) scaleStates.delete(k)
   for (const m of [heldStates, readsSeen] as Map<string, unknown>[]) for (const k of m.keys()) if (!pods.some((p) => p.metadata.uid === k)) m.delete(k)

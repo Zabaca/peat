@@ -15,7 +15,7 @@
 // The program is this file, which answers the calls and starts the loops, and the files of src/control/, one per part of the work.
 import { callerVerdict, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
 import { copyRecords, type Db, DB_API, dbObjectPath, HELD_SELECTOR, purgeHeld } from './records'
-import { DB_NAME, DRILL } from './databases'
+import { DB_NAME, DRILL, isDrill } from './databases'
 import { GROUP } from './names'
 import { CNS, DB_NS, GW_NS, KEEPER_MACHINES, NS, SK_MAX_ID, SK_SUFFIX } from './control/config'
 import { hookTokenOk, kube, ok, scoped, storcon } from './control/cluster'
@@ -31,6 +31,8 @@ import { MOVE_STATES_DONE } from './control/move-run'
 import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
 import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
 import { repoint, resafekeepers, HookRetry } from './control/hooks'
+import { reconcileRollovers } from './control/rollover'
+import { currentDuringRollover, FAULT_ANNOTATION, ROLL_ID, rolloverActive, standbyAnswer } from './rollover'
 
 // ---- who may call what
 // The API has no login (the network policy names its callers, and a `kubectl exec` or port-forward is the admin's). So a caller is held to the routes it uses, by the class its pod address says it is: the gateways (which accept
@@ -50,7 +52,7 @@ const CALLER_ROUTES: Record<string, [string, RegExp][]> = {
   ],
   safekeeper: [['GET', /^\/sk\/\d+\/may-start-empty$/]],
   controller: [['PUT', /^\/hook\/[^/]+$/]],
-  compute: [['GET', /^\/compute\/current$/], ['POST', /^\/compute\/grow$/]],
+  compute: [['GET', /^\/compute\/(current|standby)$/], ['POST', /^\/compute\/grow$/]],
   unknown: [['GET', /^\/(healthz|metrics)$/]],
 }
 let callerCache: { at: number; ips: Promise<Map<string, string>> } | undefined
@@ -227,8 +229,17 @@ Bun.serve({
         if (!DB_NAME.test(name) || !POD_NAME.test(pod)) return json({ current: false })
         const dep = await kube('GET', depPath(name))
         const cur = await livePod(name)
+        // during a rollover's switch the old compute is never current (its compute_ctl has ended or is ending, and is never started again: the standby takes over)
+        const rollover = (await dbObjects()).find((o) => o.metadata.name === name)?.status?.rollover
         // newline-terminated: the pod's shell reads the answer with grep, which does not act on an unterminated last line until the connection closes
-        return new Response(JSON.stringify({ current: dep.status === 200 && dep.json.spec.replicas === 1 && cur?.metadata?.name === pod }) + '\n', { headers: { 'content-type': 'application/json' } })
+        return new Response(JSON.stringify({ current: dep.status === 200 && dep.json.spec.replicas === 1 && cur?.metadata?.name === pod && currentDuringRollover(cur, rollover) }) + '\n', { headers: { 'content-type': 'application/json' } })
+      }
+      if (req.method === 'GET' && path === '/compute/standby') {
+        // which spec a pod made for a rollover starts from (standbyAnswer says what the answers mean); asked by the pod's own shell before compute_ctl, until it is told
+        const name = url.searchParams.get('name') ?? '', roll = url.searchParams.get('roll') ?? ''
+        if (!DB_NAME.test(name) || !ROLL_ID.test(roll)) return json({ as: 'hold' })
+        const o = (await dbObjects()).find((x) => x.metadata.name === name)
+        return new Response(JSON.stringify({ as: standbyAnswer(roll, o?.status?.rollover, o && isDrill(o) ? o.metadata.annotations?.[FAULT_ANNOTATION] : undefined) }) + '\n', { headers: { 'content-type': 'application/json' } })
       }
       if (req.method === 'POST' && path === '/compute/grow') {
         // a compute whose size is left to its use asks for room (its own watcher saw it hold three quarters of its limit)
@@ -387,6 +398,8 @@ Bun.serve({
           forgetDbs()
           const mvState = (await dbObjects()).find((x) => x.metadata.name === name)?.status?.move?.state
           if (mvState && !MOVE_STATES_DONE.includes(mvState)) return json({ error: `${name} is being moved: it is stopped when the move ends` }, 409)
+          // a rollover's switch needs its database's compute: a stop asked meanwhile waits for it (the gateways' idle sleep asks again)
+          if (rolloverActive((await dbObjects()).find((x) => x.metadata.name === name)?.status?.rollover)) return json({ error: `${name} is being rolled over: it is stopped when the rollover ends` }, 409)
           // the gateway's sleep: the door is shut before the answer (no address, the row asleep); the stop goes on after it, within the gateway's 10 s limit or not
           // a gateway's stop that meets another's door answers at once: that stop goes on, and the gateway's sleep is under way
           const shut = await shutTheDoor(name, { waitIfJoined: false })
@@ -416,6 +429,7 @@ void loop('renew the certificates this layer signs', 3_600_000, renewOwnCerts)
 void loop('databases', 2000, reconcileDatabases)
 void loop('sizes', 5000, reconcileSizes)
 void loop('restart hours', 60_000, restartStaleComputes)
+void loop('rollovers', 2000, reconcileRollovers)
 void loop('remove held data whose hold is over', 3_600_000, async () => { if (isLeader) await purgeHeld(RECORDS, await notDeleting()) })
 // JavaScriptCore collects lazily and does not know the container's memory limit: run in the pod, the garbage of the loops and of every call piled up until the kernel killed the process at 256 MiB (read 2026-11-21: with the
 // program's own loops and calls, a local run of the same Bun held 1.6 MiB of heap with a full collection every 30 s and grew its live promises and closures without one). A full collection of a heap this small takes

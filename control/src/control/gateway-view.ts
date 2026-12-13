@@ -8,6 +8,7 @@ import { computeSelector, depPath, podReady } from './compute'
 import { isStopping } from './database'
 import { nodeStates } from './watch'
 import { usageLines } from '../usage'
+import { isStandbyPod, type RolloverStatus } from '../rollover'
 
 // ---- what the gateway copy reads: a database as a CloudNativePG "Cluster" (annotations and status), so that the gateway program runs on it as it is
 // A database as a CloudNativePG "Cluster" (annotations and status), built from its record, its Deployment's replicas and its compute pods.
@@ -22,8 +23,9 @@ const idleMinutesFor = (o: any): string => {
   try { return String(Math.max(1, Math.round(durationMs(own) / 60_000))) } catch { return IDLE_MINUTES }
 }
 
-function clusterRow(d: Db, pods: any[], replicas: number | undefined, idleMinutes: string = IDLE_MINUTES, stopping = false) {
-  const mine = pods.filter((p) => p.metadata.labels?.compute === d.name && !p.metadata.deletionTimestamp).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
+function clusterRow(d: Db, pods: any[], replicas: number | undefined, idleMinutes: string = IDLE_MINUTES, stopping = false, rollover?: RolloverStatus) {
+  // a rollover's standby is not the database's compute until it is promoted: it never makes the row not ready, nor the newest pod
+  const mine = pods.filter((p) => p.metadata.labels?.compute === d.name && !p.metadata.deletionTimestamp && !isStandbyPod(p, rollover)).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
   // a pod on a machine that stopped answering still reads Ready until Kubernetes notices (about 50 s): a machine this layer has declared dead does not count
   const pod = mine.find((p) => !nodeStates.get(p.spec?.nodeName)?.dead) ?? mine[0]
   const ready = podReady(pod) && !nodeStates.get(pod?.spec?.nodeName)?.dead ? 1 : 0
@@ -50,7 +52,7 @@ export async function clusters(): Promise<any[]> {
     const pods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
     const deps = new Map((ok(await kube('GET', `/apis/apps/v1/namespaces/${CNS}/deployments?labelSelector=peat-compute-deploy`), 'list deployments').json.items as any[]).map((x) => [x.metadata.labels.compute as string, x.spec.replicas as number]))
     const objects = new Map((await dbObjects()).map((o) => [String(o.metadata.name), o]))
-    return dbs.map((d) => clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name))))
+    return dbs.map((d) => clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover))
   })()
   clustersCache = { at: Date.now(), rows }
   rows.catch(() => { if (clustersCache?.rows === rows) clustersCache = undefined })
@@ -75,7 +77,7 @@ export async function clusterOne(name: string): Promise<any | null> {
   ])
   ok(pods, 'list pods')
   const o = (await dbObjects()).find((x) => x.metadata.name === name)
-  return clusterRow(d, pods.json.items as any[], dep.status === 200 ? dep.json.spec.replicas : 0, idleMinutesFor(o), isStopping(o))
+  return clusterRow(d, pods.json.items as any[], dep.status === 200 ? dep.json.spec.replicas : 0, idleMinutesFor(o), isStopping(o), o?.status?.rollover)
 }
 
 // The routes the gateways listen on, as the Service rows the gateway program reads (it reads Services; here they are built from the database records, so no Service exists per database).
@@ -99,7 +101,8 @@ export async function computeAddrs(): Promise<Record<string, string>> {
   const rows = (async () => {
     const pods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
     // a database being stopped (its door, stopThroughDoor) has no address: a caller is not handed a compute about to end
-    const stopping = new Set((await dbObjects()).filter(isStopping).map((o) => String(o.metadata.name)))
+    // and so is a database whose rollover is switching: its old compute is about to be stopped and its standby promoted, and a caller waits at the gateway for the new one
+    const stopping = new Set((await dbObjects()).filter((o) => isStopping(o) || o.status?.rollover?.phase === 'switching').map((o) => String(o.metadata.name)))
     const out: Record<string, string> = {}
     for (const p of pods) if (!p.metadata.deletionTimestamp && p.status?.podIP && podReady(p) && !nodeStates.get(p.spec?.nodeName)?.dead && p.metadata.labels?.compute && !stopping.has(p.metadata.labels.compute)) out[p.metadata.labels.compute] = p.status.podIP
     return out

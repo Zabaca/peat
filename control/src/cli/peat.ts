@@ -10,6 +10,7 @@
 //   peat restore <from> <db> --at <time | log position>    <from> as it was at a moment, as a new database (<from> is untouched)
 //   peat replica <of> <db>                                 a read replica of <of>
 //   peat stop <db>                                         put it to sleep now (the next connection wakes it)
+//   peat rollover <db>                                     replace its running compute by a warm one now (no restart: the cache is carried, only a moment's writes wait)
 //   peat resize <db> --memory <size> [--request <size>]    the memory its compute may use (and asks for): a running compute takes it without a restart
 //   peat resize <db> --min <size> --max <size>             its size left to its use, between the two (it grows under load and shrinks when quiet)
 //   peat close <db> | peat open <db>                       refuse every connection until it is opened
@@ -132,7 +133,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
   try { parsed = parseArgs(argv) } catch (e) { out.line(String((e as Error).message)); return 2 }
   const { words, opts } = parsed
   const [verb, a, b] = words
-  const usage = () => { out.line('usage: peat <list|show|make|branch|restore|replica|stop|close|open|move|delete|url|ca|status|retry> ... (peat help)'); return 2 }
+  const usage = () => { out.line('usage: peat <list|show|make|branch|restore|replica|stop|rollover|close|open|move|delete|url|ca|status|retry> ... (peat help)'); return 2 }
   if (verb === 'help' || opts['help'] || opts['h']) { for (const l of HELP) out.line(l); return 0 }
   if (!verb) return usage()
   const timeoutS = Number(opts['timeout'] ?? 180)
@@ -190,6 +191,28 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         const x = wait ? await waitFor(k, o.metadata.namespace, o.metadata.name, (y) => y.status?.answered?.stop === request && (y.status?.awake === false || woke(y)), { ...w, what: 'asleep' }) : null
         out.line(`${o.metadata.namespace}/${o.metadata.name}: ${x && woke(x) ? 'stopped, then woken again by a connection' : 'asleep; the next connection wakes it'}`)
         return 0
+      }
+      case 'rollover': {
+        const o = await find(checkName(a))
+        const request = new Date((deps.now ?? Date.now)()).toISOString()
+        await patch(o, { spec: { requests: { rollover: request } } })
+        out.line(`${o.metadata.namespace}/${o.metadata.name}: asked for a rollover`)
+        if (!wait) return 0
+        // answered once it starts; then read until it ends (done, put back or put off), what it says on the way
+        const until = Date.now() + w.timeoutS * 1000
+        let last = ''
+        for (;;) {
+          const r = await k.request('GET', dbPath(o.metadata.namespace, o.metadata.name))
+          const x = r.status === 200 ? r.json : null
+          const ro = x?.status?.rollover
+          const mine = x?.status?.answered?.rollover === request
+          const msg = ro?.message ?? ''
+          if (msg && msg !== last && (mine || ro?.phase === 'waiting' || ro?.phase === 'stopped')) { out.line(`  ${msg}`); last = msg }
+          if (mine && ro?.phase === 'done') { out.line(`${o.metadata.namespace}/${o.metadata.name}: rolled over${ro.gapMs !== undefined ? `; writes waited about ${Math.round(ro.gapMs / 100) / 10} s` : ''}${ro.sessionsCut !== undefined ? `; ${ro.sessionsCut} session(s) were open` : ''}`); return 0 }
+          if (mine && (ro?.phase === 'failed' || ro?.phase === 'waiting')) throw new Refused(`${o.metadata.name}: the rollover did not happen: ${ro.message}; the compute it has serves as before`)
+          if (Date.now() > until) throw new Refused(`${o.metadata.name}: no rollover in ${w.timeoutS} s${msg ? `: ${msg}` : ''}`)
+          await new Promise((res) => setTimeout(res, w.everyMs))
+        }
       }
       case 'resize': {
         const o = await find(checkName(a))
@@ -342,7 +365,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
 const HELP = [
   'peat: a platform\'s databases, through your own Kubernetes login',
   '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>',
-  '  peat replica <of> <db>', '  peat stop <db>', '  peat resize <db> --memory <size> [--request <size>] | --min <size> --max <size>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
+  '  peat replica <of> <db>', '  peat stop <db>', '  peat rollover <db>', '  peat resize <db> --memory <size> [--request <size>] | --min <size> --max <size>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
   'options: -n/--namespace (default: the kubeconfig context\'s), -A (look a database up in every namespace), --kubeconfig, --context, --no-wait, --timeout <seconds>',
 ]
 

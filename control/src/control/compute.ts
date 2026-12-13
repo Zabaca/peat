@@ -4,12 +4,13 @@ import { type Db, dbObjectPath } from '../records'
 import { sharedBuffersOf } from '../databases'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
 import { computeImageFor, placementPatch } from '../storage-spec'
-import { CACHE_RULE, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
-import { apply, attachedNode, kube, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
+import { CACHE_RULE, CNS, COMPUTE_IMAGES, COMPUTE_SETTINGS_STAMP, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
+import { apply, kube, observedNode, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
 import { CACHE_FOLLOWS_MARK, cacheFollowStep, cacheInUseMb, cacheVolumeMi, type Memory, quantityBytes, watcherScript, withConfMb } from '../usage'
 import { planStart, type StartPlan, STEP_ANNOTATION } from '../steps'
+import { isStandbyPod, ROLL_LABEL, SETTINGS_ANNOTATION } from '../rollover'
 
 // The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
 
@@ -44,7 +45,7 @@ export const CACHE_DIR = '/var/cache/peat'
 /** What a compute is started with that depends on the database: its memory limit (the cache's size in use follows it), its buffer and connection limit (the step's), and the largest its cache may be (0: no cache). */
 export interface ComputeStart { memoryLimit: string; sharedBuffers: string; maxConnections: number; cacheMb: number }
 export const startOf = (plan: StartPlan): ComputeStart => ({ memoryLimit: plan.memory.limit, sharedBuffers: plan.sharedBuffers, maxConnections: plan.maxConnections, cacheMb: plan.cacheMb })
-function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any, start: ComputeStart) {
+export function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any, start: ComputeStart) {
   const conf = [...BASE_CONF, `max_connections=${start.maxConnections}`, `shared_buffers=${start.sharedBuffers}`]
   // the local cache: its largest size (the database's own most, which the cache's volume is made for) is fixed at the compute's start; its size in use is the memory the compute has now and is changed by a reload
   // as that changes (followCacheToMemory below), up to the largest
@@ -116,7 +117,9 @@ export const DEAD_TAINT = NAMES.deadTaint.key
 export const podsOf = async (name: string): Promise<any[]> => ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods').json.items as any[]
 /** The newest compute pod of a database that is not on its way out, or null. */
 export async function livePod(name: string): Promise<any | null> {
-  const pods = (await podsOf(name)).filter((p) => !p.metadata.deletionTimestamp).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
+  const rollover = (await dbObjects()).find((o) => o.metadata.name === name)?.status?.rollover
+  // a rollover's standby is not the compute: it serves nothing until it is promoted, and the newest pod would be it
+  const pods = (await podsOf(name)).filter((p) => !p.metadata.deletionTimestamp && !isStandbyPod(p, rollover)).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
   return pods[0] ?? null
 }
 export const podReady = (p: any): boolean => !!p?.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')
@@ -159,11 +162,15 @@ export async function placeableBytes(): Promise<number | undefined> {
   return sizes.length ? Math.max(...sizes) : undefined
 }
 /** The compute's spec as it should be now, written into its Secret (create or replace). */
-export async function writeSpec(d: Db, start: ComputeStart): Promise<void> {
+/** A compute's spec for a database as `as` (a standby is a replica on its primary's timeline): its login, the pageserver that serves its tenant now (not the one the storage controller only intends) and the timeline's safekeepers. */
+export async function buildSpec(d: Db, start: ComputeStart, as: Db['mode'] = d.mode): Promise<{ spec: any; compute_ctl_config: any }> {
   const pw = Buffer.from(ok(await kube('GET', `/api/v1/namespaces/${NS}/secrets/db-${d.root ? d.name : rootOf(d)}-login`), 'read login').json.data.password, 'base64').toString()
-  const node = await attachedNode(d.tenant)
+  const node = await observedNode(d.tenant)
   const sk = await safekeepersOf(d.tenant, d.timeline)
-  const cfg = computeSpec(d, pw, pageserverHost(node), sk, (await jwtKeyPair()).jwk, start)
+  return computeSpec({ ...d, mode: as }, pw, pageserverHost(node), sk, (await jwtKeyPair()).jwk, start)
+}
+export async function writeSpec(d: Db, start: ComputeStart): Promise<void> {
+  const cfg = await buildSpec(d, start)
   await apply(`/api/v1/namespaces/${CNS}/secrets`, `compute-${d.name}`, { apiVersion: 'v1', kind: 'Secret', metadata: { name: `compute-${d.name}`, namespace: CNS, labels: { 'peat-compute-spec': 'true' } }, stringData: { 'config.json': JSON.stringify(cfg) } })
 }
 /** Keep the stored spec's pageserver and safekeepers current without touching its login hash: for a compute about to be made again, or one that is not running while the storage moved. */
@@ -174,7 +181,7 @@ export async function refreshSpec(d: Db): Promise<void> {
 /** What the storage controller intends a compute to be pointed at: the pageserver it means to attach the tenant to (during a live migration that is the destination, which may not serve the tenant yet) and, for a primary, the safekeepers that hold its timeline with their generation. Read from the storage controller and the safekeepers (the network, slow when a pageserver is lost). */
 export interface Routing { pageserver: string; tenantToken: string | null; safekeepers: { members: string[]; generation: number } | null }
 export async function readRouting(d: Db): Promise<Routing> {
-  const pageserver = psConnstr(pageserverHost(await attachedNode(d.tenant)))
+  const pageserver = psConnstr(pageserverHost(await observedNode(d.tenant)))
   return { pageserver, tenantToken: tenantToken(d.tenant), safekeepers: d.mode === 'primary' ? await safekeepersOf(d.tenant, d.timeline) : null }
 }
 /** Write a routing into the stored spec (the Secret's reads and writes only, so it can be held under the compute's lock); a spec that is not there is written whole. For a compute that is not running: a running one is pointed by the hooks alone. */
@@ -317,9 +324,10 @@ export async function followCacheToMemory(p: any): Promise<CacheFollow> {
  * wake's position (`wake-lsn` in its spec Secret, the safekeepers' commit position when it was started), or REPLICA_CATCHUP_S have passed
  * since Postgres started (it then answers anyway, and the status says so: replicaCatchup).
  */
-const readinessSql = (d: Pick<Db, 'mode'>) => {
+const readinessSql = (d: Pick<Db, 'mode'>, roll = false) => {
   const login = "select 1 from pg_roles r, pg_database d where r.rolname = 'app' and r.rolpassword is not null and d.datname = 'app'"
-  if (d.mode === 'primary') return `psql -h 127.0.0.1 -U cloud_admin -d postgres -Atc "${login}" | grep -q 1`
+  // a rollover's standby is Ready only once it has been promoted: until then it is in recovery and no client is sent to it
+  if (d.mode === 'primary') return `psql -h 127.0.0.1 -U cloud_admin -d postgres -Atc "${login}${roll ? ' and not pg_is_in_recovery()' : ''}" | grep -q 1`
   return `lsn=$(cat /config/wake-lsn 2>/dev/null || echo 0/0); psql -h 127.0.0.1 -U cloud_admin -d postgres -Atc "${login} and (pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn or now() - pg_postmaster_start_time() > interval '${REPLICA_CATCHUP_S} seconds')" | grep -q 1`
 }
 
@@ -380,13 +388,19 @@ export const COMPUTE_PLACEMENT = {
  */
 export const computePlacementOps = (dep: any): object[] => placementPatch(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)
 
+/**
+ * What a pod made for a rollover runs before compute_ctl: it asks the control layer which spec it starts from (`GET /compute/standby`), and asks again until it is told. `standby`: the rollover is under way, the spec is
+ * its own (a replica on the primary's timeline); `primary`: the rollover ended with this pod serving, so it starts from the stored spec as every compute does (a restart of its container, or a replacement of the pod
+ * from this template, long after); `hold`: the rollover was put back or is another's, and nothing is started (the pod is removed). A pod that cannot reach the control layer waits: the safe side, as for `/compute/current`.
+ */
+const standbyPrelude = () => `cfg=config.json; until a=$(timeout 3 bash -c 'exec 3<>/dev/tcp/peat-control.${NS}.svc/8080 && printf "GET /compute/standby?name=%s&roll=%s HTTP/1.0\\r\\nHost: peat-control\\r\\n\\r\\n" "$0" "$1" >&3 && cat <&3' "$COMPUTE_NAME" "$ROLL" 2>/dev/null | grep -o '"as":"[a-z]*"'); [ -n "$a" ] && [ "$a" != '"as":"hold"' ]; do [ -n "$term" ] && exit 0; sleep 1; done; [ "$a" = '"as":"standby"' ] && cfg=standby-$ROLL.json; `
 /** A compute's pod. A move's target (`moveTarget`) carries the label its network rule selects and mounts the move's script at /move. */
-export const computePodTemplate = (d: Db, plan: Pick<StartPlan, 'memory' | 'autoscaled' | 'cacheMb' | 'mark'>, moveTarget = false) => {
+export const computePodTemplate = (d: Db, plan: Pick<StartPlan, 'memory' | 'autoscaled' | 'cacheMb' | 'mark'>, moveTarget = false, roll?: string) => {
   const { memory, cacheMb } = plan, watch = plan.autoscaled
-  const labels = { app: 'peat-compute', compute: d.name, tenant: d.tenant, ...(moveTarget ? { [MOVE_TARGET_LABEL]: 'target' } : {}) }
+  const labels = { app: 'peat-compute', compute: d.name, tenant: d.tenant, ...(moveTarget ? { [MOVE_TARGET_LABEL]: 'target' } : {}), ...(roll ? { [ROLL_LABEL]: roll } : {}) }
   return {
     // the step the compute starts in: what a running compute's loops read of it (the memory it never goes below, the request it asks for at least)
-    metadata: { labels, annotations: { [STEP_ANNOTATION]: JSON.stringify(plan.mark) } },
+    metadata: { labels, annotations: { [STEP_ANNOTATION]: JSON.stringify(plan.mark), [SETTINGS_ANNOTATION]: COMPUTE_SETTINGS_STAMP } },
     spec: {
       restartPolicy: 'Always', terminationGracePeriodSeconds: 10, enableServiceLinks: false,
       // a compute runs a tenant's SQL: it gets no service account token, and only the platform's machines (COMPUTE_PLACEMENT)
@@ -401,14 +415,14 @@ export const computePodTemplate = (d: Db, plan: Pick<StartPlan, 'memory' | 'auto
         // compute_ctl again, because a restarted compute re-elects itself at a still higher term and fences the compute that replaced it (seen 2026-11-19, the fence drill: three rounds in 75 s). A pod cut off from the control
         // layer cannot get a yes, so it stays down: the safe side. A pod told to stop (SIGTERM) passes it on and exits.
         // a compute whose size is left to its use (`watch`) runs a watcher of its own memory beside compute_ctl (watcherScript, usage.ts): it ends with the container
-        command: ['/bin/sh', '-c', `term=; trap 'term=1; kill -TERM $p 2>/dev/null' TERM INT; ${watch ? `bash -c '${watcherScript(`peat-control.${NS}.svc`)}' & ` : ''}/usr/local/bin/compute_ctl "$@" & p=$!; wait $p; wait $p; rc=$?; [ -n "$term" ] && exit $rc; if timeout 3 bash -c 'exec 3<>/dev/tcp/peat-control.${NS}.svc/8080 && printf "GET /compute/current?name=%s&pod=%s HTTP/1.0\\r\\nHost: peat-control\\r\\n\\r\\n" "$0" "$1" >&3 && grep -q "\\"current\\":true" <&3' "$COMPUTE_NAME" "$POD_NAME"; then echo "compute_ctl exited ($rc): this pod is still the current compute: restarting in place"; exit $rc; fi; echo "compute_ctl exited ($rc): not the current compute, or the control layer did not answer: not started again here; the control layer replaces this pod"; while :; do sleep 3600 & wait $!; done`, 'compute'],
-        args: ['--pgdata=/var/db/postgres/compute', '--connstr=postgresql://cloud_admin@localhost:5432/postgres', '--config=/config/config.json', '--pgbin=/usr/local/bin/postgres', `--compute-id=${d.name}`, '--dev'],
-        env: [{ name: 'OTEL_SDK_DISABLED', value: 'true' }, { name: 'COMPUTE_NAME', value: d.name }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } }],
+        command: ['/bin/sh', '-c', `term=; trap 'term=1; kill -TERM $p 2>/dev/null' TERM INT; ${roll ? standbyPrelude() : ''}${watch ? `bash -c '${watcherScript(`peat-control.${NS}.svc`)}' & ` : ''}/usr/local/bin/compute_ctl "$@" ${roll ? '--config=/config/$cfg ' : ''}& p=$!; wait $p; wait $p; rc=$?; [ -n "$term" ] && exit $rc; if timeout 3 bash -c 'exec 3<>/dev/tcp/peat-control.${NS}.svc/8080 && printf "GET /compute/current?name=%s&pod=%s HTTP/1.0\\r\\nHost: peat-control\\r\\n\\r\\n" "$0" "$1" >&3 && grep -q "\\"current\\":true" <&3' "$COMPUTE_NAME" "$POD_NAME"; then echo "compute_ctl exited ($rc): this pod is still the current compute: restarting in place"; exit $rc; fi; echo "compute_ctl exited ($rc): not the current compute, or the control layer did not answer: not started again here; the control layer replaces this pod"; while :; do sleep 3600 & wait $!; done`, 'compute'],
+        args: ['--pgdata=/var/db/postgres/compute', '--connstr=postgresql://cloud_admin@localhost:5432/postgres', ...(roll ? [] : ['--config=/config/config.json']), '--pgbin=/usr/local/bin/postgres', `--compute-id=${d.name}`, '--dev'],
+        env: [{ name: 'OTEL_SDK_DISABLED', value: 'true' }, { name: 'COMPUTE_NAME', value: d.name }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } }, ...(roll ? [{ name: 'ROLL', value: roll }] : [])],
         ports: [{ containerPort: 5432 }, { containerPort: 3080 }],
         resources: { requests: { cpu: '250m', memory: memory.request }, limits: { memory: memory.limit } },
         // Ready means the login works: compute_ctl starts Postgres first and creates the spec's role and database a little later (longer under load), and a pod that is only listening answers a client with
         // "password authentication failed" (found 2026-11-17, making databases in batches of ten); so the probe asks Postgres whether the role and database exist (an exec probe judges only the exit code, so the answer is piped to grep: the first version of it passed on an empty answer). A tcp probe on 5432 was the first version.
-        readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d)] }, periodSeconds: 1, timeoutSeconds: 3 },
+        readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d, !!roll)] }, periodSeconds: 1, timeoutSeconds: 3 },
         volumeMounts: [{ name: 'config', mountPath: '/config' }, { name: 'pgdata', mountPath: '/var/db/postgres' }, ...(cacheMb > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : []), { name: 'tls', mountPath: '/tls', readOnly: true }, { name: 'hba', mountPath: '/hba', readOnly: true }, ...(moveTarget ? [{ name: 'move', mountPath: '/move', readOnly: true }] : [])],
       }],
       volumes: [

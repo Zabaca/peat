@@ -71,7 +71,7 @@ export const nameService = (name: string) => ({
  * next start's pick. `held` (the last awake period's) is left as it is: the size loop clears it once this compute is Ready (`noteHeld`), so a start that fails, or a pod no machine places, does not lose it. Written once the new compute's template is.
  * A write that fails is said and costs nothing: the compute runs the step it was made with, and the next start reads what the status held before.
  */
-async function recordStep(d: Db, size: StartPlan): Promise<void> {
+export async function recordStep(d: Db, size: StartPlan): Promise<void> {
   await patchDbStatus(d.namespace, d.name, { step: size.record }).then(
     () => console.log(`database: ${d.namespace}/${d.name}: started in the memory step ${size.record.bottom} to ${size.record.top}: buffer ${size.record.sharedBuffers}, ${size.record.maxConnections} connections, cache ${size.record.cache} (${size.record.because})`),
     (e) => console.log(`database ${d.namespace}/${d.name}: its step was not written to its status: ${e}`),

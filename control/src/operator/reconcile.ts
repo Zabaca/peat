@@ -18,6 +18,7 @@ import { piecesOf, podReady, runStep, safekeeperMisplaced, safekeeperPlacementOp
 import { differences } from './differences'
 import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
 import { moveExecPods, moveExecRole } from '../move'
+import { rolloverExecPods } from '../rollover'
 import { quantityBytes } from '../usage'
 
 export const FIELD_MANAGER = OPERATOR
@@ -211,11 +212,11 @@ async function published(k: Kube, r: Resolved, keys: Record<string, string>, caP
     } })
   }
   // a move's own pods, granted for exec while the move needs them (move.ts, moveExecPods): the computes are read only when a Database asks
-  const asking = dbs.filter((d) => Array.isArray(d.status?.move?.pods) && d.status.move.pods.length > 0)
+  const asking = dbs.filter((d) => (Array.isArray(d.status?.move?.pods) && d.status.move.pods.length > 0) || (Array.isArray(d.status?.rollover?.pods) && d.status.rollover.pods.length > 0))
   if (asking.length) {
     const pods = (ok(await k.request('GET', `/api/v1/namespaces/${r.names.computeNamespace}/pods?labelSelector=app%3Dpeat-compute`), 'list the computes').json.items as any[])
       .map((p) => ({ name: String(p.metadata.name), labels: (p.metadata.labels ?? {}) as Record<string, string>, deleting: Boolean(p.metadata.deletionTimestamp) }))
-    for (const d of asking) out.push(...moveExecGrant(r, String(d.metadata.name), moveExecPods(d, pods)))
+    for (const d of asking) out.push(...moveExecGrant(r, String(d.metadata.name), [...new Set([...moveExecPods(d, pods), ...rolloverExecPods(d, pods)])].sort()))
   }
   return { manifests: out, dbs, keep }
 }
@@ -275,7 +276,7 @@ async function pruneMoveGrants(k: Kube, computeNs: string | undefined, platform:
     .map((x) => ({ name: String(x.metadata.name), labels: (x.metadata.labels ?? {}) as Record<string, string>, deleting: Boolean(x.metadata.deletionTimestamp) }))
   for (const role of roles) {
     const db = dbs.find((d) => moveExecRole(String(d.metadata.name)) === role.metadata.name)
-    if (db && moveExecPods(db, pods).length) continue
+    if (db && (moveExecPods(db, pods).length || rolloverExecPods(db, pods).length)) continue
     for (const kind of ['rolebindings', 'roles']) {
       const path = `/apis/rbac.authorization.k8s.io/v1/namespaces/${computeNs}/${kind}/${role.metadata.name}`
       const live = await k.request('GET', path)

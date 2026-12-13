@@ -107,6 +107,23 @@ export async function attachedNode(tenant: string): Promise<number> {
   return r.json.shards[0].node_attached as number
 }
 
+/**
+ * The pageserver a compute should be pointed at now: the one that SERVES the tenant. `attachedNode` is the storage controller's intent, and in a live migration that is the destination, which may not
+ * serve the tenant yet (it is still downloading). A compute started or promoted against it would wait on a pageserver that answers nothing. So each node the controller names for the tenant (the intended
+ * one first, then its secondaries) is asked whether it holds the tenant attached (the tenant's status answers only for an attached shard), and the first that does is the one; when none answers, the intent, as before.
+ */
+export async function observedNode(tenant: string): Promise<number> {
+  const r = ok(await storcon('GET', `/control/v1/tenant/${tenant}`), 'describe tenant')
+  const shard = r.json.shards[0]
+  const intent = shard.node_attached as number
+  const named = [...new Set([intent, ...((shard.node_secondary ?? []) as number[])].filter((n) => Number.isInteger(n)))]
+  for (const n of named) {
+    const got = await fetch(`http://${pageserverHost(n)}:9898/v1/tenant/${tenant}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(3000) }).catch(() => null)
+    if (got?.ok) return n
+  }
+  return intent
+}
+
 /** The safekeepers' own answer about a timeline: its members and membership generation (the controller creates the timeline on them; the compute must carry the same two facts). */
 export async function safekeepersOf(tenant: string, timeline: string): Promise<{ members: string[]; generation: number }> {
   let last = ''

@@ -1076,3 +1076,375 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     expect(statusOf('capwait').step.at).toBe(at)
   })
 })
+
+// ---- the warm rollover, over the API server in memory
+// The Deployment controller, the kubelet and compute_ctl are what the tests stand in for: `world` makes the standby's pod when the Deployment's template carries a rollover's label, a promote makes it Ready, a terminate ends the old
+// compute; psql in a pod answers by what it is asked. Time is the test's: the control layer's sleeps advance a clock, so a wait of minutes costs nothing.
+describe('the warm rollover', () => {
+  const tenant = 'e'.repeat(32), timeline = 'f'.repeat(32)
+  let roll: typeof import('../src/control/rollover')
+  let rollover: typeof import('../src/rollover')
+  let compute: typeof import('../src/control/compute')
+  let view: typeof import('../src/control/gateway-view')
+  let hooks: typeof import('../src/control/hooks')
+  const ctlCalls: { ip: string; method: string; path: string; body?: any }[] = []
+  const psqlCalls: { pod: string; sql: string }[] = []
+  let clock = 0
+  /** What the test's world does: what compute_ctl answers (by path), what psql answers, and whether the standby's pod ever appears. */
+  const world = { standbyAppears: true, promoteStatus: 200, terminateStatus: 200, oldStatusAfterTerminate: 'terminated', quiet: '2|100', replay: '0/5000000', cacheState: 'QUJD', terminated: false, promoted: false, unlogged: '0', terminateAt: 0, promoteAt: 0 }
+  const OLD_IP = '10.0.0.1', NEW_IP = '10.0.0.2'
+  const dbKey = ['peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders'] as const
+  const dbObj = () => api.get(...dbKey)
+  const status = () => dbObj().status.rollover
+  const stored = () => JSON.parse(Buffer.from(api.get('v1', 'secrets', cns, 'compute-orders').data['config.json'], 'base64').toString())
+  const secretKeys = () => Object.keys(api.get('v1', 'secrets', cns, 'compute-orders').data)
+  const deployment = () => api.get('apps/v1', 'deployments', cns, 'compute-orders')
+  const podsNow = () => api.all('pods').filter((p) => p.metadata.labels?.compute === 'orders')
+  const quietly = async <T>(f: () => Promise<T>): Promise<T> => { const log = console.log; console.log = () => {}; try { return await f() } finally { console.log = log } }
+  const database = (spec: Record<string, unknown> = { memory: { limit: '768Mi' } }, annotations: Record<string, string> = {}, more: Record<string, unknown> = {}) => {
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'peat-db', annotations }, spec, status: { tenant, timeline, pgVersion: 19, createdAt: new Date(Date.now() - 3_600_000).toISOString(), record: { mode: 'primary', root: true, port: 15011 }, awake: true, ...more } })
+    const leaf = newLeaf(newCa(), ['orders.peat-db.svc'])
+    api.put({ apiVersion: 'v1', kind: 'Secret', type: 'kubernetes.io/tls', metadata: { name: 'tls-orders', namespace: cns }, data: { 'tls.crt': Buffer.from(leaf.certPem).toString('base64'), 'tls.key': Buffer.from(leaf.keyPem).toString('base64') } })
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-orders-login', namespace: platformNs }, data: { password: Buffer.from('s3cret').toString('base64') } })
+  }
+  let platformNs = ''
+  /** The compute as a wake leaves it, and the pod its Deployment made: Ready, on machine-1. */
+  const awake = async () => {
+    const { getDb } = await import('../src/control/db-records')
+    const { startCompute } = await import('../src/control/database')
+    await quietly(async () => startCompute((await getDb('orders'))!))
+    const tpl = deployment().spec.template
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-old', namespace: cns, labels: tpl.metadata.labels, annotations: { ...tpl.metadata.annotations, [rollover.SETTINGS_ANNOTATION]: 'stale-stamp' }, uid: 'uid-old', creationTimestamp: new Date(Date.now() - 3_600_000).toISOString() }, spec: { ...tpl.spec, nodeName: 'machine-1' }, status: { phase: 'Running', podIP: OLD_IP, conditions: [{ type: 'Ready', status: 'True' }] } })
+  }
+  /** The kubelet and the Deployment controller, one step: the standby's pod appears once the template names a rollover, and is Ready once promoted. */
+  const worldStep = () => {
+    const id = deployment()?.spec?.template?.metadata?.labels?.['peat.zabaca.com/roll']
+    const has = podsNow().find((p) => p.metadata.labels['peat.zabaca.com/roll'] === id && id)
+    if (id && !has && world.standbyAppears) {
+      const tpl = deployment().spec.template
+      api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `compute-orders-${id}`, namespace: cns, labels: tpl.metadata.labels, annotations: tpl.metadata.annotations, uid: `uid-${id}`, creationTimestamp: new Date(Date.now()).toISOString() }, spec: { ...tpl.spec, nodeName: 'machine-2' }, status: { phase: 'Running', podIP: NEW_IP, conditions: [{ type: 'Ready', status: 'False' }] } })
+    }
+    if (world.promoted) for (const p of podsNow()) if (p.metadata.labels['peat.zabaca.com/roll'] && p.status.podIP === NEW_IP) api.put({ ...p, status: { ...p.status, conditions: [{ type: 'Ready', status: 'True' }] } })
+  }
+  beforeAll(async () => {
+    platformNs = (await import('../src/control/config')).NS
+    set('ROLLOVER_STANDBY_WAIT_MS', '30000')
+    roll = await import('../src/control/rollover')
+    rollover = await import('../src/rollover')
+    compute = await import('../src/control/compute')
+    view = await import('../src/control/gateway-view')
+    hooks = await import('../src/control/hooks')
+  })
+  beforeEach(async () => {
+    api = new FakeKube()
+    Object.assign(world, { standbyAppears: true, promoteStatus: 200, terminateStatus: 200, oldStatusAfterTerminate: 'terminated', quiet: '2|100', replay: '0/5000000', cacheState: 'QUJD', terminated: false, promoted: false, unlogged: '0' })
+    ctlCalls.length = 0; psqlCalls.length = 0; clock = Date.now()
+    compute.forgetComputeLocks()
+    ;(await import('../src/control/db-records')).forgetDbs()
+    api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'machine-1' }, status: { addresses: [{ type: 'InternalIP', address: '192.0.2.50' }], allocatable: { memory: '64Gi' } } })
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const u = String(url)
+      if (u.includes(`/control/v1/tenant/${tenant}`)) return new Response(JSON.stringify({ shards: [{ node_attached: 1 }] }))
+      if (u.includes(`/v1/tenant/${tenant}/timeline/${timeline}`) && u.includes('safekeeper-w1-0')) return new Response(JSON.stringify({ mconf: { members: [{ host: 'sk-1', pg_port: 5454 }], generation: 1 } }))
+      if (u.includes(`/v1/tenant/${tenant}/timeline/${timeline}`) && u.includes('sk-1')) return new Response(JSON.stringify({ commit_lsn: '0/5000000' }))
+      return Promise.reject(new Error(`no network in this test: ${u}`))
+    }) as unknown as typeof fetch
+    roll.io.now = () => clock
+    roll.io.sleep = async (ms: number) => { clock += ms; worldStep() }
+    roll.io.crash = () => { throw new Error('the control layer ended here') }
+    roll.io.ctl = async (ip, method, path, body) => {
+      ctlCalls.push({ ip, method, path, body })
+      if (path === '/status') return { status: 200, json: { status: ip === OLD_IP && world.terminated ? world.oldStatusAfterTerminate : 'running' } }
+      if (path === '/lfc/prewarm') return { status: 200, json: {} }
+      if (path === '/terminate') { world.terminateAt = clock; if (world.terminateStatus === 200) { world.terminated = true; const o = api.get('v1', 'pods', cns, 'compute-orders-old'); if (o) api.put({ ...o, status: { ...o.status, conditions: [{ type: 'Ready', status: 'False' }] } }); return { status: 200, json: { lsn: '0/5000010' } } } return { status: world.terminateStatus, json: { error: 'no' } } }
+      if (path === '/promote') { world.promoteAt = clock; if (world.promoteStatus === 200) { world.promoted = true; worldStep(); return { status: 200, json: { status: 'completed' } } } return { status: world.promoteStatus, json: { status: 'failed' } } }
+      return { status: 404, json: {} }
+    }
+    roll.io.psql = async (pod, sql) => {
+      psqlCalls.push({ pod, sql })
+      if (sql.includes('pg_stat_activity')) return `${world.quiet}\n`
+      if (sql.includes('get_local_cache_state')) return `${world.cacheState}\n`
+      if (sql.includes('prewarm_local_cache')) return '\n'
+      if (sql.includes('get_prewarm_info')) return '12|12|0|0\n'
+      if (sql.includes('pg_last_wal_replay_lsn')) return `${world.replay}\n`
+      if (sql.includes('relpersistence')) return `${world.unlogged}\n`
+      return ''
+    }
+    const log = console.log
+    console.log = () => {}
+    try { await leader.leaderTick() } finally { console.log = log }
+    expect(leader.isLeader).toBe(true)
+  })
+  const verdict = async (extra: Record<string, unknown> = {}) => {
+    const o = dbObj()
+    const pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
+    return roll.verdictFor({ ...o, spec: { ...o.spec, ...extra } }, pod, [o], clock)
+  }
+  const start = async (trigger: 'command' | 'step' | 'release' = 'command') => {
+    const o = dbObj()
+    const pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
+    if (trigger === 'command') api.put({ ...o, spec: { ...o.spec, requests: { rollover: 'asked-1' } } })
+    const o2 = dbObj()
+    await quietly(() => roll.rollOver(o2, pod, { kind: 'start', trigger, why: `a test's ${trigger}`, resetFailures: trigger === 'command' }))
+  }
+
+  test('a rollover: the standby is made beside the old compute from a spec of its own, the old one is stopped before the standby is promoted at the position it stopped at, and the Deployment ends as it was but for the new pod', async () => {
+    database()
+    await awake()
+    const beforeTemplate = structuredClone(deployment().spec.template)
+    const configBefore = api.get('v1', 'secrets', cns, 'compute-orders').data['config.json']
+    let seenDuring: { keys: string[]; strategy: any; config: string } | undefined
+    const realCtl = roll.io.ctl
+    roll.io.ctl = async (ip, method, path, body, t) => {
+      if (path === '/terminate') seenDuring = { keys: secretKeys(), strategy: deployment().spec.strategy, config: api.get('v1', 'secrets', cns, 'compute-orders').data['config.json'] }
+      return realCtl(ip, method, path, body, t)
+    }
+    await start()
+    // the standby had a spec of its own (a replica on the primary's timeline) and the primary's was never changed meanwhile
+    expect(seenDuring!.keys.some((k) => /^standby-r-[0-9a-f]{12}\.json$/.test(k))).toBe(true)
+    expect(seenDuring!.config).toBe(configBefore)
+    expect(seenDuring!.strategy.rollingUpdate).toEqual({ maxSurge: 1, maxUnavailable: 0 })
+    // the order: the old compute stops, then the standby is promoted, at the position the old one answered
+    const calls = ctlCalls.filter((c) => c.method === 'POST').map((c) => `${c.ip} ${c.path}`)
+    expect(calls).toEqual([`${NEW_IP} /lfc/prewarm`, `${OLD_IP} /terminate`, `${NEW_IP} /promote`])
+    expect(world.promoteAt).toBeGreaterThanOrEqual(world.terminateAt)
+    const promote = ctlCalls.find((c) => c.path === '/promote')!.body
+    expect(promote.wal_flush_lsn).toBe('0/5000010')
+    expect(promote.spec.mode).toBe('Primary')
+    expect(promote.spec.safekeeper_connstrings).toEqual(['sk-1:5454'])
+    expect(promote.spec.cluster.postgresql_conf).not.toContain('#')
+    // the cache was carried: the old compute's state read, the standby's prewarmed with it
+    expect(psqlCalls.some((c) => c.pod === 'compute-orders-old' && c.sql.includes('get_local_cache_state'))).toBe(true)
+    expect(psqlCalls.some((c) => c.pod.startsWith('compute-orders-r-') && c.sql.includes("decode('QUJD', 'base64')"))).toBe(true)
+    // the end: the stored spec is the new compute's, the keys are gone, the Deployment is as every compute has it, the status says what happened
+    const s = status()
+    expect(s).toMatchObject({ phase: 'done', kind: 'command', sessionsCut: 2, completed: s.id })
+    expect(s.pods).toBeUndefined()
+    expect(s.cache).toContain('12 of 12 pages carried')
+    expect(typeof s.gapMs).toBe('number')
+    expect(stored().spec.mode).toBe('Primary')
+    expect(stored().spec.cluster.postgresql_conf).toContain('# peat:')
+    expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
+    expect(deployment().spec.strategy.rollingUpdate).toEqual({ maxSurge: 1, maxUnavailable: 1 })
+    expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBe(s.id)
+    expect(deployment().spec.template.spec.containers[0].env.find((e: any) => e.name === 'ROLL').value).toBe(s.id)
+    expect(JSON.stringify(deployment().spec.template.spec.containers[0].args)).not.toContain('config.json')
+    expect(beforeTemplate.metadata.labels['peat.zabaca.com/roll']).toBeUndefined()
+    // answered, so that the request is not run again
+    expect(dbObj().status.answered.rollover).toBe('asked-1')
+  })
+
+  test('the standby is not the database\'s compute: no row, address, current-compute answer or hook treats it as one while the rollover is under way, and the address of the database is withheld for the switch', async () => {
+    database()
+    await awake()
+    const standby = (phase: string) => api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-new', namespace: cns, labels: { app: 'peat-compute', compute: 'orders', tenant, 'peat.zabaca.com/roll': 'r-aaaaaaaaaaaa' }, uid: 'uid-new', creationTimestamp: new Date(Date.now() + 1000).toISOString() }, spec: { nodeName: 'machine-2' }, status: { phase: 'Running', podIP: NEW_IP, conditions: [{ type: 'Ready', status: phase === 'ready' ? 'True' : 'False' }] } })
+    const withRollover = (r: Record<string, unknown>) => api.put({ ...dbObj(), status: { ...dbObj().status, rollover: r } })
+    standby('notready')
+    withRollover({ id: 'r-aaaaaaaaaaaa', phase: 'preparing', oldPod: 'compute-orders-old', standbyPod: 'compute-orders-new' })
+    ;(await import('../src/control/db-records')).forgetDbs(); view.forgetClusters(); view.forgetAddrs()
+    // the newest pod is the standby, yet the compute is the old pod, and the row reads it ready
+    expect((await compute.livePod('orders'))?.metadata.name).toBe('compute-orders-old')
+    expect((await view.clusterOne('orders')).status).toMatchObject({ readyInstances: 1, currentPrimary: 'compute-orders-old' })
+    expect((await view.computeAddrs())['orders']).toBe(OLD_IP)
+    // the switch: the database has no address (a connection waits at the gateway), and a hook is asked again later
+    withRollover({ id: 'r-aaaaaaaaaaaa', phase: 'switching', oldPod: 'compute-orders-old', standbyPod: 'compute-orders-new' })
+    ;(await import('../src/control/db-records')).forgetDbs(); view.forgetClusters(); view.forgetAddrs()
+    expect((await view.computeAddrs())['orders']).toBeUndefined()
+    expect((await view.clusterOne('orders')).status.readyInstances).toBe(1)
+    await expect(hooks.repoint(tenant, 2)).rejects.toThrow('being rolled over')
+    await expect(hooks.resafekeepers(tenant, timeline, 2, ['sk-2'])).rejects.toThrow('being rolled over')
+    // once the standby serves it is the compute
+    withRollover({ id: 'r-aaaaaaaaaaaa', phase: 'done', completed: 'r-aaaaaaaaaaaa', oldPod: 'compute-orders-old' })
+    standby('ready')
+    ;(await import('../src/control/db-records')).forgetDbs(); view.forgetClusters(); view.forgetAddrs()
+    expect((await compute.livePod('orders'))?.metadata.name).toBe('compute-orders-new')
+    expect((await view.computeAddrs())['orders']).toBe(NEW_IP)
+  })
+
+  test('a rollover into a higher step: the standby and the new compute have the step\'s buffer and connection limit, and the status step says so', async () => {
+    database({ memory: { limit: '768Mi' } })
+    await awake()
+    expect(stored().spec.cluster.postgresql_conf).toContain('max_connections=100\n')
+    // the owner asks for 8 GiB: a step above the one the compute runs in
+    api.put({ ...dbObj(), spec: { memory: { request: '4Gi', limit: '8Gi' } } })
+    const v = await verdict()
+    expect(v).toMatchObject({ kind: 'start', trigger: 'step' })
+    const o = dbObj(), pod = podsNow()[0]
+    await quietly(() => roll.rollOver(o, pod, v as any))
+    expect(status().phase).toBe('done')
+    const conf = stored().spec.cluster.postgresql_conf as string
+    expect(conf).toMatch(/shared_buffers=\d{4,}MB\n/)
+    expect(conf).not.toContain('shared_buffers=128MB')
+    expect(Number(/max_connections=(\d+)/.exec(conf)![1])).toBeGreaterThan(100)
+    expect(ctlCalls.find((c) => c.path === '/promote')!.body.spec.cluster.postgresql_conf).toContain(`shared_buffers=${/shared_buffers=(\d+MB)/.exec(conf)![1]}`)
+    expect(dbObj().status.step.maxConnections).toBe(Number(/max_connections=(\d+)/.exec(conf)![1]))
+    expect(JSON.parse(deployment().spec.template.metadata.annotations['peat.zabaca.com/memory-step']).bottom).toBeGreaterThan(0)
+  })
+
+  test('a new connection limit above the replicas\' own puts the awake replicas to sleep, so that they wake on it', async () => {
+    database({ memory: { limit: '768Mi' } }, {}, { step: { maxConnections: 100 } })
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders-ro', namespace: 'peat-db' }, spec: { replicaOf: 'orders' }, status: { tenant, timeline, pgVersion: 19, awake: true, record: { mode: 'replica', root: false, parent: 'orders', from: 'orders', port: 15012 } } })
+    await awake()
+    api.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'compute-orders-ro', namespace: cns, labels: { 'peat-compute-deploy': 'true', compute: 'orders-ro' } }, spec: { replicas: 1, template: { metadata: { labels: {} }, spec: {} } } })
+    api.put({ ...dbObj(), spec: { memory: { request: '4Gi', limit: '8Gi' } } })
+    await quietly(async () => { const v = await verdict(); await roll.rollOver(dbObj(), podsNow().find((p) => p.metadata.name === 'compute-orders-old'), v as any) })
+    expect(status().phase).toBe('done')
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-ro').spec.replicas).toBe(0)
+  })
+
+  test('the standby never runs: the rollover is put back after the wait, the Deployment is as it was, the old compute was never touched, and the failure is counted', async () => {
+    database()
+    await awake()
+    world.standbyAppears = false
+    const before = structuredClone(deployment().spec)
+    await start()
+    expect(status()).toMatchObject({ phase: 'failed', failures: 1 })
+    expect(status().message).toContain('the standby was not running in 30 s')
+    expect(deployment().spec.template).toEqual(before.template)
+    expect(deployment().spec.strategy).toEqual(before.strategy)
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+    expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
+    expect(status().pods).toBeUndefined()
+    expect(Date.parse(status().putOffUntil)).toBeGreaterThan(clock)
+  })
+
+  test('a promotion that fails after the old compute was stopped: the standby is removed, the old pod is deleted so that a new compute is made from the stored spec, and the status says so', async () => {
+    database()
+    await awake()
+    world.promoteStatus = 500
+    const configBefore = api.get('v1', 'secrets', cns, 'compute-orders').data['config.json']
+    await start()
+    expect(status()).toMatchObject({ phase: 'failed', failures: 1 })
+    expect(status().message).toContain('the standby was not promoted')
+    expect(ctlCalls.filter((c) => c.method === 'POST').map((c) => c.path)).toEqual(['/lfc/prewarm', '/terminate', '/promote'])
+    // the standby is gone, the old pod is gone (its Deployment makes the next from the stored spec, which is the primary's, untouched)
+    expect(podsNow()).toEqual([])
+    expect(api.get('v1', 'secrets', cns, 'compute-orders').data['config.json']).toBe(configBefore)
+    expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeUndefined()
+    expect(deployment().spec.strategy.rollingUpdate.maxUnavailable).toBe(1)
+  })
+
+  test('an old compute that will not stop is put back running: the standby goes, nothing else', async () => {
+    database()
+    await awake()
+    world.terminateStatus = 500
+    world.oldStatusAfterTerminate = 'running'
+    await start()
+    expect(status()).toMatchObject({ phase: 'failed', failures: 1 })
+    expect(status().message).toContain('would not stop')
+    expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    expect(ctlCalls.some((c) => c.path === '/promote')).toBe(false)
+  })
+
+  test('a transaction that stays open: the switch waits for a quiet moment, then the rollover is put off with no failure counted, and the old compute is never touched', async () => {
+    database()
+    await awake()
+    world.quiet = '3|60000'
+    await start()
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('a transaction has been open for 60 s')
+    expect(status().failures).toBeUndefined()
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+    expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeUndefined()
+    // a quiet moment that comes within the wait is taken
+    ;(await import('../src/control/db-records')).forgetDbs()
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: null }, spec: { ...dbObj().spec, requests: { rollover: 'asked-2' } } })
+    world.quiet = '2|100'
+    let n = 0
+    const realPsql = roll.io.psql
+    roll.io.psql = async (pod, sql, t, db) => (sql.includes('pg_stat_activity') && ++n < 4 ? '3|60000\n' : realPsql(pod, sql, t, db))
+    await start()
+    expect(status().phase).toBe('done')
+  })
+
+  test('a lagging standby is waited for like a long transaction', async () => {
+    database()
+    await awake()
+    world.replay = '0/1000000'
+    await start()
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('the standby is not caught up')
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+  })
+
+  test('a stop of the database meanwhile ends the rollover: its compute is not kept or made again for it', async () => {
+    database()
+    await awake()
+    const real = roll.io.sleep
+    roll.io.sleep = async (ms) => { await real(ms); const d = deployment(); api.put({ ...d, spec: { ...d.spec, replicas: 0 } }) }
+    await start()
+    expect(status().phase).toBe('failed')
+    expect(status().message).toContain('its compute was stopped')
+    expect(status().failures).toBeUndefined()
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+  })
+
+  test('unlogged tables are said: they come up empty after a rollover as after any restart', async () => {
+    database()
+    await awake()
+    world.unlogged = '3'
+    await start()
+    expect(status().message).toContain('3 unlogged table(s) came up empty')
+  })
+
+  test('a layer that restarts: before the switch the rollover is put back; in it, a standby that serves is finished and one that does not is replaced by a new compute made from the stored spec', async () => {
+    database()
+    await awake()
+    // preparing: put back
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { id: 'r-aaaaaaaaaaaa', phase: 'preparing', oldPod: 'compute-orders-old', pods: ['compute-orders-old'], nodes: ['machine-1'] } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    await quietly(() => roll.resumeRollover(dbObj()))
+    expect(status().phase).toBe('waiting')
+    expect(status().pods).toBeUndefined()
+    expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    // switching, the old compute still running (the layer ended before it stopped it): put back
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { id: 'r-aaaaaaaaaaaa', phase: 'switching', oldPod: 'compute-orders-old', standbyPod: 'compute-orders-x' } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    await quietly(() => roll.resumeRollover(dbObj()))
+    expect(status().phase).toBe('waiting')
+    expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    // switching, the old compute stopped and the standby not serving: the old pod and the standby are removed
+    const stopped = (name: string, ready: boolean) => api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name, namespace: cns, labels: { app: 'peat-compute', compute: 'orders', tenant, 'peat.zabaca.com/roll': 'r-bbbbbbbbbbbb' }, uid: `uid-${name}`, creationTimestamp: new Date(clock).toISOString() }, spec: { nodeName: 'machine-2' }, status: { phase: 'Running', podIP: NEW_IP, conditions: [{ type: 'Ready', status: ready ? 'True' : 'False' }] } })
+    world.terminated = true; world.oldStatusAfterTerminate = 'terminated'
+    stopped('compute-orders-sb', false)
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { id: 'r-bbbbbbbbbbbb', phase: 'switching', oldPod: 'compute-orders-old', standbyPod: 'compute-orders-sb' } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    await quietly(() => roll.resumeRollover(dbObj()))
+    expect(status().phase).toBe('failed')
+    expect(podsNow()).toEqual([])
+    // switching, the standby promoted and Ready: finished, its spec the stored one
+    await awake()
+    stopped('compute-orders-sb', true)
+    api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { id: 'r-bbbbbbbbbbbb', phase: 'switching', oldPod: 'compute-orders-old', standbyPod: 'compute-orders-sb' } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    await quietly(() => roll.resumeRollover(dbObj()))
+    expect(status()).toMatchObject({ phase: 'done', completed: 'r-bbbbbbbbbbbb' })
+    expect(stored().spec.mode).toBe('Primary')
+  })
+
+  test('the loop: a request starts a rollover, one under way on the same machine makes another wait, and a database that is asleep, closed or being moved is left alone', async () => {
+    database({ memory: { limit: '768Mi' }, requests: { rollover: 'now-1' } })
+    await awake()
+    // another database's rollover holds machine-1
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'other', namespace: 'peat-db' }, status: { rollover: { id: 'r-cccccccccccc', phase: 'preparing', nodes: ['machine-1', 'machine-2'], oldPod: 'x' } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    await quietly(() => roll.reconcileRollovers())
+    expect(status()).toMatchObject({ phase: 'waiting' })
+    expect(status().message).toContain('another rollover on its machine machine-1')
+    expect(ctlCalls).toEqual([])
+    // it ends: the request starts the rollover
+    api.put({ ...api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'other'), status: {} })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    await quietly(() => roll.reconcileRollovers())
+    await Promise.all(roll.rolloversRunning.values())
+    expect(status().phase).toBe('done')
+    expect(dbObj().status.answered.rollover).toBe('now-1')
+    // answered: it does not run again
+    ctlCalls.length = 0
+    ;(await import('../src/control/db-records')).forgetDbs()
+    await quietly(() => roll.reconcileRollovers())
+    expect(ctlCalls).toEqual([])
+  })
+})

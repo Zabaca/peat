@@ -4,7 +4,7 @@ import { DB_NAME, deleteAfter } from '../databases'
 import { ancestorFor, computeImageFor, olderTimelineFor, requestedPgVersion } from '../storage-spec'
 import { randomBytes } from 'node:crypto'
 import { windowAt } from '../quiet-hours'
-import { CNS, COMPUTE_IMAGES, DB_NS, DEFAULT_PG, PORT_BASE, RESTART_HOURS, SECONDARIES } from './config'
+import { CNS, COMPUTE_IMAGES, DB_NS, DEFAULT_PG, PORT_BASE, RESTART_HOURS, ROLLOVER, SECONDARIES } from './config'
 import { apply, attachedNode, del, hex32, kube, ok, pageserverHost, scoped, storcon } from './cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './db-records'
 import { depPath } from './compute'
@@ -114,11 +114,13 @@ export const notDeleting = async (): Promise<Db[]> => (await dbObjects()).filter
 // ---- an awake compute on an image the platform no longer names, restarted onto the current one inside the restart hours
 export async function restartStaleComputes() {
   if (!isLeader || !windowAt(RESTART_HOURS, new Date())) return
+  // a primary is rolled over warm instead (rollover.ts) while the platform has rollovers on: only a replica, and every database when they are off, is restarted here
   const deps = ok(await kube('GET', `/apis/apps/v1/namespaces/${CNS}/deployments?labelSelector=peat-compute-deploy`), 'list computes').json.items as any[]
   for (const dep of deps) {
     if ((dep.spec?.replicas ?? 0) < 1) continue
     const d = await getDb(String(dep.metadata.labels?.compute ?? ''))
     if (!d || d.closed) continue
+    if (ROLLOVER.enabled && d.mode === 'primary') continue
     if (dep.spec.template.spec.containers[0].image === computeImageFor(d.pg, COMPUTE_IMAGES)) continue
     console.log(`restart hours: ${d.name} restarted onto the current compute image`)
     bump('compute_image_restarts_total')
