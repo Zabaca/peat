@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_NAMES, GROUP, fromEnv, frontDoor, placement, toEnv } from '../src/names'
@@ -1340,7 +1341,8 @@ describe('the look never turns a wake the old route would have answered into a f
     expect(lookFn).toContain("bounded(kube('GET'")
     expect(lookFn).toContain('await bounded(stopCompute(d.name))')
     expect(lookFn).not.toContain('await stopCompute(')
-    expect(lookFn.match(/STOP_RESERVE_MS/g)!.length).toBe(2) // before the reread and before the stop
+    expect(lookFn.match(/STOP_RESERVE_MS/g)!.length).toBe(3) // before the reread, before the step down and before the stop
+    expect(lookFn).toContain('await bounded(startCompute(d, { maxStep: lower.cap }))') // the step down's reads and writes are bounded too
     expect(control).toContain("process.env['START_HARD_S'] ?? '8'")
     expect(control).toContain('const hardEnds = requestAt + START_HARD_S * 1000')
     expect(Number(/START_HARD_S'\] \?\? '(\d+)'/.exec(control)![1])).toBeLessThanOrEqual(9)
@@ -1503,4 +1505,23 @@ describe('a database\'s Postgres version: 19 by default since 2026-11-26, 18 for
   test('a Deployment carries its version as a label, so a later move of every compute to a new image can leave the other version\'s alone', () => {
     expect(control).toContain("'peat-pg': String(d.pg)")
   })
+})
+
+describe('the size loop does not wait on a step down', () => {
+  test('reconcileSizes starts the step downs and goes on: a stop and a start per database would stall every other database\'s autoscale', () => {
+    const run = readFileSync(join(import.meta.dir, '../src/control/databases-run.ts'), 'utf8')
+    expect(run).toContain('void stepDownStuck(allPods, objects)')
+    expect(run).not.toContain('await stepDownStuck(')
+  })
+})
+
+describe('the control layer loads as the image starts it', () => {
+  test('its modules import each other without reading a constant before it is set (a ring)', () => {
+    const keys = mkdtempSync(join(tmpdir(), 'peat-keys-'))
+    try {
+      writeFileSync(join(keys, 'auth_private_key.pem'), generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }))
+      const r = Bun.spawnSync(['bun', 'src/main.ts', 'control'], { cwd: join(import.meta.dir, '..'), env: { PATH: process.env['PATH'] ?? '', COMPUTE_IMAGE: 'x', KEY_DIR: keys, PORT: '0', KUBERNETES_SERVICE_HOST: '127.0.0.1', KUBERNETES_SERVICE_PORT: '1' }, timeout: 6000 })
+      expect(`${r.stdout}${r.stderr}`).not.toContain('before initialization')
+    } finally { rmSync(keys, { recursive: true, force: true }) }
+  }, 20000)
 })

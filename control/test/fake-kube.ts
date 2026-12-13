@@ -91,7 +91,9 @@ export class FakeKube implements Kube {
       if (!live) return { status: 404, json: { message: 'not found' } }
       const o = parsed as any
       if (o.metadata?.resourceVersion && o.metadata.resourceVersion !== live.metadata.resourceVersion) return { status: 409, json: { message: 'conflict' } }
-      return { status: 200, json: clone(this.put({ ...o, metadata: { ...live.metadata, ...o.metadata } })) }
+      // a replace with `stringData` stores it as `data`, as the API server does (as a create does above)
+      const data = o.stringData ? { data: Object.fromEntries(Object.entries(o.stringData).map(([a, v]) => [a, Buffer.from(String(v)).toString('base64')])), stringData: undefined } : {}
+      return { status: 200, json: clone(this.put({ ...o, ...data, metadata: { ...live.metadata, ...o.metadata } })) }
     }
     if (method === 'PATCH' && sub === 'status') {
       if (!live) return { status: 404, json: { message: 'not found' } }

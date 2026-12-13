@@ -601,6 +601,15 @@ export function placementVerdict(pod: any | null | undefined): PlacementVerdict 
 }
 
 /**
+ * Whether the scheduler refused the pod for want of memory: its Unschedulable message says memory is insufficient. The same reason also covers a taint, an affinity rule or too little CPU,
+ * which a smaller memory step cannot help; only this is a reason to take a step down.
+ */
+export const refusedForMemory = (pod: any | null | undefined): boolean => {
+  const v = placementVerdict(pod)
+  return v.kind === 'refused' && /insufficient memory/i.test(v.reason)
+}
+
+/**
  * The Deployment of a compute's pod when the pod is refused where that Deployment has an older placement than the machines now have, else null: the scheduler says it cannot place the pod, and `placementOps` (the patch
  * that gives the Deployment the placement of now) is not empty for it. A machine taint that evicts (NoExecute) makes this of every awake compute at once, and each pod made again from the old template would be
  * unplaceable for as long as the control layer waits before it replaces a stuck pod; replaced now, with the Deployment brought current first (`replaceInOrder`), it is made again where it can run. Only that case: a pod

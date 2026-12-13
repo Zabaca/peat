@@ -4,7 +4,7 @@ import { randomBytes, X509Certificate } from 'node:crypto'
 import { newLeaf } from '../operator/keys'
 import { type Db, dbObjectPath } from '../records'
 import { computeImageFor, startVerdict, within } from '../storage-spec'
-import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR } from './config'
+import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR, STEP_SETTINGS } from './config'
 import { apply, kube, ok } from './cluster'
 import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus } from './db-records'
 import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, sizeFor, startOf, writeSpec } from './compute'
@@ -12,7 +12,8 @@ import { bump } from './watch'
 import { isLeader, ME } from './leader'
 import { forgetAddrs, forgetClusters } from './gateway-view'
 import { MOVE_TARGET_LABEL } from '../move'
-import type { StartPlan } from '../steps'
+import { markOf, type StartPlan, stepIndexOf } from '../steps'
+import { quantityBytes } from '../usage'
 
 // ---- a database's name and certificate
 // A client dials `<db>.<database namespace>.svc` (or `<db>.<DB_DOMAIN>` from outside): an ExternalName Service that leads to the gateways'
@@ -83,7 +84,7 @@ export class ClosedDb extends Error {}
  * Returns the pod's name when a pod already exists, else the Deployment's. A closed database is refused, except for the platform's own
  * one-off start (`evenClosed`: a safekeeper replacement's first start of a timeline never written, which no client reaches).
  */
-export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarget?: boolean } = {}): Promise<string> {
+export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarget?: boolean; maxStep?: number } = {}): Promise<string> {
   // a stop under way (its door, stopThroughDoor) runs to its end first, so the start makes a fresh compute, never takes the one that is ending
   for (let i = 0; i < 120; i++) {
     const o = ok(await kube('GET', dbObjectPath(d.namespace, d.name)), `read ${d.name}`, [404]).json
@@ -99,7 +100,7 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
   // the spec is written new for a pod made from a new template (a wake from sleep, a first start); at one replica with no live pod the pod is made from the template as it
   // stands, so the stored spec, the one that template was made for, is only kept current (as a replacement does): a cache size changed since must not meet the older volume
   // (the memory and the buffer it is written for are the ones the template below is made with, read once)
-  const size = await sizeFor(d)
+  const size = await sizeFor(d, { maxStep: opts.maxStep })
   if (dep.status === 200 && dep.json.spec.replicas !== 0) await refreshSpec(d)
   else await writeSpec(d, startOf(size))
   // a replica's wake position, read before its pod starts (its probe holds it not Ready until it has replayed that far)
@@ -145,6 +146,7 @@ const START_HARD_S = Number(process.env['START_HARD_S'] ?? '8') // nothing insid
 const STOP_RESERVE_MS = 1500 // a refusal is begun only with this much of the hard limit left
 const REFUSE_AFTER_LOOKS = Number(process.env['REFUSE_AFTER_LOOKS'] ?? '3')
 const LOOK_EVERY_MS = 500
+const STEP_DOWN_AFTER_LOOKS = Number(process.env['STEP_DOWN_AFTER_LOOKS'] ?? '2')
 class LookOver extends Error {}
 /** The compute is already started when the look begins, so the look may only ever improve the answer: any error in it (an API 5xx or 429 through `ok()`, a read that outlives the hard limit) is answered as the old success. */
 export async function startPlaced(d: Db, requestAt: number): Promise<{ pod: string } | { refused: string }> {
@@ -172,10 +174,26 @@ async function look(d: Db, name: string, requestAt: number): Promise<{ pod: stri
     const v = startVerdict({ mine, pods, refusedLooks, lookEnded: Date.now() + LOOK_EVERY_MS >= lookEnds, refuseAfter: REFUSE_AFTER_LOOKS })
     refusedLooks = v.refusedLooks
     if (v.kind === 'placed') return { pod: name }
+    // a wake is not refused for the step: a pod the scheduler could not place for want of memory (not for a taint, an affinity rule or CPU, which a smaller step cannot mend) at STEP_DOWN_AFTER_LOOKS looks in a row (and no compute is on its way out, whose memory would free) is started again one step down, and
+    // again, down to the first, while the time of the wake lasts; a step whose request is no smaller would be refused as well. What is left is refused as it was, at the end of the look.
+    const early = startVerdict({ mine, pods, refusedLooks: v.refusedLooks - 1, lookEnded: true, refuseAfter: STEP_DOWN_AFTER_LOOKS })
+    if (early.kind === 'refused' && /insufficient memory/i.test(early.reason) && hardEnds - Date.now() >= 3 * STOP_RESERVE_MS) {
+      const lower = await bounded(lowerStep(d, mine))
+      if (lower !== null) {
+        console.log(`start ${d.name}: no machine has room for its memory step (${early.reason}); started again one step down, asking ${lower.request}`)
+        await bounded(patchDbStatus(d.namespace, d.name, { step: { cap: lower.cap } }).catch(() => {}))
+        await bounded(stopCompute(d.name, true, false))
+        await bounded(startCompute(d, { maxStep: lower.cap }))
+        bump('start_stepped_down_total')
+        refusedLooks = 0
+        continue
+      }
+    }
     if (v.kind === 'refused') {
       if (hardEnds - Date.now() < STOP_RESERVE_MS) return { pod: name }
       const latest = await allComputes()
-      const again = startVerdict({ mine: latest.filter((p) => p.metadata?.labels?.compute === d.name), pods: latest, refusedLooks: REFUSE_AFTER_LOOKS, lookEnded: true, refuseAfter: REFUSE_AFTER_LOOKS })
+      const latestMine = latest.filter((p) => p.metadata?.labels?.compute === d.name)
+      const again = startVerdict({ mine: latestMine, pods: latest, refusedLooks: REFUSE_AFTER_LOOKS, lookEnded: true, refuseAfter: REFUSE_AFTER_LOOKS })
       if (again.kind !== 'refused') return { pod: name }
       if (hardEnds - Date.now() < STOP_RESERVE_MS) return { pod: name }
       await bounded(stopCompute(d.name))
@@ -186,6 +204,19 @@ async function look(d: Db, name: string, requestAt: number): Promise<{ pod: stri
     await new Promise((res) => setTimeout(res, LOOK_EVERY_MS))
   }
   return { pod: name } // not decided: the start goes on and the gateway holds its callers as before
+}
+/**
+ * The step below the one a compute pod started in, when starting in it would ask its machine for less: `{ cap }` (the highest step the next start may take) and the request that step asks, or null when there is no step below
+ * (the first) or its request is no smaller, so that trying it would be refused as well.
+ */
+export async function lowerStep(d: Db, mine: any[], requireSmaller = true): Promise<{ cap: number; request: string } | null> {
+  const pod = mine.filter((p) => !p?.metadata?.deletionTimestamp).sort((x, y) => (x.metadata?.creationTimestamp < y.metadata?.creationTimestamp ? 1 : -1))[0]
+  const index = stepIndexOf(markOf(pod), STEP_SETTINGS)
+  if (index <= 0) return null
+  const lower = await sizeFor(d, { maxStep: index - 1 })
+  const has = quantityBytes(pod?.spec?.containers?.find((c: any) => c.name === 'compute')?.resources?.requests?.memory)
+  const asks = quantityBytes(lower.memory.request)
+  return asks !== undefined && (!requireSmaller || (has !== undefined && asks < has)) ? { cap: index - 1, request: lower.memory.request } : null
 }
 export const rootOf = (d: Db): string => d.parent.split('/')[0] === '' ? d.name : d.parent // a branch's login is its root's; parent holds the root's name for a branch of a branch too (see makeBranch)
 
