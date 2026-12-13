@@ -427,6 +427,28 @@ describe('a move\'s exec, granted per move', () => {
   })
 })
 
+describe('a rollover\'s exec, granted while it runs', () => {
+  const compute = (name: string, db: string) => ({ apiVersion: 'v1', kind: 'Pod', metadata: { name, namespace: 'peat-compute', labels: { app: 'peat-compute', compute: db } } })
+  const rolling = (phase: string, pods: string[] | null) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'shop' }, spec: {},
+    status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 18, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 }, rollover: { id: 'r-0123456789ab', phase, oldPod: 'old-1', standbyPod: 'new-1', pods } } })
+  test('a Role of the old compute and its standby while the rollover runs, no other database\'s pod; taken back when it has ended', async () => {
+    k.put(platform())
+    await reconcile(k)
+    for (const p of [compute('old-1', 'orders'), compute('new-1', 'orders'), compute('other-1', 'shop')]) k.put(p)
+    k.put(rolling('preparing', ['old-1', 'new-1', 'other-1']))
+    await reconcile(k)
+    const role = k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat-compute', 'peat-move-orders')
+    expect(role.rules).toEqual([{ apiGroups: [''], resources: ['pods/exec'], resourceNames: ['new-1', 'old-1'], verbs: ['create', 'get'] }])
+    k.put(rolling('done', null))
+    await reconcile(k)
+    expect(k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat-compute', 'peat-move-orders')).toBeUndefined()
+    // a rollover that ended with its pods still named (a status not yet cleaned) grants nothing
+    k.put(rolling('failed', ['old-1', 'new-1']))
+    await reconcile(k)
+    expect(k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat-compute', 'peat-move-orders')).toBeUndefined()
+  })
+})
+
 describe('what a client of a database needs, in its own namespace', () => {
   test('the authority\'s certificate in every namespace that holds a Database, each made database\'s login (a branch uses its root\'s), named in its status; removed with the database', async () => {
     k.put(platform({ gateways: { domain: 'db.example.com' } }))

@@ -833,6 +833,28 @@ describe('the numbers the buffer measurement reads', () => {
     const memory = g.actions.filter((a) => /^set drill-cache/.test(a.what)).map((a) => JSON.stringify(a.argv))
     expect(memory[0]).toContain('2048Mi')
   })
+  test('the rollover drill asks only for rollovers of its own databases, with only the faults the control layer lists, and every phase and fault is in its plan', async () => {
+    const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    await g.requestDrillRollover('drill-roll', 'promote')
+    const asked = g.actions.find((a) => a.what === 'rollover of drill-roll with the fault promote')!
+    expect(asked.argv!.slice(0, 5)).toEqual(['kubectl', '-n', DEFAULT_NAMES.dbNamespace, 'patch', 'databases.peat.zabaca.com'])
+    const patch = JSON.parse(asked.argv![asked.argv!.indexOf('-p') + 1]!)
+    expect(patch.metadata.annotations['peat.zabaca.com/drill-rollover-fault']).toBe('promote')
+    expect(typeof patch.spec.requests.rollover).toBe('string')
+    // with no fault the annotation is cleared (null deletes it in a merge patch)
+    await g.requestDrillRollover('drill-roll', null)
+    const plain = JSON.parse(g.actions.filter((a) => a.what === 'rollover of drill-roll')[0]!.argv!.slice(-1)[0]!)
+    expect(plain.metadata.annotations['peat.zabaca.com/drill-rollover-fault']).toBeNull()
+    for (const [db, fault] of [['orders', null], ['tenant-one', 'promote'], ['drill-x', 'rm -rf'], ['drill-x', 'crash']] as const) await expect(g.requestDrillRollover(db, fault), `${db} ${fault}`).rejects.toBeInstanceOf(Refusal)
+    await expect(g.drillRollover('orders')).rejects.toBeInstanceOf(Refusal)
+    const drill = DRILLS.find((d) => d.name === 'rollover')!
+    const run = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    await drill.run(new FakeCtx(run, 'rollover', 1), {} as any)
+    const asks = run.actions.filter((a) => /^rollover of /.test(a.what)).map((a) => a.what)
+    expect(asks).toEqual(['rollover of drill-roll', 'rollover of drill-roll with the fault standby-stuck', 'rollover of drill-roll with the fault promote', 'rollover of drill-roll with the fault crash-preparing', 'rollover of drill-roll with the fault crash-after-terminate', 'rollover of drill-roll', 'rollover of drill-roll', 'rollover of drill-roll2'])
+    // the step phase: the owner's memory raised to a fixed 2 GiB, which is in the step above the first
+    expect(run.actions.some((a) => /^set drill-roll: memory 2048Mi/.test(a.what))).toBe(true)
+  })
   test('the measurement\'s sizes are the run\'s to choose: the database\'s memory and the buffers, today\'s values by default, each passed by the guard', async () => {
     const buffers = DRILLS.find((d) => d.name === 'buffers')!
     const run = async (o: Record<string, unknown>) => {

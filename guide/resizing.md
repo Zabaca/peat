@@ -59,7 +59,7 @@ database in step 2 or above asks its machine for at least twice its buffer. A da
 up to 1 GiB gets exactly the settings every database had before steps. All the numbers can be changed in the Platform's
 `computes.steps` (`width`, `bufferShare`, `connectionsPerGiB`, `maxConnections`, `requestBuffers`); see [Settings](settings.md).
 
-- **Fixed size:** the step of that size. `peat resize orders --memory 6Gi` puts the database in step 3 at its next start.
+- **Fixed size:** the step of that size. `peat resize orders --memory 6Gi` puts the database in step 3 at its next start, or at once by a [warm rollover](rollover.md) when it is awake.
 - **A range** (`--min` and `--max`): the step is the one holding what the database held, inside the range; the connection limit is the
   step's, cut to the most the database may have. A database whose range is inside one step always starts in that step.
 - **What it held:** every start looks at the most memory the database needed for 15 minutes in a row in its last awake period (what its
@@ -83,7 +83,10 @@ up to 1 GiB gets exactly the settings every database had before steps. All the n
   setting for the wait yet.
 - **A replica** takes at least its primary's connection limit.
 
-A database takes its step **at its next start**, not while it runs; a running database keeps the settings it started with. The
+A database takes its step **at its next start**, not while it runs; a running database keeps the settings it started with. The one
+exception is its owner's size: when you give an awake database a size or a range whose least is in a higher step than its compute started
+in, the platform replaces its compute by a [warm rollover](rollover.md), so that it has the higher step's buffer and connection limit
+within seconds, with no cold start. Growth by autoscale never does (it keeps its step until it next starts). The
 Database's `status.step` says the step it started in and why: its bottom and top, the buffer and connection limit, the cache's largest
 size, and `held`, the most it needed for 15 minutes in a row (the data it read counts for no more than the memory it had). `held` is kept
 through the next start and cleared once that compute is Ready (as is `cap`). The step is Peat's choice and is never written into the Database's spec.

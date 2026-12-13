@@ -45,7 +45,7 @@ export const CACHE_DIR = '/var/cache/peat'
 /** What a compute is started with that depends on the database: its memory limit (the cache's size in use follows it), its buffer and connection limit (the step's), and the largest its cache may be (0: no cache). */
 export interface ComputeStart { memoryLimit: string; sharedBuffers: string; maxConnections: number; cacheMb: number }
 export const startOf = (plan: StartPlan): ComputeStart => ({ memoryLimit: plan.memory.limit, sharedBuffers: plan.sharedBuffers, maxConnections: plan.maxConnections, cacheMb: plan.cacheMb })
-export function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any, start: ComputeStart) {
+export function computeSpec(d: Db, password: string, pageserver: string, sk: { members: string[]; generation: number }, jwk: any, start: ComputeStart, standbyOfPrimary = false) {
   const conf = [...BASE_CONF, `max_connections=${start.maxConnections}`, `shared_buffers=${start.sharedBuffers}`]
   // the local cache: its largest size (the database's own most, which the cache's volume is made for) is fixed at the compute's start; its size in use is the memory the compute has now and is changed by a reload
   // as that changes (followCacheToMemory below), up to the largest
@@ -57,6 +57,8 @@ export function computeSpec(d: Db, password: string, pageserver: string, sk: { m
     // a replica streams from the safekeepers (neon_local's Replica configuration)
     const hosts = sk.members.map((m) => m.split(':')[0]).join(',')
     const ports = sk.members.map((m) => m.split(':')[1]).join(',')
+    // a rollover's standby takes over as the primary: the settings that Postgres reads only when it starts, and that a promotion therefore cannot change, are the primary's from the start (not the synchronous standby: promotion sets it)
+    if (standbyOfPrimary) conf.push(...PRIMARY_CONF.filter((l) => !l.startsWith('synchronous_standby_names')))
     conf.push(`primary_conninfo='host=${hosts} port=${ports} options=''-c timeline_id=${d.timeline} tenant_id=${d.tenant}'' application_name=replica replication=true'`, `primary_slot_name='repl_${d.timeline}_'`, 'hot_standby=on', 'recovery_prefetch=off')
   }
   return {
@@ -163,11 +165,11 @@ export async function placeableBytes(): Promise<number | undefined> {
 }
 /** The compute's spec as it should be now, written into its Secret (create or replace). */
 /** A compute's spec for a database as `as` (a standby is a replica on its primary's timeline): its login, the pageserver that serves its tenant now (not the one the storage controller only intends) and the timeline's safekeepers. */
-export async function buildSpec(d: Db, start: ComputeStart, as: Db['mode'] = d.mode): Promise<{ spec: any; compute_ctl_config: any }> {
+export async function buildSpec(d: Db, start: ComputeStart, as: Db['mode'] = d.mode, standbyOfPrimary = false): Promise<{ spec: any; compute_ctl_config: any }> {
   const pw = Buffer.from(ok(await kube('GET', `/api/v1/namespaces/${NS}/secrets/db-${d.root ? d.name : rootOf(d)}-login`), 'read login').json.data.password, 'base64').toString()
   const node = await observedNode(d.tenant)
   const sk = await safekeepersOf(d.tenant, d.timeline)
-  return computeSpec({ ...d, mode: as }, pw, pageserverHost(node), sk, (await jwtKeyPair()).jwk, start)
+  return computeSpec({ ...d, mode: as }, pw, pageserverHost(node), sk, (await jwtKeyPair()).jwk, start, standbyOfPrimary)
 }
 export async function writeSpec(d: Db, start: ComputeStart): Promise<void> {
   const cfg = await buildSpec(d, start)

@@ -209,7 +209,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
           const msg = ro?.message ?? ''
           if (msg && msg !== last && (mine || ro?.phase === 'waiting' || ro?.phase === 'stopped')) { out.line(`  ${msg}`); last = msg }
           if (mine && ro?.phase === 'done') { out.line(`${o.metadata.namespace}/${o.metadata.name}: rolled over${ro.gapMs !== undefined ? `; writes waited about ${Math.round(ro.gapMs / 100) / 10} s` : ''}${ro.sessionsCut !== undefined ? `; ${ro.sessionsCut} session(s) were open` : ''}`); return 0 }
-          if (mine && (ro?.phase === 'failed' || ro?.phase === 'waiting')) throw new Refused(`${o.metadata.name}: the rollover did not happen: ${ro.message}; the compute it has serves as before`)
+          if (mine && (ro?.phase === 'failed' || ro?.phase === 'waiting')) throw new Refused(`${o.metadata.name}: the rollover did not happen: ${ro.message}${/was stopped/.test(String(ro.message)) ? '' : '; the compute it has serves as before'}`)
           if (Date.now() > until) throw new Refused(`${o.metadata.name}: no rollover in ${w.timeoutS} s${msg ? `: ${msg}` : ''}`)
           await new Promise((res) => setTimeout(res, w.everyMs))
         }

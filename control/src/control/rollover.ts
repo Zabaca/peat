@@ -27,9 +27,9 @@ export const io = {
   async psql(pod: string, sql: string, timeoutMs = 30_000, db = 'postgres'): Promise<string> {
     const deps: ExecDeps = { server: API, token: () => readFileSync(`${SA}/token`, 'utf8').trim(), ca: readFileSync(`${SA}/ca.crt`, 'utf8') }
     const command = ['psql', '-h', '127.0.0.1', '-U', 'cloud_admin', '-d', db, '-X', '-At', '-v', 'ON_ERROR_STOP=1', '-f', '-']
-    // an exec refused before it starts (the operator's grant not there yet) is asked again, a few times
+    // an exec refused before it starts is asked again for up to a minute: the operator grants exec on a standby only when it next passes over the Database, which is a few seconds after the pod exists
     let r = await exec(deps, CNS, pod, 'compute', command, sql, timeoutMs)
-    for (let i = 0; i < 5 && r.code === -1 && !r.status; i++) { await io.sleep(1000); r = await exec(deps, CNS, pod, 'compute', command, sql, timeoutMs) }
+    for (let i = 0; i < 60 && r.code === -1 && !r.status; i++) { await io.sleep(1000); r = await exec(deps, CNS, pod, 'compute', command, sql, timeoutMs) }
     if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(-300) || `psql exited ${r.code}`)
     return r.stdout
   },
@@ -135,7 +135,7 @@ async function noteWaiting(o: any, v: Extract<RolloverVerdict, { kind: 'wait' | 
 }
 
 // ---- the rollover itself
-interface Ctx { ns: string; name: string; id: string; d: Db; old: string; oldIP: string; plan: StartPlan; oldStopped: boolean; standby?: string; standbyIP?: string; sessions: number; oldMax: number; cache?: string; fault?: string; doorAt?: number; cfg?: { spec: any; compute_ctl_config: any }; unlogged?: number }
+interface Ctx { ns: string; name: string; id: string; d: Db; old: string; oldIP: string; plan: StartPlan; oldStopped: boolean; standby?: string; standbyIP?: string; sessions: number; oldMax: number; cache?: string; note?: string; fault?: string; doorAt?: number; cfg?: { spec: any; compute_ctl_config: any }; unlogged?: number }
 
 /** The Deployment of a compute, with what it was before the rollover patched it (kept in the compute's Secret so that a restart of this layer can put it back). */
 async function patchDeployment(name: string, ops: object[]): Promise<void> { ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json'), `patch compute-${name}`) }
@@ -174,7 +174,7 @@ async function prepare(c: Ctx, oldPod: any): Promise<void> {
   // the step it goes to: the one a start takes now (its owner's size, what it held), never below the step it runs in (a rollover does not shrink a running compute)
   const plan = await sizeFor(d)
   c.plan = plan
-  const standbySpec = await buildSpec(d, startOf(plan), 'replica')
+  const standbySpec = await buildSpec(d, startOf(plan), 'replica', true)
   const dep = ok(await kube('GET', depPath(name)), `read compute-${name}`).json
   if (dep.spec.replicas !== 1) throw new Gone('its compute was stopped')
   const before = { template: dep.spec.template, strategy: dep.spec.strategy }
@@ -186,6 +186,8 @@ async function prepare(c: Ctx, oldPod: any): Promise<void> {
   ])
   // the standby's pod
   const t0 = io.now()
+  // a drill's standby that is held back is given up on sooner, so that the drill does not wait five minutes for what it knows will not come
+  const waitMs = c.fault === 'standby-stuck' ? Math.min(STANDBY_WAIT_MS, 40_000) : STANDBY_WAIT_MS
   let standby: any
   for (;;) {
     await assertServing(c)
@@ -194,7 +196,7 @@ async function prepare(c: Ctx, oldPod: any): Promise<void> {
       const st = await io.ctl(standby.status.podIP, 'GET', '/status', undefined, 5000).catch(() => null)
       if (st?.status === 200 && st.json.status === 'running') break
     }
-    if (io.now() - t0 > STANDBY_WAIT_MS) throw new PutOff(`the standby was not running in ${Math.round(STANDBY_WAIT_MS / 1000)} s${standby?.status?.conditions?.some((x: any) => x.reason === 'Unschedulable') ? ' (no machine has room for it beside the compute)' : ''}`, true)
+    if (io.now() - t0 > waitMs) throw new PutOff(`the standby was not running in ${Math.round(waitMs / 1000)} s${standby?.status?.conditions?.some((x: any) => x.reason === 'Unschedulable') ? ' (no machine has room for it beside the compute)' : ''}`, true)
     await io.sleep(1000)
   }
   c.standby = String(standby.metadata.name)
@@ -282,7 +284,15 @@ async function switchOver(c: Ctx): Promise<void> {
   // a drill's fault: a position far past what the standby can reach, so that its promotion gives up (after the 20 s it waits)
   const asked = c.fault === 'promote' ? lsnText(lsnNum(lsn) + 2n ** 40n) : lsn
   const pr = await io.ctl(c.standbyIP!, 'POST', '/promote', { spec: promoted, wal_flush_lsn: asked }, 60_000).catch((e) => ({ status: 0, json: { error: String(e) } }))
-  if (pr.status !== 200) throw new Error(`the standby was not promoted: ${pr.status} ${JSON.stringify(pr.json).slice(0, 200)}`)
+  if (pr.status !== 200) {
+    // compute_ctl's promotion ends by applying the new spec, and that last step has panicked in every build read (it blocks on the async runtime it runs in) AFTER Postgres was promoted and elected at its new
+    // term. So a failed answer is not taken for a failed promotion: the standby is asked whether it is now a writable primary, and when it is, the spec is applied by /configure, which runs that step where it can.
+    const up = (await io.psql(c.standby!, "select (not pg_is_in_recovery() and current_setting('transaction_read_only') = 'off')::int", 15_000).catch(() => '')).trim() === '1'
+    if (!up) throw new Error(`the standby was not promoted: ${pr.status} ${JSON.stringify(pr.json).slice(0, 200)}`)
+    const conf = await io.ctl(c.standbyIP!, 'POST', '/configure', { ...cfg, spec: { ...cfg.spec, skip_pg_catalog_updates: true } }, 30_000).catch((e) => ({ status: 0, json: { error: String(e) } }))
+    if (conf.status !== 200) throw new Error(`the standby was promoted but its spec was not applied: ${conf.status} ${JSON.stringify(conf.json).slice(0, 200)}`)
+    c.note = `compute_ctl's promotion ended in its reconfigure step (${JSON.stringify(pr.json).slice(0, 80)}): the spec was applied by /configure`
+  }
   const t1 = io.now()
   for (;;) {
     const p = (await podsOf(name)).find((x) => x.metadata.name === c.standby)
@@ -299,7 +309,7 @@ async function finish(c: Ctx): Promise<void> {
   await withComputeLock(name, async () => { if (!(await storeSpec(name, c.cfg))) throw new Error('the promoted compute serves, but its spec could not be stored') })
   const gap = c.doorAt ? io.now() - c.doorAt : undefined
   await patchStatus({ metadata: { namespace: ns, name } }, {
-    phase: 'done', completed: c.id, message: `rolled over to ${c.standby}: ${c.cache ?? 'its cache was not carried'}${c.unlogged ? `; ${c.unlogged} unlogged table(s) came up empty, as they do after any restart` : ''}`,
+    phase: 'done', completed: c.id, message: `rolled over to ${c.standby}: ${c.cache ?? 'its cache was not carried'}${c.note ? `; ${c.note}` : ''}${c.unlogged ? `; ${c.unlogged} unlogged table(s) came up empty, as they do after any restart` : ''}`,
     pods: null, nodes: null, ...(gap !== undefined ? { gapMs: gap } : {}), sessionsCut: c.sessions, ...(c.cache ? { cache: c.cache } : {}), failures: null, failuresSince: null, putOffUntil: null, staleSince: null,
   })
   forgetDbs(); forgetAddrs(); forgetClusters()
@@ -333,7 +343,7 @@ async function putBack(c: Ctx, e: unknown): Promise<void> {
   const failures = (failed ? ((fresh ? 0 : r.failures ?? 0) + 1) : (fresh ? 0 : r.failures ?? 0))
   if (failed) bump('rollover_failures_total')
   await patchStatus({ metadata: { namespace: ns, name } }, {
-    phase: failed ? 'failed' : gone ? 'failed' : 'waiting', message: failed ? `failed, put back: ${msg}` : gone ? `ended: ${msg}` : `put off: ${msg}`, pods: null, nodes: null, standbyPod: null,
+    phase: failed ? 'failed' : gone ? 'failed' : 'waiting', message: failed ? (c.oldStopped ? `failed after the old compute was stopped, so a new one was made from the stored spec (a cold start): ${msg}` : `failed, put back: ${msg}`) : gone ? `ended: ${msg}` : `put off: ${msg}`, pods: null, nodes: null, standbyPod: null,
     ...(putOff ? { putOffUntil: new Date(io.now() + ROLLOVER.putOffMs).toISOString() } : failed ? { putOffUntil: new Date(io.now() + ROLLOVER.putOffMs).toISOString() } : {}),
     failures: failures || null, failuresSince: failures ? (fresh ? isoNow() : r.failuresSince ?? isoNow()) : null,
   }).catch(() => undefined)

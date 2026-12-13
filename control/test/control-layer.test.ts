@@ -1091,8 +1091,8 @@ describe('the warm rollover', () => {
   const psqlCalls: { pod: string; sql: string }[] = []
   let clock = 0
   /** What the test's world does: what compute_ctl answers (by path), what psql answers, and whether the standby's pod ever appears. */
-  const world = { standbyAppears: true, promoteStatus: 200, terminateStatus: 200, oldStatusAfterTerminate: 'terminated', quiet: '2|100', replay: '0/5000000', cacheState: 'QUJD', terminated: false, promoted: false, unlogged: '0', terminateAt: 0, promoteAt: 0 }
-  const OLD_IP = '10.0.0.1', NEW_IP = '10.0.0.2'
+  const world = { standbyAppears: true, promoteStatus: 200, terminateStatus: 200, oldStatusAfterTerminate: 'terminated', quiet: '2|100', replay: '0/5000000', cacheState: 'QUJD', terminated: false, promoted: false, pgUp: false, unlogged: '0', terminateAt: 0, promoteAt: 0 }
+  const OLD_IP = '192.0.2.61', NEW_IP = '192.0.2.62'
   const dbKey = ['peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders'] as const
   const dbObj = () => api.get(...dbKey)
   const status = () => dbObj().status.rollover
@@ -1137,7 +1137,7 @@ describe('the warm rollover', () => {
   })
   beforeEach(async () => {
     api = new FakeKube()
-    Object.assign(world, { standbyAppears: true, promoteStatus: 200, terminateStatus: 200, oldStatusAfterTerminate: 'terminated', quiet: '2|100', replay: '0/5000000', cacheState: 'QUJD', terminated: false, promoted: false, unlogged: '0' })
+    Object.assign(world, { standbyAppears: true, promoteStatus: 200, terminateStatus: 200, oldStatusAfterTerminate: 'terminated', quiet: '2|100', replay: '0/5000000', cacheState: 'QUJD', terminated: false, promoted: false, pgUp: false, unlogged: '0' })
     ctlCalls.length = 0; psqlCalls.length = 0; clock = Date.now()
     compute.forgetComputeLocks()
     ;(await import('../src/control/db-records')).forgetDbs()
@@ -1158,6 +1158,7 @@ describe('the warm rollover', () => {
       if (path === '/lfc/prewarm') return { status: 200, json: {} }
       if (path === '/terminate') { world.terminateAt = clock; if (world.terminateStatus === 200) { world.terminated = true; const o = api.get('v1', 'pods', cns, 'compute-orders-old'); if (o) api.put({ ...o, status: { ...o.status, conditions: [{ type: 'Ready', status: 'False' }] } }); return { status: 200, json: { lsn: '0/5000010' } } } return { status: world.terminateStatus, json: { error: 'no' } } }
       if (path === '/promote') { world.promoteAt = clock; if (world.promoteStatus === 200) { world.promoted = true; worldStep(); return { status: 200, json: { status: 'completed' } } } return { status: world.promoteStatus, json: { status: 'failed' } } }
+      if (path === '/configure') { world.promoted = true; worldStep(); return { status: 200, json: {} } }
       return { status: 404, json: {} }
     }
     roll.io.psql = async (pod, sql) => {
@@ -1168,6 +1169,7 @@ describe('the warm rollover', () => {
       if (sql.includes('get_prewarm_info')) return '12|12|0|0\n'
       if (sql.includes('pg_last_wal_replay_lsn')) return `${world.replay}\n`
       if (sql.includes('relpersistence')) return `${world.unlogged}\n`
+      if (sql.includes('pg_is_in_recovery')) return world.pgUp ? '1\n' : '0\n'
       return ''
     }
     const log = console.log
@@ -1325,6 +1327,79 @@ describe('the warm rollover', () => {
     expect(deployment().spec.strategy.rollingUpdate.maxUnavailable).toBe(1)
   })
 
+  test('a promotion whose last step fails after Postgres was promoted (compute_ctl\'s reconfigure panics in the async runtime): the standby that is a writable primary is taken, and its spec is applied by /configure', async () => {
+    database()
+    await awake()
+    world.promoteStatus = 500
+    world.pgUp = true
+    await start()
+    expect(status().phase).toBe('done')
+    expect(status().message).toContain('the spec was applied by /configure')
+    expect(ctlCalls.filter((c) => c.method === 'POST').map((c) => c.path)).toEqual(['/lfc/prewarm', '/terminate', '/promote', '/configure'])
+    const configure = ctlCalls.find((c) => c.path === '/configure')!.body
+    expect(configure.spec.mode).toBe('Primary')
+    expect(configure.spec.skip_pg_catalog_updates).toBe(true)
+  })
+
+  test('the pod of a rollover differs from a plain compute pod only in its label, its ROLL, its prelude and its readiness: the standby asks the control layer what it is, and is Ready only as a writable primary', async () => {
+    const d: any = { name: 'orders', tenant, mode: 'primary', pg: 19 }
+    const plan: any = { memory: { request: '512Mi', limit: '1Gi' }, autoscaled: false, cacheMb: 0, mark: undefined }
+    const plain: any = compute.computePodTemplate(d, plan)
+    const rolled: any = compute.computePodTemplate(d, plan, false, 'r-0123456789ab')
+    const c = (t: any) => t.spec.containers[0]
+    expect(rolled.metadata.labels['peat.zabaca.com/roll']).toBe('r-0123456789ab')
+    expect(plain.metadata.labels['peat.zabaca.com/roll']).toBeUndefined()
+    expect(c(rolled).env.find((e: any) => e.name === 'ROLL')).toEqual({ name: 'ROLL', value: 'r-0123456789ab' })
+    expect(c(plain).env.find((e: any) => e.name === 'ROLL')).toBeUndefined()
+    // the plain pod is told its config by the argument it always had; the rolled pod picks its file after it has been answered
+    expect(c(plain).command[2]).not.toContain('/compute/standby')
+    expect(c(plain).command[2]).not.toContain('--config=/config/$cfg')
+    expect(c(rolled).command[2]).toContain('/compute/standby?name=%s&roll=%s')
+    expect(c(rolled).command[2]).toContain('--config=/config/$cfg')
+    expect(c(rolled).command[2]).toContain('standby-$ROLL.json')
+    // a pod held back (answered `hold`) never reaches compute_ctl: the loop ends only on an answer that is not hold
+    expect(c(rolled).command[2]).toContain(`!= '"as":"hold"'`)
+    expect(c(rolled).readinessProbe.exec.command[2]).toContain('pg_is_in_recovery')
+    expect(c(plain).readinessProbe.exec.command[2]).not.toContain('pg_is_in_recovery')
+    // every pod says what settings it was made from, so that a settings change makes it stale
+    expect(plain.metadata.annotations['peat.zabaca.com/settings']).toMatch(/^[0-9a-f]{8}$/)
+    expect(rolled.metadata.annotations['peat.zabaca.com/settings']).toBe(plain.metadata.annotations['peat.zabaca.com/settings'])
+  })
+  test('the pageserver a start is pointed at is the one that serves the tenant, not the storage controller\'s intent while a migration is in flight', async () => {
+    const cluster = await import('../src/control/cluster')
+    const answers = new Map<number, number>()
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const u = String(url)
+      if (u.includes(`/control/v1/tenant/${tenant}`)) return new Response(JSON.stringify({ shards: [{ node_attached: 2, node_secondary: [1] }] }))
+      const m = /pageserver-w(\d)-0[^/]*:9898\/v1\/tenant\//.exec(u)
+      if (m) return new Response('{}', { status: answers.get(Number(m[1])) ?? 404 })
+      return Promise.reject(new Error(`no network in this test: ${u}`))
+    }) as unknown as typeof fetch
+    // the intent (2) is still downloading and answers nothing; the secondary it is moving from (1) serves the tenant
+    answers.set(1, 200)
+    expect(await cluster.observedNode(tenant)).toBe(1)
+    // the destination serves: it is the one
+    answers.set(2, 200)
+    expect(await cluster.observedNode(tenant)).toBe(2)
+    // none answers (all down, or the question is refused): the intent, as before
+    answers.clear()
+    expect(await cluster.observedNode(tenant)).toBe(2)
+  })
+  test('a drill\'s fault annotation is read on a drill\'s database alone: on any other it changes nothing', async () => {
+    database()
+    await awake()
+    const o = dbObj()
+    for (const fault of ['standby-stuck', 'promote', 'crash-preparing', 'crash-after-terminate']) {
+      api.put({ ...o, metadata: { ...o.metadata, annotations: { ...(o.metadata.annotations ?? {}), 'peat.zabaca.com/drill-rollover-fault': fault } } })
+      Object.assign(world, { terminated: false, promoted: false })
+      await start()
+      expect(status().phase, fault).toBe('done')
+      // the next compute is made as the first was, for the next fault
+      const done = dbObj()
+      api.put({ ...done, status: { ...done.status, rollover: undefined } })
+      await awake()
+    }
+  })
   test('an old compute that will not stop is put back running: the standby goes, nothing else', async () => {
     database()
     await awake()

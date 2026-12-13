@@ -27,6 +27,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from '
 import { join } from 'node:path'
 import { fromEnv, GROUP, placement, type Names, type Toleration } from '../names'
 import { DRILL_SHARED_BUFFERS } from '../databases'
+import { FAULT_ANNOTATION, ROLLOVER_FAULTS } from '../rollover'
 import { describeWindow, meets, parseWindows, type Window } from '../quiet-hours'
 
 export class Refusal extends Error {
@@ -547,6 +548,31 @@ export class Guard {
     if (this.dry) return
     const r = await this.x.run(argv)
     if (r.code !== 0) throw new Error(`patch ${db}: ${r.err.trim().slice(0, 300)}`)
+  }
+
+  /**
+   * A rollover asked for on a drill database, as `peat rollover` asks (spec.requests.rollover, the time), with a fault of the rollover's own (the standby never starts, the promotion cannot finish, the control layer
+   * ends in the middle) or none (the annotation is cleared). Only a database named drill* and only the faults the control layer lists; it honours the annotation on a drill's database alone. The time it asked, as the
+   * control layer answers it in `status.answered.rollover`.
+   */
+  async requestDrillRollover(db: string, fault: string | null = null): Promise<string> {
+    if (!/^drill[a-z0-9-]{0,26}$/.test(db)) throw new Refusal(`only a drill database's rollover: ${JSON.stringify(db)}`)
+    if (fault !== null && !(ROLLOVER_FAULTS as readonly string[]).includes(fault)) throw new Refusal(`not a rollover fault: ${JSON.stringify(fault)} (${ROLLOVER_FAULTS.join(', ')})`)
+    const at = new Date(this.now()).toISOString()
+    const argv = ['kubectl', '-n', this.names.dbNamespace, 'patch', `databases.${GROUP}`, db, '--type=merge', '-p', JSON.stringify({ metadata: { annotations: { [FAULT_ANNOTATION]: fault } }, spec: { requests: { rollover: at } } })]
+    this.actions.push({ what: `rollover of ${db}${fault ? ` with the fault ${fault}` : ''}`, argv })
+    this.log(`ROLLOVER ${db} ${fault ?? ''}`)
+    if (this.dry) return at
+    const r = await this.x.run(argv)
+    if (r.code !== 0) throw new Error(`rollover ${db}: ${r.err.trim().slice(0, 300)}`)
+    return at
+  }
+  /** What a drill database says of its rollover and what it was answered with (a read). */
+  async drillRollover(db: string): Promise<{ rollover: any; answered: string | undefined }> {
+    if (!/^drill[a-z0-9-]{0,26}$/.test(db)) throw new Refusal(`only a drill database's rollover: ${JSON.stringify(db)}`)
+    if (this.dry) return { rollover: undefined, answered: undefined }
+    const o = await this.kjson<any>(['-n', this.names.dbNamespace, 'get', `databases.${GROUP}`, db])
+    return { rollover: o.status?.rollover, answered: o.status?.answered?.rollover }
   }
 
   // ---- the undo log

@@ -147,6 +147,31 @@ each one wrote and the pageservers uploaded to the store is kept; what was writt
 5. Each database is recovered under its own name, `POST /db/<name>/recover` (`?dry=1` first says what it would do): a new timeline
    from the store's last upload, the same name, address and login.
 
+### The warm rollover
+
+An awake compute is replaced without a cold start by `src/control/rollover.ts` (the loop; the decisions and shapes are in `src/rollover.ts`, with no cluster). The user's account
+is `guide/rollover.md`; this is how it keeps one writer.
+
+- **The pod.** The compute's own Deployment is patched: its template gets the label `peat.zabaca.com/roll=<id>`, `ROLL=<id>` in the environment and a readiness probe that also
+  asks `not pg_is_in_recovery()`, and its strategy `maxSurge 1, maxUnavailable 0`, so the Deployment controller makes a second pod beside the old one and takes the old one away only
+  once the second is Ready. The template before is kept in the compute's Secret (`before-<id>.json`) for the way back.
+- **The standby** is a Replica-mode spec on the primary's timeline (it streams from the safekeepers), in its own key of the Secret (`standby-<id>.json`): the hooks and the cache
+  follower write only `config.json`, so a primary is never handed it. A pod of a `ROLL` template asks `GET /compute/standby?name=&roll=` before it starts compute_ctl and is
+  answered `standby` (its own file), `primary` (only when `status.rollover.completed` is its id) or `hold` (it waits): a restarted standby never becomes a primary by itself.
+- **The switch.** It waits for a quiet moment (no transaction older than `computes.rollover.longTransaction`, the standby within 8 MiB of the old compute's log), then shuts the
+  door (`computeAddrs` gives no address for the database, the hooks answer 503 and `/compute/current` says no to the old pod), asks the old compute_ctl to `/terminate` (Postgres shuts down
+  fast, then the safekeepers elect at a higher term, which fences it for good, and the flushed position is returned), and `/promote`s the standby at that position. compute_ctl's
+  promotion ends in a reconfigure step that has panicked in every build tried (it blocks on the runtime it runs in) after Postgres has been promoted and elected: the standby is then
+  asked whether it is a writable primary, and when it is, the spec is applied with `/configure`. The new compute is the database's once it is Ready; `config.json` then holds its spec.
+- **Failure.** Before `/terminate` the template and strategy are put back, the standby deleted, the old compute serves. After it, the standby is deleted, the template put back and the old
+  pod deleted, so that the Deployment makes the next compute from the stored spec (today's replacement). A control layer that restarts reads `status.rollover.phase`: `preparing` is put back;
+  `switching` is put back when the old compute still runs, finished when the standby is Ready, else the cold path.
+- **Guards** are one pure function, `rolloverVerdict`: the setting, a person's request, the failures of the day, the put-off, the quiet hours, one rollover per machine, and the release
+  trigger's wait. The step trigger compares the owner's floor step (never an autoscale's growth) with the step the pod's mark says.
+- **The start path** reads where the tenant is attached from the pageservers (`observedNode`), not the storage controller's intent, which differs while a storage migration is in flight.
+- **Drills** may inject a fault into a rollover of their own database: the annotation `peat.zabaca.com/drill-rollover-fault` (`standby-stuck`, `promote`, `crash-preparing`,
+  `crash-after-terminate`), honoured only on a database named `drill*`.
+
 ## Install on a real cluster
 
 To try Peat on a laptop first, run `examples/try-it.sh` (about two minutes; the root README says what it needs). The same install as a step-by-step guide is [the guide](../guide/install.md); this section is the reference. For a real cluster:
@@ -451,7 +476,7 @@ with its SHA256SUMS, to each `release-*` tag), working through the user's own Ku
 permissions decide who may do what; a token, a client certificate or an exec credential plugin, and a KUBECONFIG of several files, as
 kubectl reads them), each change read back until the control layer has answered it:
 `peat list`, `peat show <db>`, `peat make <db> [--pg 18|19]`, `peat branch <from> <db>`, `peat restore <from> <db> --at <time>`,
-`peat replica <of> <db>`, `peat stop <db>`, `peat resize <db> --memory <size> [--request <size>]` (or `--min <size> --max <size>`, its size left to its use), `peat close <db>`, `peat open <db>`, `peat delete <db> --yes`, `peat url <db>`,
+`peat replica <of> <db>`, `peat stop <db>`, `peat resize <db> --memory <size> [--request <size>]` (or `--min <size> --max <size>`, its size left to its use), `peat rollover <db>` (the warm rollover, above), `peat close <db>`, `peat open <db>`, `peat delete <db> --yes`, `peat url <db>`,
 `peat ca [<db>]`, and for the platform `peat status` and `peat retry [<platform>]`. A database is looked up in the kubeconfig context's
 namespace, or `-n`'s; `-A` looks in every namespace and refuses a name more than one holds. A delete and a close name the context and
 server they act on.

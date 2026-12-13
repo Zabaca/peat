@@ -26,6 +26,7 @@ chmod +x peat && sudo mv peat /usr/local/bin/
 | `peat stop <db>` | Put it to sleep now. The next connection wakes it. |
 | `peat resize <db> --memory <size>` | Change the memory its compute may use, without a restart. `--request` sets what it is guaranteed. See [Resizing](resizing.md). |
 | `peat resize <db> --min <size> --max <size>` | Leave its size to its use, between the two. |
+| `peat rollover <db>` | Replace its running compute now by one that is already running, with the old one's cache. See [Replacing a compute](rollover.md). |
 | `peat close <db>`, `peat open <db>` | Refuse every connection, and take them again. |
 | `peat move <db> --pg 19` | Move it to a newer Postgres version. `--rehearse`, `--verify full`, `--retry`, `--back`. |
 | `peat delete <db> --yes` | Delete it. |

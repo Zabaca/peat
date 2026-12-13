@@ -361,6 +361,18 @@ describe('sizes and settings', () => {
     expect(env['SK_GONE_S']).toBe('1800')
     expect(env['PAGESERVER_SECONDARIES']).toBe('1')
   })
+  test('the rollover settings and the quiet hours reach the control layer, so that it judges a rollover by what the platform says', () => {
+    const quiet = [{ start: '08:00', end: '18:00', timeZone: 'America/New_York', days: ['Mon', 'Tue'] }]
+    const env = (m: Manifest[]) => Object.fromEntries((podOf(named(m, 'Deployment', 'peat-control')).containers[0].env as any[]).filter((e) => 'value' in e).map((e) => [e.name, e.value]))
+    const defaults = env(all)
+    expect(defaults['ROLLOVER_ENABLED']).toBe('true')
+    expect(defaults['ROLLOVER_WAIT']).toBe('2m')
+    expect(defaults['ROLLOVER_FAILURES_PER_DAY']).toBe('3')
+    expect(defaults['QUIET_HOURS']).toBe('[]')
+    const set = env(render(resolved({ computes: { rollover: { enabled: false, longTransaction: '9s', wait: '1m', putOff: '30m', failuresPerDay: 5, staleAfter: '48h' } }, upgrades: { quietHours: quiet } }), KEPT))
+    expect(set).toMatchObject({ ROLLOVER_ENABLED: 'false', ROLLOVER_LONG_TRANSACTION: '9s', ROLLOVER_WAIT: '1m', ROLLOVER_PUT_OFF: '30m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h' })
+    expect(JSON.parse(set['QUIET_HOURS']!)).toEqual(quiet)
+  })
   test('a one-pageserver platform keeps no secondary copy (the controller could not place one)', () => {
     const env = Object.fromEntries((podOf(named(trialAll, 'Deployment', 'peat-control')).containers[0].env as any[]).filter((e) => 'value' in e).map((e) => [e.name, e.value]))
     expect(env['PAGESERVER_SECONDARIES']).toBe('0')
