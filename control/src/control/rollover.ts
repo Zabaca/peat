@@ -5,9 +5,9 @@ import { readFileSync } from 'node:fs'
 import { exec, type ExecDeps } from '../exec'
 import { type Db } from '../records'
 import { markOf, planStart, type StartPlan, stepIndexOf } from '../steps'
-import { allowsUnlogged, beforeKey, DATABASES_SQL, databasesFrom, FAULT_ENV, faultFor, isStandbyPod, platformStop, psqlCommand, quietFrom, QUIET_SQL, ROLL_LABEL, type RolloverStatus, rolloverActive, rolloverVerdict, type RolloverVerdict, staleReason, standbyKey, UNLOGGED_SQL, unloggedFrom, withoutComments } from '../rollover'
+import { allowsUnlogged, beforeKey, DATABASES_SQL, databasesFrom, drainReason, resizeStuckReason, FAULT_ENV, faultFor, isStandbyPod, platformStop, psqlCommand, quietFrom, QUIET_SQL, ROLL_LABEL, type RolloverStatus, rolloverActive, rolloverVerdict, type RolloverVerdict, staleReason, standbyKey, UNLOGGED_SQL, unloggedFrom, withoutComments } from '../rollover'
 import { windowAt } from '../quiet-hours'
-import { COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, COMPUTE_SETTINGS_STAMP, CACHE_RULE, CNS, QUIET_HOURS, RESTART_HOURS, ROLLOVER, STEP_SETTINGS } from './config'
+import { PEAT_LABEL, PEAT_LABEL_VALUE, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, COMPUTE_SETTINGS_STAMP, CACHE_RULE, CNS, QUIET_HOURS, RESTART_HOURS, ROLLOVER, STEP_SETTINGS } from './config'
 import { API, kube, ok, SA } from './cluster'
 import { GROUP } from '../names'
 import { dbObjects, forgetDbs, getDb, patchDbStatus, recordOf } from './db-records'
@@ -57,6 +57,8 @@ const PROMOTED_WAIT_MS = Number(process.env['ROLLOVER_PROMOTED_WAIT_MS'] ?? '600
 const MAX_LAG_BYTES = 8 * 1024 * 1024
 /** How long, with the door shut, the standby is given to come within `MAX_LAG_BYTES` before the switch is put off. */
 const CATCH_UP_MS = 10_000
+/** How soon a drain's rollover that was put off is tried again. */
+const DRAIN_RETRY_MS = 60_000
 const MOVE_DONE = ['done', 'failed', 'back', 'refused']
 export const rolloversRunning = new Map<string, Promise<void>>()
 /** The machines the rollovers this layer runs hold now (a second line of the guard: status.rollover.nodes is the one every layer reads). */
@@ -68,6 +70,8 @@ const isoNow = () => new Date(io.now()).toISOString()
 const LSN = /^[0-9A-F]+\/[0-9A-F]+$/i
 /** A rollover that does not go on, and is tried again after the put-off (no room, no quiet moment, a check that failed, unlogged rows): it counts against nothing, and the old compute is as it was. */
 class PutOff extends Error { constructor(msg: string, readonly unlogged?: number) { super(msg) } }
+/** The standby was made and never ran (an image that cannot be pulled, a compute that crashes at its start): a put-off like any other, except that it counts toward the database's own stop, and never toward the platform's. */
+class StandbyNeverRan extends PutOff {}
 /** The rollover took the stop of its own database: the compute it was making is gone. */
 class Gone extends Error {}
 
@@ -90,7 +94,7 @@ export function ownersStepIndex(o: any, placeable?: number): number {
 }
 
 /** What a database that is awake asks of a rollover now (its verdict), from what is in its object and its pod. `placeable` is the most memory a machine gives; `stop` the platform-wide stop. */
-export function verdictFor(o: any, pod: any, objects: any[], now = io.now(), more: { placeable?: number; stop?: string | null } = {}): RolloverVerdict {
+export function verdictFor(o: any, pod: any, objects: any[], now = io.now(), more: { placeable?: number; stop?: string | null; nodes?: Map<string, any> } = {}): RolloverVerdict {
   const d = recordOf(o)
   const stamp = { image: d ? computeImageFor(d.pg, COMPUTE_IMAGES) : '', stamp: COMPUTE_SETTINGS_STAMP }
   const asked = typeof o.spec?.requests?.rollover === 'string' && o.spec.requests.rollover !== (o.status?.answered?.rollover ?? '')
@@ -100,6 +104,7 @@ export function verdictFor(o: any, pod: any, objects: any[], now = io.now(), mor
     stale: stamp.image ? staleReason(pod, stamp) : null,
     busyNodes: busyNodes(objects, String(o.metadata.name)), node: pod?.spec?.nodeName,
     optOut: o.spec?.rollover?.automatic === false, platformStop: more.stop ?? null,
+    drain: drainReason(more.nodes?.get(String(pod?.spec?.nodeName)), pod?.spec?.tolerations), resizeStuck: resizeStuckReason(pod),
   })
 }
 
@@ -115,37 +120,97 @@ function rollable(o: any, pod: any): boolean {
 const patchStatus = (o: { metadata: { namespace: string; name: string } }, r: Record<string, unknown>) => patchDbStatus(o.metadata.namespace, o.metadata.name, { rollover: r })
 const hex = () => randomBytes(6).toString('hex')
 
+/** The platform's machines as the cluster has them now (their cordons and taints); empty when they cannot be read, and then nothing is a drain. */
+async function machines(): Promise<Map<string, any>> {
+  const r = await kube('GET', `/api/v1/nodes?labelSelector=${encodeURIComponent(`${PEAT_LABEL}=${PEAT_LABEL_VALUE}`)}`).catch(() => null)
+  return new Map(r && r.status === 200 ? (r.json.items as any[]).map((n) => [String(n.metadata.name), n] as [string, any]) : [])
+}
 /** The loop: for each database, its rollover goes on if one is under way, or starts if the facts say so. Only the acting layer. */
 export async function reconcileRollovers(): Promise<void> {
   if (!isLeader) return
   const objects = await dbObjects()
   const pods = await listPods()
   const placeable = await placeableBytes().catch(() => undefined)
-  const stop = platformStop(objects, ROLLOVER.resumeAfter)?.message ?? null
+  const nodes = await machines()
+  const budgets = await listBudgets()
+  const stop = platformStop(objects, ROLLOVER.resumeAfter, io.now())?.message ?? null
   for (const o of objects) {
     const name = String(o.metadata.name), key = keyOf(o.metadata.namespace, name)
-    if (rolloversRunning.has(key)) continue
     const r: RolloverStatus | undefined = o.status?.rollover
-    if (rolloverActive(r)) { start(key, resumeRollover(o).catch((e) => console.log(`rollover ${key}: ${e}`))); continue }
     const mine = pods.filter((p) => p.metadata.labels?.compute === name && !p.metadata.deletionTimestamp && !isStandbyPod(p, r)).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
     const pod = mine[0]
+    // a drain: the machine the compute is on is being emptied. The time it was first seen is kept, the disruption budget that holds the drain is made, and lifted when the drain has waited as long as it will
+    try { await watchDrain(o, r, pod, drainReason(nodes.get(String(pod?.spec?.nodeName)), pod?.spec?.tolerations), budgets) } catch (e) { console.log(`rollover ${key}: the drain: ${e}`) }
+    if (rolloversRunning.has(key)) continue
+    if (rolloverActive(r)) { stopTold.delete(key); start(key, resumeRollover(o).catch((e) => console.log(`rollover ${key}: ${e}`))); continue }
     if (!rollable(o, pod)) continue
-    const v = verdictFor(o, pod, objects, io.now(), { placeable, stop })
+    const v = verdictFor(o, pod, objects, io.now(), { placeable, stop, nodes })
     try {
       if (v.kind === 'start') start(key, rollOver(o, pod, v).catch((e) => console.log(`rollover ${key}: ${e}`)))
       else if (v.kind === 'wait' || v.kind === 'stopped') await noteWaiting(o, v)
+      if (v.kind !== 'stopped') stopTold.delete(key)
     } catch (e) { console.log(`rollover ${key}: ${e}`) }
   }
+  // a budget of a database that is gone is gone with it
+  const known = new Set(objects.map((o) => String(o.metadata.name)))
+  for (const n of budgets) if (!known.has(n)) await kube('DELETE', budgetPath(n)).catch(() => undefined)
 }
+
+// ---- a drain: a machine that is cordoned (kubectl drain does it first) or tainted for removal is being emptied
+// Each awake compute has a disruption budget (minAvailable 1) that refuses its eviction, so a drain waits at the compute's door. The control layer sees the cordon, rolls the compute warm to another machine (the
+// rollover's own trigger, `drain`, which goes at once whatever the hour and is held by no stop), and the compute is gone from the machine by the end of it, so the drain goes on by itself. A drain is never
+// held for ever: `computes.rollover.drainWait` (10 minutes) after the machine was first seen emptied the budget is lifted (once the rollover under way ends, and at twice the wait whatever it does), and the
+// drain evicts the compute as it would any pod: its sessions are cut and it starts again cold on another machine. A drain that has waited that long also no longer waits for a long transaction.
+const budgetPath = (name: string) => `/apis/policy/v1/namespaces/${CNS}/poddisruptionbudgets/compute-${name}`
+const BUDGET_LABEL = 'peat-compute-budget'
+let budgetsRefusedUntil = 0
+/** The names of the databases whose compute has a budget now. */
+async function listBudgets(): Promise<Set<string>> {
+  const r = await kube('GET', `/apis/policy/v1/namespaces/${CNS}/poddisruptionbudgets?labelSelector=${BUDGET_LABEL}%3Dtrue`).catch(() => null)
+  return new Set(r && r.status === 200 ? (r.json.items as any[]).map((b) => String(b.metadata.name).replace(/^compute-/, '')) : [])
+}
+async function watchDrain(o: any, r: RolloverStatus | undefined, pod: any, draining: string | null, budgets: Set<string>): Promise<void> {
+  const name = String(o.metadata.name), now = io.now()
+  const since = Date.parse(String(r?.drainSince ?? ''))
+  if (draining && !Number.isFinite(since)) await patchStatus(o, { drainSince: isoNow() })
+  if (!draining && r?.drainSince && !rolloverActive(r)) await patchStatus(o, { drainSince: null })
+  const waited = draining && Number.isFinite(since) && now >= since + ROLLOVER.drainWaitMs
+  // lifted at the end of the wait once no rollover of it is under way (one that is gets to finish: lifting it mid-switch would evict the old compute while the standby is promoted), and at twice the wait whatever
+  const lift = waited && (!rolloverActive(r) || now >= since + 2 * ROLLOVER.drainWaitMs)
+  if (lift) {
+    if (budgets.has(name)) {
+      await kube('DELETE', budgetPath(name)).catch(() => undefined)
+      budgets.delete(name)
+      console.log(`rollover ${name}: its machine has been emptied for ${Math.round((now - since) / 1000)} s and the compute is still on it: the disruption budget is lifted and the drain goes on`)
+      bump('drain_budgets_lifted_total')
+      await raiseEvent(o, 'DrainGoesOn', `${draining}; the drain waited ${Math.round((now - since) / 60_000)} min for the compute to roll to another machine and goes on now: its sessions are cut, and it starts again on another machine`)
+    }
+    return
+  }
+  if (pod && !budgets.has(name) && !waited && now >= budgetsRefusedUntil) {
+    const r2 = await kube('POST', `/apis/policy/v1/namespaces/${CNS}/poddisruptionbudgets`, {
+      apiVersion: 'policy/v1', kind: 'PodDisruptionBudget', metadata: { name: `compute-${name}`, namespace: CNS, labels: { [BUDGET_LABEL]: 'true' } },
+      spec: { minAvailable: 1, selector: { matchLabels: { app: 'peat-compute', compute: name } } },
+    })
+    // an install that has not been given the permission (its install file is older than this program) is told once, and asked again in five minutes, not by every database on every pass
+    if (r2.status === 403) { budgetsRefusedUntil = now + 300_000; console.log(`rollover: the disruption budgets are not made (${JSON.stringify(r2.json?.message ?? r2.status).slice(0, 160)}): the install file of the platform's release gives the control layer the right to make them; a drain cuts computes until it does`) }
+    else if (r2.status !== 201 && r2.status !== 409) console.log(`rollover ${name}: its disruption budget was not made: ${r2.status} ${JSON.stringify(r2.json).slice(0, 160)}`)
+    budgets.add(name)
+  }
+}
+/** The Database objects whose `RolloverStopped` was raised and not yet shown in their status: the loop reads a list a moment old, so a second look before the status shows the stop must not tell it again. */
+const stopTold = new Set<string>()
 const listPods = async () => ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
 function start(key: string, p: Promise<void>) { rolloversRunning.set(key, p); void p.finally(() => rolloversRunning.delete(key)) }
 /** Says in the status that a rollover waits (and why), once per change of reason. */
-async function noteWaiting(o: any, v: Extract<RolloverVerdict, { kind: 'wait' | 'stopped' }>): Promise<void> {
+export async function noteWaiting(o: any, v: Extract<RolloverVerdict, { kind: 'wait' | 'stopped' }>): Promise<void> {
   const r: RolloverStatus = o.status?.rollover ?? {}
   if (v.kind === 'stopped') {
     // kept until a rollover of it ends well (a person's request that is put off does not clear it), and told once as an event
+    const key = keyOf(o.metadata.namespace, String(o.metadata.name))
     if (r.phase !== 'stopped' || r.message !== v.message || !r.stoppedAt) await patchStatus(o, { phase: 'stopped', message: v.message, stoppedAt: r.stoppedAt ?? isoNow() })
-    if (!r.stoppedAt) await raiseEvent(o, 'RolloverStopped', v.message)
+    // the list this loop reads is a moment old: a stop written a second ago does not show in it yet, and is not told twice
+    if (!r.stoppedAt && !stopTold.has(key)) { stopTold.add(key); await raiseEvent(o, 'RolloverStopped', v.message) }
     return
   }
   if (!v.message) { if (r.staleSince) await patchStatus(o, { staleSince: null }); return }
@@ -170,7 +235,11 @@ interface Ctx {
   unlogged?: number; allowUnlogged: boolean
   /** The standby's machine is in the status. */
   placed?: boolean
+  /** A drain's rollover: when the drain stops waiting for it (the time the machine was first seen emptied plus the drain wait). From then on a long transaction does not hold it and unlogged rows do not stop it: the compute is cut at the end of the wait whatever this does. */
+  drainDeadline?: number
 }
+/** Whether a drain has waited as long as it will: its rollover goes on at once, ending a long transaction. */
+const forced = (c: Ctx): boolean => c.drainDeadline !== undefined && io.now() >= c.drainDeadline
 
 /** The Deployment of a compute, with what it was before the rollover patched it (kept in the compute's Secret so that a restart of this layer can put it back). */
 async function patchDeployment(name: string, ops: object[]): Promise<void> { ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json'), `patch compute-${name}`) }
@@ -186,7 +255,8 @@ export async function rollOver(o: any, pod: any, v: Extract<RolloverVerdict, { k
   const since = o.status?.rollover?.failuresSince
   holding.set(key, [node])
   // a fault is read from the control layer's own environment, never from the object (an owner can write that)
-  const ctx: Ctx = { ns, name, id, d, trigger: v.trigger, old: oldPod, oldIP: String(pod.status.podIP), plan: undefined as unknown as StartPlan, terminateAsked: false, oldStopped: false, done: false, switching: false, sessions: 0, oldMax: Number(o.status?.step?.maxConnections) || 0, fault: faultFor(process.env[FAULT_ENV], name), allowUnlogged: v.trigger === 'command' && allowsUnlogged(o.spec?.requests?.rollover) }
+  const ctx: Ctx = { ns, name, id, d, trigger: v.trigger, old: oldPod, oldIP: String(pod.status.podIP), plan: undefined as unknown as StartPlan, terminateAsked: false, oldStopped: false, done: false, switching: false, sessions: 0, oldMax: Number(o.status?.step?.maxConnections) || 0, fault: faultFor(process.env[FAULT_ENV], name), allowUnlogged: v.trigger === 'command' && allowsUnlogged(o.spec?.requests?.rollover),
+    ...(v.trigger === 'drain' ? { drainDeadline: (Date.parse(String(o.status?.rollover?.drainSince ?? '')) || io.now()) + ROLLOVER.drainWaitMs } : {}) }
   try {
     leading(`rollover ${key}`)
     await patchDbStatus(ns, name, {
@@ -219,7 +289,7 @@ async function unloggedRows(pod: string): Promise<number> {
 async function refuseUnlogged(c: Ctx): Promise<void> {
   // a check that cannot be made (a table a tenant holds locked, a database that does not answer) is not a reason to roll and not a failure: the rollover is put off
   c.unlogged = await unloggedRows(c.old).catch((e) => { if (e instanceof NotLeading) throw e; throw new PutOff(`whether unlogged tables hold rows could not be read (${String((e as any)?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)}): it is not rolled, and tried again after the put-off`) })
-  if (c.unlogged > 0 && !c.allowUnlogged) throw new PutOff(`${c.unlogged} unlogged table(s) hold rows, which a rollover empties as any restart does: ${c.trigger === 'command' ? 'ask again with peat rollover <name> --unlogged to go ahead' : 'it waits for a sleep, the restart hours or a person (peat rollover <name> --unlogged)'}`, c.unlogged)
+  if (c.unlogged > 0 && !c.allowUnlogged && !forced(c)) throw new PutOff(`${c.unlogged} unlogged table(s) hold rows, which a rollover empties as any restart does: ${c.trigger === 'command' ? 'ask again with peat rollover <name> --unlogged to go ahead' : 'it waits for a sleep, the restart hours or a person (peat rollover <name> --unlogged)'}`, c.unlogged)
 }
 
 /** The standby: its spec, its pod (a pod of the same Deployment, made from a template with the rollover's label), and its cache. */
@@ -259,7 +329,7 @@ async function prepare(c: Ctx, oldPod: any): Promise<void> {
       const st = await io.ctl(standby.status.podIP, 'GET', '/status', undefined, 5000).catch(() => null)
       if (st?.status === 200 && st.json.status === 'running') break
     }
-    if (io.now() - t0 > waitMs) throw new PutOff(`the standby was not running in ${Math.round(waitMs / 1000)} s`)
+    if (io.now() - t0 > waitMs) throw new StandbyNeverRan(`the standby was not running in ${Math.round(waitMs / 1000)} s`)
     await io.sleep(1000)
   }
   c.standby = String(standby.metadata.name)
@@ -334,7 +404,7 @@ async function switchOver(c: Ctx): Promise<void> {
     if (quiet) throw new PutOff(`the platform's quiet hours began (${quiet.start} to ${quiet.end}): the standby is removed and the old compute serves on; it is tried again after they end`)
     q = quietFrom(await io.psql(c.old, QUIET_SQL).catch(() => ''))
     lag = await lagOf(c)
-    if (q && q.oldestMs <= ROLLOVER.longTransactionMs && lag !== null && lag <= MAX_LAG_BYTES) break
+    if (q && (q.oldestMs <= ROLLOVER.longTransactionMs || forced(c)) && lag !== null && lag <= MAX_LAG_BYTES) break
     if (io.now() - t0 > ROLLOVER.waitMs) throw new PutOff(q && q.oldestMs > ROLLOVER.longTransactionMs ? `a transaction has been open for ${Math.round(q.oldestMs / 1000)} s: no moment to switch in ${Math.round(ROLLOVER.waitMs / 1000)} s` : `the standby is not caught up (${lag === null ? 'unknown' : `${lag} bytes behind`})`)
     await io.sleep(1000)
   }
@@ -461,25 +531,29 @@ async function putBack(c: Ctx, e: unknown): Promise<void> {
   const obj = (await dbObjects()).find((o) => o.metadata.name === name)
   const r: RolloverStatus = obj?.status?.rollover ?? {}
   const failed = !gone && !putOff
+  // a standby that never ran (a compute image that cannot start) is no failure of a switch, so it is never the platform's, but it is this database's own: after `failuresPerDay` of them in a day it starts no more by itself
+  const neverRan = e instanceof StandbyNeverRan
   const day = Date.parse(String(r.failuresSince ?? ''))
   const fresh = !Number.isFinite(day) || io.now() - day >= 86_400_000
-  const failures = (failed ? ((fresh ? 0 : r.failures ?? 0) + 1) : (fresh ? 0 : r.failures ?? 0))
-  if (failed) bump('rollover_failures_total')
+  const failures = (failed || neverRan ? ((fresh ? 0 : r.failures ?? 0) + 1) : (fresh ? 0 : r.failures ?? 0))
+  if (failed || neverRan) bump('rollover_failures_total')
   const why = c.terminateAsked ? `failed after the old compute was asked to stop, so a new one was started at once (a cold start): ${msg}` : `failed, put back: ${msg}`
-  const message = `${failed ? why : gone ? `ended: ${msg}` : `put off: ${msg}`}${cleanupFailed ? `; the cleanup did not finish: ${cleanupFailed}` : ''}`
+  const held = c.trigger === 'drain' && c.drainDeadline !== undefined && c.drainDeadline > io.now() ? `; the drain of its machine waits for it until ${new Date(c.drainDeadline).toISOString()}, and then goes on` : ''
+  const message = `${failed ? why : neverRan ? `failed, put back: ${msg}; it counts toward this database's own stop (${failures} of ${ROLLOVER.failuresPerDay} in a day), not the platform's` : gone ? `ended: ${msg}` : `put off: ${msg}`}${held}${cleanupFailed ? `; the cleanup did not finish: ${cleanupFailed}` : ''}`
   await patchStatus({ metadata: { namespace: ns, name } }, {
-    phase: failed ? 'failed' : 'waiting', message, pods: null, nodes: null, standbyPod: null,
+    phase: failed || neverRan ? 'failed' : 'waiting', message, pods: null, nodes: null, standbyPod: null,
     // every end of an automatic rollover that is not a success is put off: the next loop does not start at once. A person's request is answered and not asked again by itself, so it leaves no put-off
     // behind to hold the rollover an owner's resize starts next
-    putOffUntil: c.trigger === 'command' ? null : new Date(io.now() + ROLLOVER.putOffMs).toISOString(),
-    ...(failed ? { endedAt: isoNow() } : {}), ...(c.unlogged !== undefined ? { unlogged: c.unlogged || null } : {}),
+    // (a drain is tried again within a minute: it waits for it, and a compute that finds room a minute later is rolled before the wait ends)
+    putOffUntil: c.trigger === 'command' ? null : new Date(io.now() + (c.trigger === 'drain' ? Math.min(ROLLOVER.putOffMs, DRAIN_RETRY_MS) : ROLLOVER.putOffMs)).toISOString(),
+    ...(failed || neverRan ? { endedAt: isoNow() } : {}), ...(c.unlogged !== undefined ? { unlogged: c.unlogged || null } : {}),
     // what the platform's stop reads: kept through later rollovers that end well
     ...(failed && c.trigger !== 'command' ? { switchFailedAt: isoNow() } : {}),
     failures: failures || null, failuresSince: failures ? (fresh ? isoNow() : r.failuresSince ?? isoNow()) : null,
   }).catch(() => undefined)
   forgetDbs(); forgetAddrs(); forgetClusters()
   // a person finds out without reading the status: an event on the Database
-  if (failed && obj) await raiseEvent(obj, 'RolloverFailed', `${message}${failures >= ROLLOVER.failuresPerDay ? '; it starts no more rollovers by itself until one of it ends well' : ''}`)
+  if ((failed || neverRan) && obj) await raiseEvent(obj, 'RolloverFailed', `${message}${failures >= ROLLOVER.failuresPerDay ? '; it starts no more rollovers by itself until one of it ends well' : ''}`)
 }
 /** An event on the Database (`kubectl describe database <name>` and `kubectl get events` show it): best effort, never a reason for anything else to fail. */
 async function raiseEvent(o: any, reason: string, message: string): Promise<void> {

@@ -367,6 +367,7 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'ROLLOVER_PUT_OFF', value: s.computes.rollover.putOff },
     { name: 'ROLLOVER_FAILURES_PER_DAY', value: String(s.computes.rollover.failuresPerDay) },
     { name: 'ROLLOVER_STALE_AFTER', value: s.computes.rollover.staleAfter },
+    { name: 'ROLLOVER_DRAIN_WAIT', value: s.computes.rollover.drainWait },
     ...(s.computes.rollover.resumeAfter !== undefined ? [{ name: 'ROLLOVER_RESUME_AFTER', value: s.computes.rollover.resumeAfter }] : []),
     { name: 'QUIET_HOURS', value: JSON.stringify(s.upgrades.quietHours) },
     // a compute waits 10 s, not Neon's 150 s, on a pageserver that stopped answering, and a dial to a machine that lost power gives up after 5 s
@@ -430,7 +431,7 @@ export function controlAccount(r: Resolved): Manifest[] {
     ...role(r, n.namespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['secrets', 'configmaps'], CRUD), rule(['apps'], ['statefulsets'], ['get', 'list', 'create', 'update', 'delete']), rule(['batch'], ['jobs'], ['get']), rule(['coordination.k8s.io'], ['leases'], ['get', 'list', 'create', 'update', 'patch']), { apiGroups: [''], resources: ['serviceaccounts/token'], resourceNames: [STATS_ACCOUNT], verbs: ['create'] }]),
     // no pods/exec: the operator grants it for a move's own pods while the move needs them (moveExecGrant), and takes it back after
     // pods/resize: a running compute's memory changed where it runs (reconcileSizes); it changes a pod's resources and nothing else of it
-    ...role(r, n.computeNamespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['pods/resize'], ['patch']), rule([''], ['secrets'], CRUD), rule(['apps'], ['deployments'], CRUD), rule(['cert-manager.io'], ['certificates'], CRUD)]),
+    ...role(r, n.computeNamespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['pods/resize'], ['patch']), rule([''], ['secrets'], CRUD), rule(['apps'], ['deployments'], CRUD), rule(['cert-manager.io'], ['certificates'], CRUD), rule(['policy'], ['poddisruptionbudgets'], ['get', 'list', 'create', 'delete'])]),
     ...role(r, n.dbNamespace, [rule([''], ['services'], ['get', 'list', 'create', 'update', 'delete'])]),
     ...role(r, n.gatewayNamespace, [rule([''], ['pods'], ['get', 'list', 'delete'])]),
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(r, `${CONTROL_ACCOUNT}-nodes`), rules: [rule([''], ['nodes'], ['get', 'list', 'patch'])] },

@@ -172,6 +172,7 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
       putOff: duration('How long a put-off rollover waits before it is tried again. A duration (15m).', { default: '15m' }),
       failuresPerDay: int('Rollovers of one database that may fail in a day before it stops starting them by itself and asks a person (status.rollover says so; requests.rollover asks again).', { minimum: 1, maximum: 100, default: 3 }),
       staleAfter: duration('With no upgrades.restartHours: how long after a compute is first seen stale it is rolled. A duration (24h).', { default: '24h' }),
+      drainWait: duration('How long a drain (a machine cordoned or tainted for removal) waits for the computes on it to roll to other machines before it goes on and evicts them, cutting their sessions: each awake compute has a disruption budget that holds the drain until then. A duration (10m).', { default: '10m' }),
       resumeAfter: str('Clears the platform-wide stop of automatic rollovers: set it to the time now (an RFC 3339 date and time) and the failed switches before it are not counted. Only the platform operator does this: no rollover of any database, a person\'s included, clears the stop.', { format: 'date-time' }),
     }, { default: {} }),
   }, { default: {} }),
@@ -305,17 +306,18 @@ export const databaseStatus: Schema = obj('The database as it is.', {
   createdAt: str('When it was made.', { format: 'date-time' }),
   answered: obj('The requests answered, by the value that was asked.', { stop: str('The stop request answered.'), rehearseMove: str('The rehearsal answered.'), retryMove: str('The retry answered.'), moveBack: str('The way back answered.'), rollover: str('The rollover request answered.') }),
   rollover: obj('The warm rollover under way, or the last one: where it is and what it found (guide/rollover.md).', {
-    id: str('Its id: the standby pod carries it.'), kind: str('What started it: command (a request), step (its owner asked for a larger size) or release (its compute was stale).', { enum: ['command', 'step', 'release'] }),
+    id: str('Its id: the standby pod carries it.'), kind: str('What started it: command (a request), step (its owner asked for a larger size), release (its compute was stale), drain (its machine is being emptied) or resize (the size its owner asked for does not fit its machine).', { enum: ['command', 'step', 'release', 'drain', 'resize'] }),
     why: str('Why it started.'), phase: str('waiting (put off or not yet), preparing (the standby is starting and warming), switching (the old compute is being stopped and the standby promoted), done, failed or stopped (too many failures: a person asks again).', { enum: ['waiting', 'preparing', 'switching', 'done', 'failed', 'stopped'] }),
     oldPod: str('The compute being replaced.'), standbyPod: str('The pod that takes over.'),
     pods: list('The pods the control layer asks to exec into for this rollover: the operator grants exec on those of them that are this database\'s, while it needs them.', { type: 'string' }),
     nodes: list('The machines the rollover uses: no other rollover starts on them meanwhile.', { type: 'string' }),
     message: str('What a person reads first.'), startedAt: str('When it started.', { format: 'date-time' }), switchedAt: str('When the switch began.', { format: 'date-time' }), putOffUntil: str('When a put-off rollover is tried again.', { format: 'date-time' }),
-    failures: int('Rollovers that failed in the last day.'), failuresSince: str('When that day began.', { format: 'date-time' }),
+    failures: int('Rollovers that failed in the last day: a switch that failed, or a standby that never ran (a person\'s request counts too). At the limit (`computes.rollover.failuresPerDay`) the database starts no more by itself.'), failuresSince: str('When that day began.', { format: 'date-time' }),
     completed: str('The id of the last rollover that ended with its standby serving.'), endedAt: str('When the last rollover ended, well or not.', { format: 'date-time' }),
     terminateAskedAt: str('When the old compute was asked to stop: from then on the rollover does not go back to it.', { format: 'date-time' }),
-    stoppedAt: str('When the database\'s own automatic rollovers were stopped by its failures (three switches in a day). Kept until a rollover of it ends well: a person\'s request that is only put off does not clear it.', { format: 'date-time' }),
-    switchFailedAt: str('When the switch of an automatic rollover of this database last failed. Kept through rollovers that end well: the platform\'s stop counts it, and only the platform operator clears that stop.', { format: 'date-time' }),
+    drainSince: str('When the machine its compute is on was first seen being emptied (cordoned, or tainted for removal): the drain waits for the rollover until `computes.rollover.drainWait` after this, then goes on and cuts the compute.', { format: 'date-time' }),
+    stoppedAt: str('When the database\'s own automatic rollovers were stopped by its failures (three failures in a day: see `failures`). Kept until a rollover of it ends well: a person\'s request that is only put off does not clear it.', { format: 'date-time' }),
+    switchFailedAt: str('When the switch of an automatic rollover of this database last failed. Kept through rollovers that end well: the platform\'s stop counts it for a day (three databases within a day stop every automatic rollover), and the platform operator can clear it sooner.', { format: 'date-time' }),
     unlogged: int('Unlogged tables that hold rows were found: an automatic rollover waits for a sleep, the restart hours or a person (peat rollover <name> --unlogged).'),
     staleSince: str('When its compute was first seen stale.', { format: 'date-time' }),
     gapMs: int('The last rollover: how long no compute accepted a connection.'), sessionsCut: int('The last rollover: how many sessions the old compute held when it was stopped.'), cache: str('The last rollover: what became of its local cache.'),
@@ -363,7 +365,7 @@ export interface PlatformSpec {
   gateways: { count: number; domain?: string; service: { type: 'ClusterIP' | 'LoadBalancer' | 'NodePort'; annotations?: Record<string, string> }; memory: Memory; allowFrom: string[] }
   network: { apiServer?: { addresses: string[]; ports: number[] } }
   certificates: { issuer?: { name: string; kind: 'Issuer' | 'ClusterIssuer' } }
-  computes: { defaultPgVersion: PgVersion; idleAfter: string; memory: Memory; scratch: string; cache?: string; cacheMax?: string; steps: { width: number; bufferShare: number; connectionsPerGiB: number; maxConnections: number; requestBuffers: number }; rollover: { enabled: boolean; longTransaction: string; wait: string; putOff: string; failuresPerDay: number; staleAfter: string; resumeAfter?: string } }
+  computes: { defaultPgVersion: PgVersion; idleAfter: string; memory: Memory; scratch: string; cache?: string; cacheMax?: string; steps: { width: number; bufferShare: number; connectionsPerGiB: number; maxConnections: number; requestBuffers: number }; rollover: { enabled: boolean; longTransaction: string; wait: string; putOff: string; failuresPerDay: number; staleAfter: string; drainWait: string; resumeAfter?: string } }
   databases: { deleteHold: string }
   upgrades: { quietHours: Window[]; restartHours: Window[]; checkTimeout: string }
   keys: { authSecret?: string; caSecret?: string }

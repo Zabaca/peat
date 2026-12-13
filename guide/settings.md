@@ -137,6 +137,7 @@ One Peat platform: its storage, its control layer, its gateways and how its data
     - **`putOff`** (text): How long a put-off rollover waits before it is tried again. A duration (15m). Default: `15m`.
     - **`failuresPerDay`** (number): Rollovers of one database that may fail in a day before it stops starting them by itself and asks a person (status.rollover says so; requests.rollover asks again). Default: `3`.
     - **`staleAfter`** (text): With no upgrades.restartHours: how long after a compute is first seen stale it is rolled. A duration (24h). Default: `24h`.
+    - **`drainWait`** (text): How long a drain (a machine cordoned or tainted for removal) waits for the computes on it to roll to other machines before it goes on and evicts them, cutting their sessions: each awake compute has a disruption budget that holds the drain until then. A duration (10m). Default: `10m`.
     - **`resumeAfter`** (text): Clears the platform-wide stop of automatic rollovers: set it to the time now (an RFC 3339 date and time) and the failed switches before it are not counted. Only the platform operator does this: no rollover of any database, a person's included, clears the stop.
 - **`databases`** (group): How databases are kept.
   - **`deleteHold`** (text): How long a deleted database's data stays in the store before it is removed: a duration (7d, 36h), or never. Default: `7d`.

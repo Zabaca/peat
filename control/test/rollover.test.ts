@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  allowsUnlogged, AUTOMATIC_EVERY_MS, conninfoOf, databasesFrom, DATABASES_SQL, psqlCommand, UNLOGGED_SQL, unloggedFrom, currentDuringRollover, DEFAULT_ROLLOVER_SETTINGS, failuresToday, faultFor, isStandbyPod, platformStop, quietFrom, ROLL_LABEL, rolloverHandles, type RolloverFacts, rolloverExecPods, rolloverOwns, rolloverSettingsOf, type RolloverStatus,
+  allowsUnlogged, AUTOMATIC_EVERY_MS, drainReason, PLATFORM_STOP_WINDOW_MS, resizeStuckReason, conninfoOf, databasesFrom, DATABASES_SQL, psqlCommand, UNLOGGED_SQL, unloggedFrom, currentDuringRollover, DEFAULT_ROLLOVER_SETTINGS, failuresToday, faultFor, isStandbyPod, platformStop, quietFrom, ROLL_LABEL, rolloverHandles, type RolloverFacts, rolloverExecPods, rolloverOwns, rolloverSettingsOf, type RolloverStatus,
   rolloverVerdict, SETTINGS_ANNOTATION, settingsStamp, staleReason, standbyAnswer, withoutComments,
 } from '../src/rollover'
 
@@ -104,26 +104,84 @@ describe('when a rollover starts, and what stops it', () => {
     const at = (min: number) => new Date(NOW - min * 60_000).toISOString()
     const db = (name: string, r: RolloverStatus) => ({ metadata: { name }, status: { rollover: r } })
     const failed = (name: string, min: number) => db(name, { phase: 'failed', kind: 'release', endedAt: at(min), switchFailedAt: at(min) })
-    expect(platformStop([failed('a', 3), failed('b', 2), failed('c', 1)])).toMatchObject({ databases: ['a', 'b', 'c'] })
-    expect(platformStop([failed('a', 3), failed('b', 2)])).toBeNull()
+    expect(platformStop([failed('a', 3), failed('b', 2), failed('c', 1)], 0, NOW)).toMatchObject({ databases: ['a', 'b', 'c'] })
+    expect(platformStop([failed('a', 3), failed('b', 2)], 0, NOW)).toBeNull()
     // the same database failing again is one database
-    expect(platformStop([failed('a', 3), db('a', { phase: 'failed', kind: 'release', endedAt: at(1), switchFailedAt: at(1) }), failed('b', 2)])).toBeNull()
+    expect(platformStop([failed('a', 3), db('a', { phase: 'failed', kind: 'release', endedAt: at(1), switchFailedAt: at(1) }), failed('b', 2)], 0, NOW)).toBeNull()
     // a rollover that ended well after them, a person's too, on another database or on their own, clears nothing: the failure of a switch is kept
-    expect(platformStop([failed('a', 4), failed('b', 3), failed('c', 2), db('d', { phase: 'done', kind: 'command', endedAt: at(1) })])).not.toBeNull()
-    expect(platformStop([db('a', { phase: 'done', kind: 'command', endedAt: at(1), switchFailedAt: at(4) }), failed('b', 3), failed('c', 2)])).not.toBeNull()
+    expect(platformStop([failed('a', 4), failed('b', 3), failed('c', 2), db('d', { phase: 'done', kind: 'command', endedAt: at(1) })], 0, NOW)).not.toBeNull()
+    expect(platformStop([db('a', { phase: 'done', kind: 'command', endedAt: at(1), switchFailedAt: at(4) }), failed('b', 3), failed('c', 2)], 0, NOW)).not.toBeNull()
     // a database whose rollover never failed at its switch (a check, a put-off, a standby that was not made) is not counted, whatever its phase
-    expect(platformStop([db('a', { phase: 'failed', kind: 'release', endedAt: at(3) }), failed('b', 2), failed('c', 1)])).toBeNull()
+    expect(platformStop([db('a', { phase: 'failed', kind: 'release', endedAt: at(3) }), failed('b', 2), failed('c', 1)], 0, NOW)).toBeNull()
     // the operator clears it: failures before computes.rollover.resumeAfter are not counted
     const three = [failed('a', 3), failed('b', 2), failed('c', 1)]
-    expect(platformStop(three, NOW - 90_000)).toBeNull()
-    expect(platformStop(three, NOW - 600_000)!.message).toContain('computes.rollover.resumeAfter')
+    expect(platformStop(three, NOW - 90_000, NOW)).toBeNull()
+    expect(platformStop(three, NOW - 600_000, NOW)!.message).toContain('computes.rollover.resumeAfter')
     // three new failures after it stop the platform again
-    expect(platformStop([...three, failed('d', 0.5)], NOW - 90_000)).toBeNull()
-    expect(platformStop([failed('c', 1), failed('d', 0.5), failed('e', 0.4)], NOW - 90_000)).not.toBeNull()
+    expect(platformStop([...three, failed('d', 0.5)], NOW - 90_000, NOW)).toBeNull()
+    expect(platformStop([failed('c', 1), failed('d', 0.5), failed('e', 0.4)], NOW - 90_000, NOW)).not.toBeNull()
     // it holds every automatic start; a person's goes on
-    const stop = platformStop(three)!.message
+    const stop = platformStop(three, 0, NOW)!.message
     expect(rolloverVerdict(facts({ stepUp: true, platformStop: stop }))).toMatchObject({ kind: 'wait', message: stop })
     expect(rolloverVerdict(facts({ command: true, platformStop: stop }))).toMatchObject({ kind: 'start' })
+  })
+  test('the platform\'s stop ends a day after the last of its failures, so that failures months apart never stop it for ever; the operator can clear it sooner', () => {
+    const db = (name: string, hours: number) => ({ metadata: { name }, status: { rollover: { phase: 'failed', kind: 'release', switchFailedAt: new Date(NOW - hours * 3_600_000).toISOString() } as RolloverStatus } })
+    // three within a day stop it
+    expect(platformStop([db('a', 20), db('b', 10), db('c', 1)], 0, NOW)).not.toBeNull()
+    expect(platformStop([db('a', 20), db('b', 10), db('c', 1)], 0, NOW)!.message).toContain('within a day')
+    // the oldest ages out of the window: two are left, and it ends
+    expect(platformStop([db('a', 20), db('b', 10), db('c', 1)], 0, NOW + 5 * 3_600_000)).toBeNull()
+    // three failures weeks apart were never a pattern
+    expect(platformStop([db('a', 24 * 40), db('b', 24 * 20), db('c', 1)], 0, NOW)).toBeNull()
+    expect(PLATFORM_STOP_WINDOW_MS).toBe(86_400_000)
+  })
+  test('a drain starts a rollover at once: the owner\'s opt-out, the quiet hours, the stops, the hour between two automatic rollovers and a put-off earlier than the drain\'s do not hold it', () => {
+    const drain = 'its machine machine-1 is cordoned (being emptied)'
+    const stopped: RolloverStatus = { phase: 'done', kind: 'release', endedAt: new Date(NOW - 60_000).toISOString(), stoppedAt: new Date(NOW - 5 * 86_400_000).toISOString(), failures: 3, failuresSince: new Date(NOW - 3_600_000).toISOString() }
+    const quiet = [{ start: '11:00', end: '13:00', days: [] as string[] }]
+    expect(rolloverVerdict(facts({ drain }))).toMatchObject({ kind: 'start', trigger: 'drain', why: drain })
+    expect(rolloverVerdict(facts({ drain, optOut: true }))).toMatchObject({ kind: 'start', trigger: 'drain' })
+    expect(rolloverVerdict(facts({ drain, platformStop: 'every automatic rollover is stopped' }))).toMatchObject({ kind: 'start', trigger: 'drain' })
+    expect(rolloverVerdict(facts({ drain, status: stopped }))).toMatchObject({ kind: 'start', trigger: 'drain' })
+    expect(rolloverVerdict(facts({ drain, quiet: quiet as any }))).toMatchObject({ kind: 'start', trigger: 'drain' })
+    // without the drain the same facts do not start anything by themselves
+    expect(rolloverVerdict(facts({ stepUp: true, status: stopped }))).toMatchObject({ kind: 'stopped' })
+    // a put-off waits for its time, as for every automatic rollover (a drain is tried again after a minute), and one rollover on a machine at a time still holds
+    expect(rolloverVerdict(facts({ drain, status: { phase: 'waiting', putOffUntil: new Date(NOW + 30_000).toISOString(), message: 'put off: no room' } }))).toMatchObject({ kind: 'wait', message: 'put off: no room' })
+    expect(rolloverVerdict(facts({ drain, busyNodes: new Set(['machine-1']) }))).toMatchObject({ kind: 'wait' })
+    // a person's request beside a drain is the request
+    expect(rolloverVerdict(facts({ drain, command: true }))).toMatchObject({ kind: 'start', trigger: 'command' })
+  })
+  test('a resize that does not fit the machine rolls the compute to one that does, at once and at any hour, and counts as an automatic rollover for the stops', () => {
+    const resizeStuck = 'its new size does not fit its machine: Node didn\'t have enough resource: memory'
+    expect(rolloverVerdict(facts({ resizeStuck }))).toMatchObject({ kind: 'start', trigger: 'resize' })
+    expect(rolloverVerdict(facts({ resizeStuck, quiet: [{ start: '11:00', end: '13:00', days: [] }] as any }))).toMatchObject({ kind: 'start', trigger: 'resize' })
+    expect(rolloverVerdict(facts({ resizeStuck, platformStop: 'stopped' }))).toMatchObject({ kind: 'wait', message: 'stopped' })
+    expect(rolloverVerdict(facts({ resizeStuck, optOut: true }))).toEqual({ kind: 'none' })
+  })
+  test('what a drain is: a cordoned machine, or one tainted by a tool that is about to remove it; never a taint a person put for their own reasons, nor a condition Kubernetes put', () => {
+    const node = (spec: Record<string, unknown>) => ({ metadata: { name: 'machine-1' }, spec })
+    expect(drainReason(node({}))).toBeNull()
+    expect(drainReason(undefined)).toBeNull()
+    expect(drainReason(node({ unschedulable: true }))).toBe('its machine machine-1 is cordoned (being emptied)')
+    expect(drainReason(node({ taints: [{ key: 'ToBeDeletedByClusterAutoscaler', value: '1', effect: 'NoSchedule' }] }))).toContain('is tainted ToBeDeletedByClusterAutoscaler')
+    expect(drainReason(node({ taints: [{ key: 'karpenter.sh/disrupted', effect: 'NoSchedule' }] }))).toContain('karpenter.sh/disrupted')
+    // a compute that tolerates the taint is not being emptied by it
+    expect(drainReason(node({ taints: [{ key: 'karpenter.sh/disrupted', effect: 'NoSchedule' }] }), [{ key: 'karpenter.sh/disrupted', operator: 'Exists' }])).toBeNull()
+    // "nothing new here" is not "go": a taint of a person's, the platform's own, and the conditions Kubernetes puts, leave the compute where it is
+    expect(drainReason(node({ taints: [{ key: 'example.com/gpu', value: 'true', effect: 'NoSchedule' }] }))).toBeNull()
+    expect(drainReason(node({ taints: [{ key: 'peat.zabaca.com/dead', effect: 'NoSchedule' }] }))).toBeNull()
+    expect(drainReason(node({ taints: [{ key: 'node.kubernetes.io/not-ready', effect: 'NoExecute' }] }))).toBeNull()
+    // NoExecute ends the pod at once, with no budget to wait for: nothing can be ready before it
+    expect(drainReason(node({ taints: [{ key: 'ToBeDeletedByClusterAutoscaler', effect: 'NoExecute' }] }))).toBeNull()
+  })
+  test('a resize is stuck when the kubelet says it can never fit; one that waits for room, or went well, is not', () => {
+    const pod = (c: Record<string, unknown>) => ({ status: { conditions: [{ type: 'PodResizePending', status: 'True', ...c }] } })
+    expect(resizeStuckReason(pod({ reason: 'Infeasible', message: 'Node didn\'t have enough capacity: memory, requested: 9, capacity: 8' }))).toContain('does not fit its machine: Node')
+    expect(resizeStuckReason(pod({ reason: 'Deferred', message: 'waits' }))).toBeNull()
+    expect(resizeStuckReason({ status: { conditions: [] } })).toBeNull()
+    expect(resizeStuckReason(undefined)).toBeNull()
   })
   test('an owner can opt a database out of automatic rollovers, and a database rolled in the last hour is not rolled again by itself', () => {
     expect(rolloverVerdict(facts({ stepUp: true, optOut: true }))).toEqual({ kind: 'none' })
@@ -249,7 +307,7 @@ describe('the exec the operator grants a rollover', () => {
 describe('the settings, from the environment the operator hands the control layer', () => {
   test('defaults, and a value that is no duration or number is the default', () => {
     expect(rolloverSettingsOf({})).toEqual(DEFAULT_ROLLOVER_SETTINGS)
-    expect(rolloverSettingsOf({ ROLLOVER_LONG_TRANSACTION: '10s', ROLLOVER_WAIT: '30s', ROLLOVER_PUT_OFF: '5m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h', ROLLOVER_ENABLED: 'false', ROLLOVER_RESUME_AFTER: '2026-12-01T00:00:00Z' })).toEqual({ enabled: false, longTransactionMs: 10_000, waitMs: 30_000, putOffMs: 300_000, failuresPerDay: 5, staleAfterMs: 48 * 3_600_000, resumeAfter: Date.parse('2026-12-01T00:00:00Z') })
+    expect(rolloverSettingsOf({ ROLLOVER_LONG_TRANSACTION: '10s', ROLLOVER_WAIT: '30s', ROLLOVER_PUT_OFF: '5m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h', ROLLOVER_DRAIN_WAIT: '3m', ROLLOVER_ENABLED: 'false', ROLLOVER_RESUME_AFTER: '2026-12-01T00:00:00Z' })).toEqual({ enabled: false, longTransactionMs: 10_000, waitMs: 30_000, putOffMs: 300_000, failuresPerDay: 5, staleAfterMs: 48 * 3_600_000, drainWaitMs: 180_000, resumeAfter: Date.parse('2026-12-01T00:00:00Z') })
     expect(rolloverSettingsOf({ ROLLOVER_WAIT: 'soon', ROLLOVER_FAILURES_PER_DAY: 'many' })).toEqual(DEFAULT_ROLLOVER_SETTINGS)
   })
 })

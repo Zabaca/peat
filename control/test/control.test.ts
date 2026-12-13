@@ -177,6 +177,7 @@ describe('what the control layer makes, and what its account must be granted', (
       { group: '', resource: 'secrets', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'apps', resource: 'deployments', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'cert-manager.io', resource: 'certificates', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
+      { group: 'policy', resource: 'poddisruptionbudgets', verbs: ['get', 'list', 'create', 'delete'] },
     ],
     DB_NS: [{ group: '', resource: 'services', verbs: ['get', 'list', 'create', 'update', 'delete'] }],
     GW_NS: [{ group: '', resource: 'pods', verbs: ['get', 'list', 'delete'] }],

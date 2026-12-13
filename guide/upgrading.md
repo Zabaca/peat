@@ -56,6 +56,10 @@ is restarted as before, and a database that is asleep takes the release when it 
 `computes.rollover.enabled: false` on the Platform to stop every automatic rollover, or `spec.rollover.automatic: false` on a Database
 to opt that one out (it is then replaced at its next sleep or in the restart hours, as before rollovers).
 
+Draining a machine (`kubectl drain`) does not cut an awake database either: each awake compute has a disruption budget, the compute rolls
+to another machine, and the drain goes on once it has (after `computes.rollover.drainWait`, 10 minutes, it goes on anyway). The budget
+needs the permission the new install file carries, so apply it first, as step 1 says; see [Drains](rollover.md#drains).
+
 The memory steps ([Resizing](resizing.md#memory-steps)) and the cache's new ceiling reach a database the same way: at its next start, or by
 the warm rollover of an awake one. A Platform made before them may still hold a `computes.cache` of `1Gi` (the old default, which
 the operator stored): it is no longer read, except `0`, which turns the cache off. A compute's cache may now be as large as its
