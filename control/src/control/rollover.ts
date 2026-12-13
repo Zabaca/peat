@@ -789,7 +789,8 @@ export async function resumeRollover(o: any): Promise<void> {
       // recorded under the standby's own mark time, not now: the size loop ties what a compute held to the status by that time (`status.step.at` is the mark's `at`), and a record under another time would leave its need unmeasured for the rest of the awake period
       ctx.plan = made ? { ...plan, record: { ...plan.record, at: made.at }, mark: { ...plan.mark, at: made.at } } : plan
       ctx.cfg = await buildSpec(d, startOf(ctx.plan), 'primary')
-      ctx.oldMax = 0
+      // the old compute's connection limit, which the status still holds: a replica below the new one stops replaying, so a limit that rose puts the replicas to sleep as it does for the layer that began the rollover
+      ctx.oldMax = Number(o.status?.step?.maxConnections) || 0
       await applySpec(ctx)
       await finish(ctx)
       return
