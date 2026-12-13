@@ -142,10 +142,16 @@ export function startFront(o: FrontOptions) {
       if (!name || !NAME.test(database)) { counts.refusedNoName++; c.end(ALERT_UNRECOGNIZED_NAME); return }
       let port = await o.routePort(database)
       if (port === null) { counts.refusedUnknown++; c.end(ALERT_UNRECOGNIZED_NAME); return }
+      // The gateway tells the door if the compute's answer never comes as `S` (a refusal, a compute that goes, no answer in its limit): that caller is counted as failed, not as routed.
+      const refused = () => { counts.routed--; counts.failed++ }
       // What the caller has sent beyond its ClientHello is read here at the moment of the hand-over, and the door stops reading in the same turn, so no byte falls between.
-      const hello = (): Hello => ({ request: SSL_REQUEST, after: Buffer.concat([rec, body, rd.rest()]) })
+      const hello = (): Hello => ({ request: SSL_REQUEST, after: Buffer.concat([rec, body, rd.rest()]), refused })
+      // A caller that left while the door waited (the retry below is up to 8 s) is not handed over.
+      const open = () => c.readable && !c.destroyed
       const t0 = Date.now()
-      while (!o.handoff(port, c, hello())) {
+      for (;;) {
+        if (!open()) throw new Error('the caller left')
+        if (o.handoff(port, c, hello())) break
         if (!o.refresh || Date.now() - t0 >= (o.dialWaitMs ?? 8000)) throw new Error('the database has no route here')
         await o.refresh().catch(() => {})
         // a database that has just gone (closed, deleted) has no route now: it is refused at once, not waited for
