@@ -82,3 +82,56 @@ test('a database that has just gone: the door asks its route again past the cach
   expect(Date.now() - t0).toBeLessThan(2000)
   expect(asked).toEqual([undefined, true])
 })
+
+// A raw client through the door to the point where it has sent its ClientHello: what the front tests below share.
+async function hello(frontPort: number) {
+  const raw = connect({ host: '127.0.0.1', port: frontPort })
+  raw.on('error', () => {})
+  closers.push(() => raw.destroy())
+  await new Promise<void>((resolve) => raw.once('connect', () => resolve()))
+  raw.write(SSL_REQUEST)
+  await new Promise<void>((resolve) => raw.once('data', () => resolve()))
+  const tls = tlsConnect({ socket: raw, servername: 'orders.db.example.com', rejectUnauthorized: false })
+  tls.on('error', () => {})
+  closers.push(() => tls.destroy())
+  return raw
+}
+
+test('a caller that leaves while the door waits for a route is not handed over', async () => {
+  const [frontPort, dbPort] = [await freePort(), await freePort()]
+  let tries = 0
+  let handed = 0
+  let raw: Socket | undefined
+  const front = startFront({
+    port: frontPort, routePort: async () => dbPort, log: () => {}, dialWaitMs: 2000,
+    // the route is never there; the caller goes during the second read of the routes
+    refresh: async () => { if (++tries === 2) raw!.destroy() },
+    handoff: () => (handed++, false),
+  })
+  closers.push(() => front.server.close())
+  await new Promise((res) => setTimeout(res, 50))
+  raw = await hello(frontPort)
+  const t0 = Date.now()
+  while (front.counts.failed === 0 && Date.now() - t0 < 5000) await new Promise((res) => setTimeout(res, 20))
+  // it stopped at once (a few tries), and did not try for the whole 2 s
+  expect(front.counts.failed).toBe(1)
+  expect(Date.now() - t0).toBeLessThan(1500)
+  expect(handed).toBeLessThanOrEqual(3)
+  expect(front.counts.routed).toBe(0)
+})
+
+test('a caller whose compute does not answer `S` counts as failed, not routed', async () => {
+  const [frontPort, dbPort] = [await freePort(), await freePort()]
+  const front = startFront({
+    port: frontPort, routePort: async () => dbPort, log: () => {},
+    // the gateway took the caller, and later says the compute refused it
+    handoff: (_port, _client, h) => (setTimeout(() => h.refused?.(), 50), true),
+  })
+  closers.push(() => front.server.close())
+  await new Promise((res) => setTimeout(res, 50))
+  await hello(frontPort)
+  const t0 = Date.now()
+  while (front.counts.failed === 0 && Date.now() - t0 < 3000) await new Promise((res) => setTimeout(res, 20))
+  expect(front.counts.failed).toBe(1)
+  expect(front.counts.routed).toBe(0)
+})
