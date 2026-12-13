@@ -346,7 +346,7 @@ describe('the pooler\'s keeper', () => {
 })
 
 describe('the front door at a pooled name', () => {
-  async function door(opts: { ensure?: (db: string) => Promise<{ ok: true } | { ok: false; error: string }>; own?: Record<string, number> } = {}) {
+  async function door(opts: { ensure?: (db: string) => Promise<{ ok: true } | { ok: false; error: string }>; own?: Record<string, number>; maxClients?: number } = {}) {
     const ca = newCa()
     const leaf = newLeaf(ca, ['orders-pooled.peat-db.svc'], new Date(), 90)
     const [frontPort, poolPort] = [await freePort(), await freePort()]
@@ -361,6 +361,7 @@ describe('the front door at a pooled name', () => {
         ensure: async (db) => { asked.push(db); return (opts.ensure ?? (async () => ({ ok: true as const })))(db) },
         cert: async (db) => (db === 'orders' ? { cert: leaf.certPem, key: leaf.keyPem } : null),
         upstream: { host: '127.0.0.1', port: poolPort },
+        maxClients: opts.maxClients,
       },
     })
     closers.push(() => front.close())
@@ -441,6 +442,20 @@ describe('the front door at a pooled name', () => {
     expect(d.received).toHaveLength(0)
     expect(d.front.counts.pooled).toBe(0)
     tls?.destroy()
+  })
+  test('a door that holds as many pooled connections as the pooler takes refuses one more before any TLS is made for it, and takes one again when a connection ends', async () => {
+    const d = await door({ maxClients: 2 })
+    const a = await d.client('orders-pooled.peat-db.svc'); await secure(a)
+    const b = await d.client('orders-pooled.peat-db.svc'); await secure(b)
+    const c = await d.client('orders-pooled.peat-db.svc')
+    const refused = await secure(c).then(() => false, () => true)
+    expect(refused).toBe(true)
+    expect(d.front.counts.refusedFull).toBe(1)
+    a.destroy()
+    await new Promise((res) => setTimeout(res, 100))
+    const e = await d.client('orders-pooled.peat-db.svc')
+    await secure(e)
+    expect(e.authorized).toBe(true)
   })
   test('a cancel request that arrives through TLS goes to the pooler unchanged', async () => {
     const d = await door()

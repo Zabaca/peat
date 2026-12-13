@@ -20,6 +20,8 @@ import { CODE, fatal, pooledStartup } from './pooled'
 
 const SSL_REQUEST = Buffer.from([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
 const ALERT_UNRECOGNIZED_NAME = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70])
+/** A fatal `internal_error` alert: what a client of the pooled address is answered with when this door already holds as many pooled connections as the pooler takes. */
+const ALERT_INTERNAL_ERROR = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50])
 const NAME = /^[a-z][a-z0-9-]{0,30}$/
 
 /** The server name of a TLS ClientHello (the record's body, after its 5-byte header), or null. Reads lengths only; nothing is decrypted (a ClientHello is not encrypted). */
@@ -126,13 +128,16 @@ export interface FrontOptions {
     cert: (database: string) => Promise<{ cert: string; key: string } | null>
     /** The pooler's address on the pod's loopback. */
     upstream: { host: string; port: number }
+    /** The most pooled connections the door holds at once (what the pooler takes): one more is refused before any TLS is made for it, so that a flood of them costs the gateway no more memory than the full number does. */
+    maxClients?: number
   }
 }
 
 export function startFront(o: FrontOptions) {
   const log = o.log ?? ((l: string) => console.log(l))
   const upstreamMs = o.upstreamMs ?? 125_000
-  const counts = { accepted: 0, routed: 0, pooled: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, failed: 0 }
+  let pooledOpen = 0
+  const counts = { accepted: 0, routed: 0, pooled: 0, refusedFull: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, failed: 0 }
   // ---- the pooled names: TLS ends in a server of this program's own, on the loopback, one for each database (its certificate is the database's: Bun's TLS server takes no per-name certificate callback)
   const servers = new Map<string, { at: number; port: Promise<number>; server: ReturnType<typeof createTlsServer> | undefined }>()
   const poolTlsPort = (database: string): Promise<number> => {
@@ -228,6 +233,9 @@ export function startFront(o: FrontOptions) {
       // (a database made before names ending in -pooled were refused keeps its own name: a label that a database has as its own is that database's direct address)
       const pooledOf = pooledDatabase(database)
       if (pooledOf && o.pooled && !(await isOwnName(database))) {
+        if (o.pooled.maxClients && pooledOpen >= o.pooled.maxClients) { counts.refusedFull++; c.end(ALERT_INTERNAL_ERROR); return }
+        pooledOpen++
+        c.once('close', () => { pooledOpen-- })
         const port = await poolTlsPort(pooledOf).catch(() => 0)
         if (!port) { counts.refusedUnknown++; c.end(ALERT_UNRECOGNIZED_NAME); return }
         const inner = connect({ host: '127.0.0.1', port })

@@ -83,6 +83,7 @@ startFront({
     ensure: (database) => pooler.ensure(database),
     cert: async (database) => { const r = await controlJson(`${CONTROL}/pooled-cert/${encodeURIComponent(database)}`); return r?.cert && r?.key ? { cert: String(r.cert), key: String(r.key) } : null },
     upstream: { host: '127.0.0.1', port: poolerSettings.port },
+    maxClients: poolerSettings.maxClients,
   } : undefined,
   routePort: async (database, fresh) => {
     const hit = ports.get(database)
