@@ -58,7 +58,7 @@ One Peat platform: its storage, its control layer, its gateways and how its data
 - **`pageservers`** (group): The pageservers: where the databases' pages are kept and served.
   - **`count`** (number): How many; default 2, and 1 with spread none (which allows no more: two would share one machine's directory).
   - **`machines`** (list of texts): The machine of each, by node name, in order; default the operator chooses from the labelled machines.
-  - **`memory`** (group): The memory a pageserver asks for and may use.
+  - **`memory`** (group): The memory a pageserver asks for and may use. The pageserver's own settings follow the limit, so that it is not killed under load: the size of the layers it writes (a thirty-second of the limit, 48 MiB at the default, from 16 MiB to Neon's 256 MiB), how many wait before it merges them (4 at the default, from 2 to Neon's 10), at most twice that many before writes are slowed, and a page cache of a sixteenth of the limit (at most 64 MiB). One merge then holds a quarter of the limit at most. Raise the limit and they grow with it.
     - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `768Mi`.
     - **`limit`** (text): What it may use before it is killed. Default: `1536Mi`.
   - **`storage`** (group): Where the pageservers keep their data on their machine: a host directory (the default) or a volume of a storage class.
