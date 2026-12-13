@@ -577,6 +577,8 @@ bun run typecheck
 
 Peat's CI runs the same on every pull request and every merge (the `control` job of `.github/workflows/peat-ci.yml`).
 
+`bench/gateway-throughput.ts` starts the gateway and its front door in front of a local Postgres, for measuring what they cost with `pgbench` (its header says how); it is not a test.
+
 **Everything here is public.** Code, tests, comments and examples name no real person, company, host, address, bucket or record: hosts are
 `example.com` and its kind, addresses are in the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), and machines are
 `machine-1` and the like. `test/public-names.test.ts` fails on anything else it can recognise, in this folder and in the repository's
