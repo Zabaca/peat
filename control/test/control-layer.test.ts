@@ -1176,6 +1176,7 @@ describe('the warm rollover', () => {
       return Promise.reject(new Error(`no network in this test: ${u}`))
     }) as unknown as typeof fetch
     roll.io.now = () => clock
+    roll.io.watchMs = 1000
     roll.io.sleep = async (ms: number) => { clock += ms; worldStep() }
     roll.io.crash = () => { throw new Error('the control layer ended here') }
     roll.io.ctl = async (ip, method, path, body) => {
@@ -1692,6 +1693,72 @@ describe('the warm rollover', () => {
     ;(await import('../src/control/db-records')).forgetDbs()
     await tick()
     expect(budgets()).toHaveLength(0)
+  })
+
+  // a stop that comes while the door is shut: the pods it removes do not answer, and a call to one waits for its own timeout (a minute) with every connection held at the gateway
+  const stopsSoon = () => setTimeout(() => { const d = deployment(); api.put({ ...d, spec: { ...d.spec, replicas: 0 } }) }, 30)
+
+  test('a stop while the door is shut and the old compute is being asked to stop ends the rollover at once: the door opens, and no compute is made for it', async () => {
+    database()
+    await awake()
+    roll.io.watchMs = 20
+    const real = roll.io.ctl
+    roll.io.ctl = async (ip, method, path, body, t) => {
+      if (path !== '/terminate') return real(ip, method, path, body, t)
+      ctlCalls.push({ ip, method, path, body })
+      stopsSoon()
+      return new Promise(() => {})
+    }
+    const t0 = Date.now()
+    await start('step')
+    expect(Date.now() - t0).toBeLessThan(5000)
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('its compute was stopped')
+    expect(status().message).not.toContain('a new one is started')
+    expect(status().failures).toBeUndefined()
+    expect(podsNow()).toEqual([])
+    // the next connection wakes it: the rollover did not
+    expect(deployment().spec.replicas).toBe(0)
+    expect(ctlCalls.some((c) => c.path === '/promote')).toBe(false)
+  })
+
+  test('a stop while the door is shut and the standby catches up ends the rollover at once, before the old compute is asked to stop', async () => {
+    database()
+    await awake()
+    roll.io.watchMs = 20
+    const real = roll.io.psql
+    roll.io.psql = async (pod, sql, t, db) => {
+      if (!sql.includes('pg_last_wal_replay_lsn') || status()?.phase !== 'switching') return real(pod, sql, t, db)
+      stopsSoon()
+      return new Promise<string>(() => {})
+    }
+    const t0 = Date.now()
+    await start('step')
+    expect(Date.now() - t0).toBeLessThan(5000)
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('its compute was stopped')
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+    expect(deployment().spec.replicas).toBe(0)
+  })
+
+  test('a stop while the standby carries the cache ends the rollover at once, whatever the calls to the pods it removed would have taken', async () => {
+    database()
+    await awake()
+    roll.io.watchMs = 20
+    const real = roll.io.psql
+    roll.io.psql = async (pod, sql, t, db) => {
+      if (!sql.includes('get_local_cache_state')) return real(pod, sql, t, db)
+      stopsSoon()
+      return new Promise<string>(() => {})
+    }
+    const t0 = Date.now()
+    await start('step')
+    expect(Date.now() - t0).toBeLessThan(5000)
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('its compute was stopped')
+    expect(status().message).not.toContain('the cache was not carried')
+    expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+    expect(deployment().spec.replicas).toBe(0)
   })
 
   test('a lagging standby is waited for like a long transaction', async () => {

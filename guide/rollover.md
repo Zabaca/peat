@@ -122,6 +122,9 @@ A rollover does not start, or waits, when:
 - a transaction is open: the switch waits up to `computes.rollover.wait` (2 minutes) for it to end and then puts the rollover off,
   without counting a failure. A long transaction is never cut for growth;
 - the standby cannot catch up with the writes (above): put off, no failure counted.
+- the database is stopped meanwhile (`peat stop`, the gateways' idle sleep), at any moment, the door shut or not: the rollover ends at once (it
+  does not wait out its calls to pods the stop removed), the door opens, and no compute is made for it; the next connection wakes the
+  database as after any stop. No failure is counted.
 
 ## When it stops
 

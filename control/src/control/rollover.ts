@@ -25,6 +25,8 @@ export const io = {
   /** A drill's fault that ends this layer in the middle of a rollover: the other replica takes the lease and goes on from the status. */
   crash: (): void => { console.log('rollover: the drill ends this control layer here'); process.exit(1) },
   now: () => Date.now(),
+  /** How often a call made while the door is shut looks at whether the compute was stopped under it (see `unlessStopped`). */
+  watchMs: 1000,
   /** psql as the local superuser in a pod's compute container, the SQL on stdin: what it printed. */
   async psql(pod: string, sql: string, timeoutMs = 30_000, db = 'postgres'): Promise<string> {
     const deps: ExecDeps = { server: API, token: () => readFileSync(`${SA}/token`, 'utf8').trim(), ca: readFileSync(`${SA}/ca.crt`, 'utf8') }
@@ -230,6 +232,8 @@ interface Ctx {
   terminateAsked: boolean
   /** The old compute answered the stop with the log position it stopped at: the only proof that it wrote no more. */
   oldStopped: boolean
+  /** The database's compute was scaled to none under the rollover (a person's stop, the gateways' idle sleep): the end of the rollover then makes no compute, it only takes back what the rollover made. */
+  stopped?: boolean
   /** The status says `done`: what fails after it is told and not undone (the promoted compute serves). */
   done: boolean
   /** The door was shut (status `switching`): from then on a failure is a failure of the switch, the only kind that counts against a database and against the platform. */
@@ -342,8 +346,12 @@ async function prepare(c: Ctx, oldPod: any): Promise<void> {
   await patchStatus({ metadata: { namespace: ns, name } }, { standbyPod: c.standby, pods: [c.old, c.standby], message: 'the standby is running: carrying the cache and waiting for a quiet moment' })
   forgetDbs()
   // promote wants a prewarm tried first (compute_ctl refuses a standby that has not tried it): with no endpoint storage in the spec it fails at once, which promote accepts
-  await io.ctl(standby.status.podIP, 'POST', '/lfc/prewarm', undefined, 10_000).catch(() => undefined)
-  c.cache = await carryCache(c.old, c.standby).catch((e) => `the cache was not carried: ${String(e.message ?? e).slice(0, 160)}`)
+  await unlessStopped(c, io.ctl(standby.status.podIP, 'POST', '/lfc/prewarm', undefined, 10_000).catch(() => undefined))
+  // a cache that cannot be carried is said and the rollover goes on; a stop of the database meanwhile, or the loss of the lease, is the rollover's end
+  c.cache = await unlessStopped(c, carryCache(c.old, c.standby)).catch((e) => {
+    if (e instanceof Gone || e instanceof PutOff || e instanceof NotLeading) throw e
+    return `the cache was not carried: ${String(e.message ?? e).slice(0, 160)}`
+  })
 }
 /** The standby's machine goes into the status (which every layer reads for the one-rollover-a-machine rule) before the check against the machines others hold: the rollover that was there first keeps its machines. */
 async function claimMachine(c: Ctx, oldPod: any, node: string): Promise<void> {
@@ -378,11 +386,34 @@ async function carryCache(old: string, standby: string): Promise<string> {
  * idle sleep, ends it) and the old compute's pod is: a pod replaced meanwhile (a machine lost) would be made again by the Deployment from the rollover's template, as a replica, and the database would have no writer.
  */
 async function assertServing(c: Ctx): Promise<void> {
-  leading(`rollover ${c.ns}/${c.name}`)
-  const dep = await kube('GET', depPath(c.name))
-  if (dep.status !== 200 || dep.json.spec.replicas !== 1) throw new Gone('its compute was stopped meanwhile')
+  await assertRunning(c)
   const old = (await podsOf(c.name)).find((p) => p.metadata.name === c.old)
   if (!old || old.metadata.deletionTimestamp) throw new PutOff(`the compute being replaced (${c.old}) was replaced meanwhile: the rollover is put back so that the Deployment makes the next compute as a primary`)
+}
+/** The database's compute is still wanted: the Deployment is there and asks for one pod. A stop (a person's, the gateways' idle sleep) takes that away, and it is said on the rollover (`stopped`). */
+async function assertRunning(c: Ctx): Promise<void> {
+  leading(`rollover ${c.ns}/${c.name}`)
+  const dep = await kube('GET', depPath(c.name))
+  if (dep.status !== 200 || dep.json.spec.replicas !== 1) { c.stopped = true; throw new Gone('its compute was stopped meanwhile') }
+}
+/**
+ * A call made while the door is shut (the standby's catch-up, the old compute's stop, the standby's promotion), ended the moment the database's compute is stopped under it. A pod that a stop has removed does not
+ * answer, and a call to it waits for its own timeout (a minute) with the door shut and every connection held at the gateway: a client that woke the database after its stop waited the whole minute for a door that
+ * kept nothing. Before the old compute was asked to stop, the pod's own loss ends it too (as everywhere else in the rollover). The call goes on in the background and its answer is dropped.
+ */
+async function unlessStopped<T>(c: Ctx, call: Promise<T>): Promise<T> {
+  let over = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const watch = new Promise<never>((_, reject) => {
+    const look = () => {
+      if (over) return
+      ;(c.terminateAsked ? assertRunning(c) : assertServing(c)).then(() => { if (!over) timer = setTimeout(look, io.watchMs) }, (e) => { if (!over) reject(e) })
+    }
+    timer = setTimeout(look, io.watchMs)
+  })
+  watch.catch(() => undefined)
+  call.catch(() => undefined)
+  try { return await Promise.race([call, watch]) } finally { over = true; if (timer) clearTimeout(timer) }
 }
 /** The standby's log against the safekeepers' commit position, in bytes: how far behind it is, and where its replay is; null where either is not known. */
 async function measure(c: Ctx): Promise<{ lag: number | null; replay: bigint | null }> {
@@ -425,11 +456,11 @@ async function switchOver(c: Ctx): Promise<void> {
   // the standby's lag is measured again, with the door shut, right before the old compute is asked to stop: the writes that went on while the door was being shut may have outrun the standby, and compute_ctl's promotion
   // waits for the old compute's last position only 20 s. A standby that cannot catch up in a moment is not asked to take over: the old compute has not been touched, and the rollover is put off (no failure).
   // it must be within reach and moving: a standby that is a few bytes behind but not replaying (a stalled replay) would not reach the position the old compute stops at, however small the gap looks
-  let seen = await measure(c)
+  let seen = await unlessStopped(c, measure(c))
   for (const until = io.now() + CATCH_UP_MS; ;) {
     await io.sleep(500)
     leading(`rollover ${ns}/${name}: catching up`)
-    const now = await measure(c)
+    const now = await unlessStopped(c, measure(c))
     const moving = seen.replay !== null && now.replay !== null && now.replay > seen.replay
     if (now.lag !== null && now.lag <= MAX_LAG_BYTES && (now.lag === 0 || moving)) break
     if (io.now() > until) throw new PutOff(`the standby could not catch up with the old compute's writes before the switch (${now.lag === null ? 'its position is unknown' : `${now.lag} bytes behind${moving ? '' : ', and its replay is not moving'}`}): the old compute was not stopped`)
@@ -440,7 +471,7 @@ async function switchOver(c: Ctx): Promise<void> {
   c.terminateAsked = true
   await patchStatus({ metadata: { namespace: ns, name } }, { terminateAskedAt: isoNow() })
   // the old compute is stopped before the new one writes: Postgres shuts down, then the safekeepers elect at a higher term (which fences it for good) and the position it flushed is answered
-  const term = await io.ctl(c.oldIP, 'POST', '/terminate', undefined, 60_000).catch((e) => ({ status: 0, json: { error: String(e) } }))
+  const term = await unlessStopped(c, io.ctl(c.oldIP, 'POST', '/terminate', undefined, 60_000).catch((e) => ({ status: 0, json: { error: String(e) } })))
   const lsn: string | undefined = (term.status === 200 || term.status === 201) && typeof term.json?.lsn === 'string' && LSN.test(term.json.lsn) ? term.json.lsn : undefined
   // only that answer proves that the old compute wrote no more, at the position the standby must reach: any other (no answer, a refusal, an answer with no position) takes the cold way, as every replacement did:
   // the standby is not promoted, every pod of the database is removed, and the next compute's own start settles the log with the safekeepers
@@ -453,16 +484,17 @@ async function switchOver(c: Ctx): Promise<void> {
   const promoted = { ...cfg.spec, cluster: { ...cfg.spec.cluster, postgresql_conf: withoutComments(String(cfg.spec.cluster.postgresql_conf)) } }
   // a drill's fault: a position far past what the standby can reach, so that its promotion gives up (after the 20 s it waits)
   const asked = c.fault === 'promote' ? lsnText(lsnNum(lsn) + 2n ** 40n) : lsn
-  const pr = await io.ctl(c.standbyIP!, 'POST', '/promote', { spec: promoted, wal_flush_lsn: asked }, 60_000).catch((e) => ({ status: 0, json: { error: String(e) } }))
+  const pr = await unlessStopped(c, io.ctl(c.standbyIP!, 'POST', '/promote', { spec: promoted, wal_flush_lsn: asked }, 60_000).catch((e) => ({ status: 0, json: { error: String(e) } })))
   if (pr.status !== 200) {
     // compute_ctl's promotion ends by applying the new spec, and that last step has panicked in every build read (it blocks on the async runtime it runs in) AFTER Postgres was promoted and elected at its new
     // term. So a failed answer is not taken for a failed promotion: the standby is asked whether it is now a writable primary, and when it is, the spec is applied by /configure, which runs that step where it can.
-    if (!(await writable(c))) throw new Error(`the standby was not promoted: ${pr.status} ${JSON.stringify(pr.json).slice(0, 200)}`)
-    await applySpec(c)
+    if (!(await unlessStopped(c, writable(c)))) throw new Error(`the standby was not promoted: ${pr.status} ${JSON.stringify(pr.json).slice(0, 200)}`)
+    await unlessStopped(c, applySpec(c))
     c.note = `compute_ctl's promotion ended in its reconfigure step (${JSON.stringify(pr.json).slice(0, 80)}): the spec was applied by /configure`
   }
   const t1 = io.now()
   for (;;) {
+    await assertRunning(c)
     leading(`rollover ${ns}/${name}: the promoted standby`)
     const p = (await podsOf(name)).find((x) => x.metadata.name === c.standby)
     if (p && podReady(p)) return
@@ -525,7 +557,7 @@ async function putBack(c: Ctx, e: unknown): Promise<void> {
   // only a failure of the switch itself counts, against the database and against the platform: the door was shut and the rollover did not end with the standby serving. A check that failed, a standby that
   // was not made, no room, a long transaction, a catch-up that did not come: each is a put-off, the old compute untouched, and counts nothing (a tenant can make a check fail; it must not stop anyone's rollovers).
   const gone = e instanceof Gone, putOff = e instanceof PutOff || (!gone && !c.switching)
-  console.log(`rollover ${ns}/${name}: ${gone ? 'ended' : putOff ? 'put off' : 'put back'}: ${msg}${c.terminateAsked ? ' (the old compute had been asked to stop: a new one is started at once)' : ''}`)
+  console.log(`rollover ${ns}/${name}: ${gone ? 'ended' : putOff ? 'put off' : 'put back'}: ${msg}${c.terminateAsked && !c.stopped ? ' (the old compute had been asked to stop: a new one is started at once)' : ''}`)
   let cleanupFailed = ''
   try { await cleanup(c) } catch (x) {
     if (x instanceof NotLeading) { console.log(`rollover ${ns}/${name}: ${x.message}`); return }
@@ -596,7 +628,8 @@ async function cleanup(c: Ctx): Promise<void> {
     await keys()
     const d = await getDb(name)
     leading(`rollover ${c.ns}/${name}: the new compute`)
-    if (d) await startCompute(d)
+    // a compute stopped under the rollover stays stopped: the next connection wakes it
+    if (d && !c.stopped) await startCompute(d)
     return
   }
   // the Deployment as it was: the standby's ReplicaSet is scaled down by the Deployment's own controller
