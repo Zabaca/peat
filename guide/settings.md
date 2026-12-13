@@ -137,6 +137,7 @@ One Peat platform: its storage, its control layer, its gateways and how its data
     - **`putOff`** (text): How long a put-off rollover waits before it is tried again. A duration (15m). Default: `15m`.
     - **`failuresPerDay`** (number): Rollovers of one database that may fail in a day before it stops starting them by itself and asks a person (status.rollover says so; requests.rollover asks again). Default: `3`.
     - **`staleAfter`** (text): With no upgrades.restartHours: how long after a compute is first seen stale it is rolled. A duration (24h). Default: `24h`.
+    - **`resumeAfter`** (text): Clears the platform-wide stop of automatic rollovers: set it to the time now (an RFC 3339 date and time) and the failed switches before it are not counted. Only the platform operator does this: no rollover of any database, a person's included, clears the stop.
 - **`databases`** (group): How databases are kept.
   - **`deleteHold`** (text): How long a deleted database's data stays in the store before it is removed: a duration (7d, 36h), or never. Default: `7d`.
 - **`upgrades`** (group): How an upgrade moves.
@@ -193,4 +194,4 @@ A database on the platform. Its name is the object's name (1 to 31 lowercase let
   - **`rehearseMove`** (text): Copy and compare to a newer version without shutting the door or switching, to learn how long the move would take: the version, then @ and anything (19@2026-12-01T12:00:00Z; a new value asks again).
   - **`retryMove`** (text): Try a failed move again (a new value asks again).
   - **`moveBack`** (text): Go back to the version the last move came from, while its old copy is kept: refused when the database was written since the move (a new value asks again).
-  - **`rollover`** (text): Replace its running compute now by a warm one (a new value asks again; peat rollover &lt;name&gt; sets it), at any hour. It waits for a free machine and for a moment with no long transaction; it clears the failures and the stop counted against the database. A database with unlogged tables that hold rows is not rolled unless the value ends in " unlogged" (peat rollover &lt;name&gt; --unlogged): their rows are in no log, and come up empty.
+  - **`rollover`** (text): Replace its running compute now by a warm one (a new value asks again; peat rollover &lt;name&gt; sets it), at any hour. It waits for a free machine and for a moment with no long transaction; one that ends well clears the failures and the stop counted against the database (one that is only put off clears nothing). A database with unlogged tables that hold rows is not rolled unless the value ends in " unlogged" (peat rollover &lt;name&gt; --unlogged): their rows are in no log, and come up empty.

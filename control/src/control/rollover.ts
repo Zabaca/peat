@@ -5,11 +5,12 @@ import { readFileSync } from 'node:fs'
 import { exec, type ExecDeps } from '../exec'
 import { type Db } from '../records'
 import { markOf, planStart, type StartPlan, stepIndexOf } from '../steps'
-import { allowsUnlogged, beforeKey, DATABASES_SQL, FAULT_ENV, faultFor, isStandbyPod, platformStop, quietFrom, QUIET_SQL, ROLL_LABEL, type RolloverStatus, rolloverActive, rolloverVerdict, type RolloverVerdict, staleReason, standbyKey, UNLOGGED_SQL, unloggedFrom, withoutComments } from '../rollover'
+import { allowsUnlogged, beforeKey, DATABASES_SQL, databasesFrom, FAULT_ENV, faultFor, isStandbyPod, platformStop, psqlCommand, quietFrom, QUIET_SQL, ROLL_LABEL, type RolloverStatus, rolloverActive, rolloverVerdict, type RolloverVerdict, staleReason, standbyKey, UNLOGGED_SQL, unloggedFrom, withoutComments } from '../rollover'
 import { windowAt } from '../quiet-hours'
 import { COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, COMPUTE_SETTINGS_STAMP, CACHE_RULE, CNS, QUIET_HOURS, RESTART_HOURS, ROLLOVER, STEP_SETTINGS } from './config'
 import { API, kube, ok, SA } from './cluster'
-import { dbObjects, forgetDbs, getDb, markAwake, patchDbStatus, recordOf } from './db-records'
+import { GROUP } from '../names'
+import { dbObjects, forgetDbs, getDb, patchDbStatus, recordOf } from './db-records'
 import { adminToken, buildSpec, commitLsnOf, computePodTemplate, depPath, placeableBytes, podReady, podsOf, sizeFor, startOf, storeSpec, withComputeLock } from './compute'
 import { isStopping, recordStep, startCompute, stopCompute, stopThroughDoor } from './database'
 import { forgetAddrs, forgetClusters } from './gateway-view'
@@ -26,7 +27,7 @@ export const io = {
   /** psql as the local superuser in a pod's compute container, the SQL on stdin: what it printed. */
   async psql(pod: string, sql: string, timeoutMs = 30_000, db = 'postgres'): Promise<string> {
     const deps: ExecDeps = { server: API, token: () => readFileSync(`${SA}/token`, 'utf8').trim(), ca: readFileSync(`${SA}/ca.crt`, 'utf8') }
-    const command = ['psql', '-h', '127.0.0.1', '-U', 'cloud_admin', '-d', db, '-X', '-At', '-v', 'ON_ERROR_STOP=1', '-f', '-']
+    const command = psqlCommand(db)
     // an exec refused before it starts is asked again for up to a minute: the operator grants exec on a standby only when it next passes over the Database, which is a few seconds after the pod exists
     let r = await exec(deps, CNS, pod, 'compute', command, sql, timeoutMs)
     for (let i = 0; i < 60 && r.code === -1 && !r.status; i++) { await io.sleep(1000); r = await exec(deps, CNS, pod, 'compute', command, sql, timeoutMs) }
@@ -52,8 +53,6 @@ const STANDBY_WAIT_MS = Number(process.env['ROLLOVER_STANDBY_WAIT_MS'] ?? '30000
 const UNPLACED_MS = Number(process.env['ROLLOVER_UNPLACED_MS'] ?? '30000')
 /** How long the standby may take, once promoted, to be Ready. */
 const PROMOTED_WAIT_MS = Number(process.env['ROLLOVER_PROMOTED_WAIT_MS'] ?? '60000')
-/** How long every pod of a database is waited for to be gone before a new compute is made after a stop that was not proven. */
-const GONE_WAIT_MS = Number(process.env['ROLLOVER_GONE_WAIT_MS'] ?? '90000')
 /** How far behind the safekeepers' commit position a standby may be at the switch: its promotion waits for the log up to the old compute's last position, 20 s at most (compute_ctl's own limit). */
 const MAX_LAG_BYTES = 8 * 1024 * 1024
 /** How long, with the door shut, the standby is given to come within `MAX_LAG_BYTES` before the switch is put off. */
@@ -67,8 +66,8 @@ const lsnNum = (l: string): bigint => { const [a, b] = l.split('/'); return BigI
 const lsnText = (n: bigint): string => `${(n >> 32n).toString(16).toUpperCase()}/${(n & 0xffffffffn).toString(16).toUpperCase()}`
 const isoNow = () => new Date(io.now()).toISOString()
 const LSN = /^[0-9A-F]+\/[0-9A-F]+$/i
-/** A rollover that does not go on, and is tried again after the put-off: with `failure` it counts against the database, without it (no room, no quiet moment, unlogged rows) it does not. */
-class PutOff extends Error { constructor(msg: string, readonly failure = false, readonly unlogged?: number) { super(msg) } }
+/** A rollover that does not go on, and is tried again after the put-off (no room, no quiet moment, a check that failed, unlogged rows): it counts against nothing, and the old compute is as it was. */
+class PutOff extends Error { constructor(msg: string, readonly unlogged?: number) { super(msg) } }
 /** The rollover took the stop of its own database: the compute it was making is gone. */
 class Gone extends Error {}
 
@@ -122,7 +121,7 @@ export async function reconcileRollovers(): Promise<void> {
   const objects = await dbObjects()
   const pods = await listPods()
   const placeable = await placeableBytes().catch(() => undefined)
-  const stop = platformStop(objects)?.message ?? null
+  const stop = platformStop(objects, ROLLOVER.resumeAfter)?.message ?? null
   for (const o of objects) {
     const name = String(o.metadata.name), key = keyOf(o.metadata.namespace, name)
     if (rolloversRunning.has(key)) continue
@@ -143,7 +142,12 @@ function start(key: string, p: Promise<void>) { rolloversRunning.set(key, p); vo
 /** Says in the status that a rollover waits (and why), once per change of reason. */
 async function noteWaiting(o: any, v: Extract<RolloverVerdict, { kind: 'wait' | 'stopped' }>): Promise<void> {
   const r: RolloverStatus = o.status?.rollover ?? {}
-  if (v.kind === 'stopped') { if (r.phase !== 'stopped' || r.message !== v.message) await patchStatus(o, { phase: 'stopped', message: v.message }); return }
+  if (v.kind === 'stopped') {
+    // kept until a rollover of it ends well (a person's request that is put off does not clear it), and told once as an event
+    if (r.phase !== 'stopped' || r.message !== v.message || !r.stoppedAt) await patchStatus(o, { phase: 'stopped', message: v.message, stoppedAt: r.stoppedAt ?? isoNow() })
+    if (!r.stoppedAt) await raiseEvent(o, 'RolloverStopped', v.message)
+    return
+  }
   if (!v.message) { if (r.staleSince) await patchStatus(o, { staleSince: null }); return }
   const phase = r.phase === 'failed' || r.phase === 'stopped' ? r.phase : 'waiting'
   if (r.message === v.message && r.phase === phase && (v.staleSince === undefined || r.staleSince)) return
@@ -159,6 +163,8 @@ interface Ctx {
   oldStopped: boolean
   /** The status says `done`: what fails after it is told and not undone (the promoted compute serves). */
   done: boolean
+  /** The door was shut (status `switching`): from then on a failure is a failure of the switch, the only kind that counts against a database and against the platform. */
+  switching: boolean
   standby?: string; standbyIP?: string; sessions: number; oldMax: number; cache?: string; note?: string; fault?: string; doorAt?: number; cfg?: { spec: any; compute_ctl_config: any }
   /** Unlogged tables with rows, as last counted (undefined: not counted), and whether a person said to go ahead with them. */
   unlogged?: number; allowUnlogged: boolean
@@ -175,11 +181,12 @@ export async function rollOver(o: any, pod: any, v: Extract<RolloverVerdict, { k
   if (!d) return
   const id = `r-${hex()}`
   const oldPod = String(pod.metadata.name), node = String(pod.spec.nodeName)
-  const fails = v.resetFailures ? 0 : (o.status?.rollover?.failures ?? 0)
-  const since = v.resetFailures ? undefined : o.status?.rollover?.failuresSince
+  // the failures and the stop are the database's until a rollover of it ends well: a start (a person's too) keeps them
+  const fails = o.status?.rollover?.failures ?? 0
+  const since = o.status?.rollover?.failuresSince
   holding.set(key, [node])
   // a fault is read from the control layer's own environment, never from the object (an owner can write that)
-  const ctx: Ctx = { ns, name, id, d, trigger: v.trigger, old: oldPod, oldIP: String(pod.status.podIP), plan: undefined as unknown as StartPlan, terminateAsked: false, oldStopped: false, done: false, sessions: 0, oldMax: Number(o.status?.step?.maxConnections) || 0, fault: faultFor(process.env[FAULT_ENV], name), allowUnlogged: v.trigger === 'command' && allowsUnlogged(o.spec?.requests?.rollover) }
+  const ctx: Ctx = { ns, name, id, d, trigger: v.trigger, old: oldPod, oldIP: String(pod.status.podIP), plan: undefined as unknown as StartPlan, terminateAsked: false, oldStopped: false, done: false, switching: false, sessions: 0, oldMax: Number(o.status?.step?.maxConnections) || 0, fault: faultFor(process.env[FAULT_ENV], name), allowUnlogged: v.trigger === 'command' && allowsUnlogged(o.spec?.requests?.rollover) }
   try {
     leading(`rollover ${key}`)
     await patchDbStatus(ns, name, {
@@ -203,15 +210,16 @@ export async function rollOver(o: any, pod: any, v: Extract<RolloverVerdict, { k
 
 /** Unlogged tables that hold rows, summed over the compute's databases: their rows are in no log, so a rollover empties them as any restart does. */
 async function unloggedRows(pod: string): Promise<number> {
-  const names = (await io.psql(pod, DATABASES_SQL)).split('\n').map((l) => l.trim()).filter(Boolean)
+  const names = databasesFrom(await io.psql(pod, DATABASES_SQL))
   let n = 0
   for (const db of names) n += unloggedFrom(await io.psql(pod, UNLOGGED_SQL, 30_000, db))
   return n
 }
 /** A rollover that would empty unlogged tables does not run unless a person said so (`peat rollover --unlogged`): an automatic one waits for a sleep, the restart hours or a person; a person's is told why it did not run. */
 async function refuseUnlogged(c: Ctx): Promise<void> {
-  c.unlogged = await unloggedRows(c.old)
-  if (c.unlogged > 0 && !c.allowUnlogged) throw new PutOff(`${c.unlogged} unlogged table(s) hold rows, which a rollover empties as any restart does: ${c.trigger === 'command' ? 'ask again with peat rollover <name> --unlogged to go ahead' : 'it waits for a sleep, the restart hours or a person (peat rollover <name> --unlogged)'}`, false, c.unlogged)
+  // a check that cannot be made (a table a tenant holds locked, a database that does not answer) is not a reason to roll and not a failure: the rollover is put off
+  c.unlogged = await unloggedRows(c.old).catch((e) => { if (e instanceof NotLeading) throw e; throw new PutOff(`whether unlogged tables hold rows could not be read (${String((e as any)?.message ?? e).slice(0, 120)}): it is not rolled, and tried again after the put-off`) })
+  if (c.unlogged > 0 && !c.allowUnlogged) throw new PutOff(`${c.unlogged} unlogged table(s) hold rows, which a rollover empties as any restart does: ${c.trigger === 'command' ? 'ask again with peat rollover <name> --unlogged to go ahead' : 'it waits for a sleep, the restart hours or a person (peat rollover <name> --unlogged)'}`, c.unlogged)
 }
 
 /** The standby: its spec, its pod (a pod of the same Deployment, made from a template with the rollover's label), and its cache. */
@@ -251,7 +259,7 @@ async function prepare(c: Ctx, oldPod: any): Promise<void> {
       const st = await io.ctl(standby.status.podIP, 'GET', '/status', undefined, 5000).catch(() => null)
       if (st?.status === 200 && st.json.status === 'running') break
     }
-    if (io.now() - t0 > waitMs) throw new PutOff(`the standby was not running in ${Math.round(waitMs / 1000)} s`, true)
+    if (io.now() - t0 > waitMs) throw new PutOff(`the standby was not running in ${Math.round(waitMs / 1000)} s`)
     await io.sleep(1000)
   }
   c.standby = String(standby.metadata.name)
@@ -315,20 +323,15 @@ const lagOf = async (c: Ctx): Promise<number | null> => (await measure(c)).lag
 /** The switch: wait for a quiet moment, shut the door, stop the old compute, promote the standby at the position the old one stopped at, and wait for it to be Ready. */
 async function switchOver(c: Ctx): Promise<void> {
   const { ns, name, d } = c
-  let t0 = io.now()
+  const t0 = io.now()
   let q: { sessions: number; oldestMs: number } | null = null
   let lag: number | null = null
-  let toldQuiet = false
   for (;;) {
     await assertServing(c)
     // the platform's own doing (a release's stale compute) never switches inside the quiet hours, and one that is under way when they begin waits for them to end; a person's request and a person's resize go at once
     const quiet = c.trigger === 'release' ? windowAt(QUIET_HOURS, new Date(io.now())) : null
-    if (quiet) {
-      if (!toldQuiet) { toldQuiet = true; await patchStatus({ metadata: { namespace: ns, name } }, { message: `the standby is ready: the switch waits for the end of the platform's quiet hours (${quiet.start} to ${quiet.end})` }) }
-      t0 = io.now()
-      await io.sleep(5000)
-      continue
-    }
+    // quiet hours that begin while the standby waits put the rollover off and remove the standby (it is not kept running, holding a machine's memory, for hours): it starts again after they end
+    if (quiet) throw new PutOff(`the platform's quiet hours began (${quiet.start} to ${quiet.end}): the standby is removed and the old compute serves on; it is tried again after they end`)
     q = quietFrom(await io.psql(c.old, QUIET_SQL).catch(() => ''))
     lag = await lagOf(c)
     if (q && q.oldestMs <= ROLLOVER.longTransactionMs && lag !== null && lag <= MAX_LAG_BYTES) break
@@ -339,6 +342,7 @@ async function switchOver(c: Ctx): Promise<void> {
   // unlogged tables that got rows since the start are not emptied by an automatic rollover either
   await refuseUnlogged(c)
   leading(`rollover ${ns}/${name}: the door`)
+  c.switching = true
   // the door: no address is handed for the database while it switches (a connection waits at the gateway, as for a database that starts), and no hook touches its computes
   await patchStatus({ metadata: { namespace: ns, name } }, { phase: 'switching', switchedAt: isoNow(), message: 'switching: the old compute is being stopped and the standby promoted' })
   forgetDbs(); forgetAddrs(); forgetClusters()
@@ -414,7 +418,7 @@ async function finish(c: Ctx): Promise<void> {
   const gap = c.doorAt ? io.now() - c.doorAt : undefined
   await patchStatus({ metadata: { namespace: ns, name } }, {
     phase: 'done', completed: c.id, endedAt: isoNow(), message: `rolled over to ${c.standby}: ${c.cache ?? 'its cache was not carried'}${c.note ? `; ${c.note}` : ''}${c.unlogged ? `; ${c.unlogged} unlogged table(s) came up empty, as they do after any restart` : ''}`,
-    pods: null, nodes: null, ...(gap !== undefined ? { gapMs: gap } : {}), sessionsCut: c.sessions, ...(c.cache ? { cache: c.cache } : {}), failures: null, failuresSince: null, putOffUntil: null, staleSince: null, unlogged: null,
+    pods: null, nodes: null, ...(gap !== undefined ? { gapMs: gap } : {}), sessionsCut: c.sessions, ...(c.cache ? { cache: c.cache } : {}), failures: null, failuresSince: null, stoppedAt: null, putOffUntil: null, staleSince: null, unlogged: null,
   })
   // from here the standby serves and the status says so: nothing below puts anything back (a failure is told, never undone: undoing it would take down the compute that serves)
   c.done = true
@@ -444,8 +448,10 @@ async function putBack(c: Ctx, e: unknown): Promise<void> {
   if (e instanceof NotLeading) { console.log(`rollover ${ns}/${name}: ${e.message}`); return }
   const msg = String((e as any)?.message ?? e).slice(0, 300)
   if (c.done) { console.log(`rollover ${ns}/${name}: after the end: ${msg}`); return }
-  const gone = e instanceof Gone, putOff = e instanceof PutOff && !e.failure
-  console.log(`rollover ${ns}/${name}: ${gone ? 'ended' : 'put back'}: ${msg}${c.terminateAsked ? ' (the old compute had been asked to stop: a new one is made once every pod is gone)' : ''}`)
+  // only a failure of the switch itself counts, against the database and against the platform: the door was shut and the rollover did not end with the standby serving. A check that failed, a standby that
+  // was not made, no room, a long transaction, a catch-up that did not come: each is a put-off, the old compute untouched, and counts nothing (a tenant can make a check fail; it must not stop anyone's rollovers).
+  const gone = e instanceof Gone, putOff = e instanceof PutOff || (!gone && !c.switching)
+  console.log(`rollover ${ns}/${name}: ${gone ? 'ended' : putOff ? 'put off' : 'put back'}: ${msg}${c.terminateAsked ? ' (the old compute had been asked to stop: a new one is started at once)' : ''}`)
   let cleanupFailed = ''
   try { await cleanup(c) } catch (x) {
     if (x instanceof NotLeading) { console.log(`rollover ${ns}/${name}: ${x.message}`); return }
@@ -459,39 +465,45 @@ async function putBack(c: Ctx, e: unknown): Promise<void> {
   const fresh = !Number.isFinite(day) || io.now() - day >= 86_400_000
   const failures = (failed ? ((fresh ? 0 : r.failures ?? 0) + 1) : (fresh ? 0 : r.failures ?? 0))
   if (failed) bump('rollover_failures_total')
-  const why = c.terminateAsked ? `failed after the old compute was asked to stop, so a new one was made from the stored spec (a cold start): ${msg}` : `failed, put back: ${msg}`
+  const why = c.terminateAsked ? `failed after the old compute was asked to stop, so a new one was started at once (a cold start): ${msg}` : `failed, put back: ${msg}`
+  const message = `${failed ? why : gone ? `ended: ${msg}` : `put off: ${msg}`}${cleanupFailed ? `; the cleanup did not finish: ${cleanupFailed}` : ''}`
   await patchStatus({ metadata: { namespace: ns, name } }, {
-    phase: failed ? 'failed' : 'waiting', message: `${failed ? why : gone ? `ended: ${msg}` : `put off: ${msg}`}${cleanupFailed ? `; the cleanup did not finish: ${cleanupFailed}` : ''}`, pods: null, nodes: null, standbyPod: null,
+    phase: failed ? 'failed' : 'waiting', message, pods: null, nodes: null, standbyPod: null,
     // every end of an automatic rollover that is not a success is put off: the next loop does not start at once. A person's request is answered and not asked again by itself, so it leaves no put-off
     // behind to hold the rollover an owner's resize starts next
     putOffUntil: c.trigger === 'command' ? null : new Date(io.now() + ROLLOVER.putOffMs).toISOString(),
     ...(failed ? { endedAt: isoNow() } : {}), ...(c.unlogged !== undefined ? { unlogged: c.unlogged || null } : {}),
+    // what the platform's stop reads: kept through later rollovers that end well
+    ...(failed && c.trigger !== 'command' ? { switchFailedAt: isoNow() } : {}),
     failures: failures || null, failuresSince: failures ? (fresh ? isoNow() : r.failuresSince ?? isoNow()) : null,
   }).catch(() => undefined)
   forgetDbs(); forgetAddrs(); forgetClusters()
+  // a person finds out without reading the status: an event on the Database
+  if (failed && obj) await raiseEvent(obj, 'RolloverFailed', `${message}${failures >= ROLLOVER.failuresPerDay ? '; it starts no more rollovers by itself until one of it ends well' : ''}`)
 }
-/** Waits until no pod of a database is left (not one that is ending either), up to `GONE_WAIT_MS`: the one thing that says no writer is left. */
-async function allGone(c: Ctx): Promise<boolean> {
-  for (const until = io.now() + GONE_WAIT_MS; io.now() < until;) {
-    leading(`rollover ${c.ns}/${c.name}: waiting for the pods to end`)
-    if ((await podsOf(c.name)).length === 0) return true
-    await io.sleep(1000)
-  }
-  return (await podsOf(c.name)).length === 0
+/** An event on the Database (`kubectl describe database <name>` and `kubectl get events` show it): best effort, never a reason for anything else to fail. */
+async function raiseEvent(o: any, reason: string, message: string): Promise<void> {
+  const ns = String(o.metadata.namespace), now = isoNow()
+  await kube('POST', `/api/v1/namespaces/${ns}/events`, {
+    apiVersion: 'v1', kind: 'Event', metadata: { generateName: `${o.metadata.name}.`, namespace: ns },
+    involvedObject: { apiVersion: `${GROUP}/v1alpha1`, kind: 'Database', name: o.metadata.name, namespace: ns, uid: o.metadata.uid },
+    reason, message: message.slice(0, 1000), type: 'Warning', source: { component: 'peat-control' }, firstTimestamp: now, lastTimestamp: now, count: 1,
+  }).catch(() => undefined)
 }
 /** The Deployment as it was before the rollover (kept in the Secret before it was patched). */
 async function putDeploymentBack(c: Ctx, sec: { status: number; json: any }): Promise<void> {
   const raw = sec.status === 200 ? sec.json.data?.[beforeKey(c.id)] : undefined
   const dep = await kube('GET', depPath(c.name))
-  if (raw && dep.status === 200 && dep.json.spec?.template?.metadata?.labels?.[ROLL_LABEL] === c.id) {
-    const before = JSON.parse(Buffer.from(raw, 'base64').toString())
-    await patchDeployment(c.name, [{ op: 'replace', path: '/spec/template', value: before.template }, { op: 'replace', path: '/spec/strategy', value: before.strategy }])
-  }
+  if (!raw || dep.status !== 200) return
+  const before = JSON.parse(Buffer.from(raw, 'base64').toString())
+  // the template only while it is still the rollover's (a compute started meanwhile, by a wake, has its own template, which is left); the strategy is the compute's own either way
+  const mine = dep.json.spec?.template?.metadata?.labels?.[ROLL_LABEL] === c.id
+  await patchDeployment(c.name, [...(mine ? [{ op: 'replace', path: '/spec/template', value: before.template }] : []), { op: 'replace', path: '/spec/strategy', value: before.strategy }])
 }
 /**
  * Takes back what a rollover made: its standby, the Deployment's template and strategy, the keys. Every step tolerates being done already, and a lost lease ends it (NotLeading).
  * Once the old compute was asked to stop (`terminateAsked`) it is the cold way instead: nothing proves that no writer is left, so the database's compute is scaled to none, every pod (the old, the standby that may
- * have been promoted) is deleted and waited for until it is GONE, and only then is a new compute made, by a start as any wake makes it. When the pods cannot be confirmed gone the database is left stopped (it starts at its next connection) and the status says so.
+ * have been promoted) is deleted, and a new compute is started at once, by a start as any wake makes it (a fresh spec, and a start of a primary settles the log with the safekeepers at a higher term, which fences what is left).
  */
 async function cleanup(c: Ctx): Promise<void> {
   const { name, id } = c
@@ -499,12 +511,12 @@ async function cleanup(c: Ctx): Promise<void> {
   const sec = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${name}`)
   const keys = async () => { if (sec.status === 200) await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${name}`, { data: { [standbyKey(id)]: null, [beforeKey(id)]: null } }, 'application/merge-patch+json') }
   if (c.terminateAsked) {
+    // every pod of the database is ended (the old, and the standby that may have been promoted) and a compute is started at once, as every replacement of a compute starts one: its start settles the log with the
+    // safekeepers at a higher term, which fences any writer that is left (the old compute, a promoted standby) for good. Nothing waits for the pods to be gone: a wake meanwhile starts the same compute.
     await stopCompute(name, false, false)
-    const gone = await allGone(c)
     await putDeploymentBack(c, sec)
     await keys()
     const d = await getDb(name)
-    if (!gone) { if (d) markAwake(d, false); throw new Error(`the pods of ${name} were not all gone in ${Math.round(GONE_WAIT_MS / 1000)} s, so no new compute was made: it is left stopped and starts at its next connection`) }
     leading(`rollover ${c.ns}/${name}: the new compute`)
     if (d) await startCompute(d)
     return
@@ -528,7 +540,7 @@ export async function resumeRollover(o: any): Promise<void> {
   if (!d || !r.id || !r.oldPod) return
   const key = keyOf(ns, name)
   holding.set(key, r.nodes ?? [])
-  const ctx: Ctx = { ns, name, id: r.id, d, trigger: String(r.kind ?? ''), old: r.oldPod, oldIP: '', plan: undefined as unknown as StartPlan, terminateAsked: false, oldStopped: false, done: false, sessions: 0, oldMax: 0, standby: r.standbyPod, allowUnlogged: true }
+  const ctx: Ctx = { ns, name, id: r.id, d, trigger: String(r.kind ?? ''), old: r.oldPod, oldIP: '', plan: undefined as unknown as StartPlan, terminateAsked: false, oldStopped: false, done: false, switching: false, sessions: 0, oldMax: 0, standby: r.standbyPod, allowUnlogged: true }
   try {
     leading(`rollover ${key}`)
     const pods = await podsOf(name)
@@ -539,6 +551,7 @@ export async function resumeRollover(o: any): Promise<void> {
     // switching: the old compute was asked to stop only when the status says so (written before the ask); before that nothing was touched, and it serves on
     if (!r.terminateAskedAt) throw new PutOff('the control layer was restarted during the switch, before the old compute was asked to stop: put back')
     ctx.terminateAsked = true
+    ctx.switching = true
     if (standby && podReady(standby)) {
       // the standby serves (promoted: it is Ready only as a writable primary): the spec is applied as the normal path applies it, then the rollover ends as it would have
       ctx.standby = String(standby.metadata.name)

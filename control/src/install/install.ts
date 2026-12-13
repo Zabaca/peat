@@ -73,6 +73,8 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
         { apiGroups: [''], resources: ['nodes'], verbs: ['get', 'list', 'watch', 'patch'] },
         // a node's stats, as its kubelet gives them: held so that it can be given to the account peat-stats (what the control layer shows a kubelet)
         { apiGroups: [''], resources: ['nodes/stats'], verbs: ['get'] },
+        // an event on a Database (the control layer's, when a rollover fails or stops): held so that it can be given
+        { apiGroups: [''], resources: ['events'], verbs: ['create'] },
         { apiGroups: ['apps'], resources: ['deployments', 'statefulsets'], verbs: ALL },
         { apiGroups: ['batch'], resources: ['jobs'], verbs: ALL },
         { apiGroups: ['networking.k8s.io'], resources: ['networkpolicies'], verbs: ALL },

@@ -1103,10 +1103,10 @@ describe('the warm rollover', () => {
   let view: typeof import('../src/control/gateway-view')
   let hooks: typeof import('../src/control/hooks')
   const ctlCalls: { ip: string; method: string; path: string; body?: any }[] = []
-  const psqlCalls: { pod: string; sql: string }[] = []
+  const psqlCalls: { pod: string; sql: string; db?: string }[] = []
   let clock = 0
   /** What the test's world does: what compute_ctl answers (by path), what psql answers, and whether the standby's pod ever appears. */
-  const world = { pendingSteps: 0, standbyScheduledFirst: false, standbyAppears: true, terminateThrows: false, terminateLsn: '0/5000010' as string | null, standbyPending: false, promoteStatus: 200, terminateStatus: 200, oldStatusAfterTerminate: 'terminated', quiet: '2|100', replay: '0/5000000', cacheState: 'QUJD', terminated: false, promoted: false, pgUp: false, unlogged: '0', terminateAt: 0, promoteAt: 0 }
+  const world = { databases: undefined as string | undefined, unloggedThrows: false, pendingSteps: 0, standbyScheduledFirst: false, standbyAppears: true, terminateThrows: false, terminateLsn: '0/5000010' as string | null, standbyPending: false, promoteStatus: 200, terminateStatus: 200, oldStatusAfterTerminate: 'terminated', quiet: '2|100', replay: '0/5000000', cacheState: 'QUJD', terminated: false, promoted: false, pgUp: false, unlogged: '0', terminateAt: 0, promoteAt: 0 }
   const OLD_IP = '192.0.2.61', NEW_IP = '192.0.2.62'
   const dbKey = ['peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'orders'] as const
   const dbObj = () => api.get(...dbKey)
@@ -1114,6 +1114,8 @@ describe('the warm rollover', () => {
   const stored = () => JSON.parse(Buffer.from(api.get('v1', 'secrets', cns, 'compute-orders').data['config.json'], 'base64').toString())
   const secretKeys = () => Object.keys(api.get('v1', 'secrets', cns, 'compute-orders').data)
   const deployment = () => api.get('apps/v1', 'deployments', cns, 'compute-orders')
+  /** The events raised on the Database: reason, message and type. */
+  const events = () => api.all('events').filter((e) => e.involvedObject?.name === 'orders').map((e) => ({ reason: e.reason, message: e.message, type: e.type, uid: e.involvedObject.uid }))
   const podsNow = () => api.all('pods').filter((p) => p.metadata.labels?.compute === 'orders')
   const quietly = async <T>(f: () => Promise<T>): Promise<T> => { const log = console.log; console.log = () => {}; try { return await f() } finally { console.log = log } }
   const database = (spec: Record<string, unknown> = { memory: { limit: '768Mi' } }, annotations: Record<string, string> = {}, more: Record<string, unknown> = {}) => {
@@ -1153,7 +1155,6 @@ describe('the warm rollover', () => {
   beforeAll(async () => {
     platformNs = (await import('../src/control/config')).NS
     set('ROLLOVER_STANDBY_WAIT_MS', '30000')
-    set('ROLLOVER_GONE_WAIT_MS', '20000')
     roll = await import('../src/control/rollover')
     rollover = await import('../src/rollover')
     compute = await import('../src/control/compute')
@@ -1162,7 +1163,7 @@ describe('the warm rollover', () => {
   })
   beforeEach(async () => {
     api = new FakeKube()
-    Object.assign(world, { standbyScheduledFirst: false, standbyAppears: true, terminateThrows: false, terminateLsn: '0/5000010', standbyPending: false, promoteStatus: 200, terminateStatus: 200, oldStatusAfterTerminate: 'terminated', quiet: '2|100', replay: '0/5000000', cacheState: 'QUJD', terminated: false, promoted: false, pgUp: false, unlogged: '0' })
+    Object.assign(world, { databases: undefined, unloggedThrows: false, standbyScheduledFirst: false, standbyAppears: true, terminateThrows: false, terminateLsn: '0/5000010', standbyPending: false, promoteStatus: 200, terminateStatus: 200, oldStatusAfterTerminate: 'terminated', quiet: '2|100', replay: '0/5000000', cacheState: 'QUJD', terminated: false, promoted: false, pgUp: false, unlogged: '0' })
     ctlCalls.length = 0; psqlCalls.length = 0; clock = Date.now()
     compute.forgetComputeLocks()
     ;(await import('../src/control/db-records')).forgetDbs()
@@ -1193,10 +1194,11 @@ describe('the warm rollover', () => {
       if (path === '/configure') { world.promoted = true; worldStep(); return { status: 200, json: {} } }
       return { status: 404, json: {} }
     }
-    roll.io.psql = async (pod, sql) => {
-      psqlCalls.push({ pod, sql })
+    roll.io.psql = async (pod, sql, _timeout, db) => {
+      psqlCalls.push({ pod, sql, db })
+      if (world.unloggedThrows && sql.includes('relpersistence')) throw new Error('canceling statement due to lock timeout')
       if (sql.includes('pg_stat_activity')) return `${world.quiet}\n`
-      if (sql.includes('from pg_database')) return 'app\n'
+      if (sql.includes('from pg_database')) return `${Buffer.from(world.databases ?? 'app').toString('hex')}\n`
       if (sql.includes('get_local_cache_state')) return `${world.cacheState}\n`
       if (sql.includes('prewarm_local_cache')) return '\n'
       if (sql.includes('get_prewarm_info')) return '12|12|0|0\n'
@@ -1220,7 +1222,7 @@ describe('the warm rollover', () => {
     const pod = podsNow().find((p) => p.metadata.name === 'compute-orders-old')
     if (trigger === 'command') api.put({ ...o, spec: { ...o.spec, requests: { rollover: 'asked-1' } } })
     const o2 = dbObj()
-    await quietly(() => roll.rollOver(o2, pod, { kind: 'start', trigger, why: `a test's ${trigger}`, resetFailures: trigger === 'command' }))
+    await quietly(() => roll.rollOver(o2, pod, { kind: 'start', trigger, why: `a test's ${trigger}` }))
   }
 
   test('a rollover: the standby is made beside the old compute from a spec of its own, the old one is stopped before the standby is promoted at the position it stopped at, and the Deployment ends as it was but for the new pod', async () => {
@@ -1327,14 +1329,17 @@ describe('the warm rollover', () => {
     expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-ro').spec.replicas).toBe(0)
   })
 
-  test('the standby never runs: the rollover is put back after the wait, the Deployment is as it was, the old compute was never touched, and the failure is counted', async () => {
+  test('the standby never runs: the rollover is put back after the wait, the Deployment is as it was, the old compute was never touched, and nothing is counted (it is not a failure of the switch)', async () => {
     database()
     await awake()
     world.standbyAppears = false
     const before = structuredClone(deployment().spec)
     await start('step')
-    expect(status()).toMatchObject({ phase: 'failed', failures: 1 })
-    expect(status().message).toContain('the standby was not running in 30 s')
+    expect(status().phase).toBe('waiting')
+    expect(status().failures).toBeUndefined()
+    expect(status().switchFailedAt).toBeUndefined()
+    expect(events()).toEqual([])
+    expect(status().message).toContain('put off: the standby was not running in 30 s')
     expect(deployment().spec.template).toEqual(before.template)
     expect(deployment().spec.strategy).toEqual(before.strategy)
     expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
@@ -1447,6 +1452,23 @@ describe('the warm rollover', () => {
     expect(most).toBe(3)
     expect(cluster.OBSERVE_WAIT_MS).toBeGreaterThan(5000)
   })
+  test('a start does not wait for the slowest node: the intended node that serves is the answer at once, with a secondary\'s machine powered off (its ask only ends at the wait), and the secondaries are waited for only when the intended node does not serve', async () => {
+    const cluster = await import('../src/control/cluster')
+    const answers = new Map<number, number>()
+    // node 1 is a machine that is off: its ask never answers and ends only when the caller gives up
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url)
+      if (u.includes(`/control/v1/tenant/${tenant}`)) return new Response(JSON.stringify({ shards: [{ node_attached: 2, node_secondary: [1] }] }))
+      const m = /pageserver-w(\d)-0[^/]*:9898\/v1\/tenant\//.exec(u)
+      if (m && m[1] === '1') return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('timed out'))))
+      if (m) return new Response(answers.get(Number(m[1])) === 200 ? JSON.stringify({ state: { slug: 'Active' }, attachment_status: { slug: 'attached' } }) : '{}', { status: answers.get(Number(m[1])) ?? 404 })
+      return Promise.reject(new Error(`no network in this test: ${u}`))
+    }) as unknown as typeof fetch
+    answers.set(2, 200)
+    const t0 = Date.now()
+    expect(await cluster.observedNode(tenant)).toBe(2)
+    expect(Date.now() - t0).toBeLessThan(1000)
+  }, 20000)
   test('a fault is turned on by the control layer\'s own environment alone: a Database object that names one, drill or not, changes nothing, and the environment names a database that begins drill', async () => {
     database()
     await awake()
@@ -1472,14 +1494,19 @@ describe('the warm rollover', () => {
     ['no answer', () => { world.terminateThrows = true }],
     ['an answer with no log position', () => { world.terminateLsn = null }],
   ] as [string, () => void][]) {
-    test(`a stop that is not answered with the log position it stopped at (${how}) proves nothing: the standby is not promoted, the old pod and the standby are removed and gone, and a new compute is made from the stored spec`, async () => {
+    test(`a stop that is not answered with the log position it stopped at (${how}) proves nothing: the standby is not promoted, the old pod and the standby are removed, and a new compute is started at once`, async () => {
       database()
       await awake()
       arrange()
-      await start()
+      await start('step')
       expect(status()).toMatchObject({ phase: 'failed', failures: 1 })
       expect(status().message).toContain('did not answer its stop with the log position')
-      expect(status().message).toContain('a new one was made from the stored spec')
+      expect(status().message).toContain('a new one was started at once')
+      // a failure of the switch: counted against the database and told as an event
+      expect(status().switchFailedAt).toBeDefined()
+      expect(events()).toMatchObject([{ reason: 'RolloverFailed', type: 'Warning' }])
+      expect(events()[0]!.message).toContain('did not answer its stop')
+      expect(dbObj().status.awake).toBe(true)
       // asked once, never promoted over, never configured
       expect(ctlCalls.filter((c) => c.method === 'POST').map((c) => c.path)).toEqual(['/lfc/prewarm', '/terminate'])
       expect(podsNow()).toEqual([])
@@ -1490,18 +1517,27 @@ describe('the warm rollover', () => {
       expect(status().terminateAskedAt).toBeDefined()
     })
   }
-  test('no new compute is made while the old one is not gone: the database is left stopped, and the status says so', async () => {
+  test('a wake that arrives during the cold way starts the compute the cold way starts: nothing waits for the pods to be gone, the status is the failure, and the database is awake', async () => {
     database()
     await awake()
     world.terminateStatus = 500
-    // the old pod's end is asked and never comes (a machine that does not answer)
+    // the old pod's end takes long (a machine that does not answer): it is asked and stays
     api.forced.set(`DELETE /api/v1/namespaces/${cns}/pods/compute-orders-old`, { status: 200, json: {} })
+    // the gateways see the database asleep (its Deployment at no replicas) and call start, at every wait
+    const { getDb } = await import('../src/control/db-records')
+    const { startCompute } = await import('../src/control/database')
+    const real = roll.io.sleep
+    let wakes = 0
+    roll.io.sleep = async (ms) => { await real(ms); if (world.terminated && deployment().spec.replicas === 0) { wakes++; await quietly(async () => startCompute((await getDb('orders'))!)) } }
     await start()
     expect(status().phase).toBe('failed')
-    expect(status().message).toContain('were not all gone')
-    expect(deployment().spec.replicas).toBe(0)
-    expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    expect(status().message).not.toContain('were not all gone')
+    expect(status().message).toContain('a new one was started at once')
+    expect(deployment().spec.replicas).toBe(1)
+    expect(dbObj().status.awake).toBe(true)
     expect(ctlCalls.some((c) => c.path === '/promote')).toBe(false)
+    // the cold compute was started right after the stop: no wait of the rollover's own is left for a wake to land in
+    expect(wakes).toBe(0)
   })
 
   test('a transaction that stays open: the switch waits for a quiet moment, then the rollover is put off with no failure counted, and the old compute is never touched', async () => {
@@ -1573,10 +1609,94 @@ describe('the warm rollover', () => {
     // with it, it goes ahead
     const o = dbObj()
     api.put({ ...o, spec: { ...o.spec, requests: { rollover: 'asked-2 unlogged' } } })
-    await quietly(() => roll.rollOver(dbObj(), podsNow().find((p) => p.metadata.name === 'compute-orders-old'), { kind: 'start', trigger: 'command', why: 'a test', resetFailures: true }))
+    await quietly(() => roll.rollOver(dbObj(), podsNow().find((p) => p.metadata.name === 'compute-orders-old'), { kind: 'start', trigger: 'command', why: 'a test' }))
     expect(status().phase).toBe('done')
     expect(status().message).toContain('3 unlogged table(s) came up empty')
     expect(status().unlogged).toBeUndefined()
+  })
+
+  test('a check that cannot be made is a put-off, never a failure: a table a tenant holds locked fails the unlogged check at its lock timeout, the old compute is not touched, nothing is counted against the database or the platform, and the check carries a lock timeout and reads each database by a name that cannot be taken for a connection string', async () => {
+    database()
+    await awake()
+    world.databases = "we=ird'db"
+    world.unloggedThrows = true
+    for (let i = 0; i < 3; i++) await start('step')
+    expect(status().phase).toBe('waiting')
+    expect(status().message).toContain('whether unlogged tables hold rows could not be read')
+    expect(status().failures).toBeUndefined()
+    expect(status().switchFailedAt).toBeUndefined()
+    expect(events()).toEqual([])
+    expect(ctlCalls).toEqual([])
+    expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    // three such databases do not stop the platform's automatic rollovers
+    expect(rollover.platformStop([dbObj(), { ...dbObj(), metadata: { name: 'b' } }, { ...dbObj(), metadata: { name: 'c' } }])).toBeNull()
+    // the check waits for a lock 2 s and a statement 10 s, and is asked of the database by its own name
+    const asked = psqlCalls.filter((c) => c.sql.includes('relpersistence'))
+    expect(asked.length).toBeGreaterThan(0)
+    expect(asked[0]!.sql).toContain("lock_timeout = '2s'")
+    expect(asked[0]!.sql).toContain("statement_timeout = '10s'")
+    expect(asked[0]!.db).toBe("we=ird'db")
+    expect(rollover.psqlCommand("we=ird'db")).toContain("dbname='we=ird\\'db'")
+  })
+
+  test('the stop of a database stays until a rollover of it ends well: a person\'s request that is only put off does not clear it, nor does time; one that ends well does', async () => {
+    database()
+    await awake()
+    const o = dbObj()
+    const stoppedAt = new Date(clock - 5 * 86_400_000).toISOString()
+    api.put({ ...o, status: { ...o.status, rollover: { phase: 'stopped', failures: 3, failuresSince: new Date(clock - 3_600_000).toISOString(), stoppedAt, message: 'stopped' } } })
+    world.unlogged = '2'
+    await start('command')
+    // put off (unlogged rows, no flag): the stop and the failures are still the database's
+    expect(status().phase).toBe('waiting')
+    expect(status()).toMatchObject({ stoppedAt, failures: 3 })
+    const v = await verdict({ memory: { limit: '8Gi' } })
+    expect(v.kind).toBe('stopped')
+    // one that ends well clears them
+    world.unlogged = '0'
+    const o2 = dbObj()
+    api.put({ ...o2, spec: { ...o2.spec, requests: { rollover: 'asked-3' } } })
+    await quietly(() => roll.rollOver(dbObj(), podsNow().find((p) => p.metadata.name === 'compute-orders-old'), { kind: 'start', trigger: 'command', why: 'a test' }))
+    expect(status().phase).toBe('done')
+    expect(status().stoppedAt).toBeUndefined()
+    expect(status().failures).toBeUndefined()
+  })
+
+  test('a database whose failures reach the stop is told once as an event, and a failed switch that reaches it says so', async () => {
+    database()
+    await awake()
+    const o = dbObj()
+    api.put({ ...o, status: { ...o.status, rollover: { phase: 'failed', failures: 3, failuresSince: new Date(clock - 60_000).toISOString(), message: 'failed' } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    await quietly(() => roll.reconcileRollovers())
+    await quietly(() => roll.reconcileRollovers())
+    expect(status().phase).toBe('stopped')
+    expect(status().stoppedAt).toBeDefined()
+    expect(events().map((e) => e.reason)).toEqual(['RolloverStopped'])
+    expect(events()[0]!.message).toContain('until a person asks')
+    expect(events()[0]!.uid).toBe(dbObj().metadata.uid)
+  })
+
+  test('the third failed switch in a day says that the database starts no more rollovers by itself', async () => {
+    database()
+    await awake()
+    world.terminateStatus = 500
+    const o = dbObj()
+    api.put({ ...o, status: { ...o.status, rollover: { phase: 'failed', failures: 2, failuresSince: new Date(clock - 60_000).toISOString() } } })
+    await start('step')
+    expect(status()).toMatchObject({ phase: 'failed', failures: 3 })
+    expect(events().map((e) => e.reason)).toEqual(['RolloverFailed'])
+    expect(events()[0]!.message).toContain('starts no more rollovers by itself')
+  })
+
+  test('a failure of the switch of a person\'s request is told, and is not counted toward the platform\'s stop', async () => {
+    database()
+    await awake()
+    world.terminateStatus = 500
+    await start('command')
+    expect(status()).toMatchObject({ phase: 'failed', failures: 1 })
+    expect(status().switchFailedAt).toBeUndefined()
+    expect(events().map((e) => e.reason)).toEqual(['RolloverFailed'])
   })
 
   test('a layer that restarts: before the old compute was asked to stop the rollover is put back; after it, a standby that serves has the spec applied as the normal path applies it and is finished, and one that does not is replaced by a new compute made once every pod is gone', async () => {
@@ -1828,32 +1948,31 @@ describe('the warm rollover', () => {
     expect(status().phase).toBe('done')
   })
 
-  test('a quiet-hours window that begins while a release rollover is preparing holds the switch until it ends; a person\'s request switches at once, whatever the hour', async () => {
+  test('a quiet-hours window that begins while a release rollover is preparing puts it off and removes the standby, with nothing counted; a person\'s request switches at once, whatever the hour', async () => {
     const { QUIET_HOURS } = await import('../src/control/config')
     const at = new Date(clock), hh = (h: number) => `${String((at.getUTCHours() + h + 24) % 24).padStart(2, '0')}:${String(at.getUTCMinutes()).padStart(2, '0')}`
     database()
     await awake()
     try {
-      QUIET_HOURS.length = 0
-      QUIET_HOURS.push({ start: hh(-1), end: hh(1) })
+      // the window begins once the standby is running and the switch would wait for a moment
+      const real = roll.io.sleep
+      let begun = false
+      roll.io.sleep = async (ms) => { await real(ms); if (!begun && podsNow().length === 2) { begun = true; QUIET_HOURS.push({ start: hh(-1), end: hh(1) }) } }
+      const before = structuredClone(deployment().spec)
+      await start('release')
+      expect(begun).toBe(true)
+      expect(status().phase).toBe('waiting')
+      expect(status().message).toContain('quiet hours began')
+      expect(status().failures).toBeUndefined()
+      expect(ctlCalls.some((c) => c.path === '/terminate')).toBe(false)
+      // the standby is not kept running until they end: it is gone, and the Deployment is as it was
+      expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+      expect(deployment().spec.template).toEqual(before.template)
+      // a person's request: the window is on and it switches at once
+      roll.io.sleep = real
       let switched = 0
       const realCtl = roll.io.ctl
       roll.io.ctl = async (ip, method, path, body, t) => { if (path === '/terminate') switched = clock; return realCtl(ip, method, path, body, t) }
-      const began = clock
-      // the window ends 2 minutes of the (fake) clock later
-      const real = roll.io.sleep
-      roll.io.sleep = async (ms) => { await real(ms); if (clock - began > 120_000) QUIET_HOURS.length = 0 }
-      await start('release')
-      expect(status().phase).toBe('done')
-      expect(switched - began).toBeGreaterThanOrEqual(120_000)
-      // a person's request: the window is back and it switches at once
-      QUIET_HOURS.push({ start: hh(-1), end: hh(1) })
-      roll.io.sleep = real
-      Object.assign(world, { terminated: false, promoted: false })
-      const done = dbObj()
-      api.put({ ...done, status: { ...done.status, rollover: undefined } })
-      await awake()
-      switched = 0
       const began2 = clock
       await start('command')
       expect(status().phase).toBe('done')
@@ -1919,7 +2038,7 @@ describe('the warm rollover', () => {
   test('automatic rollovers fail on three different databases in a row: every database\'s automatic rollover waits, saying so, and a person\'s request goes', async () => {
     database({ memory: { limit: '768Mi' } })
     await awake()
-    for (const n of ['a', 'b', 'c']) api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: n, namespace: 'peat-db' }, status: { rollover: { phase: 'failed', kind: 'release', endedAt: new Date(clock - 60_000).toISOString() } } })
+    for (const n of ['a', 'b', 'c']) api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: n, namespace: 'peat-db' }, status: { rollover: { phase: 'failed', kind: 'release', endedAt: new Date(clock - 60_000).toISOString(), switchFailedAt: new Date(clock - 60_000).toISOString() } } })
     ;(await import('../src/control/db-records')).forgetDbs()
     await quietly(() => roll.reconcileRollovers())
     expect(status()).toMatchObject({ phase: 'waiting' })

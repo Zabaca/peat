@@ -236,6 +236,8 @@ describe('the control layer\'s account', () => {
     expect(crs[1]!.rules).toEqual([
       { apiGroups: ['peat.zabaca.com'], resources: ['databases'], verbs: ['get', 'list', 'watch', 'create', 'patch', 'update', 'delete'] },
       { apiGroups: ['peat.zabaca.com'], resources: ['databases/status'], verbs: ['get', 'patch', 'update'] },
+      // an event on a Database when a rollover fails or stops (create only: the control layer never reads or changes an event)
+      { apiGroups: [''], resources: ['events'], verbs: ['create'] },
     ])
     for (const cr of crs) expect(all.find((m) => m.kind === 'ClusterRoleBinding' && m.metadata.name === cr.metadata.name)!.subjects).toEqual([{ kind: 'ServiceAccount', name: CONTROL_ACCOUNT, namespace: 'peat' }])
   })
@@ -369,7 +371,9 @@ describe('sizes and settings', () => {
     expect(defaults['ROLLOVER_WAIT']).toBe('2m')
     expect(defaults['ROLLOVER_FAILURES_PER_DAY']).toBe('3')
     expect(defaults['QUIET_HOURS']).toBe('[]')
-    const set = env(render(resolved({ computes: { rollover: { enabled: false, longTransaction: '9s', wait: '1m', putOff: '30m', failuresPerDay: 5, staleAfter: '48h' } }, upgrades: { quietHours: quiet } }), KEPT))
+    const set = env(render(resolved({ computes: { rollover: { enabled: false, longTransaction: '9s', wait: '1m', putOff: '30m', failuresPerDay: 5, staleAfter: '48h', resumeAfter: '2026-12-01T00:00:00Z' } }, upgrades: { quietHours: quiet } }), KEPT))
+    expect(set['ROLLOVER_RESUME_AFTER']).toBe('2026-12-01T00:00:00Z')
+    expect(defaults['ROLLOVER_RESUME_AFTER']).toBeUndefined()
     expect(set).toMatchObject({ ROLLOVER_ENABLED: 'false', ROLLOVER_LONG_TRANSACTION: '9s', ROLLOVER_WAIT: '1m', ROLLOVER_PUT_OFF: '30m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h' })
     expect(JSON.parse(set['QUIET_HOURS']!)).toEqual(quiet)
   })

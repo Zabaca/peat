@@ -563,7 +563,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const notReady = ps.filter((x) => !x.ready)
   const counts = { applied: applied.length, pruned, refused }
   // every automatic rollover stopped for the platform (rollover.ts: platformStop) is said here, where a person looks first
-  const rolloversStopped = platformStop(pub.dbs)
+  const rolloversStopped = platformStop(pub.dbs, Date.parse(String(r.spec.computes.rollover.resumeAfter ?? '')) || 0)
   const more = { pieces: ps, survives: r.survives, rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}) }
   // while an upgrade is under way no one release is what every piece runs: status.release is cleared until it ends (the upgrade holds both ends)
   const midway = live ? { release: null, images: null } : {}

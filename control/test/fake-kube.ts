@@ -37,6 +37,7 @@ export class FakeKube implements Kube {
   namespace = 'peat-system'
   readonly objects = new Map<string, any>()
   readonly calls: string[] = []
+  private generated = 0
   private rv = 1
   /** Answers to force, by "METHOD path" (for a refusal or an outage); `forcedOnce` answers once and is gone. */
   readonly forced = new Map<string, Answer>()
@@ -83,6 +84,8 @@ export class FakeKube implements Kube {
     }
     if (method === 'POST') {
       const o = parsed as any
+      // a name the API server makes from `generateName` (an Event's)
+      if (!o.metadata.name && o.metadata.generateName) o.metadata.name = `${o.metadata.generateName}${(this.generated += 1).toString(36).padStart(6, '0')}`
       const key = this.keyOf(group, ns, plural, o.metadata.name)
       if (this.objects.has(key)) return { status: 409, json: { message: 'exists' } }
       return { status: 201, json: clone(this.put({ ...o, ...(o.stringData ? { data: Object.fromEntries(Object.entries(o.stringData).map(([a, v]) => [a, Buffer.from(String(v)).toString('base64')])), stringData: undefined } : {}) })) }
