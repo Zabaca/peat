@@ -611,9 +611,20 @@ describe('what a client of a database needs, in its own namespace', () => {
     expect(status('orders')).toMatchObject({ phase: 'Ready', message: 'ready: it sleeps until a client connects', loginSecret: 'orders-login', caConfigMap: 'peat-ca' })
     // a database that is Creating for another reason (its make failed, tried again) is not made Ready by a login
     k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-late-login', namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
-    made('late', { message: 'making it failed, tried again: boom' })
+    // (a make that failed has no record yet: the record is written when the make is done)
+    made('late', { message: 'making it failed, tried again: boom', record: undefined })
     await reconcile(k)
     expect(status('late')).toMatchObject({ phase: 'Creating', message: 'making it failed, tried again: boom' })
+    // a message another writer put in the place of the wait (a person's stop answered, a replica's catch-up note, a refused request) does not leave the database Creating: it is Ready, with that message kept
+    const said: [string, string][] = [
+      ['stopped', 'asleep: the next connection wakes it'],
+      ['woken', 'stopped, then woken again by a connection'],
+      ['catchup', "awake, but it answered before it had replayed its primary's writes up to the moment it was woken (0/16B6A38) within 30 s: a read may miss the newest writes until it catches up (the safekeepers or the pageserver are slow)"],
+      ['refused', 'reset refused: the source no longer exists'],
+    ]
+    for (const [name, message] of said) { k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${name}-login`, namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } }); made(name, { message }) }
+    await reconcile(k)
+    for (const [name, message] of said) expect(status(name)).toMatchObject({ phase: 'Ready', message, loginSecret: `${name}-login` })
     // a close that lands between the operator's read and its write: the write is refused, and the next pass sees the database Closed
     k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-shut-login', namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
     made('shut')
