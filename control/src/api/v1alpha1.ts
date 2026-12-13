@@ -330,6 +330,8 @@ export const databaseStatus: Schema = obj('The database as it is.', {
     unlogged: int('Unlogged tables that hold rows were found: an automatic rollover waits for a sleep, the restart hours or a person (peat rollover <name> --unlogged).'),
     staleSince: str('When its compute was first seen stale.', { format: 'date-time' }),
     stepUps: int('Step-ups by growth (its memory need passed the top of its step) that ended well in the day that began at `stepUpsSince`: at `computes.rollover.stepUpsPerDay` it takes no more by itself until the day is over.'), stepUpsSince: str('When that day began.', { format: 'date-time' }),
+    growth: bool('A rollover under way is a step-up by growth: it counts toward the day\'s step-ups when it ends well, whichever control layer ends it.'),
+    carriesHeld: bool('A rollover under way carries the memory need the size loop held to the new compute (so the database wakes in the step it grew into), whichever control layer ends it.'),
     gapMs: int('The last rollover: how long no compute accepted a connection.'), sessionsCut: int('The last rollover: how many sessions the old compute held when it was stopped.'), cache: str('The last rollover: what became of its local cache.'),
   }),
   repoint: obj('An in-place reset or restore, under way or the last completed attempt.', {

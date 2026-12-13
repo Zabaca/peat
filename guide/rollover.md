@@ -70,7 +70,8 @@ old compute is not touched.
   needs, within its most: a jump of several steps is one rollover. It is the platform's own doing, so it follows the rules a stale compute
   does: never inside `upgrades.quietHours`, one automatic rollover an hour, not for a database whose owner turned automatic rollovers off,
   one machine at a time, and only where a machine has room for the standby. The standby never starts with less memory than the compute it
-  replaces holds now. **Stepping down never happens while the database is awake:** the next start (a wake, or a rollover for any other
+  replaces holds now, and takes the step of the larger of that and what the database held (a compute that autoscale grew to 3 GiB, or
+  that has been awake for less than 15 minutes, is rolled into the step that holds it, not into the first and stepped up an hour later). **Stepping down never happens while the database is awake:** the next start (a wake, or a rollover for any other
   reason that starts a fresh period) takes the step of what the database held. Three things keep it from going round in a circle:
   the rollover carries what the old compute held to the new one, so a sleep soon after the step-up wakes it in the step it grew
   into and not the one it grew out of (no up, sleep, down, up again); it needs 15 minutes in a row above the step's top in the new

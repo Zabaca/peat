@@ -347,6 +347,26 @@ test('the step a compute started in is its own mark\'s: a mark that names its to
   expect(markOf({ metadata: { annotations: { [STEP_ANNOTATION]: JSON.stringify(p.mark) } } })).toEqual(p.mark)
 })
 
+test('a standby takes the step of the larger of what was held and what the compute it replaces has: a compute autoscale grew to 3 GiB, or one awake for less than 15 minutes, goes into the step that holds it, within the owner\'s most', () => {
+  const spec = { autoscale: { min: '512Mi', max: '8Gi' } }
+  // nothing held (awake for less than 15 minutes): the step of its limit
+  const grown = plan(spec, { settings: two, atLeast: 3 * Gi })
+  expect(grown.step.step).toMatchObject({ bottom: 2 * Gi, top: 4 * Gi })
+  expect(grown.memory.limit).toBe('3072Mi')
+  expect(grown.sharedBuffers).not.toBe('128MB')
+  expect(grown.record.because).toContain('the compute it replaced had 3072Mi')
+  // held less than the limit: the limit's step; held more: held's
+  expect(plan(spec, { settings: two, held: 1280 * Mi, atLeast: 3 * Gi }).step.step).toMatchObject({ bottom: 2 * Gi, top: 4 * Gi })
+  expect(plan(spec, { settings: two, held: 5 * Gi, atLeast: 3 * Gi }).step.step).toMatchObject({ bottom: 4 * Gi, top: 8 * Gi })
+  expect(plan(spec, { settings: two, held: 5 * Gi, atLeast: 3 * Gi }).record.because).toBe('it held 5120Mi for 15 minutes in its last awake period')
+  // never above the owner's most
+  expect(plan({ autoscale: { min: '512Mi', max: '3Gi' } }, { settings: two, atLeast: 6 * Gi }).step.step).toMatchObject({ bottom: 2 * Gi, top: 4 * Gi })
+  expect(plan({ autoscale: { min: '512Mi', max: '1Gi' } }, { settings: two, atLeast: 6 * Gi }).step.step).toMatchObject({ top: 1 * Gi })
+  // a start that is no rollover's (no limit given) is as it was, and a fixed size is its own step
+  expect(plan(spec, { settings: two }).step.step.top).toBe(1 * Gi)
+  expect(plan({ memory: { limit: '2Gi' } }, { settings: two, atLeast: 6 * Gi }).step.step).toMatchObject({ top: 2 * Gi })
+})
+
 test('a standby never starts with less memory than the compute it replaces holds: an autoscaled compute grown past its step\'s bottom keeps it, inside its range; a fixed size and a first start are not touched', () => {
   const spec = { autoscale: { min: '512Mi', max: '4Gi' } }
   const base = plan(spec, { settings: two, held: 1280 * Mi })
