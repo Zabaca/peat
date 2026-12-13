@@ -2,11 +2,12 @@
 // Its settings are settings.ts's. The limits: a wake is held 120 s, a first dial 0.3 s, a wake's dials 0.3 s every 0.25 s, keepalive
 // 30 s. The one thing the program is given that its CloudNativePG default lacks is `target`: a database is dialed at its compute pod's
 // own address, from the control layer's list of running computes.
+import { readFileSync } from 'node:fs'
 import { createGateway } from './gateway'
 import { neonApi } from './neon-api'
 import { startFront } from './front'
 import { gatewaySettings } from './settings'
-import { DEFAULT_POOLER, Pooler, podPoolerIo } from './pgbouncer'
+import { DEFAULT_POOLER, Pooler, clientsThatFit, podPoolerIo } from './pgbouncer'
 import { POOL_KEY_HEADER } from '../pooling'
 
 const s = gatewaySettings()
@@ -60,7 +61,11 @@ const gateway = createGateway({
 gateway.start()
 // The pooler (pgbouncer.ts): one PgBouncer beside the front door, for the pooled names. It is off when POOLER_ENABLED is `false` (the Platform's `gateways.pooler.enabled`).
 const poolerOn = process.env['POOLER_ENABLED'] !== 'false'
-const poolerSettings = { ...DEFAULT_POOLER, poolSize: Number(process.env['POOLER_POOL_SIZE']) || DEFAULT_POOLER.poolSize, maxClients: Number(process.env['POOLER_MAX_CLIENTS']) || DEFAULT_POOLER.maxClients }
+// the pod's memory limit (cgroup v2), when it has one: a gateway made before the pooler keeps the limit its Platform holds, which does not fit 10,000 clients, and a gateway killed for memory ends every connection it has, pooled or not
+const memoryLimit = (): number | null => { try { const t = readFileSync('/sys/fs/cgroup/memory.max', 'utf8').trim(); return /^\d+$/.test(t) ? Number(t) : null } catch { return null } }
+const wantedClients = Number(process.env['POOLER_MAX_CLIENTS']) || DEFAULT_POOLER.maxClients
+const poolerSettings = { ...DEFAULT_POOLER, poolSize: Number(process.env['POOLER_POOL_SIZE']) || DEFAULT_POOLER.poolSize, maxClients: clientsThatFit(memoryLimit(), wantedClients) }
+if (poolerSettings.maxClients < wantedClients) console.log(`pooler: ${poolerSettings.maxClients} client connections, not ${wantedClients}: that is what this pod's memory limit holds (raise gateways.memory.limit to take more)`)
 const controlJson = async (url: string, init?: RequestInit): Promise<any> => {
   const r = await fetch(url, { ...init, signal: AbortSignal.timeout(150_000) })
   const body = await r.json().catch(() => ({}))

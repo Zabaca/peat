@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { DB_NAME, NEW_DB_NAME } from '../src/databases'
 import { newCa, newLeaf } from '../src/operator/keys'
 import { startFront } from '../src/gateway/front'
-import { adminQuery, DEFAULT_POOLER, iniOf, Pooler, type PoolerIo } from '../src/gateway/pgbouncer'
+import { adminQuery, clientsThatFit, DEFAULT_POOLER, iniOf, Pooler, type PoolerIo } from '../src/gateway/pgbouncer'
 import { isPoolerUser, mayBePooled, pooledDatabase, poolerRoleOf } from '../src/pooling'
 import { CODE, buildStartup, fatal, parseStartup, pooledStartup } from '../src/gateway/pooled'
 
@@ -191,6 +191,20 @@ async function started(k: ReturnType<typeof keeper>) {
   for (let i = 0; i < 20 && !p.running; i++) await new Promise((res) => setTimeout(res, 5))
   return p
 }
+
+describe('the clients a gateway can hold', () => {
+  const MiB = 1024 * 1024
+  test('a pod\'s memory limit caps the setting: 192 MiB holds about 3,000, 512 MiB and more hold the 10,000', () => {
+    expect(clientsThatFit(192 * MiB, 10_000)).toBe(3355)
+    expect(clientsThatFit(512 * MiB, 10_000)).toBe(10_000)
+    expect(clientsThatFit(1024 * MiB, 10_000)).toBe(10_000)
+    expect(clientsThatFit(512 * MiB, 500)).toBe(500)
+  })
+  test('no limit known, or one too small to say, leaves the setting (and never fewer than 100)', () => {
+    expect(clientsThatFit(null, 10_000)).toBe(10_000)
+    expect(clientsThatFit(64 * MiB, 10_000)).toBe(100)
+  })
+})
 
 describe('the pooler\'s keeper', () => {
   test('writes its files and starts: the login file holds the console\'s user only until a database comes, the authority\'s certificate is where the server side looks', async () => {

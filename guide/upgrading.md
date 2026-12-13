@@ -47,6 +47,9 @@ A gateway restarted by an upgrade drops the connections it holds, pooled or not 
 
 The release that brought the pooled address also refuses new databases named `...-pooled` or `pgbouncer`. A database that already has such a name keeps working at its own address, and has no pooled address.
 
+The gateways' memory limit stays what your Platform holds: the default was raised for the pooler (to 512 MiB, which holds the 10,000 clients), but a Platform made before keeps the 192 MiB it was given, which holds about 3,000.
+A gateway takes only as many pooled clients as its limit holds (it says so in its log); set `gateways.memory.limit` to `512Mi` (or more) to take the 10,000.
+
 A database's own compute takes the new release the next time it starts. One that stays awake is replaced by a
 [warm rollover](rollover.md): a compute that is already running is promoted in place of the old one, inside `upgrades.restartHours`
 if you set them, else a day after the platform first saw it stale. An upgrade replaces no running compute itself.
