@@ -67,10 +67,14 @@ buffer is at worst an eighth of the memory (just above a step's bottom, where th
 as wide it fell to a sixteenth. The price is twice as many changes of step as a database grows, each one a [warm rollover](rollover.md)
 when it is awake. `computes.steps.width: 4` gives the wider table back (1 to 4, 4 to 16, 16 to 64 GiB).
 
-**A change of the width moves no running compute.** A compute keeps the step it started in (its pod records the step's bottom and top), and
-the step table of now is applied at its next start, or when its owner asks for more memory than that step holds (a rollover, as before). A
-database that started under the 4 times wider steps and sits in 1 to 4 GiB is therefore not replaced when the default changes; at its next
-start it takes the step of 2 times the width that holds its memory.
+**A change of the width moves no running compute at once.** A compute is judged against the step it started in (its pod records the step's
+bottom and top), never against the table of now, so the change starts no rollover by itself and the owner's own resize is judged the same
+way. The width is one of the settings a compute is made from, though, so a compute made under the other width is stale like any made from
+settings the platform has since changed: it is rolled [warm](rollover.md) inside the restart hours (or `computes.rollover.staleAfter` after it
+was first seen, when there are none), never in the quiet hours, and the new compute takes the step of the new width that holds its memory. A
+database that started under the 4 times wider steps and sits in 1 to 4 GiB is therefore replaced once, warm, in the restart hours, and
+meanwhile runs in the step it started in. A compute with no step recorded at all (made by a release older than the memory steps) is not
+rolled for a step either: it is stale, and the same restart hours replace it.
 
 - **Fixed size:** the step of that size. `peat resize orders --memory 6Gi` puts the database in step 4 (4 to 8 GiB) at its next start, or at once by a [warm rollover](rollover.md) when it is awake.
 - **A range** (`--min` and `--max`): the step is the one holding what the database held, inside the range; the connection limit is the

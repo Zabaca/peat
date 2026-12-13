@@ -18,7 +18,7 @@ import { piecesOf, podReady, runStep, safekeeperMisplaced, safekeeperPlacementOp
 import { differences } from './differences'
 import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
 import { moveExecPods, moveExecRole } from '../move'
-import { platformStop, rolloverExecPods } from '../rollover'
+import { BUDGET_LABEL, platformStop, rolloverExecPods } from '../rollover'
 import { quantityBytes } from '../usage'
 
 export const FIELD_MANAGER = OPERATOR
@@ -295,6 +295,31 @@ async function pruneMoveGrants(k: Kube, computeNs: string | undefined, platform:
   }
 }
 
+/** How long the control layer's Lease may go unrenewed before no control layer is taken to be acting: its pods renew it every few seconds, and a restart of them takes seconds. */
+export const CONTROL_DOWN_MS = 180_000
+/**
+ * A disruption budget the control layer made for a compute holds a drain at the compute's door until the control layer rolls the compute away or lifts the budget itself. With no control layer acting
+ * (its Lease not renewed for CONTROL_DOWN_MS, or gone) nothing would, and a drain would wait for ever: the operator takes the budgets back, and the control layer makes them again once it acts. Returns how many it removed.
+ */
+export async function liftBudgetsOfAbsentControl(k: Kube, platformNs: string | undefined, computeNs: string | undefined, now: Date): Promise<number> {
+  if (!platformNs || !computeNs) return 0
+  const listed = await k.request('GET', `/apis/policy/v1/namespaces/${computeNs}/poddisruptionbudgets?labelSelector=${BUDGET_LABEL}%3Dtrue`)
+  const items = listed.status === 200 ? ((listed.json.items ?? []) as any[]) : []
+  if (items.length === 0) return 0
+  const lease = await k.request('GET', `/apis/coordination.k8s.io/v1/namespaces/${platformNs}/leases/peat-control-leader`)
+  // a Lease that cannot be read says nothing: the budgets stay
+  if (lease.status !== 200 && lease.status !== 404) return 0
+  const renewed = lease.status === 200 ? Date.parse(String(lease.json.spec?.renewTime ?? lease.json.spec?.acquireTime ?? '')) : NaN
+  if (lease.status === 200 && Number.isFinite(renewed) && now.getTime() - renewed < CONTROL_DOWN_MS) return 0
+  let n = 0
+  for (const b of items) { const gone = await k.request('DELETE', `/apis/policy/v1/namespaces/${computeNs}/poddisruptionbudgets/${b.metadata.name}`); if (gone.status < 300) n++ }
+  if (n) console.log(`no control layer has renewed its Lease for ${Math.round(CONTROL_DOWN_MS / 60_000)} min or more: ${n} disruption budget(s) of the computes are lifted, so that a drain is not held for one that is not there; the control layer makes them again when it acts`)
+  return n
+}
+
+/** The Platform's `RolloverStopped` event was told for this message: told once per stop, even when the status that records it could not be written. */
+let toldStop = ''
+
 export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const now = (deps.now ?? (() => new Date()))()
   const all = (ok(await k.request('GET', platformsPath), 'list the Platforms').json.items ?? []) as Platform[]
@@ -322,6 +347,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   }
   const recordedComputes = ((p.status as any)?.namespaces?.computes as string | undefined)
   if (p.spec?.suspend) return done('Suspended', 'suspend is true: the operator changes nothing')
+  await liftBudgetsOfAbsentControl(k, (p.status as any)?.namespaces?.platform, recordedComputes, now).catch((e) => console.log(`budgets: ${String(e).slice(0, 200)}`))
   const checked = specOf(p)
   if ('errors' in checked) return failed(`the Platform is not valid: ${checked.errors.join('; ')}`, recordedComputes)
   const spec = checked.spec
@@ -575,7 +601,8 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // every automatic rollover stopped for the platform (rollover.ts: platformStop) is said here, where a person looks first
   const rolloversStopped = platformStop(pub.dbs, Date.parse(String(r.spec.computes.rollover.resumeAfter ?? '')) || 0)
   // told when it trips, once (the status written below carries `stopped`, so the next pass does not tell it again): `kubectl describe platform` and `kubectl get events` show it
-  if (rolloversStopped && !status.rollover?.stopped) await tellPlatform(k, p, 'RolloverStopped', rolloversStopped.message)
+  if (!rolloversStopped) toldStop = ''
+  else if (!status.rollover?.stopped && toldStop !== rolloversStopped.message) { toldStop = rolloversStopped.message; await tellPlatform(k, p, 'RolloverStopped', rolloversStopped.message) }
   const more = { pieces: ps, survives: r.survives, rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}) }
   // while an upgrade is under way no one release is what every piece runs: status.release is cleared until it ends (the upgrade holds both ends)
   const midway = live ? { release: null, images: null } : {}
