@@ -130,6 +130,13 @@ One Peat platform: its storage, its control layer, its gateways and how its data
     - **`connectionsPerGiB`** (number): The connection limit for each GiB of the step's top (or of the database's most, when that is lower): 100 by default, never below 100. Default: `100`.
     - **`maxConnections`** (number): The most connections any step gives. Default: `4000`.
     - **`requestBuffers`** (number): A compute above the first step asks its machine for at least this many times its buffer, so a machine is never promised more buffers than it has memory. Default: `2`.
+  - **`rollover`** (group): The warm rollover: how an awake database's compute is replaced by one that is already running (guide/rollover.md). It starts when a person asks (`requests.rollover` of the Database), when its owner's size is above the step its compute runs in, and when its compute runs an older image or settings than the platform's now (inside `upgrades.restartHours` when there are some, else after `staleAfter`). It never starts inside `upgrades.quietHours`, never on a machine another rollover is using, and waits for a long transaction.
+    - **`enabled`** (true or false): False: no rollover starts by itself (a person may still ask for one), and a stale compute is replaced at its next sleep or by `upgrades.restartHours` as before. Default: `true`.
+    - **`longTransaction`** (text): A transaction open longer than this makes the moment of the switch wait. A duration (5s). Default: `5s`.
+    - **`wait`** (text): How long the switch waits for such a transaction to end before the rollover is put off. A duration (2m). Default: `2m`.
+    - **`putOff`** (text): How long a put-off rollover waits before it is tried again. A duration (15m). Default: `15m`.
+    - **`failuresPerDay`** (number): Rollovers of one database that may fail in a day before it stops starting them by itself and asks a person (status.rollover says so; requests.rollover asks again). Default: `3`.
+    - **`staleAfter`** (text): With no upgrades.restartHours: how long after a compute is first seen stale it is rolled. A duration (24h). Default: `24h`.
 - **`databases`** (group): How databases are kept.
   - **`deleteHold`** (text): How long a deleted database's data stays in the store before it is removed: a duration (7d, 36h), or never. Default: `7d`.
 - **`upgrades`** (group): How an upgrade moves.
@@ -179,8 +186,11 @@ A database on the platform. Its name is the object's name (1 to 31 lowercase let
 - **`closed`** (true or false): True: every connection is refused and it stays asleep until this is false again. Default: `false`.
 - **`keepOldFor`** (text): After a move to a newer Postgres version, how long the old copy is kept, stopped, as the way back. A duration (30d). Default: `30d`.
 - **`moveVerify`** (`counts` or `full`): How a real move checks its copy before it switches: counts (the default: the same databases, roles, settings and objects, and every table's row count) or full (every row compared as well, as a rehearsal always does).
+- **`rollover`** (group): How the platform replaces its running compute (guide/rollover.md). Within a day of an upgrade the platform rolls every awake database's compute onto the new release by itself, and a rollover cuts the sessions that are open at the switch; a database that must not be touched this way opts out here and is replaced at its next sleep or in `upgrades.restartHours` as before (a person may still ask for a rollover with requests.rollover).
+  - **`automatic`** (true or false): False: the platform never rolls this database by itself (not for a new release, not for a larger size). Default: `true`.
 - **`requests`** (group): One-off requests: set a new value to ask again; the status says which value was answered.
   - **`stop`** (text): Put it to sleep now (the next connection wakes it).
   - **`rehearseMove`** (text): Copy and compare to a newer version without shutting the door or switching, to learn how long the move would take: the version, then @ and anything (19@2026-12-01T12:00:00Z; a new value asks again).
   - **`retryMove`** (text): Try a failed move again (a new value asks again).
   - **`moveBack`** (text): Go back to the version the last move came from, while its old copy is kept: refused when the database was written since the move (a new value asks again).
+  - **`rollover`** (text): Replace its running compute now by a warm one (a new value asks again; peat rollover &lt;name&gt; sets it), at any hour. It waits for a free machine and for a moment with no long transaction; it clears the failures and the stop counted against the database. A database with unlogged tables that hold rows is not rolled unless the value ends in " unlogged" (peat rollover &lt;name&gt; --unlogged): their rows are in no log, and come up empty.

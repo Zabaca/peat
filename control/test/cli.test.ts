@@ -68,6 +68,34 @@ describe('keeping them', () => {
     expect(await peat('stop', 'orders')).toBe(0)
     expect(k.get(DB, 'databases', 'shop', 'orders').spec.requests.stop).toBe('2026-12-01T12:00:00.000Z')
   })
+  test('rollover asks once and reads the control layer\'s account until the rollover ends: done, or put back with its reason', async () => {
+    made('orders')
+    const o = () => k.get(DB, 'databases', 'shop', 'orders')
+    setTimeout(() => { o().status.answered = { rollover: o().spec.requests.rollover }; o().status.rollover = { phase: 'preparing', message: 'making the standby' } }, 20)
+    setTimeout(() => { o().status.rollover = { phase: 'done', message: 'rolled over to compute-orders-x: 10 of 12 pages carried', gapMs: 2300, sessionsCut: 3 } }, 60)
+    expect(await peat('rollover', 'orders')).toBe(0)
+    expect(o().spec.requests.rollover).toBe('2026-12-01T12:00:00.000Z')
+    expect(lines.join('\n')).toContain('making the standby')
+    expect(lines.at(-1)).toBe('shop/orders: rolled over; writes waited about 2.3 s; 3 session(s) were open')
+    // the clock is fixed here, so the answer of the first ask is cleared before the second
+    o().status.answered = {}; o().status.rollover = undefined
+    setTimeout(() => { o().status.answered = { rollover: o().spec.requests.rollover }; o().status.rollover = { phase: 'failed', message: 'failed, put back: the standby was not promoted' } }, 20)
+    expect(await peat('rollover', 'orders')).toBe(1)
+    expect(lines.at(-1)).toContain('the rollover did not happen: failed, put back: the standby was not promoted')
+    expect(await peat('rollover')).toBe(1)
+  })
+  test('rollover on a database with unlogged tables that hold rows says why and goes ahead only with --unlogged, which is the word after the request', async () => {
+    made('orders')
+    const o = () => k.get(DB, 'databases', 'shop', 'orders')
+    setTimeout(() => { o().status.answered = { rollover: o().spec.requests.rollover }; o().status.rollover = { phase: 'waiting', message: '3 unlogged table(s) hold rows, which a rollover empties as any restart does: ask again with peat rollover <name> --unlogged to go ahead' } }, 20)
+    expect(await peat('rollover', 'orders')).toBe(1)
+    expect(o().spec.requests.rollover).toBe('2026-12-01T12:00:00.000Z')
+    expect(lines.at(-1)).toContain('--unlogged')
+    o().status.answered = {}; o().status.rollover = undefined
+    setTimeout(() => { o().status.answered = { rollover: o().spec.requests.rollover }; o().status.rollover = { phase: 'done', message: 'rolled over' } }, 20)
+    expect(await peat('rollover', 'orders', '--unlogged')).toBe(0)
+    expect(o().spec.requests.rollover).toBe('2026-12-01T12:00:00.000Z unlogged')
+  })
   test('close and open change the spec and wait for the phase', async () => {
     made('orders')
     setTimeout(() => { k.get(DB, 'databases', 'shop', 'orders').status.phase = 'Closed' }, 20)

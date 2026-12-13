@@ -294,7 +294,7 @@ export class LiveCtx implements Ctx {
   }
   async startWriter(node: string, db = DB) { await this.startClientPod('drill-writer', node, db, loop('writer', 'insert into proof_rows default values returning n, ts', 40)) }
   async startReader(node: string, db = DB) { await this.startClientPod('drill-reader', node, db, loop('reader', READER_SQL, 60)) }
-  async stopClients() { for (const p of ['drill-writer', 'drill-reader', 'drill-sql', 'drill-session', 'drill-fence-old', 'drill-fence-new']) await this.g.deleteObject(this.n.computeNamespace, 'Pod', p) }
+  async stopClients() { for (const p of ['drill-writer', 'drill-reader', 'drill-sql', 'drill-session', 'drill-session-1', 'drill-session-2', 'drill-session-3', 'drill-fence-old', 'drill-fence-new']) await this.g.deleteObject(this.n.computeNamespace, 'Pod', p) }
   async clientClock() { return Number((await this.g.clientClock('drill-writer')).trim()) }
   async clientLog(pod: string) { return this.g.kread(['-n', this.n.computeNamespace, 'logs', pod]) }
   sqlClientOn(node: string) { this.clientHome = node }

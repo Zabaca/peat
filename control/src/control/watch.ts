@@ -8,6 +8,7 @@ import { computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACH
 import { tlsSecret } from './database'
 import { isLeader, reapHaPods } from './leader'
 import { moveTargets } from './move-run'
+import { rolloverOwns } from '../rollover'
 
 // ---- the reconciler: a compute that is unknown, stuck or on a dead machine is gone, and is replaced
 // Two signals, both ours. (1) Each worker's kubelet port is dialed every PROBE_EVERY_MS; DEAD_AFTER failures in a row mean the machine is dead, and it gets the dead taint (DEAD_TAINT, NoSchedule)
@@ -116,12 +117,15 @@ export async function reconcileComputes() {
   const recs = await readRecords(RECORDS)
   // and a move's own compute, by the move under way that made it
   const targets = moveTargets(await dbObjects())
+  // a rollover's standby and, while it switches, the old compute are the rollover's own: they are not Ready by design and are never judged stuck here
+  const rollovers = new Map((await dbObjects()).map((o) => [String(o.metadata.name), o.status?.rollover]))
   const live = new Set<string>()
   await Promise.all(pods.map(async (p) => {
     if (p.metadata.deletionTimestamp && !(p.spec?.nodeName && nodeStates.get(p.spec.nodeName)?.dead)) return
     live.add(p.metadata.uid)
     const name = p.metadata.labels?.compute as string
     const d = knownDb(name, dbs, recs) ?? targets.get(name) ?? null
+    if (d && rolloverOwns(p, rollovers.get(name))) return
     const age = (Date.now() - Date.parse(p.metadata.creationTimestamp)) / 1000
     try {
       if (!d) return await replaceCompute(p, null, 'unknown: no database record')

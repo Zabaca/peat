@@ -4,6 +4,7 @@ import { SAFEKEEPER_RESOURCES } from '../storage-spec'
 import { parseWindows } from '../quiet-hours'
 import { quantityBytes } from '../usage'
 import { type CacheRule, cacheRuleOf, DEFAULT_STEP_SETTINGS, type StepSettings } from '../steps'
+import { type RolloverSettings, rolloverSettingsOf, settingsStamp } from '../rollover'
 
 export const NAMES = fromEnv()
 export const NS = NAMES.namespace // the control layer, the storage, the records, the leases
@@ -90,3 +91,8 @@ export const DB_DOMAIN = process.env['DB_DOMAIN'] ?? ''
 // The windows in which an awake database whose compute runs an image the platform no longer names is restarted onto the current one (the
 // Platform's upgrades.restartHours, as JSON): one at a time, a minute apart. Outside them it takes the new image at its next sleep and wake.
 export const RESTART_HOURS = parseWindows(process.env['RESTART_HOURS'])
+// The warm rollover (rollover.ts): the Platform's `computes.rollover`, and the windows it never starts in (`upgrades.quietHours`). The stamp is what a compute's start fixes that is the platform's
+// (the steps, the cache's rule, the scratch): a compute made from other ones is stale, as one on another image is.
+export const ROLLOVER: RolloverSettings = rolloverSettingsOf(process.env)
+export const QUIET_HOURS = parseWindows(process.env['QUIET_HOURS'])
+export const COMPUTE_SETTINGS_STAMP = settingsStamp({ steps: STEP_SETTINGS, cache: CACHE_RULE, scratch: PGDATA_LIMIT })

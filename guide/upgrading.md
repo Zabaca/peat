@@ -43,11 +43,21 @@ every piece runs the new release.
 Databases stay available throughout. A connection that is open when a piece on its path restarts may be dropped, so clients should
 reconnect and retry, as they should for any Postgres.
 
-A database's own compute takes the new release the next time it starts. One that stays awake takes it inside
-`upgrades.restartHours`, if you set them.
+A database's own compute takes the new release the next time it starts. One that stays awake is replaced by a
+[warm rollover](rollover.md): a compute that is already running is promoted in place of the old one, inside `upgrades.restartHours`
+if you set them, else a day after the platform first saw it stale. An upgrade replaces no running compute itself.
 
-The memory steps ([Resizing](resizing.md#memory-steps)) and the cache's new ceiling reach a database the same way: at its next start, never
-by replacing a compute that is running. A Platform made before them may still hold a `computes.cache` of `1Gi` (the old default, which
+**Before you upgrade: within a day of an upgrade the platform rolls every awake database's compute onto the new release by itself**
+(a day after it first sees the compute stale, or inside `upgrades.restartHours` when you set them, never inside
+`upgrades.quietHours`), unless you turn it off. **A rollover ends the sessions that are open at the switch**; applications reconnect,
+and a connection made during the switch waits a few seconds. What it skips: a database whose unlogged tables hold rows is not rolled
+by the platform (a rollover empties them, as any restart does; it waits for the next sleep, the restart hours or a person), a replica
+is restarted as before, and a database that is asleep takes the release when it wakes. How to keep it from happening: set
+`computes.rollover.enabled: false` on the Platform to stop every automatic rollover, or `spec.rollover.automatic: false` on a Database
+to opt that one out (it is then replaced at its next sleep or in the restart hours, as before rollovers).
+
+The memory steps ([Resizing](resizing.md#memory-steps)) and the cache's new ceiling reach a database the same way: at its next start, or by
+the warm rollover of an awake one. A Platform made before them may still hold a `computes.cache` of `1Gi` (the old default, which
 the operator stored): it is no longer read, except `0`, which turns the cache off. A compute's cache may now be as large as its
 database's most (or, for a fixed size, the top of its step); set `computes.cacheMax` to put an upper bound on it (`0` turns the cache off). The Platform's status says when it holds a `computes.cache`
 that is not read.

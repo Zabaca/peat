@@ -360,6 +360,14 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'COMPUTE_STEP_CONNECTIONS_PER_GIB', value: String(s.computes.steps.connectionsPerGiB) },
     { name: 'COMPUTE_STEP_MAX_CONNECTIONS', value: String(s.computes.steps.maxConnections) },
     { name: 'COMPUTE_STEP_REQUEST_BUFFERS', value: String(s.computes.steps.requestBuffers) },
+    // the warm rollover (rollover.ts) and the windows it never starts in
+    { name: 'ROLLOVER_ENABLED', value: String(s.computes.rollover.enabled) },
+    { name: 'ROLLOVER_LONG_TRANSACTION', value: s.computes.rollover.longTransaction },
+    { name: 'ROLLOVER_WAIT', value: s.computes.rollover.wait },
+    { name: 'ROLLOVER_PUT_OFF', value: s.computes.rollover.putOff },
+    { name: 'ROLLOVER_FAILURES_PER_DAY', value: String(s.computes.rollover.failuresPerDay) },
+    { name: 'ROLLOVER_STALE_AFTER', value: s.computes.rollover.staleAfter },
+    { name: 'QUIET_HOURS', value: JSON.stringify(s.upgrades.quietHours) },
     // a compute waits 10 s, not Neon's 150 s, on a pageserver that stopped answering, and a dial to a machine that lost power gives up after 5 s
     { name: 'PS_RESPONSE_DISCONNECT_MS', value: '10000' },
     { name: 'PS_CONN_OPTS', value: '?tcp_user_timeout=5000' },

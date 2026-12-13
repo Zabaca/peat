@@ -2,6 +2,7 @@
 import { claimPort, dbObjectPath, endMaking, hold, purgeHeld, readRecords, unfinishedMake, writeRecord } from '../records'
 import { COPYING, databaseAction, FINALIZER } from '../databases'
 import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
+import { rolloverOwns } from '../rollover'
 import { autoscaleOf, desiredMemory, growNow, scaledRequest, liveResize, mi, quantityBytes, resizeMissing, resizeNote, type ScaleState, scaleStep } from '../usage'
 import { cacheCeilingMb, type HeldState, heldNeed, heldSample, markOf, ownWithStep, readBytes, readsCounted, scaleBounds, stepFloor, stepIndexOf, stepRequest, wholeHeld } from '../steps'
 import { type MemberProbe, ownMemberProbe, refusedForMemory, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
@@ -316,6 +317,8 @@ export function stepDownStuck(pods: any[], objects: Map<string, any>): Promise<v
     if (steppingDown.has(uid) || stepIndexOf(markOf(p), STEP_SETTINGS) <= 0 || !neverReady(p) || !refusedForMemory(p) || notReadyFor(p) <= STEP_DOWN_UNSCHEDULED_S) continue
     const o = objects.get(String(p.metadata.labels?.compute))
     if (!o || o.metadata.deletionTimestamp || (o.status?.move?.state && !MOVE_STATES_DONE.includes(o.status.move.state))) continue
+    // a rollover's standby is not a start that failed to place: it is the rollover's to judge (a standby with no room is put off there), and a step down would stop the compute that serves
+    if (rolloverOwns(p, o.status?.rollover)) continue
     steppingDown.add(uid)
     work.push(stepDown(p, o).catch((e) => console.log(`database ${o.metadata.namespace}/${o.metadata.name}: its step down: ${e}`)))
   }
@@ -325,7 +328,8 @@ export function stepDownStuck(pods: any[], objects: Map<string, any>): Promise<v
 async function stepDown(p: any, o: any): Promise<void> {
   const d = await getDb(String(o.metadata.name))
   if (!d) return
-  const lower = await lowerStep(d, [p], false)
+  // as the wake does: a step whose request is no smaller would not be placed either (a fixed size whose own request is larger than the step's), so it is not tried
+  const lower = await lowerStep(d, [p], true)
   if (!lower) return
   await patchDbStatus(o.metadata.namespace, o.metadata.name, { step: { cap: lower.cap } })
   await stopCompute(d.name, true, false)
@@ -344,7 +348,7 @@ export async function reconcileSizes() {
   const objects = new Map((await dbObjects()).map((o) => [String(o.metadata.name), o]))
   const allPods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
   const pods = allPods
-    .filter((p) => !p.metadata.deletionTimestamp && p.status?.phase === 'Running' && p.metadata.labels?.[MOVE_TARGET_LABEL] !== 'target')
+    .filter((p) => !p.metadata.deletionTimestamp && p.status?.phase === 'Running' && p.metadata.labels?.[MOVE_TARGET_LABEL] !== 'target' && !rolloverOwns(p, objects.get(String(p.metadata.labels?.compute))?.status?.rollover))
   for (const k of resizeTried.keys()) if (!pods.some((p) => k.startsWith(`${p.metadata.uid}:`))) resizeTried.delete(k)
   for (const k of scaleStates.keys()) if (!pods.some((p) => p.metadata.uid === k)) scaleStates.delete(k)
   for (const m of [heldStates, readsSeen] as Map<string, unknown>[]) for (const k of m.keys()) if (!pods.some((p) => p.metadata.uid === k)) m.delete(k)

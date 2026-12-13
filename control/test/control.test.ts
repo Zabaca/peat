@@ -148,7 +148,7 @@ describe('the names and settings the program reads', () => {
       const specifiers = [...src(f).matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]!)
       // a file of src/control/ reaches the folder's shared modules one level up, and the program's other files beside it
       const own = CONTROL_FILES.filter((x) => x.startsWith('control/')).map((x) => x.slice('control/'.length, -3))
-      for (const s0 of specifiers) { const s = f.startsWith('control/') ? s0.replace(/^\.\.\//, './') : s0; if ((f.startsWith('control/') && s0.startsWith('./') && own.includes(s0.slice(2))) || (f === 'control.ts' && s0.startsWith('./control/') && own.includes(s0.slice('./control/'.length)))) continue; expect(s.startsWith('node:') || ['./storage-spec', './names', './operator/keys', './databases', './records', './quiet-hours', './move', './exec', './api/schema', './usage', './steps'].includes(s), `${f}: ${s}`).toBe(true) }
+      for (const s0 of specifiers) { const s = f.startsWith('control/') ? s0.replace(/^\.\.\//, './') : s0; if ((f.startsWith('control/') && s0.startsWith('./') && own.includes(s0.slice(2))) || (f === 'control.ts' && s0.startsWith('./control/') && own.includes(s0.slice('./control/'.length)))) continue; expect(s.startsWith('node:') || ['./storage-spec', './names', './operator/keys', './databases', './records', './quiet-hours', './move', './exec', './api/schema', './usage', './steps', './rollover'].includes(s), `${f}: ${s}`).toBe(true) }
     }
   })
 })
@@ -232,12 +232,12 @@ describe('a read replica, reached as any database', () => {
     expect(start.indexOf('await commitLsnOf(d)')).toBeLessThan(start.indexOf("ok(await kube('PATCH', depPath(d.name)"))
     expect(start).toContain("{ stringData: { 'wake-lsn': wake ?? '0/0' } }")
     expect(start).toContain('void replicaCatchup(d, wake)')
-    expect(control).toContain("readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d)] }")
+    expect(control).toContain("readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d, !!roll)] }")
     const probe = control.slice(control.indexOf('const readinessSql'), control.indexOf('async function commitLsnOf'))
     expect(probe).toContain("lsn=$(cat /config/wake-lsn 2>/dev/null || echo 0/0)")
     expect(probe).toContain("(pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn or now() - pg_postmaster_start_time() > interval '${REPLICA_CATCHUP_S} seconds')")
     // a primary's probe is the login check alone
-    expect(probe).toContain("if (d.mode === 'primary') return `psql -h 127.0.0.1 -U cloud_admin -d postgres -Atc \"${login}\" | grep -q 1`")
+    expect(probe).toContain("if (d.mode === 'primary') return `psql -h 127.0.0.1 -U cloud_admin -d postgres -Atc \"${login}${roll ? ' and not pg_is_in_recovery()' : ''}\" | grep -q 1`")
     const catchup = control.slice(control.indexOf('async function replicaCatchup'), control.indexOf("/** A compute's pod."))
     expect(catchup).toContain('if (lsn && took >= REPLICA_CATCHUP_S) {')
   })
@@ -249,8 +249,8 @@ describe("a database's own idle time", () => {
     expect(idle).toContain("if (typeof own !== 'string' || !own) return IDLE_MINUTES")
     expect(idle).toContain('return String(Math.max(1, Math.round(durationMs(own) / 60_000)))')
     expect(control).toContain('[SLEEP_IDLE_MINUTES]: idleMinutes,')
-    expect(control).toContain('clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)))')
-    expect(control).toContain('idleMinutesFor(o), isStopping(o))')
+    expect(control).toContain('clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover)')
+    expect(control).toContain('idleMinutesFor(o), isStopping(o), o?.status?.rollover)')
   })
 })
 
@@ -313,16 +313,18 @@ describe('who may call which route', () => {
     expect(control).toContain('server.requestIP(req)')
   })
 
-  test('a caller in no class fails closed (only /healthz and /metrics), a compute is held to the two routes it asks about itself, and only the pod\'s own loopback is not narrowed', () => {
+  test('a caller in no class fails closed (only /healthz and /metrics), a compute is held to the three routes it asks about itself, and only the pod\'s own loopback is not narrowed', () => {
     const routes = callerRoutes()
     const allowed = (cls: string, method: string, path: string) => routes[cls]!.some(([m, re]) => m === method && re.test(path))
     const handler = control.slice(control.indexOf('async fetch(req, server)'))
     const served = [...handler.matchAll(/path === '(\/[^']+)'/g)].map((m) => m[1]!).concat([...handler.matchAll(/path\.startsWith\('(\/[^']+)'\)/g)].map((m) => m[1]! + 'x'))
     expect(served.length).toBeGreaterThan(20)
-    // a compute asks two things, each about itself: whether it is still its database's compute, and (its size left to its use) for room
-    for (const p of served.filter((p) => p !== '/compute/current' && p !== '/compute/grow')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('compute', method, p), `a compute may not ${method} ${p}`).toBe(false)
+    // a compute asks three things, each about itself: whether it is still its database's compute, (made for a rollover) which spec it starts from, and (its size left to its use) for room
+    for (const p of served.filter((p) => p !== '/compute/current' && p !== '/compute/standby' && p !== '/compute/grow')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('compute', method, p), `a compute may not ${method} ${p}`).toBe(false)
     expect(allowed('compute', 'GET', '/compute/current')).toBe(true)
     expect(allowed('compute', 'POST', '/compute/current')).toBe(false)
+    expect(allowed('compute', 'GET', '/compute/standby')).toBe(true)
+    expect(allowed('compute', 'POST', '/compute/standby')).toBe(false)
     expect(allowed('compute', 'POST', '/compute/grow')).toBe(true)
     expect(allowed('compute', 'GET', '/compute/grow')).toBe(false)
     // and the ask is answered only to the pod it names: its address is that pod's

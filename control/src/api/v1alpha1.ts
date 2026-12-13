@@ -165,6 +165,14 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
       maxConnections: int('The most connections any step gives.', { minimum: 100, maximum: 100000, default: 4000 }),
       requestBuffers: { type: 'number', description: 'A compute above the first step asks its machine for at least this many times its buffer, so a machine is never promised more buffers than it has memory.', minimum: 1, maximum: 8, default: 2 },
     }, { default: {} }),
+    rollover: obj("The warm rollover: how an awake database's compute is replaced by one that is already running (guide/rollover.md). It starts when a person asks (`requests.rollover` of the Database), when its owner's size is above the step its compute runs in, and when its compute runs an older image or settings than the platform's now (inside `upgrades.restartHours` when there are some, else after `staleAfter`). It never starts inside `upgrades.quietHours`, never on a machine another rollover is using, and waits for a long transaction.", {
+      enabled: bool('False: no rollover starts by itself (a person may still ask for one), and a stale compute is replaced at its next sleep or by `upgrades.restartHours` as before.', { default: true }),
+      longTransaction: duration('A transaction open longer than this makes the moment of the switch wait. A duration (5s).', { default: '5s' }),
+      wait: duration('How long the switch waits for such a transaction to end before the rollover is put off. A duration (2m).', { default: '2m' }),
+      putOff: duration('How long a put-off rollover waits before it is tried again. A duration (15m).', { default: '15m' }),
+      failuresPerDay: int('Rollovers of one database that may fail in a day before it stops starting them by itself and asks a person (status.rollover says so; requests.rollover asks again).', { minimum: 1, maximum: 100, default: 3 }),
+      staleAfter: duration('With no upgrades.restartHours: how long after a compute is first seen stale it is rolled. A duration (24h).', { default: '24h' }),
+    }, { default: {} }),
   }, { default: {} }),
   databases: obj('How databases are kept.', {
     deleteHold: str("How long a deleted database's data stays in the store before it is removed: a duration (7d, 36h), or never.", { pattern: '^(never|[0-9]+(s|m|h|d))$', default: '7d' }),
@@ -201,6 +209,10 @@ export const platformStatus: Schema = obj('What the operator found and did.', {
   release: str('The release every piece runs, once they all run one.'),
   images: imagesSchema('The images of that release: what the next upgrade starts from.'),
   message: str('What a person reads first.'),
+  rollover: obj('The automatic rollovers of the databases, when they are stopped for the whole platform.', {
+    stopped: bool('True: the last databases to try an automatic rollover all failed, so none starts by itself; a person asks for one (peat rollover <name>) that ends well to start them again.'),
+    message: str('Why.'), databases: list('The databases whose rollovers failed.', { type: 'string' }),
+  }),
   survives: str("What the platform survives: one machine's loss, or none (spread none)."),
   firstReadyAt: str('When the platform was first Ready: the checks a first install needs from the store are made only before it.', { format: 'date-time' }),
   namespaces: obj('The namespaces the platform runs in, recorded: a Platform that names others is refused.', { platform: str('The platform namespace.'), computes: str('The computes\' namespace.'), gateways: str('The gateways\' namespace.'), databases: str('The database namespace.') }),
@@ -242,11 +254,15 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
   closed: bool('True: every connection is refused and it stays asleep until this is false again.', { default: false }),
   keepOldFor: duration('After a move to a newer Postgres version, how long the old copy is kept, stopped, as the way back. A duration (30d).', { default: '30d' }),
   moveVerify: str("How a real move checks its copy before it switches: counts (the default: the same databases, roles, settings and objects, and every table's row count) or full (every row compared as well, as a rehearsal always does).", { enum: ['counts', 'full'] }),
+  rollover: obj("How the platform replaces its running compute (guide/rollover.md). Within a day of an upgrade the platform rolls every awake database's compute onto the new release by itself, and a rollover cuts the sessions that are open at the switch; a database that must not be touched this way opts out here and is replaced at its next sleep or in `upgrades.restartHours` as before (a person may still ask for a rollover with requests.rollover).", {
+    automatic: bool('False: the platform never rolls this database by itself (not for a new release, not for a larger size).', { default: true }),
+  }),
   requests: obj('One-off requests: set a new value to ask again; the status says which value was answered.', {
     stop: str('Put it to sleep now (the next connection wakes it).'),
     rehearseMove: str('Copy and compare to a newer version without shutting the door or switching, to learn how long the move would take: the version, then @ and anything (19@2026-12-01T12:00:00Z; a new value asks again).'),
     retryMove: str('Try a failed move again (a new value asks again).'),
     moveBack: str('Go back to the version the last move came from, while its old copy is kept: refused when the database was written since the move (a new value asks again).'),
+    rollover: str('Replace its running compute now by a warm one (a new value asks again; peat rollover <name> sets it), at any hour. It waits for a free machine and for a moment with no long transaction; it clears the failures and the stop counted against the database. A database with unlogged tables that hold rows is not rolled unless the value ends in " unlogged" (peat rollover <name> --unlogged): their rows are in no log, and come up empty.'),
   }),
 }, rules(
   ['!has(self.at) || has(self.parent)', 'at is the moment of a parent: name the parent'],
@@ -286,7 +302,21 @@ export const databaseStatus: Schema = obj('The database as it is.', {
   tenant: str("The storage's tenant id."),
   timeline: str("The storage's timeline id."),
   createdAt: str('When it was made.', { format: 'date-time' }),
-  answered: obj('The requests answered, by the value that was asked.', { stop: str('The stop request answered.'), rehearseMove: str('The rehearsal answered.'), retryMove: str('The retry answered.'), moveBack: str('The way back answered.') }),
+  answered: obj('The requests answered, by the value that was asked.', { stop: str('The stop request answered.'), rehearseMove: str('The rehearsal answered.'), retryMove: str('The retry answered.'), moveBack: str('The way back answered.'), rollover: str('The rollover request answered.') }),
+  rollover: obj('The warm rollover under way, or the last one: where it is and what it found (guide/rollover.md).', {
+    id: str('Its id: the standby pod carries it.'), kind: str('What started it: command (a request), step (its owner asked for a larger size) or release (its compute was stale).', { enum: ['command', 'step', 'release'] }),
+    why: str('Why it started.'), phase: str('waiting (put off or not yet), preparing (the standby is starting and warming), switching (the old compute is being stopped and the standby promoted), done, failed or stopped (too many failures: a person asks again).', { enum: ['waiting', 'preparing', 'switching', 'done', 'failed', 'stopped'] }),
+    oldPod: str('The compute being replaced.'), standbyPod: str('The pod that takes over.'),
+    pods: list('The pods the control layer asks to exec into for this rollover: the operator grants exec on those of them that are this database\'s, while it needs them.', { type: 'string' }),
+    nodes: list('The machines the rollover uses: no other rollover starts on them meanwhile.', { type: 'string' }),
+    message: str('What a person reads first.'), startedAt: str('When it started.', { format: 'date-time' }), switchedAt: str('When the switch began.', { format: 'date-time' }), putOffUntil: str('When a put-off rollover is tried again.', { format: 'date-time' }),
+    failures: int('Rollovers that failed in the last day.'), failuresSince: str('When that day began.', { format: 'date-time' }),
+    completed: str('The id of the last rollover that ended with its standby serving.'), endedAt: str('When the last rollover ended, well or not.', { format: 'date-time' }),
+    terminateAskedAt: str('When the old compute was asked to stop: from then on the rollover does not go back to it.', { format: 'date-time' }),
+    unlogged: int('Unlogged tables that hold rows were found: an automatic rollover waits for a sleep, the restart hours or a person (peat rollover <name> --unlogged).'),
+    staleSince: str('When its compute was first seen stale.', { format: 'date-time' }),
+    gapMs: int('The last rollover: how long no compute accepted a connection.'), sessionsCut: int('The last rollover: how many sessions the old compute held when it was stopped.'), cache: str('The last rollover: what became of its local cache.'),
+  }),
   move: obj('The move to a newer Postgres version under way, or the last one (or the last rehearsal).', {
     from: int('The version it moved from.'), to: int('The version it moved to.'),
     rehearsal: bool('Whether this was a rehearsal.'), state: str('preparing, copying, comparing, switching, then done; or failed or refused; a way back: going-back, then back.'),
@@ -330,7 +360,7 @@ export interface PlatformSpec {
   gateways: { count: number; domain?: string; service: { type: 'ClusterIP' | 'LoadBalancer' | 'NodePort'; annotations?: Record<string, string> }; memory: Memory; allowFrom: string[] }
   network: { apiServer?: { addresses: string[]; ports: number[] } }
   certificates: { issuer?: { name: string; kind: 'Issuer' | 'ClusterIssuer' } }
-  computes: { defaultPgVersion: PgVersion; idleAfter: string; memory: Memory; scratch: string; cache?: string; cacheMax?: string; steps: { width: number; bufferShare: number; connectionsPerGiB: number; maxConnections: number; requestBuffers: number } }
+  computes: { defaultPgVersion: PgVersion; idleAfter: string; memory: Memory; scratch: string; cache?: string; cacheMax?: string; steps: { width: number; bufferShare: number; connectionsPerGiB: number; maxConnections: number; requestBuffers: number }; rollover: { enabled: boolean; longTransaction: string; wait: string; putOff: string; failuresPerDay: number; staleAfter: string } }
   databases: { deleteHold: string }
   upgrades: { quietHours: Window[]; restartHours: Window[]; checkTimeout: string }
   keys: { authSecret?: string; caSecret?: string }
@@ -349,7 +379,8 @@ export interface DatabaseSpec {
   closed: boolean
   keepOldFor: string
   moveVerify?: 'counts' | 'full'
-  requests?: { stop?: string; rehearseMove?: string }
+  rollover?: { automatic?: boolean }
+  requests?: { stop?: string; rehearseMove?: string; rollover?: string }
 }
 export interface ObjectMeta { name: string; namespace?: string; uid?: string; generation?: number; resourceVersion?: string; labels?: Record<string, string>; annotations?: Record<string, string>; finalizers?: string[]; deletionTimestamp?: string; creationTimestamp?: string }
 export interface Platform { apiVersion: typeof API_VERSION; kind: 'Platform'; metadata: ObjectMeta; spec: PlatformSpec; status?: Record<string, unknown> }

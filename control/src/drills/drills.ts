@@ -4,7 +4,7 @@
 // is an index-only scan the compute keeps in memory and never asks the pageserver), "the store unreachable" is a NetworkPolicy taken off
 // the storage pods' egress (the store itself is never touched), a machine cut is the installer's own command (as a power cut does) and is
 // started again by the guard's undo log, and a lost safekeeper is replaced by the control layer's own automation (`/sk-replace`).
-import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, median, pgbenchTps, settled, type Ctx } from './lib'
+import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, READER_SQL, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, median, pgbenchTps, settled, type Ctx } from './lib'
 import { RESTORED_CLUSTER } from './guard'
 
 /** `memMb` and `buffers` are the buffers drill's: the database's memory in MB (4096) and the buffer sizes in MB it is measured at (128, a quarter and a half of the memory; the first is the one the others are compared with). */
@@ -824,6 +824,179 @@ const uplinkDrills: DrillSpec[] = [
   },
 ]
 
+// ---- the warm rollover: a running compute replaced by a standby that is promoted
+
+/** A session that stays open: one statement a second, each line stamped; it prints `ended <ms>` when the server ends it. */
+const SESSION_COMMAND = `(while true; do echo "select now();"; sleep 1; done) | psql -qAtX 2>&1 | while IFS= read -r l; do echo "$(date +%s%3N) $l"; done; echo "ended $(date +%s%3N)"`
+/** A transaction that stays open a while, then ends well. */
+const LONG_TRANSACTION_COMMAND = `printf 'begin;\\nselect 1;\\nselect pg_sleep(50);\\nselect 4242424;\\ncommit;\\n' | psql -qAtX 2>&1; echo "end $(date +%s%3N)"`
+const TERMINAL_PHASES = ['done', 'failed', 'waiting', 'stopped']
+
+/** A table of 6 million rows, 580 MB: more than a compute's buffer, so that what a read does not find in the compute's local cache comes from the pageserver (a cold one reads it in seconds, a warm one in a fraction). */
+const CACHE_ROWS = 6_000_000
+const CACHE_SQL = 'select count(*), sum(length(a)) from cache_rows'
+/** The milliseconds a full read of the cache table takes from a new client, through the front door (the compute's cache decides how much of it comes from the pageserver). */
+async function timedRead(c: Ctx, node: string, db: string, name: string, sql = CACHE_SQL): Promise<number | null> {
+  const pod = `drill-timed-${name}`
+  await c.startClientPod(pod, node, db, `a=$(date +%s%3N); psql -qAtX -c "select 1" > /dev/null 2>&1; s=$(date +%s%3N); out=$(psql -qAtX -c "${sql}" 2>&1); rc=$?; e=$(date +%s%3N); echo "took $((e - s)) rc=$rc connect $((s - a)) $out"; sleep 3600`)
+  let ms: number | null = null
+  let said = ''
+  for (let i = 0; i < 40 && ms === null; i++) { said = await c.clientLog(pod).catch(() => ''); const m = /took (\d+) rc=0 /.exec(said); if (m) ms = Number(m[1]); else if (/took \d+ rc=/.test(said)) break; else await c.sleep(2) }
+  if (ms === null) c.note(`${pod}: the read did not finish well: ${said.trim().slice(0, 200)}`)
+  await c.g.deleteObject(c.g.names.computeNamespace, 'Pod', pod)
+  return ms
+}
+/** A rollover asked for, with a fault or none, and what the database says when it ends: its status, and the seconds it took. */
+async function rollOnce(c: Ctx, db: string, fault: string | null, maxSeconds: number, unlogged = true): Promise<{ status: any; seconds: number | null }> {
+  const t0 = c.g.now()
+  const at = await c.g.requestDrillRollover(db, fault, unlogged)
+  while (c.g.now() - t0 < maxSeconds * 1000) {
+    const r = await c.g.drillRollover(db).catch(() => null)
+    if (r && r.answered === at && r.rollover && TERMINAL_PHASES.includes(r.rollover.phase)) return { status: r.rollover, seconds: Math.round((c.g.now() - t0) / 100) / 10 }
+    await c.sleep(2)
+  }
+  return { status: (await c.g.drillRollover(db).catch(() => null))?.rollover, seconds: null }
+}
+/** The clients of an earlier phase stopped and gone, so that a new one of the same name is not made beside a pod that is still ending (it would be taken for the new one and then vanish). */
+async function clientsGone(c: Ctx): Promise<void> {
+  await c.stopClients()
+  // read from the API with no filter: a pod that is ending is still its name's, and the pods list of the context leaves it out
+  const left = async () => (await c.g.kread(['-n', c.g.names.computeNamespace, 'get', 'pods', '-l', 'app=drill-client', '-o', 'name']).catch(() => '')).split('\n').filter((l) => l.startsWith('pod/') && l !== 'pod/drill-sql')
+  for (let i = 0; i < 30 && (await left()).length > 0; i++) await c.sleep(2)
+}
+const sessionsEnded = (logs: string[]): number => logs.filter((l) => /(^|\n)ended /.test(l)).length
+
+const rolloverDrills: DrillSpec[] = [
+  {
+    name: 'rollover', group: 'pod', title: 'a running compute replaced by one that is already running (a standby promoted): under a writer and open sessions, into a higher step, with a failure injected at each stage, and refused by the long-transaction and one-at-a-time guards', minutes: 30, clear: false, machineCut: false,
+    async run(c) {
+      const D = 'drill-roll', ns = c.g.names.computeNamespace, sel = `app=peat-compute,compute=${D}`
+      await c.createDb(D); await c.waitReady(ns, sel, 180)
+      await c.setCheckpoint(D, 30)
+      await c.sql(D, 'create table if not exists proof_rows (n bigserial primary key, ts timestamptz default now())')
+      await c.sql(D, 'create table if not exists filler (id int primary key, payload text)')
+      await c.sql(D, `insert into filler select g, left(repeat(md5(g::text), ${Math.ceil(FILLER_BYTES / 32)}), ${FILLER_BYTES}) from generate_series(1, ${FILLER_ROWS}) g on conflict do nothing`, 300)
+      await c.sql(D, `create table if not exists cache_rows as select g as id, md5(g::text) as a, md5((g + 1)::text) as b from generate_series(1, ${CACHE_ROWS}) g`, 600)
+      await c.sql(D, 'create unlogged table if not exists scratch (id int)'); await c.sql(D, 'insert into scratch select g from generate_series(1, 1000) g')
+      const node = clientMachine(await gather(c, D))
+      c.sqlClientOn(node)
+      const computePods = async () => (await c.pods(ns, sel)).map((p) => p.name).sort().join(',')
+      const serving = async (what: string) => c.record(`${what}: the database answers and its compute is Ready`, (await c.sqlRetry(D, 'select 1', 120)) === null ? 'NO' : 'yes', `pods: ${await computePods().catch(() => '')}`)
+      /** One phase under load: a writer, a reader and three open sessions through the front door, `act` while they run, then what the writer, the reader and the sessions saw. */
+      const underLoad = async (label: string, act: () => Promise<void>, settle = 20) => {
+        await clientsGone(c)
+        await c.startWriter(node, D); await c.startReader(node, D)
+        for (const n of [1, 2, 3]) await c.startClientPod(`drill-session-${n}`, node, D, SESSION_COMMAND)
+        await c.sleep(15)
+        const at = await c.clientClock()
+        await act()
+        await c.sleep(settle)
+        const wlog = await c.clientLog('drill-writer'), rlog = await c.clientLog('drill-reader')
+        const slogs = await Promise.all([1, 2, 3].map((n) => c.clientLog(`drill-session-${n}`).catch(() => '')))
+        const rows = await c.sqlRetry(D, 'select n from proof_rows order by n', 300)
+        const w = analyzeWriter(wlog, rows ?? '', at), r = analyzeReader(rlog, at)
+        const acked = ackedRowsResult(w, rows)
+        c.record(`${label}: acknowledged commits before it / acknowledged rows missing at the end`, acked.value, `${acked.note}${acked.note ? '; ' : ''}${w.ackedTotal} acknowledged in all`.trim())
+        c.record(`${label}: writer, longest gap between acknowledged commits (s), errors`, `${w.longestGapS}; ${w.errsFromFault}`, JSON.stringify(w.errMessages))
+        c.record(`${label}: reader (heap scan), longest gap (s), errors, wrong counts; sessions ended of 3`, `${r.longestGapS}; ${r.errsFromFault}; ${r.wrongCounts}; ${sessionsEnded(slogs)}`)
+      }
+      const said = (st: any) => `${st?.phase ?? 'no status'}: ${String(st?.message ?? '').slice(0, 300)}`
+
+      // 1. a plain rollover under a writer and open sessions, the cache warm; then the same database started cold, as a replacement was before
+      for (let i = 0; i < 3; i++) await timedRead(c, node, D, `warm${i}`)
+      const hot = await timedRead(c, node, D, 'hot')
+      const before = await computePods()
+      let first: any
+      await underLoad('rollover', async () => { first = await rollOnce(c, D, null, 240) })
+      c.record('rollover: how it ended, seconds it took', `${first.status?.phase ?? 'no status'}; ${first.seconds ?? 'NOT within 240 s'}`, said(first.status))
+      c.record('rollover: how long no compute accepted a connection (ms), sessions cut, cache carried', `${first.status?.gapMs ?? 'unread'}; ${first.status?.sessionsCut ?? 'unread'}; ${first.status?.cache ?? 'unread'}`)
+      c.record('rollover: the compute pod before / after', `${before} / ${await computePods()}`, 'a different pod: the old compute was replaced')
+      const after = await timedRead(c, node, D, 'after')
+      c.record('the first full read of the 580 MB cache table (ms): before the rollover (warm) / right after it', `${hot} / ${after}`)
+      c.record('an unlogged table of 1000 rows: rows after the rollover', (await c.sql(D, 'select count(*) from scratch')).trim(), 'its rows are in no log, so it comes up empty after a rollover as after any restart, and the status says so')
+      // a person's rollover of a database whose unlogged table holds rows needs `--unlogged`: asked without it, it is declined and the compute is left as it is
+      await c.sql(D, 'insert into scratch select g from generate_series(1, 10) g')
+      const podBeforeDeclined = await computePods()
+      const declined = await rollOnce(c, D, null, 120, false)
+      c.record('a rollover asked for without --unlogged while an unlogged table holds rows: how it ended, the compute pod after', `${declined.status?.phase ?? 'no status'}; ${await computePods() === podBeforeDeclined ? 'unchanged' : 'CHANGED'}`, said(declined.status))
+      await restartCompute(c, D)
+      const cold = await timedRead(c, node, D, 'cold')
+      c.record('the first full read of the 580 MB cache table (ms) on a compute started cold, as every replacement did before', String(cold))
+
+      // 2. the owner's range moved up a step: the new compute has the higher step's buffer and connections, read from Postgres
+      const shown = async (name: string) => (await c.sql(D, `select current_setting('${name}')`)).trim()
+      const buffersBefore = await shown('shared_buffers'), connsBefore = await shown('max_connections')
+      let step: any
+      await underLoad('step', async () => {
+        const prior = (await c.g.drillRollover(D).catch(() => null))?.rollover?.id
+        await c.g.setDrillDatabase(D, { memoryLimit: '2048Mi' })
+        for (let i = 0; i < 90; i++) {
+          const r = (await c.g.drillRollover(D).catch(() => null))?.rollover
+          if (r?.id && r.id !== prior && TERMINAL_PHASES.includes(r.phase)) { step = r; return }
+          await c.sleep(3)
+        }
+        step = (await c.g.drillRollover(D).catch(() => null))?.rollover
+      }, 25)
+      c.record('step: the rollover the owner\'s change started, how it ended', `${step?.kind ?? 'none'}; ${step?.phase ?? 'no status'}`, said(step))
+      c.record('step: shared_buffers and max_connections before / after, read from Postgres', `${buffersBefore}, ${connsBefore} / ${await shown('shared_buffers')}, ${await shown('max_connections')}`, 'a database of 2 GiB is in the step of 1 to 4 GiB: a larger buffer and more connections than the first step gives')
+
+      // 3. a failure injected at each stage: the old compute keeps serving or is replaced as a plain replacement was, and no acknowledged commit is lost
+      for (const [fault, what] of [
+        ['standby-stuck', 'the standby never starts'],
+        ['promote', 'the promotion cannot finish after the old compute was stopped'],
+        ['crash-preparing', 'the control layer ends while the standby is made'],
+        ['crash-after-terminate', 'the control layer ends after the old compute was stopped'],
+      ] as const) {
+        let r: any
+        await underLoad(`fault ${fault} (${what})`, async () => { r = await rollOnce(c, D, fault, 360) }, 25)
+        c.record(`fault ${fault}: how the rollover ended, seconds`, `${r.status?.phase ?? 'no status'}; ${r.seconds ?? 'NOT within 360 s'}`, said(r.status))
+        await serving(`fault ${fault}`)
+        c.record(`fault ${fault}: standby pods left behind`, String((await c.pods(ns, sel)).length > 1 ? 'MORE THAN ONE COMPUTE POD' : 'none'))
+      }
+      // (the next rollover is asked with no fault, which clears the annotation)
+
+      // 4. a long transaction is waited for, not cut
+      await c.waitReady(ns, sel, 240)
+      await clientsGone(c)
+      await c.startClientPod('drill-longtx', node, D, LONG_TRANSACTION_COMMAND)
+      await c.sleep(10)
+      const longStart = c.g.now()
+      const lr = await rollOnce(c, D, null, 240)
+      await c.sleep(5)
+      const tx = await c.clientLog('drill-longtx').catch(() => '')
+      c.record('long transaction: the rollover waited for it, seconds from asking to the end; the transaction ended well', `${lr.seconds ?? 'NOT within 240 s'}; ${/4242424/.test(tx) && !/FATAL|error|lost/i.test(tx) ? 'yes' : 'NO'}`, `${said(lr.status)} (asked ${Math.round((c.g.now() - longStart) / 1000)} s ago)`)
+
+      // 5. two databases on one machine: one rollover at a time. A second database is made until one lands on the first's machine (the scheduler chooses), up to three tries; the rest are taken away.
+      const homeOf = async (db: string) => (await c.pods(ns, `app=peat-compute,compute=${db}`))[0]?.node
+      const home = await homeOf(D)
+      let D2 = '', tries = 0 // the second database's name, once one is made
+      for (const n of [2, 3, 4]) {
+        const db = `drill-roll${n}`
+        tries++
+        await c.createDb(db); await c.waitReady(ns, `app=peat-compute,compute=${db}`, 180)
+        D2 = db
+        if ((await homeOf(db)) === home || n === 4) break
+        await c.g.control('DELETE', `/db/${db}`)
+      }
+      const machines = [home, await homeOf(D2)]
+      const t0 = c.g.now()
+      const a1 = await c.g.requestDrillRollover(D, null), a2 = await c.g.requestDrillRollover(D2, null)
+      let waited = ''
+      const ended = new Set<string>()
+      while (c.g.now() - t0 < 300_000 && ended.size < 2) {
+        for (const [db, at] of [[D, a1], [D2, a2]] as const) {
+          const r = await c.g.drillRollover(db).catch(() => null)
+          if (/waits for another rollover/.test(String(r?.rollover?.message ?? ''))) waited = `${db}: ${r?.rollover?.message}`
+          if (r?.answered === at && r.rollover && TERMINAL_PHASES.includes(r.rollover.phase)) ended.add(db)
+        }
+        await c.sleep(1)
+      }
+      c.record('two databases asked for a rollover at once: machines of their computes (tries to put them on one), how many ended, the one that waited', `${machines.join(' and ')} (${tries}); ${ended.size} of 2; ${waited || 'none waited'}`, machines[0] === machines[1] ? 'one machine: the second waits for the first' : 'two machines: both may go at once (none landed on the first\'s machine in three tries)')
+      await c.stopClients(); await c.g.deleteObject(ns, 'Pod', 'drill-longtx'); await c.g.control('DELETE', `/db/${D2}`); await c.g.control('DELETE', `/db/${D}`)
+    },
+  },
+]
+
 // ---- setup: the drills' database
 
 const setup: DrillSpec = {
@@ -843,5 +1016,5 @@ const setup: DrillSpec = {
   },
 }
 
-export const DRILLS: DrillSpec[] = [setup, ...podDrills, ...sleepDrills, ...cacheDrills, ...machineDrills, ...storeDrills, ...wipeDrills, ...restoreDrills, ...alertDrills, ...uplinkDrills]
+export const DRILLS: DrillSpec[] = [setup, ...podDrills, ...sleepDrills, ...cacheDrills, ...rolloverDrills, ...machineDrills, ...storeDrills, ...wipeDrills, ...restoreDrills, ...alertDrills, ...uplinkDrills]
 export const byName = (n: string) => DRILLS.find((d) => d.name === n)
