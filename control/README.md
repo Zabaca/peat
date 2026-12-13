@@ -111,6 +111,29 @@ branches to be deleted first, and the name can be used again at once. The contro
 (an install whose records are the control layer's older ConfigMaps, or a cluster whose objects were lost) and compares the two
 (`?dry=1` compares only); `?held=<name>` first brings a deleted database back from its held data while the hold lasts.
 
+`spec.requests.reset` resets a child to its parent's current head, while `spec.requests.restore` restores an existing database from
+its own history to a timestamp or LSN. Both use a durable replacement-timeline mark, leave the old timeline active until the new one
+exists, and preserve the Database name, route, port and login. Descendants,
+replicas (for restore) and root databases (for reset) are refused. The first in-place restore version is self-history-only.
+How it goes is `src/control/repoint-run.ts` (`runRepoint`), decided in `src/databases.ts`:
+
+- **The door is shut only for the switch.** While the replacement is made the phase is unchanged and the database serves; the phase
+  `Resetting` or `Restoring` (read as closed: no start, no rollover) is set just before the compute is stopped, and a failure before the
+  record names the new timeline opens the door again. The stop is a close's and a move's (`stopCompute`, waited for until the pods are
+  gone), not the stop through a door: that one joins a stop another pod began and stops nothing itself, so after a control layer that
+  ended in the middle the record would be switched under a compute still running on the old timeline.
+- **An operation under way is settled before another request is read** (`settleRepoint`): one that is still preparing is given up, its
+  unused timeline removed; one whose switch began is carried to its end. No request waits behind another's mark.
+- **A reset takes the parent's version.** The record's `pg` becomes the source's, and the compute's Deployment is removed so the next
+  start makes it for that version (as a move does); a child whose spec names another version is refused.
+- **A warm rollover ends first.** The switch waits for a rollover that is under way, and `rollable` leaves a database with a reset or
+  restore under way alone.
+- **The timeline left behind.** A reset's is held for `databases.deleteHold`. A restore's is the new timeline's ancestor: on a root it
+  is not held (it goes with the database; held, it and the deleted root's data would each wait for the other), and a mark
+  `restored-<new timeline>` (label `peat-recovered`, the shape of a recovery's) lets a later restore find a moment before it.
+- A database deleted meanwhile takes its unfinished operation with it (`dropRepoint`), and a status written again from the record
+  counts a restore request as answered by its id.
+
 ### Read replicas
 
 A replica (`spec.replicaOf: <primary>`, or `peat replica <primary> <name>`, or `POST /replica`) is a second compute on its primary's
@@ -496,6 +519,7 @@ with its SHA256SUMS, to each `release-*` tag), working through the user's own Ku
 permissions decide who may do what; a token, a client certificate or an exec credential plugin, and a KUBECONFIG of several files, as
 kubectl reads them), each change read back until the control layer has answered it:
 `peat list`, `peat show <db>`, `peat make <db> [--pg 18|19]`, `peat branch <from> <db>`, `peat restore <from> <db> --at <time>`,
+`peat restore <db> --in-place --at <time>`, `peat reset <db> --parent`,
 `peat replica <of> <db>`, `peat stop <db>`, `peat resize <db> --memory <size> [--request <size>]` (or `--min <size> --max <size>`, its size left to its use), `peat rollover <db>` (the warm rollover, above), `peat close <db>`, `peat open <db>`, `peat delete <db> --yes`, `peat url <db>`,
 `peat ca [<db>]`, and for the platform `peat status` and `peat retry [<platform>]`. A database is looked up in the kubeconfig context's
 namespace, or `-n`'s; `-A` looks in every namespace and refuses a name more than one holds. A delete and a close name the context and

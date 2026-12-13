@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { COPYING, DEFAULT_SHARED_BUFFERS, DRILL, DRILL_SHARED_BUFFERS, FINALIZER, databaseAction, deleteAfter, purgeDue, sharedBuffersOf, type DbObject } from '../src/databases'
+import { COPYING, DEFAULT_SHARED_BUFFERS, DRILL, DRILL_SHARED_BUFFERS, FINALIZER, databaseAction, deleteAfter, purgeDue, repointPending, requestId, sharedBuffersOf, type DbObject } from '../src/databases'
 
 // What the control layer does about one Database object: made as its spec says, closed, opened, stopped, deleted (a root after its branches).
 
@@ -80,6 +80,68 @@ describe('kept as its spec says', () => {
   test('a stop request is answered once', () => {
     expect(act(db('orders', { made: true, spec: { requests: { stop: '1' } } }))).toEqual({ do: 'stop', request: '1' })
     expect(act(db('orders', { made: true, spec: { requests: { stop: '1' } }, status: { answered: { stop: '1' } } }))).toEqual({ do: 'none' })
+  })
+  test('a child can reset from its parent once, and a database can restore only its own history', () => {
+    const parent = db('orders', { made: true })
+    const child = db('orders-dev', { made: true, spec: { parent: 'orders', requests: { reset: 'r1' } } })
+    expect(act(child, [parent, child])).toEqual({ do: 'reset', request: 'r1', source: 'orders' })
+    expect(act(db('orders', { made: true, spec: { requests: { reset: 'r1' } } }))).toMatchObject({ do: 'refuseRequest', kind: 'reset' })
+    const restore = db('orders', { made: true, spec: { requests: { restore: { id: 'r2', source: 'orders', at: '16/B374D848' } } } })
+    expect(act(restore)).toEqual({ do: 'restore', request: 'r2', source: 'orders', at: '16/B374D848' })
+    const cross = db('orders', { made: true, spec: { requests: { restore: { id: 'r3', source: 'elsewhere', at: '16/B374D848' } } } })
+    expect(act(cross)).toMatchObject({ do: 'refuseRequest', kind: 'restore', why: expect.stringContaining('own history') })
+  })
+  test('reset and restore refuse descendants and serialize with each other and moves', () => {
+    const target = db('orders-dev', { made: true, spec: { parent: 'orders', requests: { reset: 'r1' } } })
+    const descendant = db('orders-test', { made: true, spec: { parent: 'orders-dev' } })
+    expect(act(target, [target, descendant])).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('orders-test') })
+    const root = db('orders', { made: true, spec: { pgVersion: 19, requests: { reset: 'r1', restore: { id: 'r2', source: 'orders', at: '16/1' } } }, pg: 18 })
+    expect(act(root)).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('at once') })
+    const underway = db('orders-dev', { made: true, spec: { parent: 'orders', pgVersion: 19, requests: { reset: 'r4' } }, pg: 18, status: { repoint: { kind: 'reset', request: 'r4', state: 'recoverable-failure' } } })
+    expect(act(underway)).toEqual({ do: 'reset', request: 'r4', source: 'orders' })
+  })
+  test('a request asked while another is under way is not begun, refused or left to wait behind it: the one under way is settled first', () => {
+    const parent = db('orders', { made: true })
+    // asked again (a new value) while the first is being tried again
+    const again = db('orders-dev', { made: true, spec: { parent: 'orders', requests: { reset: 'r2' } }, status: { repoint: { kind: 'reset', request: 'r1', state: 'recoverable-failure' } } })
+    expect(act(again, [parent, again])).toEqual({ do: 'settleRepoint' })
+    // the other kind, and a request that would be refused by itself (both at once, a descendant): the status of the one under way is not written over
+    const other = db('orders-dev', { made: true, spec: { parent: 'orders', requests: { reset: 'r1', restore: { id: 'r2', source: 'orders-dev', at: '16/1' } } }, status: { answered: { reset: 'r0' }, repoint: { kind: 'restore', request: 'r9', state: 'switching' } } })
+    expect(act(other, [parent, other, db('orders-test', { made: true, spec: { parent: 'orders-dev' } })])).toEqual({ do: 'settleRepoint' })
+    // the request taken away
+    expect(act(db('orders-dev', { made: true, spec: { parent: 'orders' }, status: { repoint: { kind: 'reset', request: 'r1', state: 'preparing' } } }))).toEqual({ do: 'settleRepoint' })
+    // once it has ended, the newer request is read as any other
+    const after = db('orders-dev', { made: true, spec: { parent: 'orders', requests: { reset: 'r2' } }, status: { answered: { reset: 'r1' }, repoint: { kind: 'reset', request: 'r1', state: 'done' } } })
+    expect(act(after, [parent, after])).toEqual({ do: 'reset', request: 'r2', source: 'orders' })
+    expect(repointPending({ kind: 'reset', request: 'r1', state: 'refused' })).toBeNull()
+    expect(repointPending({ kind: 'reset', request: 'r1', state: 'switching' })).toMatchObject({ request: 'r1' })
+  })
+  test('a reset takes its parent\'s version: refused when the child\'s own spec names another, or the parent is not there', () => {
+    const moved = db('orders', { made: true, pg: 19 })
+    const named = db('orders-dev', { made: true, pg: 18, spec: { parent: 'orders', pgVersion: 18, requests: { reset: 'r1' } } })
+    expect(act(named, [moved, named])).toEqual({ do: 'refuseRequest', kind: 'reset', request: 'r1', why: "orders-dev's spec names Postgres 18 and its parent orders is on 19: a reset takes the parent's version, so set its pgVersion to 19 (or remove it) and ask again" })
+    const unnamed = db('orders-dev', { made: true, pg: 18, spec: { parent: 'orders', requests: { reset: 'r1' } } })
+    expect(act(unnamed, [moved, unnamed])).toEqual({ do: 'reset', request: 'r1', source: 'orders' })
+    expect(act(unnamed, [unnamed])).toMatchObject({ do: 'refuseRequest', kind: 'reset', why: 'its parent orders is not in shop' })
+    expect(act(unnamed, [db('orders', { made: true, ns: 'other' }), unnamed])).toMatchObject({ do: 'refuseRequest', kind: 'reset', why: 'its parent orders is not in shop' })
+  })
+  test('a restore in place to a moment before the database moved to a newer version is refused, naming the old copy that holds that history', () => {
+    const move = { state: 'done', from: 18, to: 19, switchedAt: '2026-12-01T12:00:00Z', oldDatabase: 'orders-pg18' }
+    const before = db('orders', { made: true, spec: { requests: { restore: { id: 'r1', source: 'orders', at: '2026-12-01T11:00:00Z' } } }, status: { move } })
+    expect(act(before)).toEqual({ do: 'refuseRequest', kind: 'restore', request: 'r1', why: "2026-12-01T11:00:00Z is before orders moved to Postgres 19 (2026-12-01T12:00:00Z): that history is its old copy orders-pg18's, which can be restored into a new database" })
+    const since = db('orders', { made: true, spec: { requests: { restore: { id: 'r1', source: 'orders', at: '2026-12-01T13:00:00Z' } } }, status: { move } })
+    expect(act(since)).toEqual({ do: 'restore', request: 'r1', source: 'orders', at: '2026-12-01T13:00:00Z' })
+  })
+  test('a branch or a replica is not made of a database while it is being reset or restored in place', () => {
+    const parent = db('orders', { made: true, status: { repoint: { kind: 'restore', request: 'r1', state: 'preparing' } } })
+    const child = db('orders-dev', { spec: { parent: 'orders' } })
+    expect(act(child, [parent, child])).toEqual({ do: 'wait', why: 'orders is being restored in place: made once that has ended' })
+  })
+  test('a request is answered by its value, a group by its id: what a status written again counts as answered', () => {
+    expect(requestId('2026-12-01T12:00:00Z')).toBe('2026-12-01T12:00:00Z')
+    expect(requestId({ id: 'r1', source: 'orders', at: '16/1' })).toBe('r1')
+    expect(requestId(undefined)).toBe('')
+    expect(requestId({ source: 'orders' })).toBe('')
   })
   test('a version lowered is refused; raised, the database moves; a move under way goes on before anything else', () => {
     expect(act(db('orders', { made: true, pg: 19, spec: { pgVersion: 18 } }))).toMatchObject({ do: 'refuse', why: expect.stringContaining('cannot be moved back') })

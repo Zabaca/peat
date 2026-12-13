@@ -289,7 +289,7 @@ describe('a stop through a door: no connection is handed to a compute that is en
   })
   test('a person\'s stop runs in the background of the database loop, answered once the compute has ended; the gateway\'s sleep and a restart go through the door too', () => {
     expect(control).toContain('stopsRunning.set(key, run)')
-    expect(control).toContain('if (working.has(key) || movesRunning.has(key) || stopsRunning.has(key)) continue')
+    expect(control).toContain('if (working.has(key) || movesRunning.has(key) || stopsRunning.has(key) || repointsRunning.has(key)) continue') // nor while its reset or restore in place runs
     expect(control).toContain("...(woken ? { message: WOKEN_AFTER_STOP } : { awake: false, message: 'asleep: the next connection wakes it' }) })")
     expect(control).toContain("if (shut && shut !== 'joined') void stopBehindTheDoor(shut)")
     expect(control).toContain('await stopThroughDoor(d.name)\n    await startCompute(d)')
@@ -1494,8 +1494,9 @@ describe('a database\'s Postgres version: 19 by default since 2026-11-26, 18 for
     expect(records).toContain('tenant: r.tenant, timeline: r.timeline, pgVersion: r.pg, createdAt: r.created') // and written there by save
     expect(control).toContain('const pg = requestedPgVersion(asked, DEFAULT_PG)')
     expect(control).toContain('{ new_timeline_id: timeline, pg_version: pg }')
-    expect(control).toContain("pg_version: parent.pg }), 'create branch timeline', [409])") // a branch and a restore are of the parent's version
-    expect(control).toContain('created: new Date().toISOString(), pg: parent.pg, closed: false }, lsn, kind }')
+    expect(control).toContain("ancestor_timeline_id: ancestor, ...(lsn ? { ancestor_start_lsn: lsn } : {}), pg_version: parent.pg })") // a branch and a restore are of the parent's version
+    expect(control).toContain("ok(created, 'create branch timeline', [409])")
+    expect(control).toContain('created: new Date().toISOString(), pg: parent.pg, closed: false }, ...point }')
     expect(control).toContain("pg_version: d.pg }), 'create the recovered timeline'")
     expect(control).toContain("{ pgVersion: Number(b.pg_version) }") // the API's version is the Database's
     expect(control).toContain('await createDb(name, act.pg, ns)')

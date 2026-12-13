@@ -196,3 +196,8 @@ A database on the platform. Its name is the object's name (1 to 31 lowercase let
   - **`retryMove`** (text): Try a failed move again (a new value asks again).
   - **`moveBack`** (text): Go back to the version the last move came from, while its old copy is kept: refused when the database was written since the move (a new value asks again).
   - **`rollover`** (text): Replace its running compute now by a warm one (a new value asks again; peat rollover &lt;name&gt; sets it), at any hour. It waits for a free machine and for a moment with no long transaction; one that ends well clears the failures and the stop counted against the database (one that is only put off clears nothing). A database with unlogged tables that hold rows is not rolled unless the value ends in " unlogged" (peat rollover &lt;name&gt; --unlogged): their rows are in no log, and come up empty.
+  - **`reset`** (text): Reset a child to its parent's current head, retaining the database name, address, port and login.
+  - **`restore`** (group): Restore this database from a point in its own history, retaining its connection identity.
+    - **`id`** (text, required): The operation id.
+    - **`source`** (text, required): The source database. The first version supports self-restore only.
+    - **`at`** (text, required): The RFC 3339 timestamp or LSN (X/Y) to restore to.

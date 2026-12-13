@@ -265,6 +265,12 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
     retryMove: str('Try a failed move again (a new value asks again).'),
     moveBack: str('Go back to the version the last move came from, while its old copy is kept: refused when the database was written since the move (a new value asks again).'),
     rollover: str('Replace its running compute now by a warm one (a new value asks again; peat rollover <name> sets it), at any hour. It waits for a free machine and for a moment with no long transaction; one that ends well clears the failures and the stop counted against the database (one that is only put off clears nothing). A database with unlogged tables that hold rows is not rolled unless the value ends in " unlogged" (peat rollover <name> --unlogged): their rows are in no log, and come up empty.'),
+    reset: str('Reset a child to its parent\'s current head, retaining the database name, address, port and login.'),
+    restore: obj('Restore this database from a point in its own history, retaining its connection identity.', {
+      id: str('The operation id.'),
+      source: str('The source database. The first version supports self-restore only.', { pattern: DATABASE_NAME }),
+      at: str('The RFC 3339 timestamp or LSN (X/Y) to restore to.'),
+    }, { required: ['id', 'source', 'at'] }),
   }),
 }, rules(
   ['!has(self.at) || has(self.parent)', 'at is the moment of a parent: name the parent'],
@@ -277,7 +283,7 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
 
 export const databaseStatus: Schema = obj('The database as it is.', {
   observedGeneration: int('The generation of the spec this status is about.'),
-  phase: str('Creating, Ready (awake or asleep), Closed, Moving, Deleting or Failed.', { enum: ['Creating', 'Ready', 'Closed', 'Moving', 'Deleting', 'Failed'] }),
+  phase: str('Creating, Ready (awake or asleep), Closed, Resetting, Restoring, Moving, Deleting or Failed.', { enum: ['Creating', 'Ready', 'Closed', 'Resetting', 'Restoring', 'Moving', 'Deleting', 'Failed'] }),
   message: str('What a person reads first.'),
   host: str('The name a client connects to: <name>.<domain> when the platform has a domain (from outside the cluster), else the name inside the cluster.'),
   serviceHost: str('The name inside the cluster.'),
@@ -304,7 +310,7 @@ export const databaseStatus: Schema = obj('The database as it is.', {
   tenant: str("The storage's tenant id."),
   timeline: str("The storage's timeline id."),
   createdAt: str('When it was made.', { format: 'date-time' }),
-  answered: obj('The requests answered, by the value that was asked.', { stop: str('The stop request answered.'), rehearseMove: str('The rehearsal answered.'), retryMove: str('The retry answered.'), moveBack: str('The way back answered.'), rollover: str('The rollover request answered.') }),
+  answered: obj('The requests answered, by the value that was asked.', { stop: str('The stop request answered.'), rehearseMove: str('The rehearsal answered.'), retryMove: str('The retry answered.'), moveBack: str('The way back answered.'), rollover: str('The rollover request answered.'), reset: str('The reset request answered.'), restore: str('The restore request id answered.') }),
   rollover: obj('The warm rollover under way, or the last one: where it is and what it found (guide/rollover.md).', {
     id: str('Its id: the standby pod carries it.'), kind: str('What started it: command (a request), step (its owner asked for a larger size), release (its compute was stale), drain (its machine is being emptied) or resize (the size its owner asked for does not fit its machine).', { enum: ['command', 'step', 'release', 'drain', 'resize'] }),
     why: str('Why it started.'), phase: str('waiting (put off or not yet), preparing (the standby is starting and warming), switching (the old compute is being stopped and the standby promoted), done, failed or stopped (too many failures: a person asks again).', { enum: ['waiting', 'preparing', 'switching', 'done', 'failed', 'stopped'] }),
@@ -321,6 +327,17 @@ export const databaseStatus: Schema = obj('The database as it is.', {
     unlogged: int('Unlogged tables that hold rows were found: an automatic rollover waits for a sleep, the restart hours or a person (peat rollover <name> --unlogged).'),
     staleSince: str('When its compute was first seen stale.', { format: 'date-time' }),
     gapMs: int('The last rollover: how long no compute accepted a connection.'), sessionsCut: int('The last rollover: how many sessions the old compute held when it was stopped.'), cache: str('The last rollover: what became of its local cache.'),
+  }),
+  repoint: obj('An in-place reset or restore, under way or the last completed attempt.', {
+    kind: str('The operation kind.', { enum: ['reset', 'restore'] }),
+    request: str('The operation id.'),
+    state: str('preparing, switching, done, refused or recoverable-failure.'),
+    source: str('The source database.'),
+    at: str('The requested restore point, for a restore.'),
+    fromTimeline: str('The timeline replaced.'),
+    toTimeline: str('The replacement timeline.'),
+    lsn: str('The resolved restore LSN, when a point was resolved.'),
+    message: str('What happened.'),
   }),
   move: obj('The move to a newer Postgres version under way, or the last one (or the last rehearsal).', {
     from: int('The version it moved from.'), to: int('The version it moved to.'),
@@ -385,7 +402,7 @@ export interface DatabaseSpec {
   keepOldFor: string
   moveVerify?: 'counts' | 'full'
   rollover?: { automatic?: boolean }
-  requests?: { stop?: string; rehearseMove?: string; rollover?: string }
+  requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; rollover?: string; reset?: string; restore?: { id: string; source: string; at: string } }
 }
 export interface ObjectMeta { name: string; namespace?: string; uid?: string; generation?: number; resourceVersion?: string; labels?: Record<string, string>; annotations?: Record<string, string>; finalizers?: string[]; deletionTimestamp?: string; creationTimestamp?: string }
 export interface Platform { apiVersion: typeof API_VERSION; kind: 'Platform'; metadata: ObjectMeta; spec: PlatformSpec; status?: Record<string, unknown> }

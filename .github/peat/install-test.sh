@@ -478,6 +478,51 @@ then_count=$(shop 'select count(*) from items' orders-then.peat-db.svc)
 [ "$(shop 'select count(*) from items' "$shop_host")" = 3000 ] || fail 'the parent changed'
 echo "  the branch reads 3000 rows; the restore to $moment reads 1000; orders still 3000"
 
+step "an existing child reset from its parent, and a database restored in place to a time and an LSN"
+dbobj orders-reset 'parent: orders'
+phase_is orders-reset Ready 120
+t0=$(date +%s); until shop 'select 1' orders-reset.peat-db.svc >/dev/null 2>&1; do [ "$(since "$t0")" -lt 180 ] || fail 'orders-reset did not answer'; sleep 3; done
+shop 'insert into items values (4000)' orders-reset.peat-db.svc
+identity=$(k -n shop get database orders-reset -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')
+old_timeline=$(k -n shop get database orders-reset -o jsonpath='{.status.timeline}')
+reset_id=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+k -n shop patch database orders-reset --type merge -p "{\"spec\":{\"requests\":{\"reset\":\"$reset_id\"}}}" >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-reset -o jsonpath='{.status.repoint.state}')" = switching ]; do [ "$(since "$t0")" -lt 60 ] || fail "orders-reset did not reach the switch: $(k -n shop get database orders-reset -o jsonpath='{.status.message}')"; sleep 0.25; done
+k -n peat delete pod -l app=peat-control --wait=false >/dev/null
+k -n peat rollout status deployment/peat-control --timeout=120s >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-reset -o jsonpath='{.status.answered.reset}')" = "$reset_id" ]; do [ "$(since "$t0")" -lt 180 ] || fail "orders-reset did not answer reset: $(k -n shop get database orders-reset -o yaml | sed -n '/^status:/,$p')"; sleep 2; done
+[ "$(k -n shop get database orders-reset -o jsonpath='{.status.repoint.state}')" = done ] || fail "orders-reset refused or failed: $(k -n shop get database orders-reset -o jsonpath='{.status.message}')"
+[ "$(k -n shop get database orders-reset -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')" = "$identity" ] || fail "reset changed orders-reset's connection identity"
+[ "$(k -n shop get database orders-reset -o jsonpath='{.status.timeline}')" != "$old_timeline" ] || fail 'reset did not switch orders-reset to a new timeline'
+t0=$(date +%s); until [ "$(shop 'select count(*) from items' orders-reset.peat-db.svc 2>/dev/null)" = 3000 ]; do [ "$(since "$t0")" -lt 180 ] || fail 'the reset child did not return to its parent state'; sleep 3; done
+k -n shop delete database orders-reset --timeout=120s >/dev/null
+
+dbobj orders-in-place ''
+phase_is orders-in-place Ready 120
+in_place_host=orders-in-place.peat-db.svc
+in_place_password=$(k -n shop get secret orders-in-place-login -o jsonpath='{.data.password}' | base64 -d)
+in_place() { PGPASSWORD="$in_place_password" psql "host=$2 hostaddr=127.0.0.1 port=15432 user=app dbname=app sslmode=verify-full sslrootcert=$work/shop-ca.crt connect_timeout=30" -XAtq -v ON_ERROR_STOP=1 -c "$1"; }
+t0=$(date +%s); until in_place 'select 1' "$in_place_host" >/dev/null 2>&1; do [ "$(since "$t0")" -lt 180 ] || fail 'orders-in-place did not answer'; sleep 3; done
+in_place 'create table points (id int primary key)' "$in_place_host"
+in_place 'insert into points values (1)' "$in_place_host"
+sleep 2; restore_at=$(date -u +%Y-%m-%dT%H:%M:%SZ); sleep 2
+in_place 'insert into points values (2)' "$in_place_host"
+identity=$(k -n shop get database orders-in-place -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')
+restore_id=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+k -n shop patch database orders-in-place --type merge -p "{\"spec\":{\"requests\":{\"restore\":{\"id\":\"$restore_id\",\"source\":\"orders-in-place\",\"at\":\"$restore_at\"}}}}" >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-in-place -o jsonpath='{.status.answered.restore}')" = "$restore_id" ]; do [ "$(since "$t0")" -lt 180 ] || fail "orders-in-place did not answer timestamp restore: $(k -n shop get database orders-in-place -o yaml | sed -n '/^status:/,$p')"; sleep 2; done
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')" = "$identity" ] || fail "timestamp restore changed orders-in-place's connection identity"
+t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$in_place_host" 2>/dev/null)" = 1 ]; do [ "$(since "$t0")" -lt 180 ] || fail "timestamp restore did not return to the point ($restore_at)"; sleep 3; done
+in_place 'insert into points values (3)' "$in_place_host"
+restore_lsn=$(in_place 'select pg_current_wal_lsn()' "$in_place_host")
+sleep 2
+in_place 'insert into points values (4)' "$in_place_host"
+restore_id=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+k -n shop patch database orders-in-place --type merge -p "{\"spec\":{\"requests\":{\"restore\":{\"id\":\"$restore_id\",\"source\":\"orders-in-place\",\"at\":\"$restore_lsn\"}}}}" >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-in-place -o jsonpath='{.status.answered.restore}')" = "$restore_id" ]; do [ "$(since "$t0")" -lt 180 ] || fail "orders-in-place did not answer LSN restore: $(k -n shop get database orders-in-place -o yaml | sed -n '/^status:/,$p')"; sleep 2; done
+t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$in_place_host" 2>/dev/null)" = 2 ]; do [ "$(since "$t0")" -lt 180 ] || fail "LSN restore did not return to $restore_lsn (wanted rows 1 and 3)"; sleep 3; done
+echo "  reset discarded its child-only row; in-place restore reached a timestamp and LSN, with the name, host, port and login unchanged"
+
 step "a read replica: through the front door by its own name, its primary's rows, writes refused, asleep and woken"
 ro=orders-ro.peat-db.svc
 dbobj orders-ro 'replicaOf: orders'
