@@ -5,6 +5,7 @@ import { parseWindows } from '../quiet-hours'
 import { quantityBytes } from '../usage'
 import { type CacheRule, cacheRuleOf, DEFAULT_STEP_SETTINGS, type StepSettings } from '../steps'
 import { type RolloverSettings, rolloverSettingsOf, settingsStamp } from '../rollover'
+import { type LfcSettings, lfcSettingsOf } from '../lfc'
 
 export const NAMES = fromEnv()
 export const NS = NAMES.namespace // the control layer, the storage, the records, the leases
@@ -95,4 +96,6 @@ export const RESTART_HOURS = parseWindows(process.env['RESTART_HOURS'])
 // (the steps, the cache's rule, the scratch): a compute made from other ones is stale, as one on another image is.
 export const ROLLOVER: RolloverSettings = rolloverSettingsOf(process.env)
 export const QUIET_HOURS = parseWindows(process.env['QUIET_HOURS'])
+// The cache's hot set across a sleep (lfc.ts): the Platform's `computes.cacheState`. Not in the settings stamp below: it changes what a compute is told when it starts, never the pod, so no awake compute is rolled for it.
+export const LFC_STATE: LfcSettings = lfcSettingsOf(process.env)
 export const COMPUTE_SETTINGS_STAMP = settingsStamp({ steps: STEP_SETTINGS, cache: CACHE_RULE, scratch: PGDATA_LIMIT })

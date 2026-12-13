@@ -362,6 +362,10 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     // the cache is read at 0 only (off); the ceiling is each database's own most, within the optional bound (steps.ts)
     ...(quantityBytes(s.computes.cache) === 0 ? [{ name: 'COMPUTE_CACHE', value: '0' }] : []),
     ...(s.computes.cacheMax !== undefined ? [{ name: 'COMPUTE_CACHE_MAX', value: s.computes.cacheMax }] : []),
+    // the cache's hot set across a sleep (lfc.ts)
+    { name: 'LFC_STATE_ENABLED', value: String(s.computes.cacheState.enabled) },
+    { name: 'LFC_STATE_SAVE_EVERY', value: s.computes.cacheState.saveEvery },
+    { name: 'LFC_STATE_PREWARM_MAX', value: s.computes.cacheState.prewarmMax },
     { name: 'COMPUTE_STEP_WIDTH', value: String(s.computes.steps.width) },
     { name: 'COMPUTE_STEP_BUFFER_SHARE', value: String(s.computes.steps.bufferShare) },
     { name: 'COMPUTE_STEP_CONNECTIONS_PER_GIB', value: String(s.computes.steps.connectionsPerGiB) },

@@ -11,6 +11,7 @@ import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './db-re
 import { depPath } from './compute'
 import { nameService, startCompute, stopCompute, stopThroughDoor, tlsSecret } from './database'
 import { bump } from './watch'
+import { forgetLfcState } from './lfc'
 import { isLeader } from './leader'
 import { recoveryMarks } from './databases-run'
 
@@ -134,6 +135,7 @@ export async function deleteDb(d: Db, holdData: boolean): Promise<void> {
   await del(`/apis/cert-manager.io/v1/namespaces/${CNS}/certificates/${tlsSecret(name)}`)
   await del(`/api/v1/namespaces/${CNS}/secrets/${tlsSecret(name)}`)
   await del(`/api/v1/namespaces/${CNS}/secrets/compute-${name}`)
+  await forgetLfcState(name)
   const after = holdData ? deleteAfter(DELETE_HOLD) : new Date(0)
   await hold(RECORDS, d, after)
   forgetDbs()
