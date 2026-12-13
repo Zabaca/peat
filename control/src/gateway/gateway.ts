@@ -217,6 +217,18 @@ const BUCKETS = [0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 10, 12, 15, 20, 30, 45, 60
 const NAME = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/
 /** What it keeps of a client's bytes while no database has the connection: past this the client is paused, not closed (a Postgres client sends one small packet and waits; a fast one is held back). */
 const MAX_PENDING_BYTES = 1024 * 1024
+/** The one byte a Postgres server answers an SSLRequest with when it takes TLS. */
+const S_BYTE = 0x53
+/**
+ * A caller the front door (front.ts) hands to the gateway inside this process, in place of a loopback connection to the route's listener: a hop that cost every statement a second read and write
+ * in the one thread that passes every database's bytes. `request` is the SSLRequest the caller sent (the door has answered it with `S` itself); `after` is what the caller sent next, from its
+ * ClientHello on, which goes to the database only once the database has answered the SSLRequest.
+ */
+export interface Hello {
+  request: Buffer
+  after: Buffer
+}
+
 /** How long a side that is closing is given to finish what it was sent. */
 const CLOSE_GRACE_MS = 5_000
 /**
@@ -1430,7 +1442,7 @@ export function createGateway(opts: Options) {
    * arrives while nothing listens is lost, so the client's data is taken from the first moment (`onConnection`) and handed over here. Each side is paused while the other's write
    * buffer is full, so a large read does not pile up in memory.
    */
-  function splice(database: Database, client: Socket, upstream: Socket, pending: Buffer[]) {
+  function splice(database: Database, client: Socket, upstream: Socket, pending: Buffer[], hello?: Hello) {
     const s = seriesOf(database)
     s.sessions += 1
     // a session is use: the idle time starts again when the last one ends (below), and does not run while one is open
@@ -1438,11 +1450,26 @@ export function createGateway(opts: Options) {
     sockets.add(upstream)
     upstream.on('error', noop)
     let full = false
-    for (const chunk of pending) if (!upstream.write(chunk)) full = true
+    // A caller the front door handed over (`Hello`) has been told `S` by the door itself, so the database's own answer to the SSLRequest is read here and not passed on, and only then is the
+    // ClientHello sent (Postgres refuses bytes that follow an SSLRequest before it has answered). The caller is not read meanwhile, and what it sent before then goes after the ClientHello.
+    let answered = hello === undefined
+    const early = hello ? pending.slice(1) : []
+    for (const chunk of hello ? pending.slice(0, 1) : pending) if (!upstream.write(chunk)) full = true
     // A client held back while it waited goes on, unless the database's side is full: its drain goes on for it.
-    if (full) client.pause()
+    if (full || !answered) client.pause()
     else client.resume()
-    upstream.on('data', (chunk) => {
+    upstream.on('data', (chunk: Buffer) => {
+      if (!answered) {
+        answered = true
+        // anything but `S` (the database does not take TLS) is the end of the caller, as it was when the door read the answer itself
+        if (chunk[0] !== S_BYTE) return void client.destroy()
+        let blocked = !upstream.write(hello!.after)
+        for (const held of early) if (!upstream.write(held)) blocked = true
+        if (blocked) client.pause()
+        else client.resume()
+        chunk = chunk.subarray(1)
+        if (chunk.length === 0) return
+      }
       if (!client.write(chunk)) upstream.pause()
     })
     client.on('drain', () => upstream.resume())
@@ -1506,13 +1533,13 @@ export function createGateway(opts: Options) {
     watch.unref()
   }
 
-  async function onConnection(port: number, client: Socket): Promise<void> {
+  async function onConnection(port: number, client: Socket, hello?: Hello): Promise<void> {
     sockets.add(client)
     client.once('close', () => sockets.delete(client))
     keepAlive(client)
     // What the client sends while no database has the connection is kept here, from the first byte (a Postgres client sends one small packet and waits).
-    const pending: Buffer[] = []
-    let kept = 0
+    const pending: Buffer[] = hello ? [hello.request] : []
+    let kept = hello ? hello.request.length : 0
     let upstream: Socket | null = null
     // A caller that goes before a database has the connection (it half-closes, or resets and Bun says only that it ended) is closed at once: nothing it could be sent is left to
     // send, and a held caller that is not seen to be gone is dialed for until its limit, and handed a database's connection that nobody reads. Once a database has it, `splice` ends the pair.
@@ -1561,7 +1588,7 @@ export function createGateway(opts: Options) {
       return
     }
     // Handed over in one synchronous step, so no chunk falls between what was kept and what is forwarded.
-    splice(database, client, reached, pending)
+    splice(database, client, reached, pending, hello)
     upstream = reached
   }
 
@@ -1702,6 +1729,15 @@ export function createGateway(opts: Options) {
     open: (): Database[] => [...series].filter(([, s]) => s.sessions > 0).map(([database]) => database),
     /** The ports it listens on, sorted. */
     ports: () => [...routes.keys()].sort((a, b) => a - b),
+    /**
+     * Takes a caller from the front door as if it had connected to the route on `port`: false (and the caller untouched) when there is no such route yet. The door must give it up before calling
+     * (stop reading it), and call in the same turn, so that no byte falls between.
+     */
+    adopt(port: number, client: Socket, hello: Hello): boolean {
+      if (!routes.has(port)) return false
+      void onConnection(port, client, hello)
+      return true
+    },
     start() {
       void tick()
       timer = setInterval(() => void tick(), refreshMs)
