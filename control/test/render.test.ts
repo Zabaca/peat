@@ -357,12 +357,12 @@ describe('policies', () => {
 
 describe('sizes and settings', () => {
   const mem = (m: Manifest, c = 0) => podOf(m).containers[c].resources
-  test('the defaults: a pageserver 768 MiB / 1.5 GiB, the controller 64 / 256, the broker 32 / 128, the control layer 64 / 256, a gateway 64 / 384', () => {
+  test('the defaults: a pageserver 768 MiB / 1.5 GiB, the controller 64 / 256, the broker 32 / 128, the control layer 64 / 256, a gateway 64 / 512', () => {
     expect(mem(named(all, 'StatefulSet', 'pageserver-w1'))).toMatchObject({ requests: { memory: '768Mi' }, limits: { memory: '1536Mi' } })
     expect(mem(named(all, 'Deployment', 'storage-controller'))).toMatchObject({ requests: { memory: '64Mi' }, limits: { memory: '256Mi' } })
     expect(mem(named(all, 'Deployment', 'storage-broker'))).toMatchObject({ requests: { memory: '32Mi' }, limits: { memory: '128Mi' } })
     expect(mem(named(all, 'Deployment', 'peat-control'))).toMatchObject({ requests: { memory: '64Mi' }, limits: { memory: '256Mi' } })
-    expect(mem(named(all, 'Deployment', 'peat-gateway'))).toMatchObject({ requests: { memory: '64Mi' }, limits: { memory: '384Mi' } })
+    expect(mem(named(all, 'Deployment', 'peat-gateway'))).toMatchObject({ requests: { memory: '64Mi' }, limits: { memory: '512Mi' } })
   })
   // The pageserver's memory settings follow its limit (pageserverTuning): Neon's defaults let one compaction pass take 10 layers of 256 MiB
   // (2.5 GiB, the first pass after about 3 GB of load), over the 1.5 GiB default limit.
