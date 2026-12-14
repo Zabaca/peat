@@ -12,7 +12,7 @@ import { safekeeperOutdated } from '../src/operator/upgrade-run'
 import { newCa, newLeaf } from '../src/operator/keys'
 import { CACHE_FOLLOWS_MARK, quantityBytes } from '../src/usage'
 import { FakeKube } from './fake-kube'
-import { leaseWaitS } from '../src/storage-spec'
+import { judgeProbes, leaseWaitS } from '../src/storage-spec'
 import { CARRY_ALL_CHUNKS, frameList, LFC_FOLDER, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES, lfcObjectKey, unframeList } from '../src/lfc'
 
 // The control layer's own modules, loaded as the program loads them: from the environment the operator hands its Deployment (`controlEnv`),
@@ -4387,20 +4387,36 @@ describe('the control layer on named machines: what each pod reads from its envi
     if (!('spec' in c)) throw new Error(c.errors.join('; '))
     return resolve(p as any, c.spec, { pageservers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }], safekeepers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }, { id: 3, node: 'outside-1' }], controller: 'control-plane-1' })
   })()
-  const podOn = (node: string | undefined, env: Record<string, string> = {}): { witnesses: string[]; wait: number } => {
-    const rendered = Object.fromEntries(controlEnv(on).filter((e) => e.value !== undefined).map((e) => [e.name, e.value!]))
-    const script = "const c = await import('./src/control/config'); const l = await import('./src/control/leader'); console.log(JSON.stringify({ witnesses: c.WITNESS_MACHINES, wait: l.LEASE_WAIT_S }))"
-    const out = Bun.spawnSync([process.execPath, '-e', script], { cwd: join(import.meta.dir, '..'), env: { ...rendered, KEY_DIR: dir, ...(node ? { NODE_NAME: node } : {}), ...env }, stdout: 'pipe', stderr: 'pipe' })
+  const podOn = (node: string | undefined, env: Record<string, string> = {}, rendered = controlEnv(on)): { witnesses: string[]; count: boolean; wait: number } => {
+    const vars = Object.fromEntries(rendered.filter((e) => e.value !== undefined).map((e) => [e.name, e.value!]))
+    const script = "const c = await import('./src/control/config'); const l = await import('./src/control/leader'); console.log(JSON.stringify({ witnesses: c.WITNESS_MACHINES, count: c.COUNT_WITNESSES, wait: l.LEASE_WAIT_S }))"
+    const out = Bun.spawnSync([process.execPath, '-e', script], { cwd: join(import.meta.dir, '..'), env: { ...vars, KEY_DIR: dir, ...(node ? { NODE_NAME: node } : {}), ...env }, stdout: 'pipe', stderr: 'pipe' })
     if (out.exitCode !== 0) throw new Error(out.stderr.toString())
     return JSON.parse(out.stdout.toString())
   }
-  test('the machines named are witnesses with the keeper\'s and the controller\'s, except the one this pod is on: it always answers its own probe, so it is no evidence about the link that matters', () => {
-    // on the machine of the control plane (which is the controller's machine too): the keeper's machine and the other control machine
-    expect(podOn('control-plane-1').witnesses).toEqual(['outside-1', 'vm-1'])
-    // on the other: the keeper's machine and the control plane's
+  test('the machines named are no witnesses, and a pod on one reads the "everything is down" rule over the platform\'s machines alone: the machines it probes are on its own side of a cut as it is', () => {
+    // the keeper's machine and the controller's are still probed (and told when they stop answering), except the machine the pod is on, which always answers its own probe
+    expect(podOn('control-plane-1').witnesses).toEqual(['outside-1'])
     expect(podOn('vm-1').witnesses).toEqual(['outside-1', 'control-plane-1'])
-    // a pod on a platform machine (the node name is not one named): all of them, as before
-    expect(podOn('machine-1').witnesses.sort()).toEqual(['control-plane-1', 'outside-1', 'vm-1'])
+    // neither names the other control machine: it would answer exactly when this pod is cut from the platform
+    for (const node of ['control-plane-1', 'vm-1']) { expect(podOn(node).witnesses).not.toContain('vm-1'); expect(podOn(node).count).toBe(false) }
+    // a control layer on the platform's machines (no machine named): the witnesses are counted, as before
+    expect(podOn('machine-1', {}, controlEnv(r)).count).toBe(true)
+    expect(podOn('machine-1', {}, controlEnv(r)).witnesses).toEqual(['outside-1', 'control-plane-1'])
+  })
+  test('the cut: a pod of the control layer that reaches its own side of the network and no platform machine declares none dead, with every witness answering', () => {
+    // the program as a pod on vm-1 reads it (the keeper's and the controller's machines answer: they are on its side), against the machines it probes as the platform's
+    const pod = podOn('vm-1')
+    const m = [{ fails: 0, oks: 0, dead: false }, { fails: 0, oks: 0, dead: false }]
+    const w = [...pod.witnesses, 'a-third-witness'].map(() => ({ fails: 0, oks: 0, down: false }))
+    const declared: unknown[] = []
+    for (let i = 0; i < 6; i++) declared.push(...judgeProbes(m, w, { platform: [false, false], witnesses: w.map(() => true) }, 3, pod.count).declared)
+    expect(declared).toEqual([])
+    // the same cut read as a pod on the platform's machines does (witnesses counted) is what would have declared both
+    const m2 = [{ fails: 0, oks: 0, dead: false }, { fails: 0, oks: 0, dead: false }]
+    const w2 = w.map(() => ({ fails: 0, oks: 0, down: false }))
+    for (let i = 0; i < 6; i++) declared.push(...judgeProbes(m2, w2, { platform: [false, false], witnesses: w2.map(() => true) }, 3, true).declared)
+    expect(declared).toHaveLength(2)
   })
   test('the first machine named is preferred to act: its pod waits for nothing and the other waits the few seconds more; with none named nobody waits', () => {
     expect(podOn('control-plane-1').wait).toBe(0)
@@ -4492,6 +4508,155 @@ describe('the lease of the acting control layer, with a machine preferred', () =
     const log = console.log; console.log = () => {}
     try { await leader.leaderTick(); expect(leader.isLeader).toBe(true) } finally { console.log = log }
     expect(await take('another', 0)).toBe(false)
+  })
+})
+
+describe('the acting control layer: the renew deadline and the label the Service selects by', () => {
+  const NSP = 'peat'
+  const realNow = Date.now
+  let now = 0
+  const lease = () => api.get('coordination.k8s.io/v1', 'leases', NSP, 'peat-control-leader')
+  const holdAt = (holder: string) => api.put({ apiVersion: 'coordination.k8s.io/v1', kind: 'Lease', metadata: { name: 'peat-control-leader', namespace: NSP }, spec: { holderIdentity: holder, leaseDurationSeconds: 10 } })
+  const pod = (name: string, labelled = false) => api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name, namespace: NSP, labels: { app: 'peat-control', ...(labelled ? { 'peat.zabaca.com/acting': 'true' } : {}) } }, spec: { nodeName: 'cp-1' }, status: { phase: 'Running' } })
+  const labelOf = (name: string) => api.get('v1', 'pods', NSP, name).metadata.labels['peat.zabaca.com/acting']
+  const quiet = async <T>(f: () => Promise<T>): Promise<T> => { const log = console.log; console.log = () => {}; try { return await f() } finally { console.log = log } }
+  const tick = (wait = 0) => quiet(() => leader.leaderTick(wait))
+  const label = (enabled = true) => quiet(() => leader.actingLabelTick(enabled))
+  const patches = () => api.calls.filter((c) => c.startsWith('PATCH /api/v1/namespaces/peat/pods/'))
+  beforeEach(() => { api = new FakeKube(); leader.leaseSeen.clear(); leader.leaseMissingSince.clear(); now = 1_000_000; Date.now = () => now })
+  afterEach(() => { Date.now = realNow })
+  afterAll(async () => { api = new FakeKube(); leader.leaseSeen.clear(); await quiet(() => leader.leaderTick(0)) })
+
+  describe('the renew deadline', () => {
+    test('the holder stops leading once its last renew began more than the deadline ago, and not before: every reader of isLeader sees it, and a move\'s next step is refused', async () => {
+      await tick()
+      expect(leader.isLeader).toBe(true)
+      now += leader.RENEW_DEADLINE_MS
+      expect(leader.leaseHeld()).toBe(true)
+      expect(() => leader.leading('a move')).not.toThrow()
+      now += 1
+      expect(() => leader.leading('a move')).toThrow(leader.NotLeading)
+      expect(leader.isLeader).toBe(false)
+    })
+    test('the deadline is before the other pod may take the lease: 7 s of the 10, so the two never act at once', async () => {
+      expect(leader.RENEW_DEADLINE_MS).toBe(7000)
+      await tick()
+      const renewed = now
+      // the other pod saw the renew when it was made, and takes the lease only once it has not changed for ten seconds on its own clock
+      expect(await leader.acquireLease(NSP, 'peat-control-leader', 'other', 10, 0)).toBe(false)
+      now = renewed + leader.RENEW_DEADLINE_MS + 1
+      expect(leader.leaseHeld()).toBe(false)
+      expect(await leader.acquireLease(NSP, 'peat-control-leader', 'other', 10, 0)).toBe(false)
+      now = renewed + 10_001
+      expect(await leader.acquireLease(NSP, 'peat-control-leader', 'other', 10, 0)).toBe(true)
+    })
+    test('a tick that is still waiting on the API server (a call may take 15 s) does not keep the pod acting: the deadline ends it before the tick returns', async () => {
+      await tick()
+      expect(leader.isLeader).toBe(true)
+      // the next renew's first call does not return
+      const real = api.request.bind(api)
+      let release!: () => void
+      const hung = new Promise<void>((res) => { release = res })
+      api.request = async (m: string, path: string, body?: unknown, ct?: string) => { await hung; return real(m, path, body, ct) }
+      const waiting = tick()
+      now += 8000
+      expect(leader.leaseHeld()).toBe(false)
+      expect(() => leader.leading('a rollover')).toThrow(leader.NotLeading)
+      release()
+      await waiting
+      // the call went through, but it began 8 s ago: it is the pod's lease still and not the acting pod yet; the next quick tick makes it so
+      expect(lease().spec.holderIdentity).toBe(leader.ME)
+      expect(leader.isLeader).toBe(false)
+      api.request = real
+      await tick()
+      expect(leader.isLeader).toBe(true)
+    })
+    test('a renew every tick keeps the pod acting for as long as it goes on, with the clock moving as the election does', async () => {
+      for (let i = 0; i < 30; i++) { await tick(); expect(leader.leaseHeld()).toBe(true); now += 2000 }
+    })
+  })
+
+  describe('the label of the acting pod (control.outside)', () => {
+    test('the acting pod puts the label on itself and no other pod has it', async () => {
+      pod(leader.ME); pod('control-other')
+      await tick()
+      expect(await label()).toEqual([`${leader.ME} labelled`])
+      expect(labelOf(leader.ME)).toBe('true')
+      expect(labelOf('control-other')).toBeUndefined()
+      // the next second changes nothing
+      api.calls.length = 0
+      expect(await label()).toEqual([])
+      expect(patches()).toEqual([])
+    })
+    test('a pod that loses the lease takes the label off itself at once, and never touches another pod\'s', async () => {
+      pod(leader.ME); pod('control-other')
+      await tick(); await label()
+      // the other pod takes the lease (this pod could not renew), and has put its own label on
+      holdAt('control-other'); leader.leaseSeen.clear()
+      await tick(5)
+      expect(leader.isLeader).toBe(false)
+      api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'control-other', namespace: NSP, labels: { app: 'peat-control', 'peat.zabaca.com/acting': 'true' } }, spec: {}, status: {} })
+      expect(await label()).toEqual([`${leader.ME} unlabelled`])
+      expect(labelOf(leader.ME)).toBeUndefined()
+      expect(labelOf('control-other')).toBe('true')
+    })
+    test('a failover moves the label: the new acting pod labels itself first and then takes it off the pod that cannot (a pod cut off from the API server keeps a label it cannot remove)', async () => {
+      // the old acting pod, `control-old`, is cut off: its label stays on the pod. This pod takes the lease when it has gone stale.
+      pod('control-old', true); pod(leader.ME)
+      holdAt('control-old')
+      await tick()
+      expect(leader.isLeader).toBe(false)
+      expect(await label()).toEqual([])
+      expect(labelOf('control-old')).toBe('true')
+      now += 10_001
+      await tick()
+      expect(leader.isLeader).toBe(true)
+      api.calls.length = 0
+      expect(await label()).toEqual([`${leader.ME} labelled`, 'control-old unlabelled'])
+      expect(patches().map((c) => c.split('/').pop())).toEqual([leader.ME, 'control-old'])
+      expect(labelOf(leader.ME)).toBe('true')
+      expect(labelOf('control-old')).toBeUndefined()
+    })
+    test('a pod that is not acting never takes off another pod\'s label, a stale label on itself included only when it is its own', async () => {
+      pod(leader.ME, true); pod('control-other', true)
+      holdAt('control-other')
+      await tick()
+      expect(leader.isLeader).toBe(false)
+      expect(await label()).toEqual([`${leader.ME} unlabelled`])
+      expect(labelOf('control-other')).toBe('true')
+    })
+    test('a pod whose container restarted keeps the label on the pod object, and finds it again from there, not from memory: it is taken off while it is not the acting one', async () => {
+      pod(leader.ME, true); pod('control-other')
+      holdAt('control-other')
+      await tick()
+      expect(await label()).toEqual([`${leader.ME} unlabelled`])
+      expect(labelOf(leader.ME)).toBeUndefined()
+    })
+    test('the renew deadline takes the label off too: an acting pod that cannot renew has no label a second later, with no tick returning', async () => {
+      pod(leader.ME); pod('control-other')
+      await tick(); await label()
+      expect(labelOf(leader.ME)).toBe('true')
+      now += leader.RENEW_DEADLINE_MS + 1
+      expect(await label()).toEqual([`${leader.ME} unlabelled`])
+      expect(labelOf(leader.ME)).toBeUndefined()
+    })
+    test('a pod that is going is not labelled, and a label it carries is not a reason to patch it', async () => {
+      pod('control-old', true)
+      api.get('v1', 'pods', NSP, 'control-old').metadata.deletionTimestamp = '2026-12-01T00:00:00Z'
+      pod(leader.ME)
+      await tick()
+      expect(await label()).toEqual([`${leader.ME} labelled`])
+      expect(labelOf('control-old')).toBe('true')
+    })
+    test('without control.outside nothing is read or labelled: the election is as it was', async () => {
+      pod(leader.ME)
+      await tick()
+      api.calls.length = 0
+      expect(await label(false)).toEqual([])
+      expect(await leader.actingLabelTick()).toEqual([])
+      expect(api.calls).toEqual([])
+      expect(labelOf(leader.ME)).toBeUndefined()
+    })
   })
 })
 

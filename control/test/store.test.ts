@@ -499,6 +499,51 @@ describe('a start', () => {
   })
 })
 
+describe('a start with a machine of the control layer lost (control.outside)', () => {
+  const control = () => k.get('apps/v1', 'deployments', 'peat', 'peat-control')
+  /** The cluster as `pass` leaves it, except that the control layer's pod for the lost machine is Pending: `ready` of its pods are ready. */
+  const passWith = async (ready: number) => { const r = await pass(); control().status = { ...control().status, readyReplicas: Math.min(ready, control().spec.replicas ?? 1) }; return r }
+  const OUTSIDE = { control: { outside: { machines: ['cp-1', 'vm-1'] } } }
+  const stopThenStart = async () => {
+    respec({ stopped: true, ...OUTSIDE })
+    await until('Stopped')
+    respec({ stopped: false, ...OUTSIDE })
+  }
+  beforeEach(async () => {
+    for (const n of ['cp-1', 'vm-1']) k.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: n, labels: {} } })
+    respec(OUTSIDE)
+    await until('Ready')
+    expect(statusOf()).toMatchObject({ phase: 'Ready' })
+  })
+  test('the start ends at one ready control layer pod: the gateways open, and the status says the other pod is not ready', async () => {
+    await stopThenStart()
+    for (let i = 0; i < 12; i++) await passWith(1)
+    expect(statusOf().stop).toBeUndefined()
+    expect(replicas('deployments', 'peat-gateway', 'peat-gateway')).toBe(2)
+    // not Ready: a pod is still waiting for its machine, and the status says which
+    expect(statusOf()).toMatchObject({ phase: 'Installing' })
+    expect(statusOf().message).toContain('peat-control (1 of 2 ready)')
+  })
+  test('with no control layer pod ready the start still waits: the gateways stay closed', async () => {
+    await stopThenStart()
+    for (let i = 0; i < 12; i++) await passWith(0)
+    expect(statusOf()).toMatchObject({ phase: 'Starting' })
+    expect(statusOf().message).toContain('peat-control (0 of 1 ready)')
+    expect(replicas('deployments', 'peat-gateway', 'peat-gateway')).toBe(0)
+    // and a pod that is ready releases it
+    for (let i = 0; i < 6; i++) await passWith(1)
+    expect(replicas('deployments', 'peat-gateway', 'peat-gateway')).toBe(2)
+  })
+  test('on the platform\'s own machines (no control.outside) every pod is wanted, as before: one ready of two holds the gateways closed', async () => {
+    respec({ stopped: true }); await until('Stopped')
+    respec({ stopped: false })
+    for (let i = 0; i < 12; i++) await passWith(1)
+    expect(statusOf()).toMatchObject({ phase: 'Starting' })
+    expect(statusOf().message).toContain('peat-control (1 of 2 ready)')
+    expect(replicas('deployments', 'peat-gateway', 'peat-gateway')).toBe(0)
+  })
+})
+
 describe('a change of the store', () => {
   const NEW = { endpoint: 'http://rustfs.store.svc:9000', bucket: 'nb', credentialsSecret: 's2' }
   test('is not applied while the platform runs: the pieces keep the store they have, and the status says why', async () => {

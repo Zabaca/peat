@@ -14,7 +14,7 @@
 // Nothing rendered copies a label of the Platform object (a tool that applies the Platform by label and prunes what carries its label
 // would otherwise take the pieces with it). Each object carries the operator's own two labels and nothing of the Platform's.
 import { durationMs } from '../api/schema'
-import { GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
+import { ACTING_LABEL, GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
 import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, REMOTE_TIMEOUT, uploadLimits, type Placement } from '../storage-spec'
 import { quantityBytes } from '../usage'
 import { poolerOffered } from '../pooling'
@@ -482,7 +482,7 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'KEEPER_TOLERATIONS', value: JSON.stringify(outside?.tolerations ?? []) },
     // the controller's machine when it is outside the platform's: a witness (probed and counted, never declared dead or tainted)
     { name: 'CONTROLLER_OUTSIDE_MACHINE', value: s.controller.outside?.machine ?? '' },
-    // the control layer on named machines (none rendered otherwise): they are witnesses too, each pod leaving out the machine it is on (NODE_NAME), and the first one named is preferred to act
+    // the control layer on named machines (none rendered otherwise): none of them is a witness, and a pod on one reads the machines' "everything is down" rule over the platform's alone (config.ts); the first one named is preferred to act, and only the acting pod is the Service's endpoint
     ...(s.control.outside ? [
       { name: 'CONTROL_MACHINES', value: s.control.outside.machines.join(',') },
       { name: 'CONTROL_PREFERRED_MACHINE', value: s.control.outside.machines[0]! },
@@ -517,7 +517,8 @@ export function controlAccount(r: Resolved): Manifest[] {
     { apiVersion: 'v1', kind: 'ServiceAccount', metadata: meta(r, STATS_ACCOUNT, n.namespace), automountServiceAccountToken: false },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(r, STATS_ACCOUNT), rules: [rule([''], ['nodes/stats'], ['get'])] },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRoleBinding', metadata: meta(r, STATS_ACCOUNT), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: STATS_ACCOUNT }, subjects: [{ kind: 'ServiceAccount', name: STATS_ACCOUNT, namespace: n.namespace }] },
-    ...role(r, n.namespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['secrets', 'configmaps'], CRUD), rule(['apps'], ['statefulsets'], ['get', 'list', 'create', 'update', 'delete']), rule(['batch'], ['jobs'], ['get']), rule(['coordination.k8s.io'], ['leases'], ['get', 'list', 'create', 'update', 'patch']), { apiGroups: [''], resources: ['serviceaccounts/token'], resourceNames: [STATS_ACCOUNT], verbs: ['create'] }]),
+    // pods: with control.outside also patch, for the one label by which the acting pod is the Service's only endpoint (leader.ts, actingLabelTick)
+    ...role(r, n.namespace, [rule([''], ['pods'], r.spec.control.outside ? ['get', 'list', 'patch', 'delete'] : ['get', 'list', 'delete']), rule([''], ['secrets', 'configmaps'], CRUD), rule(['apps'], ['statefulsets'], ['get', 'list', 'create', 'update', 'delete']), rule(['batch'], ['jobs'], ['get']), rule(['coordination.k8s.io'], ['leases'], ['get', 'list', 'create', 'update', 'patch']), { apiGroups: [''], resources: ['serviceaccounts/token'], resourceNames: [STATS_ACCOUNT], verbs: ['create'] }]),
     // no pods/exec: the operator grants it for a move's own pods while the move needs them (moveExecGrant), and takes it back after
     // pods/resize: a running compute's memory changed where it runs (reconcileSizes); it changes a pod's resources and nothing else of it
     ...role(r, n.computeNamespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['pods/resize'], ['patch']), rule([''], ['secrets'], CRUD), rule(['apps'], ['deployments'], CRUD), rule(['cert-manager.io'], ['certificates'], CRUD), rule(['policy'], ['poddisruptionbudgets'], ['get', 'list', 'create', 'delete'])]),
@@ -539,7 +540,8 @@ export function control(r: Resolved, images = r.images): Manifest[] {
   const ca = r.spec.certificates.issuer ? (poolerOffered(r.spec) ? SECRETS.issuerCa : undefined) : SECRETS.caKey
   return [
     ...controlAccount(r),
-    { apiVersion: 'v1', kind: 'Service', metadata: meta(r, 'peat-control', n.namespace), spec: { selector: labels, ports: [{ name: 'http', port: PORTS.control }] } },
+    // with `control.outside` only the acting pod is sent calls: it labels itself (leader.ts: actingLabelTick) and the pods of the Deployment do not carry the label, so the Service's selector is the label's alone
+    { apiVersion: 'v1', kind: 'Service', metadata: meta(r, 'peat-control', n.namespace), spec: { selector: r.spec.control.outside ? { ...labels, [ACTING_LABEL]: 'true' } : labels, ports: [{ name: 'http', port: PORTS.control }] } },
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'peat-control', n.namespace),
       spec: {

@@ -1266,9 +1266,14 @@ describe('the control layer on machines outside the platform\'s', () => {
     // nothing else is on them, and the storage is on the labelled machines as before
     const onThem = [...k.all('deployments'), ...k.all('statefulsets'), ...k.all('jobs')].filter((o) => /cp-1|vm-1/.test(JSON.stringify(o.spec.template.spec))).map((o) => o.metadata.name)
     expect(onThem).toEqual(['peat-control'])
-    // the machines are probed with the platform's: the control layer's rule for the kubelet port has their addresses
+    // they are not probed (a witness on a pod's own side of a cut would answer when the pod is cut from the platform), so the kubelet rule does not name them
     const kubelet = k.get('networking.k8s.io/v1', 'networkpolicies', 'peat', 'peat-control').spec.egress.filter((e: any) => e.ports?.some((x: any) => x.port === 10250))[0].to.map((x: any) => x.ipBlock.cidr)
-    expect(kubelet).toEqual(expect.arrayContaining(['198.51.100.40/32', '198.51.100.50/32']))
+    expect(kubelet).not.toContain('198.51.100.40/32')
+    expect(kubelet).not.toContain('198.51.100.50/32')
+    // only the acting pod is the Service's endpoint: the Service selects the label that pod puts on itself, which the Deployment's pods do not carry, and the account may patch pods for it
+    expect(k.get('v1', 'services', 'peat', 'peat-control').spec.selector).toEqual({ app: 'peat-control', 'peat.zabaca.com/acting': 'true' })
+    expect(controlDeployment().spec.template.metadata.labels['peat.zabaca.com/acting']).toBeUndefined()
+    expect(k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat', 'peat-control').rules.find((x: any) => x.resources.includes('pods')).verbs).toContain('patch')
   })
   test('a platform that names none keeps the control layer on the platform\'s machines, as before', async () => {
     k.put(platform())
@@ -1276,14 +1281,20 @@ describe('the control layer on machines outside the platform\'s', () => {
     expect(controlDeployment().spec.template.spec.nodeSelector).toEqual({ 'peat.zabaca.com/machine': 'true' })
     expect(controlDeployment().spec.template.spec.affinity.nodeAffinity).toBeUndefined()
     expect(env(controlDeployment())['CONTROL_MACHINES']).toBeUndefined()
+    // and the Service selects every pod, and the account has no right to patch a pod
+    expect(k.get('v1', 'services', 'peat', 'peat-control').spec.selector).toEqual({ app: 'peat-control' })
+    expect(k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat', 'peat-control').rules.find((x: any) => x.resources.includes('pods')).verbs).not.toContain('patch')
   })
-  test('a machine that does not exist is refused by name, and nothing is made (a pod on it would wait for ever, unseen while the other runs)', async () => {
+  test('a control machine that does not exist is said in the status and the pass goes on: its pod waits and the other acts, and the rest of the platform is kept as declared (a controller machine that does not exist still fails the pass)', async () => {
     k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('|vm-1'))!)
     k.put(shape())
     const r = await reconcile(k)
-    expect(r.phase).toBe('Failed')
+    expect(r.phase).toBe('Installing')
     expect(r.message).toContain('control.outside.machines: no machine named vm-1')
-    expect(k.all('deployments')).toEqual([])
+    expect(r.message).not.toContain('no machine named cp-1')
+    // the platform is made as for any other, the control layer's Deployment with the pods placed on the machines named (one of which is not there)
+    expect(controlDeployment().spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms).toEqual([{ matchFields: [{ key: 'metadata.name', operator: 'In', values: ['cp-1', 'vm-1'] }] }])
+    expect(k.all('deployments').map((o: any) => o.metadata.name)).toContain('storage-controller')
   })
   test('a machine that carries the platform label is refused', async () => {
     k.put(outsideNode('vm-1', '198.51.100.50', true))

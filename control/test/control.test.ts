@@ -165,7 +165,8 @@ describe('what the control layer makes, and what its account must be granted', (
   // What the account needs, per namespace, read from the program's calls: the operator's Roles grant exactly this (judged with them).
   const NEEDS: Record<string, { group: string; resource: string; verbs: string[] }[]> = {
     NS: [
-      { group: '', resource: 'pods', verbs: ['get', 'list', 'delete'] },
+      // patch: only with control.outside, for the acting pod's label (the operator grants it then alone: render.test.ts)
+      { group: '', resource: 'pods', verbs: ['get', 'list', 'patch', 'delete'] },
       { group: '', resource: 'secrets', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: '', resource: 'configmaps', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'apps', resource: 'statefulsets', verbs: ['get', 'list', 'create', 'update', 'delete'] },
@@ -1206,9 +1207,9 @@ describe("when the control layer declares a platform machine dead", () => {
   const machine = () => ({ fails: 0, oks: 0, dead: false })
   const witness = () => ({ fails: 0, oks: 0, down: false })
   /** `rounds` of probes with the same answers (true: the kubelet answered); what was declared and recovered, over all of them. */
-  const run = (platform: ReturnType<typeof machine>[], witnesses: ReturnType<typeof witness>[], platformAnswers: boolean[], witnessAnswers: boolean[], rounds = 3) => {
+  const run = (platform: ReturnType<typeof machine>[], witnesses: ReturnType<typeof witness>[], platformAnswers: boolean[], witnessAnswers: boolean[], rounds = 3, countWitnesses = true) => {
     const declared: ReturnType<typeof machine>[] = [], recovered: ReturnType<typeof machine>[] = []
-    for (let i = 0; i < rounds; i++) { const o = judgeProbes(platform, witnesses, { platform: platformAnswers, witnesses: witnessAnswers }, 3); declared.push(...o.declared); recovered.push(...o.recovered) }
+    for (let i = 0; i < rounds; i++) { const o = judgeProbes(platform, witnesses, { platform: platformAnswers, witnesses: witnessAnswers }, 3, countWitnesses); declared.push(...o.declared); recovered.push(...o.recovered) }
     return { declared, recovered }
   }
   test('three platform machines, no witness: one failing is declared after three rounds, as it always was', () => {
@@ -1248,6 +1249,29 @@ describe("when the control layer declares a platform machine dead", () => {
       expect(run(m, w, p, wa).declared).toEqual([])
       expect(m.some((x) => x.dead)).toBe(false)
     }
+  })
+  test("a pod that is cut from every platform machine but not from its own side (the control layer on machines outside the platform's): with the witnesses counted it would declare the whole platform dead; read over the platform's alone it declares nothing", () => {
+    // from where the pod stands every platform machine fails, and all three witnesses (the keeper's machines, the controller's) answer: they are on its side of the cut
+    const cut = (countWitnesses: boolean) => { const m = [machine(), machine()], w = [witness(), witness(), witness()]; return { m, ...run(m, w, [false, false], [true, true, true], 6, countWitnesses) } }
+    const counted = cut(true)
+    expect(counted.m.map((x) => x.dead)).toEqual([true, true])
+    expect(counted.declared).toHaveLength(2)
+    const platformAlone = cut(false)
+    expect(platformAlone.declared).toEqual([])
+    expect(platformAlone.m.map((x) => x.dead)).toEqual([false, false])
+    // the witnesses are still probed and kept: one that stops answering is told, as ever
+    const m = [machine(), machine()], w = [witness()]
+    const o = [1, 2, 3].map(() => judgeProbes(m, w, { platform: [true, true], witnesses: [false] }, 3, false))
+    expect(o.flatMap((x) => x.witnessesDown)).toEqual([w[0]!])
+  })
+  test('read over the platform alone, a real loss is still declared: one of three failing, whatever the witnesses say', () => {
+    for (const witnessAnswers of [[true, true], [false, false], [true, false]]) {
+      const m = [machine(), machine(), machine()], w = [witness(), witness()]
+      expect(run(m, w, [true, false, true], witnessAnswers, 3, false).declared).toEqual([m[1]!])
+    }
+    // and no witness lifts the rule where the platform's machines alone keep it: two of two fail
+    const m = [machine(), machine()], w = [witness(), witness(), witness()]
+    expect(run(m, w, [false, false], [true, true, true], 6, false).declared).toEqual([])
   })
   test("a witness is told when it is down (after three failed rounds) and when it answers again, once each", () => {
     const m = [machine(), machine(), machine()], w = [witness()]

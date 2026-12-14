@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { crds } from '../src/api/crds'
 import { platformSpec, type Platform } from '../src/api/v1alpha1'
 import { controlUser, frontDoor } from '../src/names'
 import { AUTH_PRIVATE, makeMissing } from '../src/operator/keys'
@@ -695,6 +696,17 @@ describe("the control layer on named machines outside the platform's", () => {
     expect(e['NODE_NAME']).toEqual({ name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } })
     expect(control(onAll).spec.template.spec.containers[0].env.map((x: any) => x.name)).toContain('NODE_NAME')
   })
+  test('only the acting pod is the Service\'s endpoint: with machines named the Service selects the acting label, which the Deployment\'s pods do not carry and the account may put on a pod; without them the Service selects every pod as before', () => {
+    expect(named(onAll, 'Service', 'peat-control').spec.selector).toEqual({ app: 'peat-control', 'peat.zabaca.com/acting': 'true' })
+    expect(control(onAll).spec.template.metadata.labels).toEqual({ app: 'peat-control', 'peat-ha': 'true' })
+    expect(control(onAll).spec.selector).toEqual({ matchLabels: { app: 'peat-control' } })
+    const pods = (ms: Manifest[]) => ms.find((m) => m.kind === 'Role' && m.metadata.name === CONTROL_ACCOUNT && m.metadata.namespace === 'peat')!.rules.find((x: any) => x.resources.includes('pods'))
+    expect(pods(onAll).verbs).toEqual(['get', 'list', 'patch', 'delete'])
+    expect(named(all, 'Service', 'peat-control').spec.selector).toEqual({ app: 'peat-control' })
+    expect(pods(all).verbs).toEqual(['get', 'list', 'delete'])
+    // the network rules, which name the pods by `app`, are the same for both
+    expect(JSON.stringify(named(onAll, 'NetworkPolicy', 'peat-control'))).toBe(JSON.stringify(named(all, 'NetworkPolicy', 'peat-control')))
+  })
   // What the scheduler would do with the pod above: the nodes it may go on (the selector, the required node affinity, the taints that stop a pod
   // that does not tolerate them), then the pods one after another on machines that hold none of the same label, the preferred machine first.
   type TestNode = { name: string; labels: Record<string, string>; taints: { key: string; value?: string; effect: string }[] }
@@ -764,6 +776,7 @@ describe('the control layer\'s machines: what the Platform refuses', () => {
   })
   test('a machine named twice is refused, as is an empty list and a machine that is not a name', () => {
     expect(refusal({ replicas: 1, outside: { machines: ['cp-1', 'cp-1'] } })).toContain('control.outside.machines: cp-1 is named more than once')
+    expect(refusal({ outside: { machines: ['cp-1', 'cp-1', 'vm-1'] } })).toBe('control.outside.machines: cp-1 is named more than once')
     expect(refusal({ replicas: 1, outside: { machines: [] } })).toContain('control.outside.machines: has at least 1 items')
     expect(refusal({ outside: {} })).toContain('control.outside.machines: is required')
     expect(refusal({ outside: { machines: ['cp-1', 7] } })).toContain('is a string')
@@ -772,6 +785,10 @@ describe('the control layer\'s machines: what the Platform refuses', () => {
     const control = platformSpec.properties!['control']!
     expect(control['x-kubernetes-validations']).toEqual([{ rule: '!has(self.outside) || !has(self.replicas) || self.replicas <= size(self.outside.machines)', message: expect.stringContaining('control.replicas is more than the machines control.outside.machines names') }])
     expect(control.properties!['outside']!.properties!['machines']).toMatchObject({ minItems: 1, maxItems: control.properties!['replicas']!.maximum })
+    // a machine named twice is the API server's to refuse too: the list is a set, in the CustomResourceDefinition the install applies
+    expect(control.properties!['outside']!.properties!['machines']!['x-kubernetes-list-type']).toBe('set')
+    const crd = (crds() as any[])[0].spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.control.properties.outside.properties.machines
+    expect(crd).toMatchObject({ 'x-kubernetes-list-type': 'set', items: { type: 'string' } })
   })
 })
 

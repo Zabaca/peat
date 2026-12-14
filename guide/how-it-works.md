@@ -86,19 +86,41 @@ beyond the platform's.
   it. After a failover the pod that took over goes on acting until it ends; to hand the lease back, delete the acting pod (the other
   waits for the lease to go stale, about ten seconds, and the preferred pod, when it is up, takes it first). Handing it back by itself
   would end every move, rollover and replacement under way on the pod that gives it up, as a failure does, so it is left to a person.
-- **A replica on a distant machine runs everything across that link while it acts.** Every call of the acting pod (to the Kubernetes API
+- **Only the acting pod is sent calls.** The control layer's Service selects the pod that carries a label, `peat.zabaca.com/acting`:
+  the pod that holds the lease puts it on itself and takes it off every other pod, and a pod that is not acting takes it off itself.
+  So a spare on a distant machine serves no wake, no pooler login, no gateway lease and no address lookup across its link, and one
+  whose link to the platform is down is sent none while its `/healthz` still answers. A failover moves the label within a few seconds
+  of the new pod taking the lease; a pod that cannot reach the API server (the reason it lost the lease) keeps a label it cannot remove,
+  and the new acting pod removes it. In those seconds the Service still points at the pod that was
+  acting, which may be gone, so a call made then can fail; the next one does not. The account holds the right to patch pods in the platform's namespace for this label, and only with
+  `control.outside`; `peat_control_acting_label` is 1 on the pod that carries it.
+- **A pod stops acting at its renew deadline.** The acting pod renews the lease every two seconds. If its last renew began more than
+  seven of the ten seconds ago (a slow or unreachable API server; a call may wait fifteen seconds), it stops acting: it takes nothing
+  further in hand, a move or a rollover under way stops at its next step, and it loses its label. The other pod takes the lease only
+  when it has not changed for ten seconds, so the two never act at once.
+- **A pod on a distant machine runs everything across that link while it acts.** Every call of the acting pod (to the Kubernetes API
   server, the storage controller, the pageservers, the safekeepers, the computes, the gateways' pooler and the object store) is made from
   its machine. A pod on a machine far from the platform, a workstation's virtual machine over a VPN, makes each of them over that
-  link: wakes, rollovers and moves are slower, and a link that drops makes the acting pod unable to do any of them until the other
-  takes the lease (about ten seconds when the other is the preferred pod, fifteen when it is not). Name the machine nearest the platform
-  first, and put a distant one second as the spare.
+  link while it acts: wakes, rollovers and moves are slower, and a link that drops makes it unable to do any of them until it
+  loses the lease (at seven seconds) and the other takes it (about ten seconds when the other is the preferred pod, fifteen when it is
+  not). As a spare it makes none of them for anyone: it is sent no calls, and only watches the lease. Name the machine nearest the
+  platform first, and put a distant one second as the spare.
 - **A machine that is lost** leaves its pod waiting for it: Kubernetes ends the pod there after about a minute and, since the other
-  machines are not named, does not make it elsewhere. The other pod acts meanwhile (the `PeatWitnessDown` alert says which machine does
-  not answer). When the machine returns, its pod is made again.
-- **The machines are probed as the keeper's and the controller's outside machines are,** and counted in the rule that nothing is
-  declared dead when half or more of the machines fail at once: each pod leaves out the machine it runs on, which always answers its
-  own probe and would hide the very thing the rule is for (this pod's link to the platform being cut). The control layer never declares
-  one of them dead and never taints it.
+  machines are not named, does not make it elsewhere. The other pod acts meanwhile. `peat status` reads the control layer as 1 of 2
+  ready; the machines named here are not probed, so no `PeatWitnessDown` alert names one. When the machine returns, its pod is made
+  again. A machine named that the cluster does not have is said in the status's message and does not stop the operator's pass: the
+  rest of the platform is kept as declared.
+- **A start with one of the machines lost still opens the gateways.** After `stopped` goes true and then false, the platform starts
+  when its pieces are ready, and the gateways open only then. With `control.outside` the control layer counts as ready for that
+  at one ready pod, so a machine that is away does not hold every database unreachable. The status then reads `Installing`, with
+  the control layer at 1 of 2, until the machine returns. With no pod ready the start waits, as for any piece. An upgrade or a change
+  of settings still wants both pods ready before it goes on: it moves the pods one at a time and a hold there is the right one.
+- **The machines named are not witnesses,** and a pod on them reads the rule that nothing is declared dead when half or more of the
+  machines fail at once over the platform's own machines alone. A machine outside the platform is on its pod's own side of a cut: a
+  pod that reaches its network and no platform machine would otherwise find the machines it probes answering, and declare every
+  platform machine dead. The keeper's and the controller's machines outside are still probed, and `PeatWitnessDown` tells when one
+  stops answering, but they do not lift the rule for these pods. The control layer never declares one of the machines named dead
+  and never taints it.
 - **Changing it** is a change of settings (where a piece may run): the control layer takes it in its own step, one pod at a time, and
   a pod on a machine no longer named is made again on one that is. While a pod waits for its machine `peat status` reads the control
   layer as 1 of 2 ready, and an upgrade, whose checks want every piece ready, waits for it.

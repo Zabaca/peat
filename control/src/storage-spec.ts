@@ -660,14 +660,17 @@ export interface ProbedWitness extends Probed { down: boolean }
  * lets the declaration through: over the platform's machines alone (as it was before witnesses), or over all the machines probed, the
  * witnesses too. So a witness can only help: with two platform machines and two witnesses that answer, one lost machine is declared
  * (it is one of four, where it is half of two); a witness that is down never stops a declaration the platform's machines alone allow
- * (three platform machines, one lost, the keeper machine off). A witness is never declared dead and so never tainted. The states are updated in
+ * (three platform machines, one lost, the keeper machine off). A witness is never declared dead and so never tainted. **With `countWitnesses` false
+ * the rule is read over the platform's machines alone:** the witnesses are still probed, and told when they stop answering, but never lift it. A pod that
+ * is not on a platform machine (the control layer on machines of its own, `control.outside`) reads it so: a witness answers it when the witness is on
+ * the pod's own side of a cut, which is exactly when every platform machine would fail from where the pod stands. The states are updated in
  * place; the machines newly declared dead and the ones that answer again, and the witnesses newly down and answering again, are
  * returned, for the log and the taint.
  */
-export function judgeProbes<P extends ProbedPlatform, W extends ProbedWitness>(platform: P[], witnesses: W[], answers: { platform: boolean[]; witnesses: boolean[] }, deadAfter: number): { declared: P[]; recovered: P[]; witnessesDown: W[]; witnessesUp: W[] } {
+export function judgeProbes<P extends ProbedPlatform, W extends ProbedWitness>(platform: P[], witnesses: W[], answers: { platform: boolean[]; witnesses: boolean[] }, deadAfter: number, countWitnesses = true): { declared: P[]; recovered: P[]; witnessesDown: W[]; witnessesUp: W[] } {
   const failingPlatform = answers.platform.filter((a) => !a).length
   const failingAll = failingPlatform + answers.witnesses.filter((a) => !a).length
-  const allowed = failingPlatform * 2 < platform.length || failingAll * 2 < platform.length + witnesses.length
+  const allowed = failingPlatform * 2 < platform.length || (countWitnesses && failingAll * 2 < platform.length + witnesses.length)
   const witnessesDown: W[] = [], witnessesUp: W[] = []
   witnesses.forEach((w, i) => {
     if (answers.witnesses[i]) { w.fails = 0; w.oks++ } else { w.oks = 0; w.fails++ }

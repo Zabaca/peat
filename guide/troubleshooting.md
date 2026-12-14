@@ -132,9 +132,15 @@ refused, as its data was there.
 
 With the control layer on machines of its own (`spec.control.outside`, [how it works](how-it-works.md#the-control-layer-on-machines-of-its-own)),
 the loss of one of those machines leaves its pod waiting for it and the other pod acting: `peat status` reads the control layer as 1 of
-2 ready and the `PeatWitnessDown` alert names the machine. Nothing is made elsewhere, as the platform's machines are not named for it;
-when the machine returns, its pod is made again. If the machine or the link of the acting pod is lost, the other pod takes the lease after about ten
-seconds when it is the preferred one, fifteen when it is not, and goes on acting after the first returns, until it is deleted.
+2 ready. Nothing is made elsewhere, as the platform's machines are not named for it; when the machine returns, its pod is made again.
+A machine named that the cluster does not have says so in the status, and the rest of the platform goes on. If the machine or the link
+of the acting pod is lost, that pod stops acting after seven seconds, and the other takes the lease after about ten seconds when it is
+the preferred one, fifteen when it is not, and goes on acting after the first returns, until it is deleted. Calls reach the control
+layer only through the pod that carries the label `peat.zabaca.com/acting` (`kubectl get pods -n peat -l peat.zabaca.com/acting=true`):
+exactly one pod should have it, and the pod that holds the lease is the one (`peat_control_acting_label`). If none has it and the lease
+has a holder, the holder's pod cannot patch itself (look for `acting label` in its log) and nothing reaches the control layer until
+it can. After a stop and a start with a machine away the gateways open with the control layer at one ready pod and the status reads
+`Installing`; with none ready they stay closed until one is.
 
 ## Watching it over time
 

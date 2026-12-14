@@ -120,11 +120,10 @@ export function specOf(p: Platform): { spec: PlatformSpec } | { errors: string[]
   if (spec.safekeepers.machines && spec.safekeepers.machines.length !== spec.safekeepers.count) errors.push(`safekeepers.machines: names ${spec.safekeepers.machines.length} machines for ${spec.safekeepers.count} safekeepers`)
   if (spec.pageservers.machines && spec.pageservers.machines.length !== spec.pageservers.count) errors.push(`pageservers.machines: names ${spec.pageservers.machines.length} machines for ${spec.pageservers.count} pageservers`)
   if (spec.pageservers.storage.storageClass || spec.safekeepers.storage.storageClass) errors.push('storage.storageClass: not supported yet; use hostPath')
-  // the control layer's pods on named machines: one on each, so the count must fit the names (the kind's own rule says the same to a cluster that judges it)
+  // the control layer's pods on named machines: one on each, so the count must fit the names (the kind's own rule says the same to a cluster that judges it; a machine named twice is the list's own rule, `x-kubernetes-list-type: set`)
   const control = spec.control.outside?.machines
   if (control) {
     if (spec.control.replicas > control.length) errors.push(`control.replicas: ${spec.control.replicas} pods do not fit the ${control.length} ${control.length === 1 ? 'machine' : 'machines'} control.outside.machines names (a pod goes on one machine, at most one on each): name ${spec.control.replicas - control.length === 1 ? 'one more' : `${spec.control.replicas - control.length} more`}, or lower control.replicas to ${control.length}`)
-    for (const m of new Set(control.filter((x, i) => control.indexOf(x) !== i))) errors.push(`control.outside.machines: ${m} is named more than once (at most one pod goes on a machine)`)
   }
   return errors.length ? { errors } : { spec }
 }

@@ -21,6 +21,8 @@ export interface Schema {
   format?: string
   'x-kubernetes-preserve-unknown-fields'?: boolean
   'x-kubernetes-int-or-string'?: boolean
+  /** `set` on a list of scalars: the API server refuses a value named twice (the checker below does too). */
+  'x-kubernetes-list-type'?: 'set'
   /** Rules the API server judges (CEL): across fields, and, with `oldSelf`, from one version of an object to the next. The checker below does not run them; the install test has the API server judge them. */
   'x-kubernetes-validations'?: { rule: string; message: string }[]
 }
@@ -61,6 +63,7 @@ export function check(schema: Schema, value: unknown, path = ''): string[] {
       if (schema.minItems !== undefined && value.length < schema.minItems) errors.push(`${at}: has at least ${schema.minItems} items`)
       if (schema.maxItems !== undefined && value.length > schema.maxItems) errors.push(`${at}: has at most ${schema.maxItems} items`)
       value.forEach((v, i) => { if (schema.items) errors.push(...check(schema.items, v, `${path}[${i}]`)) })
+      if (schema['x-kubernetes-list-type'] === 'set') for (const d of new Set(value.filter((x, i) => value.indexOf(x) !== i))) errors.push(`${at}: ${String(d)} is named more than once`)
       return errors
     }
     case 'string':

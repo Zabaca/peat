@@ -95,13 +95,18 @@ async function forgetOwnStoreRule(k: Kube): Promise<number> {
   return 1
 }
 
+/** The node of that name, or none when the cluster does not have it (any other answer that is not a success stops the pass). */
+async function machineNamed(k: Kube, name: string): Promise<any | undefined> {
+  const got = ok(await k.request('GET', `/api/v1/nodes/${encodeURIComponent(name)}`), `read the machine ${name}`, [404])
+  return got.status === 404 ? undefined : got.json
+}
 /**
  * What the network rules need of the cluster: the API server's endpoint (the EndpointSlice kubernetes in default, its addresses and
  * its ports; unread or empty: none, and the rules allow any address on 443 and 6443), and the internal addresses of the machines the
- * control layer probes (the labelled ones, the outside keepers', the controller's outside machine and the control layer's own outside machines:
- * `named`, the nodes read by their names).
+ * control layer probes (the labelled ones, the outside keepers' and the controller's outside machine). The control layer's own outside machines
+ * (`control.outside`) are not probed, so the rules do not name them.
  */
-async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[], named: any[] = []): Promise<ClusterRead> {
+async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[], controllerOutside?: any): Promise<ClusterRead> {
   // a read that fails (the API server busy: a 429, a 5xx) stops the pass, so the rules stay as they are; only a cluster with no such slice gets the any-address rule
   const slice = ok(await k.request('GET', '/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes'), "read the API server's endpoint", [404])
   const host = (a: string) => (a.includes(':') ? `${a}/128` : `${a}/32`)
@@ -111,7 +116,7 @@ async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[], named: 
     ports: [...new Set(((slice.json.ports ?? []) as any[]).map((x) => Number(x.port)).filter((x) => x > 0))].sort((a, b) => a - b),
   } : undefined
   const outside = spec.safekeepers.outside ? (await labelledMachines(k, spec.safekeepers.outside.label)).nodes : []
-  const machines = [...new Set([...labelled, ...outside, ...named].flatMap((n) => ((n.status?.addresses ?? []) as any[]).filter((a) => a.type === 'InternalIP').map((a) => host(String(a.address)))))]
+  const machines = [...new Set([...labelled, ...outside, ...(controllerOutside ? [controllerOutside] : [])].flatMap((n) => ((n.status?.addresses ?? []) as any[]).filter((a) => a.type === 'InternalIP').map((a) => host(String(a.address)))))]
   return { ...(apiServer ? { apiServer } : {}), machines }
 }
 
@@ -160,13 +165,18 @@ async function writeKeys(k: Kube, r: Resolved, kept: Record<string, string>): Pr
   else ok(made, 'make the keys')
 }
 
-/** The pieces and whether each is ready, for the status: the Deployments and StatefulSets the operator made, and the safekeepers the control layer made. */
-async function pieces(k: Kube, r: Resolved, rendered: Manifest[]): Promise<{ kind: string; namespace: string; name: string; release: string; ready: boolean; message?: string }[]> {
+/**
+ * The pieces and whether each is ready, for the status: the Deployments and StatefulSets the operator made, and the safekeepers the control layer made.
+ * `forStart` is the check that ends a whole-platform start (stop.ts): with `control.outside` the control layer is ready at one ready pod then, as
+ * its machine that is lost leaves its pod waiting for it for as long as the machine is away, and a start that waited for both would leave the gateways
+ * closed for as long. Everywhere else (the status, the upgrade's holds) every pod is wanted.
+ */
+async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = false): Promise<{ kind: string; namespace: string; name: string; release: string; ready: boolean; message?: string }[]> {
   const out: { kind: string; namespace: string; name: string; release: string; ready: boolean; message?: string }[] = []
   // the release a workload was rendered at, as stamped on it; one made before stamps by its image's tag
   const releaseOf = (o: any) => String(o?.metadata?.annotations?.[RELEASE_ANNOTATION] ?? String(o?.spec?.template?.spec?.containers?.[0]?.image ?? '').replace(/^.*[:@]/, ''))
   const judge = (o: any) => {
-    const want = o.spec?.replicas ?? 1
+    const want = forStart && r.spec.control.outside && o.metadata?.name === 'peat-control' ? Math.min(1, o.spec?.replicas ?? 1) : (o.spec?.replicas ?? 1)
     const ready = (o.status?.readyReplicas ?? 0) >= want && (o.status?.updatedReplicas ?? o.status?.currentReplicas ?? want) >= want
     return { ready, message: ready ? undefined : `${o.status?.readyReplicas ?? 0} of ${want} ready` }
   }
@@ -403,21 +413,19 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const kept = await readPlacements(k, spec.namespaces.platform)
   const zones = Object.fromEntries(machines.nodes.map((n) => [String(n.metadata.name), String(n.metadata?.labels?.[spec.safekeepers.zoneLabel] ?? n.metadata.name)]))
   // the controller's machine outside the platform's must exist (a name that matches no node would leave the controller Pending for ever)
-  const named: any[] = []
+  let controllerOutside: any
   if (spec.controller.outside) {
-    const got = ok(await k.request('GET', `/api/v1/nodes/${encodeURIComponent(spec.controller.outside.machine)}`), `read the machine ${spec.controller.outside.machine}`, [404])
-    if (got.status === 404) return failed(`controller.outside.machine: no machine named ${spec.controller.outside.machine}`, spec.namespaces.computes)
-    named.push(got.json)
+    controllerOutside = await machineNamed(k, spec.controller.outside.machine)
+    if (!controllerOutside) return failed(`controller.outside.machine: no machine named ${spec.controller.outside.machine}`, spec.namespaces.computes)
   }
-  // and the control layer's own, by the same rule: a name that matches no node leaves its pod Pending, and with the other pod up that goes unseen
-  for (const machine of spec.control.outside?.machines ?? []) {
-    const got = ok(await k.request('GET', `/api/v1/nodes/${encodeURIComponent(machine)}`), `read the machine ${machine}`, [404])
-    if (got.status === 404) return failed(`control.outside.machines: no machine named ${machine}`, spec.namespaces.computes)
-    named.push(got.json)
-  }
+  // The control layer's own machines (`control.outside`) are read the same way, but one that is gone is said and not a failed pass: its pod waits
+  // for it and the other pod acts, a spare's machine is not essential, and a pass that stopped here would stop every piece of the platform
+  // (the upgrade, the stop, the repairs) for as long as a machine of the control layer is missing. The warning is in the status's message.
+  const lostControlMachines: string[] = []
+  for (const machine of spec.control.outside?.machines ?? []) if (!(await machineNamed(k, machine))) lostControlMachines.push(machine)
   const chosen = choosePlacements(spec, machines.names, kept, zones)
   if ('errors' in chosen) return failed(chosen.errors.join('; '), spec.namespaces.computes)
-  const r = resolve(p, spec, chosen.placements, deps.releaseImages, await clusterRead(k, spec, machines.nodes, named))
+  const r = resolve(p, spec, chosen.placements, deps.releaseImages, await clusterRead(k, spec, machines.nodes, controllerOutside))
 
   // the record of what the operator made, in its own namespace; a record that cannot be read stops the pass here
   const owned = await Owned.load(k, k.namespace)
@@ -521,7 +529,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
       const found = await storeProblems(r, secrets.creds, deps.storeProbe, secrets.ca)
       return [...found.problems, ...found.unanswered]
     },
-    piecesNotReady: async () => (await pieces(k, r, render(r, keys))).filter((x) => !x.ready).map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`),
+    piecesNotReady: async () => (await pieces(k, r, render(r, keys), true)).filter((x) => !x.ready).map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`),
     storage: () => (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!)))(r, keys),
     begin: async (state) => { await writeStatus(k, p, { stop: state, store: storeIdentity(spec) }) },
   })
@@ -700,8 +708,9 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const apiNote = r.network.apiServerFrom === 'any' ? '; the pieces reach the API server at any address on 443 and 6443 (no EndpointSlice kubernetes in default to read, and no network.apiServer)' : ''
   // a Platform made before the cache's ceiling was each database's own holds a stored default in computes.cache: it is not read, and the status says so
   const cacheNote = spec.computes.cache !== undefined && quantityBytes(spec.computes.cache) !== 0 ? `; computes.cache (${spec.computes.cache}) is not read any more, only 0 (the cache off) is: a compute's cache is as large as its database's ceiling (the most of its range, or the top of its step for a fixed size), and computes.cacheMax is the bound an operator sets` : ''
+  const lostNote = lostControlMachines.length ? `; control.outside.machines: no machine named ${lostControlMachines.join(', ')} (the pod for ${lostControlMachines.length > 1 ? 'each' : 'it'} waits, and the other acts; name a machine that exists, or lower control.replicas)` : ''
   const heldNote = heldBack.length ? `; ${heldBack.join(', ')} ${heldBack.length > 1 ? 'keep their' : 'keeps its'} running settings until a step applies the change` : ''
-  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + heldNote + cacheNote + mapNote + apiNote + storeNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
+  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + lostNote + heldNote + cacheNote + mapNote + apiNote + storeNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
   // the release every piece runs, recorded once all are ready on it, whatever is refused: what the next upgrade starts from; never a
   // release no record names, nor images the pieces do not agree on (the images recorded under the release recorded)
   const record = !notReady.length && !status.release && (decision.kind === 'none' || startHeld) && !unstartable && running?.release !== UNRECORDED

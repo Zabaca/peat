@@ -97,7 +97,7 @@ spec:
           labels: { severity: warning }
           annotations:
             summary: "Peat: the machine {{ $labels.machine }}, outside the platform's, does not answer"
-            description: "The control layer cannot reach {{ $labels.machine }} (the keeper's machine, the controller's or one the control layer runs on, outside the platform's; each control layer pod leaves out its own machine), which it probes beside the platform's machines. It is never declared dead, but while it is down a lost platform machine is declared only when fewer than half of the platform's own machines fail."
+            description: "The control layer cannot reach {{ $labels.machine }} (the keeper's machine or the controller's, outside the platform's), which it probes beside the platform's machines. It is never declared dead, but while it is down a lost platform machine is declared only when fewer than half of the platform's own machines fail."
         - alert: PeatControlLayerNoLeader
           expr: (sum(peat_control_is_leader) or vector(0)) != 1
           for: 5m
@@ -105,6 +105,14 @@ spec:
           annotations:
             summary: "Peat: the control layer has {{ $value }} acting pods, not one"
             description: "Exactly one control layer pod should act. With none, databases are not made, woken computes are not replaced and lost pieces are not mended."
+        - alert: PeatControlLayerNoActingLabel
+          # only where the control layer runs on machines of its own (control.outside): the metric exists on no other
+          expr: (sum(peat_control_acting_label) or vector(0)) != 1 and on() count(peat_control_acting_label) > 0
+          for: 2m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: {{ $value }} control layer pods carry the acting label, not one"
+            description: "The control layer's Service sends calls to the pod that carries the acting label. With none, wakes, the gateways' lease and the computes' addresses fail; with two, a spare on a distant machine is sent calls across its link. The pod that holds the lease puts the label on itself and takes it off the others: look for `acting label` in its log."
         - alert: PeatDatabasesNotAttached
           expr: max(peat_control_attached_tenants_missing) > 0
           for: 15m
