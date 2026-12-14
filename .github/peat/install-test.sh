@@ -387,6 +387,30 @@ tunnel_up() { # tunnel_up <port>: it accepts a connection within 30 s
   until (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; do [ "$(since "$t0")" -lt 30 ] || fail "the tunnel to port $1 does not answer"; sleep 1; done
 }
 step() { echo "== $*"; tunnel_up 18080; tunnel_up 15432; }
+# Every psql to the front door goes through the tunnel above, and the tunnel is down for a second or two each time kubectl ends it (a
+# connection the front door resets ends the whole forward: "lost connection to pod", seen 2026-12-13 and 2026-12-14), so a psql that
+# comes in that gap is refused at the local port. Nothing else listens on 15432, so that refusal says the tunnel is being started again
+# and never anything about the database: this psql tries again for up to 30 s, the tunnel loop's own restart. Any other failure (a
+# timeout, a closed connection, an error from the server, a refusal that lasts) is returned as it came, so a database that never
+# answers still fails its step, and its retry loop's own limit still holds.
+psql() {
+  local t0 rc errf; t0=$(date +%s); errf=$(mktemp "$work/psql-error.XXXXXX")
+  while :; do
+    rc=0; command psql "$@" 2>"$errf" || rc=$?
+    if [ "$rc" != 0 ] && grep -q 'connection to server at "127.0.0.1", port 15432 failed: Connection refused' "$errf" && [ "$(since "$t0")" -lt 30 ]; then sleep 1; continue; fi
+    cat "$errf" >&2; rm -f "$errf"; return "$rc"
+  done
+}
+# The same for a call to the control layer's or the storage controller's tunnel (curl's exit 7: nothing accepted the connection at the
+# local port, which is the tunnel being started again); a call to any other address, and any answer of the server, is returned as it came.
+curl() {
+  local t0 rc; t0=$(date +%s)
+  while :; do
+    rc=0; command curl "$@" || rc=$?
+    if [ "$rc" = 7 ] && case " $* " in *' localhost:18080/'*|*' localhost:21234/'*) true;; *) false;; esac && [ "$(since "$t0")" -lt 30 ]; then sleep 1; continue; fi
+    return "$rc"
+  done
+}
 
 echo "== a database, through the control layer"
 tunnel control peat peat-control 18080:8080
