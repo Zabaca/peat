@@ -109,7 +109,8 @@ export async function storeProblems(r: Resolved, creds: Map<string, { id: string
   const problems: string[] = [], unanswered: string[] = []
   // each bucket and Secret once, all asked at the same time: a store that does not answer holds the pass for one wait, not one per bucket
   const asks = new Map<string, (typeof r.store.pageservers) & { id: string; secret: string }>()
-  for (const ref of [r.store.pageservers, r.store.safekeepers, r.store.records]) {
+  // the WAL trim lists and deletes in the safekeepers' bucket, with its own key when it has one: that key is asked for there
+  for (const ref of [r.store.pageservers, r.store.safekeepers, r.store.records, { ...r.store.safekeepers, credentialsSecret: r.store.walTrim }]) {
     const c = creds.get(ref.credentialsSecret)
     const once = `${ref.bucket}|${ref.credentialsSecret}`
     if (c && !asks.has(once)) asks.set(once, { ...ref, ...c })

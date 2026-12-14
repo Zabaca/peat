@@ -53,6 +53,11 @@ export interface StopContext {
   /** The pieces that are not ready, by name (empty: every piece runs). */
   piecesNotReady: () => Promise<string[]>
   storage: () => Storage
+  /**
+   * Written before the keepers are started, never after: the state `starting` and the store the pieces start on (status.store), so that a pass
+   * that fails part way, or a stop asked at once, finds the platform on one store and not two.
+   */
+  begin: (state: StopState) => Promise<void>
 }
 
 export interface StopResult {
@@ -117,7 +122,7 @@ export async function startKeepers(k: Kube, r: Resolved): Promise<void> {
       remote: { endpoint: r.store.endpoint, bucket: sk.bucket, region: r.store.region, prefix: sk.prefix, uploads: r.store.uploads, ...(r.store.ca ? { ca: r.store.ca } : {}) },
       secrets: { store: sk.credentialsSecret, auth: SECRETS.authPublic, tokens: SECRETS.safekeeperTokens },
       placement: { nodeSelector: selector, tolerations: (spec.tolerations ?? []) as object[] },
-      volumeRoot: String(volume.path ?? ''), volumeCreate: volume.type === '', walBackupParallelJobs: 2, resources: container.resources ?? {},
+      volumeRoot: String(volume.path ?? ''), volumeCreate: volume.type === '', walBackupParallelJobs: Number(/--wal-backup-parallel-jobs (\d+)/.exec(String((container.args ?? [])[0] ?? ''))?.[1] ?? 2), resources: container.resources ?? {},
     })
     // only the template's own parts that the store reaches are taken from the rebuilt one; the pod's machine, placement and the rest stay as the live one holds them
     const next = structuredClone(live)
@@ -128,6 +133,8 @@ export async function startKeepers(k: Kube, r: Resolved): Promise<void> {
     nc.volumeMounts = mc.volumeMounts
     next.spec.template.spec.volumes = made.spec.template.spec.volumes.map((v: any) => (v.name === 'volume' ? (spec.volumes as any[]).find((x) => x.name === 'volume') : v))
     next.spec.replicas = 1
+    // one that already has them (a start under way, a pass that ran twice) is not written again
+    if (JSON.stringify(next.spec) === JSON.stringify(live.spec)) continue
     delete next.status
     ok(await k.request('PUT', `/apis/apps/v1/namespaces/${ns}/statefulsets/${live.metadata.name}`, next), `start ${live.metadata.name}`)
   }
@@ -183,17 +190,24 @@ export async function stopPass(k: Kube, r: Resolved, c: StopContext): Promise<St
     return { state, phase: 'Stopping', message: `stopping, at the ${state.phase}: ${why}` }
   }
   if (!state) return { message: '' }
+  const startKeepersOnce = async () => { await startKeepers(k, r) }
   if (state.phase === 'starting') {
+    // the keepers again each pass (a start that failed part way is finished; one that is whole changes nothing)
+    await startKeepersOnce()
     const notReady = await c.piecesNotReady()
     if (notReady.length) return { state, phase: 'Starting', message: `starting: waiting for ${notReady.slice(0, 6).join(', ')}` }
     const problems = await c.storage().problems(r.placements.pageservers.map((p) => p.id)).catch((e) => [String(e).slice(0, 200)])
     if (problems.length) return { state, phase: 'Starting', message: `starting: the storage is not settled yet: ${problems.slice(0, 4).join('; ')}` }
     return { message: '', finishedStart: true }
   }
-  if (c.storeChanged && state.phase === 'stopped') {
+  // a stop that never reached `stopped` and was called off starts on the store the pieces have (the one recorded): a change of the store asked
+  // with it waits for a stop that is carried through. Only from `stopped` is the store in the Platform checked and used.
+  if (state.phase === 'stopped' && c.storeChanged) {
     const problems = await c.storeCheck()
     if (problems.length) return { state, phase: 'Stopped', message: `the platform stays stopped: ${problems.join('; ')}` }
   }
-  await startKeepers(k, r)
-  return { state: { phase: 'starting', since: at }, phase: 'Starting', message: 'starting: every piece started on the Platform as it is now; the gateways open when they are ready and the storage is settled' }
+  const starting: StopState = { phase: 'starting', since: at }
+  await c.begin(starting)
+  await startKeepersOnce()
+  return { state: starting, phase: 'Starting', message: 'starting: every piece started on the Platform as it is now; the gateways open when they are ready and the storage is settled' }
 }

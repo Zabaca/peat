@@ -250,14 +250,14 @@ export function controller(r: Resolved, image = r.images.storage): Manifest[] {
   ]
 }
 
+/** How long a pageserver has to flush and upload when it is stopped. */
+export const PAGESERVER_GRACE_S = 300
 /**
  * A pageserver, pinned to its machine (its data is there), its node id its place in the list. Two init containers: one, as root, makes the
  * directory the pageserver's (uid 1000); the other writes `identity.toml`, `pageserver.toml` and `metadata.json` (what the pageserver
  * registers itself with the controller from) and REFUSES when the directory already holds another node's identity. It restarts only when
  * its pod is deleted (OnDelete): an image change never restarts two at once, and an upgrade restarts each in turn, drained first.
  */
-/** How long a pageserver has to flush and upload when it is stopped. */
-export const PAGESERVER_GRACE_S = 300
 export function pageserver(r: Resolved, at: { id: number; node: string }, image = r.images.storage): Manifest {
   const n = r.names
   const id = at.id

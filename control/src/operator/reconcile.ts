@@ -374,7 +374,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const stopState = st0.stop as StopState | undefined
   const recorded = st0.store as Partial<StoreIdentity> | undefined
   const storeChanged = Boolean(st0.firstReadyAt && recorded && !sameStore(storeIdentity(asked), recorded))
-  const storeApplies = !storeChanged || stopState?.phase === 'stopped' || stopState?.phase === 'starting'
+  const storeApplies = !storeChanged || stopState?.phase === 'stopped'
   const spec = storeChanged && !storeApplies ? withRecordedStore(asked, recorded!) : asked
   const storeNote = storeChanged && !storeApplies ? `; the store in the Platform (${asked.objectStore.endpoint}) is not applied: the platform keeps running on the store it has (${spec.objectStore.endpoint}) until it is stopped (set stopped to true, wait for Stopped, then set it false: guide, Moving the store)` : ''
   // the operator's own namespace holds its record of what it made: none of the platform's may be it
@@ -516,6 +516,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     },
     piecesNotReady: async () => (await pieces(k, r, render(r, keys))).filter((x) => !x.ready).map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`),
     storage: () => (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!)))(r, keys),
+    begin: async (state) => { await writeStatus(k, p, { stop: state, store: storeIdentity(spec) }) },
   })
   r.halted = haltedAt(stop.state?.phase)
   tail = stop.refusal ? `; ${stop.refusal}` : ''
@@ -665,8 +666,8 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // told when it trips, once (the status written below carries `stopped`, so the next pass does not tell it again): `kubectl describe platform` and `kubectl get events` show it
   if (!rolloversStopped) toldStop = ''
   else if (!status.rollover?.stopped && toldStop !== rolloversStopped.message) { toldStop = rolloversStopped.message; await tellPlatform(k, p, 'RolloverStopped', rolloversStopped.message) }
-  // the store recorded is the one the pieces run on: written while none is under way, and when a start has just ended (the store in the Platform now); a refused stop is said beside the status
-  const more = { pieces: ps, survives: r.survives, rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}), stop: stop.state ?? null, ...(stop.state ? {} : { store: storeIdentity(stop.finishedStart ? asked : spec) }) }
+  // the store recorded is the one the pieces run on: written while none is under way, and by the stop's own pass before a start begins (stop.ts, `begin`); a refused stop is said beside the status
+  const more = { pieces: ps, survives: r.survives, rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}), stop: stop.state ?? null, ...(stop.state ? {} : { store: storeIdentity(spec) }) }
   // while an upgrade is under way no one release is what every piece runs: status.release is cleared until it ends (the upgrade holds both ends)
   const midway = live ? { release: null, images: null } : {}
   // a change of settings reads as one: it has one release at both ends, and no way back of its own

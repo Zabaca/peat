@@ -84,16 +84,16 @@ carries the store in its command, and the operator's walk does not otherwise tou
 other piece start from the render (`Resolved.halted` is what a phase holds at zero). The gateways stay at zero through `starting` and open when
 every piece is ready and `Storage.problems()` is empty.
 
-The store is held two ways. the status's `store` records the identity of the store (the endpoint, region, buckets, Secrets and authority) the pieces
+The store is held two ways. The status's `store` records the identity of the store (the endpoint, region, buckets, Secrets and authority) the pieces
 run on; a Platform that has been Ready whose spec names another is rendered with the recorded one, and the status says so, until it is
 `Stopped`. And the Platform kind has a rule over the whole object (`platformRules` in `src/api/v1alpha1.ts`) that refuses a change to any of
-those fields on a Platform that has been Ready unless `spec.stopped` is true in the same object. A Platform made before that record existed
+those fields on a Platform that has been Ready unless `spec.stopped` is true in the same object or the status already reads `Stopped`. The record is written by the stop's own pass before any piece of a start begins (with the state `starting`), so that a stop asked meanwhile, or a pass that fails part way, finds every piece on one store; a stop that was called off before it reached `Stopped` starts on the recorded store, and the change asked with it stays held. A Platform made before that record existed
 takes its spec at the first pass as the record.
 
-the `ca` of `objectStore` (a ConfigMap in the platform namespace) is for a store whose certificate a private authority signed. The Rust pieces read their
+The `ca` of `objectStore` (a ConfigMap in the platform namespace) is for a store whose certificate a private authority signed. The Rust pieces read their
 roots from the one file `SSL_CERT_FILE` names, so each makes a bundle of the image's roots and the authority (`/tmp/store-ca-bundle.pem`) before
 it starts; the Bun pieces take it through `NODE_EXTRA_CA_CERTS` (the control layer) or the `ca` option of `fetch`'s `tls` (the operator's bucket check, since
-`S3Client` takes no per-client authority). The `concurrency` of `objectStore` is Neon's `concurrency_limit` on each piece's remote storage.
+`S3Client` takes no per-client authority). The `concurrency` of `objectStore` is Neon's `concurrency_limit` (default 100) on each piece's remote storage.
 
 ## Deleting a Platform
 

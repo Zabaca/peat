@@ -265,6 +265,16 @@ describe('the operator\'s own check of a store with an authority of its own', ()
     const slow: StoreProbe = async () => ({ ok: false, refused: false, error: 'Timeout: no answer in 10 s' })
     expect((await storeProblems(r, creds, slow)).unanswered[0]).not.toContain('objectStore.ca')
   })
+  test('the WAL trim\'s own key is asked for against the safekeepers\' bucket, and a key it shares with them is asked once', async () => {
+    const asked: string[] = []
+    const probeAll: StoreProbe = async (p) => { asked.push(`${p.bucket}:${p.id}`); return { ok: true } }
+    const creds = new Map([['peat-store', { id: 'a', secret: 'b' }], ['trim-key', { id: 't', secret: 'u' }]])
+    await storeProblems(resolved({ walTrim: { credentialsSecret: 'trim-key' } }), creds, probeAll)
+    expect(asked.sort()).toEqual(['peat-data:a', 'peat-data:t'])
+    asked.length = 0
+    await storeProblems(resolved(), creds, probeAll)
+    expect(asked).toEqual(['peat-data:a'])
+  })
   test('on a first install the check goes with the authority the ConfigMap holds', async () => {
     const r = resolved(CA)
     const got: unknown[] = []
@@ -496,7 +506,9 @@ describe('a change of the store', () => {
     }
     expect(pageserverScript()).toContain("endpoint='http://rustfs.store.svc:9000', bucket_name='nb'")
     expect(envOf(k.get('apps/v1', 'deployments', 'peat', 'peat-control').spec.template.spec.containers[0])['S3_ENDPOINT']).toBe('http://rustfs.store.svc:9000')
-    // the platform is up on it, and records it
+    // the store the pieces started on is recorded before the first of them starts
+    expect(statusOf().store).toMatchObject({ endpoint: 'http://rustfs.store.svc:9000', bucket: 'nb', credentialsSecret: 's2' })
+    // and the platform is up on it
     await until('Ready')
     expect(statusOf().store).toMatchObject({ endpoint: 'http://rustfs.store.svc:9000', bucket: 'nb', credentialsSecret: 's2' })
     expect(statusOf().stop).toBeUndefined()
@@ -536,6 +548,80 @@ describe('a change of the store', () => {
     respec({ stopped: false })
     await until('Ready')
     expect(probed).toEqual([])
+  })
+})
+
+describe('a stop and a start that cross', () => {
+  const NEW = { endpoint: 'http://rustfs.store.svc:9000', bucket: 'nb', credentialsSecret: 's2' }
+  const ctl = () => JSON.stringify(k.get('apps/v1', 'deployments', 'peat', 'storage-controller').spec.template.spec.containers[0].command)
+  const onStore = () => ({
+    controller: ctl().includes('rustfs') ? 'new' : 'old',
+    pageserver: pageserverScript().includes('rustfs') ? 'new' : 'old',
+    control: JSON.stringify(k.get('apps/v1', 'deployments', 'peat', 'peat-control').spec.template.spec.containers[0].env).includes('rustfs') ? 'new' : 'old',
+    keepers: [1, 2, 3].map((i) => (keeper(i).spec.template.spec.containers[0].args[0].includes('rustfs') ? 'new' : 'old')),
+  })
+  test('a stop asked while a start on a new store is under way keeps every piece on the store it started on, through to Stopped', async () => {
+    respec({ stopped: true }, NEW)
+    await until('Stopped')
+    unsettled = ['a shard is not attached yet']
+    respec({ stopped: false }, NEW)
+    await pass()
+    expect(statusOf()).toMatchObject({ phase: 'Starting', store: { endpoint: NEW.endpoint } })
+    respec({ stopped: true }, NEW)
+    const seen = new Set<string>()
+    for (let i = 0; i < 12 && statusOf().phase !== 'Stopped'; i++) {
+      await pass()
+      if (i === 0) k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'peat-control-slow', namespace: 'peat', labels: { app: 'peat-control' } }, spec: { nodeName: 'machine-1' } })
+      if (i === 2) await k.request('DELETE', '/api/v1/namespaces/peat/pods/peat-control-slow')
+      const o = onStore()
+      seen.add(JSON.stringify(o))
+      expect(statusOf().store.endpoint).toBe(NEW.endpoint)
+    }
+    expect(statusOf().phase).toBe('Stopped')
+    expect([...seen]).toEqual([JSON.stringify({ controller: 'new', pageserver: 'new', control: 'new', keepers: ['new', 'new', 'new'] })])
+  })
+  test('a stop asked with a store change and called off before Stopped starts on the store it had, and the change stays held', async () => {
+    respec({ stopped: true }, NEW)
+    await pass()
+    // the control layer slow to end: the stop sits at the control phase
+    k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'peat-control-slow', namespace: 'peat', labels: { app: 'peat-control' } }, spec: { nodeName: 'machine-1' } })
+    await pass()
+    expect(statusOf().stop.phase).toBe('control')
+    await k.request('DELETE', '/api/v1/namespaces/peat/pods/peat-control-slow')
+    respec({ stopped: false }, NEW)
+    for (let i = 0; i < 10; i++) {
+      await pass()
+      expect(onStore()).toEqual({ controller: 'old', pageserver: 'old', control: 'old', keepers: ['old', 'old', 'old'] })
+      expect(statusOf().store.endpoint).toBe('https://s3.example.com')
+      if (statusOf().phase === 'Ready') break
+    }
+    expect(statusOf().phase).toBe('Ready')
+    expect(statusOf().stop).toBeUndefined()
+    expect(statusOf().message).toContain('is not applied')
+    expect(probed).toEqual([])
+    // the held change is applied by a stop that is carried through
+    respec({ stopped: true }, NEW)
+    await until('Stopped')
+    respec({ stopped: false }, NEW)
+    await until('Ready')
+    expect(onStore()).toEqual({ controller: 'new', pageserver: 'new', control: 'new', keepers: ['new', 'new', 'new'] })
+    expect(statusOf().store.endpoint).toBe(NEW.endpoint)
+  })
+  test('the start is written down before a keeper is touched: a pass that fails at the first keeper leaves the platform starting on the new store, not stopped', async () => {
+    respec({ stopped: true }, NEW)
+    await until('Stopped')
+    respec({ stopped: false }, NEW)
+    const real = k.request.bind(k)
+    let failed = 0
+    k.request = async (method: string, path: string, body?: unknown, contentType?: string) => {
+      if (method === 'PUT' && path.includes('/statefulsets/safekeeper-') && failed < 1) { failed++; throw new Error('the API server went away') }
+      return real(method, path, body, contentType)
+    }
+    await pass().catch(() => {})
+    expect(failed).toBe(1)
+    expect(statusOf()).toMatchObject({ stop: { phase: 'starting' }, store: { endpoint: NEW.endpoint } })
+    await until('Ready')
+    expect(onStore().keepers).toEqual(['new', 'new', 'new'])
   })
 })
 
