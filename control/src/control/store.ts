@@ -10,10 +10,10 @@ export const s3 = () => {
 }
 
 /** How long a call to the store may take before this layer gives up on it (a compute_ctl waits on the answer to its own call). */
-export const storeCall = { ms: 10_000 }
+export const storeCall = { limitMs: 10_000 }
 async function within<T>(what: string, call: () => Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
-  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what}: the store did not answer in ${storeCall.ms / 1000} s`)), storeCall.ms) })
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what}: the store did not answer in ${storeCall.limitMs / 1000} s`)), storeCall.limitMs) })
   try { return await Promise.race([call(), late]) } finally { clearTimeout(timer) }
 }
 /**

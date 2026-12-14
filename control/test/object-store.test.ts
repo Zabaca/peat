@@ -46,7 +46,7 @@ describe('the object store as the cache lists use it', () => {
       out.before = await objectStore.get(key)
       await objectStore.put(key, list)
       const back = await objectStore.get(key)
-      out.same = back !== null && back.length === list.length && Buffer.compare(back, list) === 0
+      out.same = back !== null && back.length === list.length && back.every((v, i) => v === list[i])
       await objectStore.delete(key)
       out.after = await objectStore.get(key)
       await objectStore.delete(key)
@@ -68,7 +68,7 @@ describe('the object store as the cache lists use it', () => {
       expect(err).toEqual({ get: 'threw', put: 'threw', delete: 'threw' })
       behaviour = 'hang'
       const late = await run(`
-        storeCall.ms = 300
+        storeCall.limitMs = 300
         const t0 = Date.now()
         let said = ''
         try { await objectStore.get('k') } catch (e) { said = String(e) }
