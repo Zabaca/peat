@@ -63,7 +63,7 @@ export interface Resolved {
   spec: PlatformSpec
   names: Names
   images: Images
-  store: { endpoint: string; region: string; egressExcept: string[]; pageservers: StoreRef; safekeepers: StoreRef; records: StoreRef; walTrim: string }
+  store: { endpoint: string; region: string; egressExcept: string[]; uploads: { concurrency: number; maxMbit?: number }; pageservers: StoreRef; safekeepers: StoreRef; records: StoreRef; walTrim: string }
   /**
    * How the pieces reach the cluster itself: the API server's addresses and ports (the Platform's network.apiServer, else the cluster's own
    * endpoint for it; none known: any address on 443 and 6443), and the labelled machines' addresses, for the kubelet port (none known: any).
@@ -196,6 +196,7 @@ export function resolve(p: Platform, spec: PlatformSpec, placements: Placements,
       endpoint: spec.objectStore.endpoint,
       region: spec.objectStore.region,
       egressExcept: storeEgressExcept(spec.objectStore.endpoint, spec.objectStore.egressExcept),
+      uploads: spec.objectStore.uploads,
       pageservers: storeRef(spec, spec.objectStore.pageservers, 'pageserver'),
       safekeepers: storeRef(spec, spec.objectStore.safekeepers, 'safekeeper'),
       records: storeRef(spec, spec.objectStore.records, 'storage-controller'),

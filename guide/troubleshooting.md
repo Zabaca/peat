@@ -52,6 +52,43 @@ spec:
 `peat show <db>` gives the reason. The usual ones: the platform itself is not Ready; no machine has memory for the compute
 (`kubectl -n peat-compute get pods`); or it was made from a parent that does not exist in that namespace.
 
+## A link to the store that is too slow
+
+On machines behind an ordinary connection (a home or office uplink), a big write (a restore, a load of many gigabytes) produces data
+faster than the link can send it to the bucket. Three things show it: the link is full and other users of it complain, data files
+or log waiting to be uploaded keep growing (`PeatLayersNotReachingBucket`, `PeatLogNotReachingBucket`), and the pageserver or a
+safekeeper logs the same upload failing again (`failed to perform remote task UploadLayer ..., will retry (attempt N)`, or
+`failed while offloading range ... Failed to upload data of length 16777216`) with little reaching the bucket in the hours that follow.
+
+The cause is how uploads behave on such a link. An upload that fails starts again from its first byte, and the uploads that run
+together share the link: a hundred of them each get a hundredth of it, so each takes longer than any timer between you and the
+bucket (a router's, the store's, Peat's own twenty minutes) and every one of them is ended and sent again from the start. What was
+sent is lost each time.
+
+Peat therefore keeps each pageserver and each safekeeper to **four uploads at once** (`objectStore.uploads.concurrency`, the
+default), so that each finishes in a minute or so and its data stays in the bucket, and a piece with more waiting takes them in turn.
+Reads from the bucket are not held to that. Four at once still fill the link, though: to leave room for what else uses it, give
+each piece a rate:
+
+```yaml
+spec:
+  objectStore:
+    uploads:
+      concurrency: 4   # the default
+      maxMbit: 8       # megabits a second, for each pageserver and each safekeeper
+```
+
+`maxMbit` is for each piece on its own: a pageserver and the one safekeeper that is sending a database's log send at the same time, so
+give each about a third of what the link can spare (a link of 35 Mbit with a third left for other use: `maxMbit: 8`). With no
+`maxMbit` an upload sends as fast as the link lets it. A lower `concurrency` suits a link of a few Mbit (one at a time, if a
+single layer, about 50 MiB, takes more than a few minutes at the piece's rate); a platform in a data centre can raise it.
+
+Changing it restarts the pageservers and safekeepers, one at a time, as any change of their settings does.
+
+A database deleted while its uploads were failing used to stay stuck ("Tenant is being modified concurrently") until its
+pageserver was restarted: the pageserver waited for the uploads that were under way to finish, which could take as long as their
+timeout. It now ends them, and the deletion goes ahead at once.
+
 ## A pageserver is killed for memory
 
 `kubectl -n peat get pods` shows a pageserver restarting, and `kubectl -n peat describe pod <pageserver pod>` says `OOMKilled`

@@ -81,7 +81,7 @@ const baseOptions: SafekeeperOptions = {
   image: 'storage:test',
   namespace: DEFAULT_NAMES.namespace,
   controlUrl: 'http://peat-control.peat.svc:8080',
-  remote: { endpoint: 'https://store.example', bucket: 'peat-safekeeper', region: 'auto', prefix: 'safekeeper' },
+  remote: { endpoint: 'https://store.example', bucket: 'peat-safekeeper', region: 'auto', prefix: 'safekeeper', uploads: { concurrency: 4 } },
   secrets: { store: 'peat-store-safekeeper', auth: 'peat-auth-public', tokens: 'peat-safekeeper-tokens' },
   placement: placement(DEFAULT_NAMES),
   volumeRoot: '/var/lib/peat/safekeeper',
@@ -756,6 +756,7 @@ describe('the safekeeper\'s pod', () => {
     const script = safekeeperScript(baseOptions)
     expect(script).toContain('--enable-offload --delete-offloaded-wal --wal-backup-parallel-jobs 2')
     expect(script).toContain("timeout='20m'")
+    expect(script).toContain("timeout='20m', write_concurrency_limit=4}")
     expect(script).not.toMatch(/partial-backup-timeout|eviction-min-resident/)
     expect(script).toContain('/sk/$id/may-start-empty')
     const pod = safekeeperStatefulSet(baseOptions).spec.template.spec
@@ -763,6 +764,13 @@ describe('the safekeeper\'s pod', () => {
     expect(pod.containers[0].volumeMounts[0]).toEqual({ name: 'volume', mountPath: '/vol' })
     expect(script).toContain('d=/vol/sk-$id')
     expect(pod.nodeSelector).toEqual({ [LABEL.key]: LABEL.value, 'kubernetes.io/hostname': 'machine-3' })
+  })
+})
+
+describe('the safekeeper\'s uploads (objectStore.uploads)', () => {
+  test('a cap, when the platform sets one, is in the store setting in bytes a second beside the write limit', () => {
+    const script = safekeeperScript({ ...baseOptions, remote: { ...baseOptions.remote, uploads: { concurrency: 2, maxMbit: 20 } } })
+    expect(script).toContain("timeout='20m', write_concurrency_limit=2, upload_bytes_per_second=2500000}")
   })
 })
 

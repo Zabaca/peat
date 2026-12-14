@@ -112,8 +112,9 @@ The same label applies as for the monitors. Each alert is something a person sho
 | `PeatControlLayerNoLeader` | No control layer pod is acting, or more than one. |
 | `PeatDatabasesNotAttached` | Databases that no pageserver serves. |
 | `PeatStorageControllerStuck` | A move of a database between pageservers has not finished. |
-| `PeatBucketErrors` | Over 5% of requests to the object store are failing. |
+| `PeatBucketErrors` | Over 5% of requests to the object store are failing. A request that timed out is not counted here: a slow link shows as the two alerts below. |
 | `PeatLogNotReachingBucket` | Over 1 GB of a database's log has not reached the bucket for 30 minutes. |
+| `PeatLayersNotReachingBucket` | Over 2 GB of a pageserver's data files has waited to be uploaded for 30 minutes. A link slower than the writing, or uploads that fail and start over: [A link to the store that is too slow](troubleshooting.md#a-link-to-the-store-that-is-too-slow). |
 | `PeatWakesFailing`, `PeatWakesSlow` | Sleeping databases do not wake in time. |
 
 Where they are sent (a pager, chat, email) is your Alertmanager's own setting.

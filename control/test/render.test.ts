@@ -457,6 +457,35 @@ describe('sizes and settings', () => {
   })
 })
 
+describe('what the storage pieces send to the store (objectStore.uploads)', () => {
+  const psStore = (rr: Resolved) => {
+    const script = podOf(named(render(rr, KEPT), 'StatefulSet', 'pageserver-w1')).initContainers[1].args[0] as string
+    return (Bun.TOML.parse(script.split('<<TOML\n')[1]!.split('\nTOML\n')[0]!) as { remote_storage: Record<string, unknown> }).remote_storage
+  }
+  const skEnv = (rr: Resolved) => Object.fromEntries((podOf(named(render(rr, KEPT), 'Deployment', 'peat-control')).containers[0].env as any[]).filter((e) => 'value' in e).map((e) => [e.name, e.value]))
+  test('by default a pageserver has four uploads in flight at most and no cap on its rate; reads keep Neon\'s limit', () => {
+    expect(psStore(r)).toMatchObject({ timeout: '20m', write_concurrency_limit: 4 })
+    expect(psStore(r)).not.toHaveProperty('upload_bytes_per_second')
+    expect(psStore(r)).not.toHaveProperty('concurrency_limit')
+    expect(skEnv(r)['SK_UPLOAD_CONCURRENCY']).toBe('4')
+    expect(skEnv(r)['SK_UPLOAD_MAX_MBIT']).toBe('')
+  })
+  test('a platform that names both gives the pageserver and the control layer (for the safekeepers it makes) the same, in bytes a second', () => {
+    const slow = resolved({ objectStore: { endpoint: 'https://s3.example.com', bucket: 'peat-data', credentialsSecret: 'peat-store', uploads: { concurrency: 2, maxMbit: 8 } } })
+    expect(psStore(slow)).toMatchObject({ write_concurrency_limit: 2, upload_bytes_per_second: 1_000_000 })
+    expect(skEnv(slow)['SK_UPLOAD_CONCURRENCY']).toBe('2')
+    expect(skEnv(slow)['SK_UPLOAD_MAX_MBIT']).toBe('8')
+  })
+  test('the copy of the records, small files, is not held to them', () => {
+    const cmd = podOf(named(all, 'Deployment', 'storage-controller')).containers[0].command as string[]
+    expect(cmd[cmd.indexOf('--records-copy-storage') + 1]).not.toContain('write_concurrency_limit')
+  })
+  test('none below one is taken', () => {
+    expect(() => resolved({ objectStore: { endpoint: 'https://s3.example.com', bucket: 'b', credentialsSecret: 's', uploads: { concurrency: 0 } } })).toThrow()
+    expect(() => resolved({ objectStore: { endpoint: 'https://s3.example.com', bucket: 'b', credentialsSecret: 's', uploads: { concurrency: 4, maxMbit: 0 } } })).toThrow()
+  })
+})
+
 describe('the storage pieces', () => {
   test('a pageserver restarts only when its pod is deleted (OnDelete): an image change never restarts two at once', () => {
     for (const m of all.filter((x) => x.kind === 'StatefulSet' && x.metadata.name.startsWith('pageserver-w'))) expect(m.spec.updateStrategy).toEqual({ type: 'OnDelete' })

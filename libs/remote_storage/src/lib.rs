@@ -24,6 +24,7 @@ mod metrics;
 mod s3_bucket;
 mod simulate_failures;
 mod support;
+mod upload_rate;
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -908,9 +909,16 @@ impl ConcurrencyLimiter {
     }
 
     fn new(limit: usize) -> ConcurrencyLimiter {
+        Self::with_write_limit(limit, limit)
+    }
+
+    /// `read_limit` for the requests that read and `write_limit` for those that write: an upload
+    /// that restarts from its first byte when it fails is best given few at a time on a slow link,
+    /// while reads (a download a query waits for) need not be held to the same few.
+    fn with_write_limit(read_limit: usize, write_limit: usize) -> ConcurrencyLimiter {
         Self {
-            read: Arc::new(Semaphore::new(limit)),
-            write: Arc::new(Semaphore::new(limit)),
+            read: Arc::new(Semaphore::new(read_limit)),
+            write: Arc::new(Semaphore::new(write_limit)),
         }
     }
 }
@@ -1009,5 +1017,56 @@ mod tests {
     fn rempte_path_cannot_be_created_from_absolute_ones() {
         let err = RemotePath::new(Utf8Path::new("/")).expect_err("Should fail on absolute paths");
         assert_eq!(err.to_string(), "Path \"/\" is not relative");
+    }
+
+    /// Writes are held to their own, lower limit and reads keep theirs: a page waiting for a layer
+    /// is not queued behind uploads.
+    #[tokio::test]
+    async fn write_limit_leaves_reads_alone() {
+        let limiter = ConcurrencyLimiter::with_write_limit(100, 2);
+
+        let w1 = limiter.acquire(RequestKind::Put).await.unwrap();
+        let w2 = limiter.acquire(RequestKind::Put).await.unwrap();
+        // a third upload, or a delete, waits for one of the two
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                limiter.acquire(RequestKind::Put)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                limiter.acquire(RequestKind::Delete)
+            )
+            .await
+            .is_err()
+        );
+        // reads still go
+        let mut reads = Vec::new();
+        for _ in 0..50 {
+            reads.push(limiter.acquire(RequestKind::Get).await.unwrap());
+        }
+        drop(w1);
+        let _w3 = limiter.acquire(RequestKind::Put).await.unwrap();
+        drop(w2);
+    }
+
+    /// Without a write limit both are the one limit, as in Neon.
+    #[tokio::test]
+    async fn without_a_write_limit_writes_and_reads_share_the_limit() {
+        let limiter = ConcurrencyLimiter::new(3);
+        let _w: Vec<_> =
+            futures::future::join_all((0..3).map(|_| limiter.acquire(RequestKind::Put))).await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                limiter.acquire(RequestKind::Put)
+            )
+            .await
+            .is_err()
+        );
     }
 }

@@ -42,6 +42,7 @@ use crate::error::Cancelled;
 pub(super) use crate::metrics::RequestKind;
 use crate::metrics::{AttemptOutcome, start_counting_cancelled_wait, start_measuring_requests};
 use crate::support::PermitCarrying;
+use crate::upload_rate::{Throttled, UploadRate};
 use crate::{
     ConcurrencyLimiter, Download, DownloadError, DownloadOpts, Listing, ListingMode, ListingObject,
     MAX_KEYS_PER_DELETE_S3, REMOTE_STORAGE_PREFIX_SEPARATOR, RemotePath, RemoteStorage,
@@ -56,6 +57,8 @@ pub struct S3Bucket {
     max_keys_per_list_response: Option<i32>,
     upload_storage_class: Option<StorageClass>,
     concurrency_limiter: ConcurrencyLimiter,
+    // The send rate all uploads share, when there is a cap.
+    upload_rate: Option<Arc<UploadRate>>,
     // Per-request timeout. Accessible for tests.
     pub timeout: Duration,
 }
@@ -159,9 +162,20 @@ impl S3Bucket {
             bucket_name: remote_storage_config.bucket_name.clone(),
             max_keys_per_list_response: remote_storage_config.max_keys_per_list_response,
             prefix_in_bucket,
-            concurrency_limiter: ConcurrencyLimiter::new(
+            concurrency_limiter: ConcurrencyLimiter::with_write_limit(
                 remote_storage_config.concurrency_limit.get(),
+                remote_storage_config.write_concurrency_limit.map_or(
+                    remote_storage_config.concurrency_limit.get(),
+                    |limit| {
+                        limit
+                            .get()
+                            .min(remote_storage_config.concurrency_limit.get())
+                    },
+                ),
             ),
+            upload_rate: remote_storage_config
+                .upload_bytes_per_second
+                .map(|rate| Arc::new(UploadRate::new(rate))),
             upload_storage_class: remote_storage_config.upload_storage_class.clone(),
             timeout,
         })
@@ -845,6 +859,10 @@ impl RemoteStorage for S3Bucket {
 
         let started_at = start_measuring_requests(kind);
 
+        // the cap, when there is one, holds the body back chunk by chunk: the request's own
+        // timeout counts that time, so a cap low enough to need longer than `timeout` for a
+        // layer fails the upload
+        let from = Throttled::new(from, self.upload_rate.clone());
         let body = StreamBody::new(from.map(|x| x.map(Frame::data)));
         let bytes_stream = ByteStream::new(SdkBody::from_body_1_x(body));
 
@@ -1134,11 +1152,162 @@ impl RemoteStorage for S3Bucket {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::{NonZeroU64, NonZeroUsize};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
+    use bytes::Bytes;
     use camino::Utf8Path;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
 
-    use crate::{RemotePath, S3Bucket, S3Config};
+    use crate::{RemotePath, RemoteStorage, S3Bucket, S3Config};
+
+    /// A store on this machine that reads a request's whole body and answers 200, or, when
+    /// `answer` is false, reads the request and never answers. Returns its address and a count
+    /// of the connections it has taken.
+    async fn local_store(answer: bool) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counter = taken.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        seen.extend_from_slice(&buf[..n]);
+                        let Some(head_end) = seen.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&seen[..head_end]).to_lowercase();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if seen.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                    if answer {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"x\"\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        // never answered, never closed
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        (endpoint, taken)
+    }
+
+    #[allow(unsafe_code)] // the environment the credentials are read from, in a test
+    async fn bucket_at(
+        endpoint: String,
+        write_concurrency_limit: Option<usize>,
+        upload_bytes_per_second: Option<u64>,
+    ) -> S3Bucket {
+        // the credentials the client signs with: any, for a store on this machine
+        unsafe {
+            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
+        }
+        let config = S3Config {
+            bucket_name: "bucket".to_owned(),
+            bucket_region: "us-east-1".to_owned(),
+            prefix_in_bucket: None,
+            endpoint: Some(endpoint),
+            concurrency_limit: NonZeroUsize::new(100).unwrap(),
+            write_concurrency_limit: write_concurrency_limit.map(|l| NonZeroUsize::new(l).unwrap()),
+            upload_bytes_per_second: upload_bytes_per_second.map(|r| NonZeroU64::new(r).unwrap()),
+            max_keys_per_list_response: None,
+            upload_storage_class: None,
+        };
+        S3Bucket::new(&config, Duration::from_secs(60))
+            .await
+            .expect("remote storage init")
+    }
+
+    fn body(
+        len: usize,
+    ) -> impl futures::Stream<Item = std::io::Result<Bytes>> + Send + Sync + 'static {
+        futures::stream::iter((0..len / 16_384).map(|_| Ok(Bytes::from(vec![7u8; 16_384]))))
+    }
+
+    /// With `upload_bytes_per_second` an upload takes as long as the rate says; without it,
+    /// no time to speak of.
+    #[tokio::test]
+    async fn upload_rate_holds_an_upload_to_its_rate() {
+        let (endpoint, _) = local_store(true).await;
+        let path = RemotePath::new(Utf8Path::new("a/layer")).unwrap();
+        let cancel = CancellationToken::new();
+
+        let free = bucket_at(endpoint.clone(), None, None).await;
+        let started = Instant::now();
+        free.upload(body(1 << 20), 1 << 20, &path, None, &cancel)
+            .await
+            .expect("upload without a cap");
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // 1 MiB at 512 KiB a second
+        let capped = bucket_at(endpoint, None, Some(512 * 1024)).await;
+        let started = Instant::now();
+        capped
+            .upload(body(1 << 20), 1 << 20, &path, None, &cancel)
+            .await
+            .expect("upload with a cap");
+        assert!(
+            started.elapsed() >= Duration::from_millis(1_800),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// With `write_concurrency_limit` one, a second upload does not start while the first is
+    /// with the store.
+    #[tokio::test]
+    async fn write_concurrency_limit_holds_the_second_upload_back() {
+        let (endpoint, taken) = local_store(false).await;
+        let storage = Arc::new(bucket_at(endpoint, Some(1), None).await);
+        let path = RemotePath::new(Utf8Path::new("a/layer")).unwrap();
+        let cancel = CancellationToken::new();
+
+        let mut uploads = Vec::new();
+        for _ in 0..3 {
+            let (storage, path, cancel) = (storage.clone(), path.clone(), cancel.clone());
+            uploads.push(tokio::spawn(async move {
+                let _ = storage
+                    .upload(body(16_384), 16_384, &path, None, &cancel)
+                    .await;
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(
+            taken.load(Ordering::SeqCst),
+            1,
+            "uploads past the limit went to the store"
+        );
+        cancel.cancel();
+        for u in uploads {
+            u.await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn relative_path() {
@@ -1181,6 +1350,8 @@ mod tests {
                 prefix_in_bucket: prefix.map(str::to_string),
                 endpoint: None,
                 concurrency_limit: NonZeroUsize::new(100).unwrap(),
+                write_concurrency_limit: None,
+                upload_bytes_per_second: None,
                 max_keys_per_list_response: Some(5),
                 upload_storage_class: None,
             };
