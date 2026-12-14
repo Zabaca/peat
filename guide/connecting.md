@@ -91,7 +91,7 @@ A connection to it ends its encryption at the front door and goes through a PgBo
 What it costs: **no state survives between transactions.** Session settings (`SET` outside a transaction), temporary tables, session-level advisory locks, `LISTEN`/`NOTIFY`, `WITH HOLD` cursors and anything else kept
 by a connection are not safe on it, as with any PgBouncer in transaction mode. Prepared statements made with the protocol (what most drivers use) are kept. It reaches the database `app`, as every login does; use
 the direct name for a tool that needs the rest (a migration tool that takes a lock for its whole run, `pg_dump`, logical replication). The pooled address is offered when the platform signs its own certificates
-(not with `certificates.issuer`) and `gateways.pooler.enabled` is not `false`. A [replica](replicas.md) has no pooled address.
+(not with `certificates.issuer`) and `gateways.pooler.enabled` is not `false`. A [replica](replicas.md) has no pooled address, and a database with `spec.pooled: false` has none (see [upgrading](upgrading.md) for what the pooled address writes into a database, and what a platform with it off or a database kept out of it does not).
 
 A database cannot be made with a name that ends in `-pooled` (that is the pooled address of the database before it) or is `pgbouncer` (the pooler's console). A database made before that rule keeps its name and its
 direct address; it has no pooled address, and a database whose pooled name it has as its own name has none either.

@@ -219,7 +219,7 @@ async function published(k: Kube, r: Resolved, keys: Record<string, string>, caP
     const serviceHost = `${d.metadata.name}.${r.names.dbNamespace}.svc`
     const host = r.spec.gateways.domain ? `${d.metadata.name}.${r.spec.gateways.domain}` : serviceHost
     // the pooled address (gateways.pooler): the same name with `-pooled` after the database's, at the same front door; offered when the platform's own authority signs it
-    const pooled = r.spec.gateways.pooler.enabled && !r.spec.certificates.issuer && !d.spec?.replicaOf && mayBePooled(d.metadata.name) && !dbs.some((x) => x.metadata.name === pooledName(d.metadata.name)) ? { pooledServiceHost: `${d.metadata.name}-pooled.${r.names.dbNamespace}.svc`, pooledHost: r.spec.gateways.domain ? `${d.metadata.name}-pooled.${r.spec.gateways.domain}` : `${d.metadata.name}-pooled.${r.names.dbNamespace}.svc` } : undefined
+    const pooled = r.spec.gateways.pooler.enabled && !r.spec.certificates.issuer && !d.spec?.replicaOf && d.spec?.pooled !== false && mayBePooled(d.metadata.name) && !dbs.some((x) => x.metadata.name === pooledName(d.metadata.name)) ? { pooledServiceHost: `${d.metadata.name}-pooled.${r.names.dbNamespace}.svc`, pooledHost: r.spec.gateways.domain ? `${d.metadata.name}-pooled.${r.spec.gateways.domain}` : `${d.metadata.name}-pooled.${r.names.dbNamespace}.svc` } : undefined
     out.push({ apiVersion: 'v1', kind: 'Secret', metadata: meta(`${d.metadata.name}-login`, d.metadata.namespace, d.metadata.uid ? [d] : []), type: 'Opaque', stringData: {
       username: 'app', password, dbname: 'app', host, serviceHost, port: '5432',
       url: `postgresql://app:${encodeURIComponent(password)}@${host}:5432/app?sslmode=verify-full`,
@@ -235,6 +235,9 @@ async function published(k: Kube, r: Resolved, keys: Record<string, string>, caP
   }
   return { manifests: out, dbs, keep }
 }
+
+/** The keys of a database's login Secret that carry the pooled address (published only while the database has one). */
+const POOLED_LOGIN_KEYS = ['pooledServiceHost', 'pooledHost', 'pooledUrl']
 
 /**
  * The images the platform runs, read from its live objects: for a status an earlier operator wrote without them, where a guess from the
@@ -408,6 +411,11 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
         ok(await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', propagationPolicy: 'Background', preconditions: { uid: String(live.json.metadata.uid) } }), `remove ${key(m)} to make it again`, [404])
         await owned.forget(key(m))
         return applyOne(m)
+      }
+      // a login that no longer carries the pooled address (the database opted out, or the pooler was switched off): server-side apply of `stringData` leaves the keys it no longer sets in the Secret's `data`, so they are taken out here first
+      if (m.kind === 'Secret' && m.metadata.name.endsWith('-login') && (m as any).stringData) {
+        const stale = POOLED_LOGIN_KEYS.filter((x) => live.json.data?.[x] !== undefined && (m as any).stringData[x] === undefined)
+        if (stale.length) ok(await k.request('PATCH', pathOf(m), { data: Object.fromEntries(stale.map((x) => [x, null])) }, 'application/merge-patch+json'), `take the pooled address out of ${key(m)}`)
       }
       ok(await serverApply(k, m, FIELD_MANAGER), `apply ${key(m)}`)
     } else {

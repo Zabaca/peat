@@ -292,6 +292,11 @@ describe('the ways out to the cluster itself, and the front door\'s way in', () 
     expect(doorOf(at({}, {}))).toEqual([{ namespaceSelector: {} }, { ipBlock: { cidr: '0.0.0.0/0' } }])
     expect(doorOf(at({ gateways: { allowFrom: ['203.0.113.0/24', '2001:db8::/32'] } }, {}))).toEqual([{ namespaceSelector: {} }, { ipBlock: { cidr: '203.0.113.0/24' } }, { ipBlock: { cidr: '2001:db8::/32' } }])
   })
+  test('the control layer is told whether the pooled address is on, as the gateways are: off, it makes nothing for it', () => {
+    const ctl = (ms: Manifest[]) => Object.fromEntries(named(ms, 'Deployment', 'peat-control').spec.template.spec.containers[0].env.map((e: any) => [e.name, e.value]))
+    expect(ctl(at({}, {}))).toMatchObject({ POOLER_ENABLED: 'true' })
+    expect(ctl(at({ gateways: { pooler: { enabled: false, poolSize: 20, maxClients: 10000, handshakeSeconds: 15 } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false' })
+  })
   test('the pooled address: the gateway is told its pooler\'s settings, and the control layer may reach a gateway\'s pooler (the one port) to hold a database around a rollover', () => {
     const env = (ms: Manifest[]) => Object.fromEntries(named(ms, 'Deployment', 'peat-gateway').spec.template.spec.containers[0].env.map((e: any) => [e.name, e.value]))
     expect(env(at({}, {}))).toMatchObject({ POOLER_ENABLED: 'true', POOLER_POOL_SIZE: '20', POOLER_MAX_CLIENTS: '10000', POOLER_HANDSHAKE_S: '15' })

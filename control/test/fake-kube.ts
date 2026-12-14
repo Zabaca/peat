@@ -119,7 +119,8 @@ export class FakeKube implements Kube {
     if ((method === 'PUT' || (method === 'PATCH' && contentType === 'application/apply-patch+yaml')) && jobTemplateChanged(parsed)) return { status: 422, json: { message: 'spec.template: field is immutable' } }
     if (method === 'PATCH' && contentType === 'application/apply-patch+yaml') {
       const o = parsed as any
-      const data = o.stringData ? { data: Object.fromEntries(Object.entries(o.stringData).map(([a, v]) => [a, Buffer.from(String(v)).toString('base64')])) } : {}
+      // as the real API server has it, an applied `stringData` is added to the Secret's `data`, and a key it no longer names stays there
+      const data = o.stringData ? { data: { ...(live?.data ?? {}), ...Object.fromEntries(Object.entries(o.stringData).map(([a, v]) => [a, Buffer.from(String(v)).toString('base64')])) } } : {}
       const next = { ...o, ...data, stringData: undefined, metadata: { ...(live?.metadata ?? {}), ...o.metadata }, ...(live?.status ? { status: live.status } : {}) }
       if (live) next.metadata.generation = (live.metadata.generation ?? 1) + (JSON.stringify(live.spec) === JSON.stringify(o.spec) ? 0 : 1)
       // a dry run stores nothing

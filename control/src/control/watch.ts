@@ -3,7 +3,7 @@ import { certInfo, certNeedsReload, givePlacement, soleDeploymentPod, replaceAtO
 import { type Db, knownDb, readRecords } from '../records'
 import { CNS, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE } from './config'
 import { kube, ok, pageserverHost, scoped, storcon } from './cluster'
-import { dbObjects, getDb, listDbs, RECORDS } from './db-records'
+import { dbObjects, getDb, listDbs, recordObjects, RECORDS } from './db-records'
 import { computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, notReadyFor, podReady, podsOf, postStoredSpec, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
 import { tlsSecret } from './database'
 import { isLeader, reapHaPods } from './leader'
@@ -118,7 +118,7 @@ export async function reconcileComputes() {
   // and a move's own compute, by the move under way that made it
   const targets = moveTargets(await dbObjects())
   // a rollover's standby and, while it switches, the old compute are the rollover's own: they are not Ready by design and are never judged stuck here
-  const rollovers = new Map((await dbObjects()).map((o) => [String(o.metadata.name), o.status?.rollover]))
+  const rollovers = new Map((await recordObjects()).map((o) => [String(o.metadata.name), o.status?.rollover]))
   const live = new Set<string>()
   await Promise.all(pods.map(async (p) => {
     if (p.metadata.deletionTimestamp && !(p.spec?.nodeName && nodeStates.get(p.spec.nodeName)?.dead)) return

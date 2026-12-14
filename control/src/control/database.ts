@@ -6,7 +6,7 @@ import { type Db, dbObjectPath } from '../records'
 import { computeImageFor, startVerdict, within } from '../storage-spec'
 import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR, STEP_SETTINGS } from './config'
 import { apply, kube, ok } from './cluster'
-import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus, recordOf } from './db-records'
+import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus, recordObjects, recordOf } from './db-records'
 import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, sizeFor, startOf, storedTimeline, writeSpec } from './compute'
 import { bump, nodeStates } from './watch'
 import { isLeader, ME } from './leader'
@@ -15,7 +15,7 @@ import { MOVE_TARGET_LABEL } from '../move'
 import { markOf, type StartPlan, stepIndexOf } from '../steps'
 import { quantityBytes } from '../usage'
 import { mayBePooled, POOLED_SUFFIX, pooledName } from '../pooling'
-import { hasPooledAddress, poolingOffered } from './pooling'
+import { hasPooledAddress, poolingOffered, poolingSwitchedOff } from './pooling'
 import { saveBeforeStop } from './lfc'
 
 // ---- a database's name and certificate
@@ -79,13 +79,18 @@ export async function applyNames(name: string, replica = false): Promise<void> {
   await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
   if (!replica && poolingOffered() && await hasPooledAddress(name)) await apply(`/api/v1/namespaces/${DB_NS}/services`, `${name}${POOLED_SUFFIX}`, pooledNameService(name))
 }
-/** Every database has its pooled name: the acting layer, every minute (a database made before the pooled address, or a name that was removed). Names whose database is gone are removed. */
+/**
+ * Every database has its pooled name: the acting layer, every minute (a database made before the pooled address, or a name that was removed). Names whose database is gone, or that opted out
+ * (`spec.pooled: false`), are removed. With the pooler switched off (`gateways.pooler.enabled: false`, or certificates from an issuer) every pooled name is removed and none is made; what was
+ * written into the databases before is left (guide/upgrading.md).
+ */
 export async function reconcilePooledNames(): Promise<void> {
-  if (!isLeader || !poolingOffered()) return
+  if (!isLeader || !(poolingOffered() || poolingSwitchedOff())) return
   const have = ok(await kube('GET', `/api/v1/namespaces/${DB_NS}/services?labelSelector=${encodeURIComponent('peat-pooled=true')}`), 'list the pooled names').json.items as any[]
   const all = new Set((await listDbs()).map((d) => d.name))
-  // a database with no pooled address: a replica, one whose name cannot have one, and one whose pooled name is another database's own name
-  const names = new Set((await listDbs()).filter((d) => d.port && !d.closed && d.mode !== 'replica' && mayBePooled(d.name) && !all.has(pooledName(d.name))).map((d) => d.name))
+  const optedOut = new Set((await recordObjects()).filter((o) => o.spec?.pooled === false).map((o) => String(o.metadata?.name)))
+  // a database with no pooled address: a replica, one whose name cannot have one, one whose pooled name is another database's own name, and one that opted out
+  const names = new Set(poolingOffered() ? (await listDbs()).filter((d) => d.port && !d.closed && d.mode !== 'replica' && mayBePooled(d.name) && !all.has(pooledName(d.name)) && !optedOut.has(d.name)).map((d) => d.name) : [])
   const present = new Set(have.map((x) => String(x.metadata.name)))
   for (const n of names) if (!present.has(`${n}${POOLED_SUFFIX}`)) await apply(`/api/v1/namespaces/${DB_NS}/services`, `${n}${POOLED_SUFFIX}`, pooledNameService(n)).catch((e) => console.log(`pooled name of ${n}: ${e}`))
   for (const x of have) {

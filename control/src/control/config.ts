@@ -87,6 +87,8 @@ export const S3_PREFIX = (process.env['S3_PREFIX'] || 'safekeeper').replace(/\/+
 // with the platform's own authority (its certificate and key mounted at CA_DIR). DB_DOMAIN, when set, is the domain a client outside the
 // cluster reaches the databases under: `<db>.<DB_DOMAIN>` is in each certificate too.
 export const CERT_ISSUER = process.env['CERT_ISSUER'] ?? ''
+// `gateways.pooler.enabled` (the Platform's setting): false and the control layer writes nothing for the pooled address (no pooler Secret, no pooled Services, nothing in any database)
+export const poolerEnabled = (): boolean => process.env['POOLER_ENABLED'] !== 'false'
 export const CA_DIR = process.env['CA_DIR'] ?? '/ca'
 export const DB_DOMAIN = process.env['DB_DOMAIN'] ?? ''
 // The windows in which an awake database whose compute runs an image the platform no longer names is restarted onto the current one (the

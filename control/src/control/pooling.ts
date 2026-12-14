@@ -13,16 +13,19 @@ import { existsSync, readFileSync } from 'node:fs'
 import { newLeaf } from '../operator/keys'
 import { type Db } from '../records'
 import { POOL_KEY_HEADER, mayBePooled, POOLED_SUFFIX, POOLER_LOOKUP, POOLER_SCHEMA, poolerRoleOf, pooledName } from '../pooling'
-import { CA_DIR, CERT_ISSUER, DB_DOMAIN, DB_NS, GW_NS, NS } from './config'
+import { CA_DIR, CERT_ISSUER, DB_DOMAIN, DB_NS, GW_NS, NS, poolerEnabled } from './config'
 import { kube, ok } from './cluster'
-import { dbObjects, getDb, listDbs } from './db-records'
+import { dbObjects, getDb, listDbs, recordObjects } from './db-records'
 import { isLeader } from './leader'
 import { livePod, podReady, scram } from './compute'
 import { startPlaced } from './database'
 
 export const POOLER_SECRET = 'pooler-login'
-/** Whether this platform offers the pooled address: its own authority signs the names (a platform whose certificates come from an issuer has no key of its own to make them with). */
-export const poolingOffered = (): boolean => !CERT_ISSUER && existsSync(`${CA_DIR}/tls.crt`) && existsSync(`${CA_DIR}/tls.key`)
+/**
+ * Whether this platform offers the pooled address: the setting is on (`gateways.pooler.enabled`) and its own authority signs the names (a platform whose certificates come from an issuer has no key of
+ * its own to make them with). Off, this layer makes no Secret, no pooled Service and writes nothing into any database.
+ */
+export const poolingOffered = (): boolean => poolerEnabled() && !CERT_ISSUER && existsSync(`${CA_DIR}/tls.crt`) && existsSync(`${CA_DIR}/tls.key`)
 
 /** The platform's master secret for the pooler: made on first ask, then the same. It never leaves this program: what the gateways get is derived from it. */
 async function master(): Promise<string> {
@@ -194,8 +197,13 @@ export async function makeLookups(): Promise<Promise<void>[]> {
 
 /** Whether a database has a pooled address: its name may have one, and no database has that name as its own (one made before names ending in -pooled were refused). */
 export async function hasPooledAddress(name: string): Promise<boolean> {
-  return mayBePooled(name) && !(await getDb(pooledName(name)))
+  if (!mayBePooled(name)) return false
+  // a database whose owner opted it out (`spec.pooled: false`) has none either: nothing is made for it, in it or around it (read from the object that holds its record: a refused Database of the same name in another namespace is not its owner's word)
+  if ((await recordObjects()).some((o) => o.metadata?.name === name && o.spec?.pooled === false)) return false
+  return !(await getDb(pooledName(name)))
 }
+/** Whether a platform that does not offer the pooled address has switched it off (the setting, or certificates from an issuer): its pooled Services are then taken away. A platform that only lacks its authority's files for a moment is left as it is. */
+export const poolingSwitchedOff = (): boolean => !poolerEnabled() || !!CERT_ISSUER
 
 /**
  * The database is ready for a pooled client: it is awake (started as a connection would start it), its compute is Ready, and its lookup is there (made by `makeLookups`, which is waited for
@@ -250,6 +258,7 @@ export interface PauseResult { poolers: number; paused: number; ended: number; m
  */
 export async function pausePools(name: string, maxMs: number, call: typeof fetch = fetch): Promise<PauseResult> {
   const t0 = Date.now()
+  if (!poolingOffered()) return { poolers: 0, paused: 0, ended: 0, ms: 0, failed: 0 } // no pooler: nothing to hold (and no key to read)
   const key = await poolerKey().catch((e) => { console.log(`pooler: the pause key could not be read: ${e}`); return '' })
   const ips = await gatewayIps().catch(() => [] as string[])
   const out = await Promise.all(ips.map(async (ip) => {
@@ -261,6 +270,7 @@ export async function pausePools(name: string, maxMs: number, call: typeof fetch
   return { poolers: ips.length, paused: out.filter((x) => x?.paused).length, ended: out.reduce((n, x) => n + (x?.ended ?? 0), 0), ms: Date.now() - t0, failed: out.filter((x) => x === null).length }
 }
 export async function resumePools(name: string, call: typeof fetch = fetch): Promise<void> {
+  if (!poolingOffered()) return
   const key = await poolerKey().catch(() => '')
   const ips = await gatewayIps().catch(() => [] as string[])
   await Promise.all(ips.map((ip) => call(`http://${ip}:${POOLER_PORT}/pool/${encodeURIComponent(name)}/resume`, { method: 'POST', headers: { [POOL_KEY_HEADER]: key }, signal: AbortSignal.timeout(10_000) }).catch((e) => console.log(`pooler ${ip}: resume of ${name}: ${e}`))))

@@ -4111,6 +4111,77 @@ describe('the pooled address, on the control layer\'s side', () => {
     expect(await pooling.hasPooledAddress('pgbouncer')).toBe(false)
   })
 
+  test('a database that opted out (spec.pooled: false) has no pooled address: no name, no certificate, no readying, and an existing pooled name is taken away; the others keep theirs', async () => {
+    const mk = (name: string, spec: Record<string, unknown>) => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: dbNs }, spec, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, port: 15050, tenant, timeline, created: new Date().toISOString() } } })
+    const forget = async () => (await import('../src/control/db-records')).forgetDbs()
+    mk('keeper', { pooled: false }); mk('other', {})
+    await forget()
+    expect(await pooling.hasPooledAddress('keeper')).toBe(false)
+    expect(await pooling.hasPooledAddress('other')).toBe(true)
+    expect(await pooling.pooledCert('keeper')).toBeNull()
+    expect(await pooling.readyForPooling('keeper')).toMatchObject({ ok: false, status: 409 })
+    await database.applyNames('keeper'); await database.applyNames('other')
+    expect(api.get('v1', 'services', dbNs, 'keeper').spec.type).toBe('ExternalName')
+    expect(api.get('v1', 'services', dbNs, `keeper${pooledSuffix}`)).toBeUndefined()
+    expect(api.get('v1', 'services', dbNs, `other${pooledSuffix}`)).toBeDefined()
+    // a pooled name made before the owner opted out goes at the sweep
+    api.put({ apiVersion: 'v1', kind: 'Service', metadata: { name: `keeper${pooledSuffix}`, namespace: dbNs, labels: { 'peat-route': 'true', 'peat-pooled': 'true' } }, spec: { type: 'ExternalName', externalName: 'x.example.svc' } })
+    await database.reconcilePooledNames()
+    expect(api.get('v1', 'services', dbNs, `keeper${pooledSuffix}`)).toBeUndefined()
+    expect(api.get('v1', 'services', dbNs, `other${pooledSuffix}`)).toBeDefined()
+  })
+
+  test('a refused Database of the same name in another namespace (spec.pooled false, no record) is not its owner\'s word: the real database keeps its pooled name, certificate, readying and lookup', async () => {
+    const forget = async () => (await import('../src/control/db-records')).forgetDbs()
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: dbNs }, spec: {}, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, port: 15070 } } })
+    // tenant B's: refused because the name is taken, and left as a Failed object with no record
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'tenant-b' }, spec: { pooled: false }, status: { phase: 'Failed', message: 'a database named orders exists in another namespace' } })
+    await forget()
+    await database.applyNames('orders')
+    expect(api.get('v1', 'services', dbNs, `orders${pooledSuffix}`)).toBeDefined()
+    expect(await pooling.hasPooledAddress('orders')).toBe(true)
+    expect(await pooling.pooledCert('orders')).not.toBeNull()
+    await database.reconcilePooledNames()
+    expect(api.get('v1', 'services', dbNs, `orders${pooledSuffix}`)).toBeDefined()
+    // the same for what else is read by a database's name: the four loops that key their objects by name read the objects that hold a record
+    for (const f of [(await import('../src/control/hooks')).repoint, (await import('../src/control/databases-run')).reconcileSizes, (await import('../src/control/gateway-view')).clusters, (await import('../src/control/watch')).reconcileComputes]) {
+      expect(String(f)).toContain('recordObjects()')
+      expect(String(f)).not.toMatch(/new Map\(\(await dbObjects\(\)\)/)
+    }
+  })
+
+  test('with the pooler switched off (gateways.pooler.enabled false) the control layer offers no pooled address and writes nothing for it: no Secret, no pooled Service, no login in any database; the pooled Services there are taken away', async () => {
+    const mk = (name: string) => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: dbNs }, spec: {}, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, port: 15060, tenant, timeline, created: new Date().toISOString() } } })
+    mk('offdb'); ;(await import('../src/control/db-records')).forgetDbs()
+    await database.applyNames('offdb')
+    expect(api.get('v1', 'services', dbNs, `offdb${pooledSuffix}`)).toBeDefined()
+    const logins = () => api.get('v1', 'secrets', platformNs, 'pooler-login') ? 1 : 0
+    process.env['POOLER_ENABLED'] = 'false'
+    try {
+      expect(pooling.poolingOffered()).toBe(false)
+      expect(pooling.poolingSwitchedOff()).toBe(true)
+      const before = logins()
+      // nothing is made: no Secret, no certificate, no readying, no lookup, no pause
+      await expect(pooling.poolerLogin()).rejects.toThrow()
+      expect(await pooling.pooledCert('offdb')).toBeNull()
+      expect(await pooling.readyForPooling('offdb')).toMatchObject({ ok: false, status: 501 })
+      expect(await pooling.makeLookups()).toEqual([])
+      expect(await pooling.pausePools('offdb', 1000, (async () => { throw new Error('no call is made') }) as any)).toMatchObject({ poolers: 0, failed: 0 })
+      expect(logins()).toBe(before)
+      // a database made now has no pooled Service, and the one it had is taken away at the sweep
+      mk('newdb'); ;(await import('../src/control/db-records')).forgetDbs()
+      await database.applyNames('newdb')
+      expect(api.get('v1', 'services', dbNs, `newdb${pooledSuffix}`)).toBeUndefined()
+      await database.reconcilePooledNames()
+      expect(api.get('v1', 'services', dbNs, `offdb${pooledSuffix}`)).toBeUndefined()
+      expect(api.get('v1', 'services', dbNs, 'offdb').spec.type).toBe('ExternalName')
+    } finally { delete process.env['POOLER_ENABLED'] }
+    // on again: the names come back
+    expect(pooling.poolingOffered()).toBe(true)
+    await database.reconcilePooledNames()
+    expect(api.get('v1', 'services', dbNs, `offdb${pooledSuffix}`)).toBeDefined()
+  })
+
   test('a database has its two names, and the pooled one goes with it when its database goes', async () => {
     orders()
     await database.applyNames('orders')
