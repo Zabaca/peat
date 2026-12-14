@@ -1172,6 +1172,29 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
   woke_on=$(k -n peat-compute get pods -l compute=upg -o jsonpath='{.items[0].spec.containers[0].image}')
   [ "$woke_on" = "$compute19" ] || fail "upg woke on $woke_on, not the new compute image $compute19"
   echo "  the upgrade took $upgrade_s s; $acked inserts acknowledged, none missing ($stored stored); the longest gaps: a reader's $max_gap s, a writer's $max_write_gap s; upg woke on the new compute image"
+
+  step "the guards after the upgrade, judged by the API server: the control layer's account may put a compute back to the release before, and to no other image"
+  # A rollover an upgrade came in the middle of is put back by the control layer, to the template the Deployment had: the image of the release before.
+  # The policy named only the new release's images once the upgrade had finished, and refused it (HTTP 422); it names the last upgrade's two ends now.
+  from_compute=$(k get platform peat -o jsonpath="{.status.upgrade.fromImages.compute['19']}")
+  [ -n "$from_compute" ] && [ "$from_compute" != "$compute19" ] || fail "the finished upgrade does not record the release before's compute image (read \"$from_compute\", the new one is $compute19)"
+  k -n peat-compute apply -f - >/dev/null <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: guard-probe-upgrade }
+spec:
+  replicas: 0
+  selector: { matchLabels: { app: guard-probe-upgrade } }
+  template:
+    metadata: { labels: { app: guard-probe-upgrade } }
+    spec: { automountServiceAccountToken: false, containers: [ { name: compute, image: "$compute19" } ] }
+EOF
+  k "${as_control[@]}" -n peat-compute patch deployment guard-probe-upgrade --type json -p "[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/image\",\"value\":\"$from_compute\"}]" --dry-run=server >/dev/null || fail "the control layer's account was refused a compute Deployment's image put back to the release before ($from_compute)"
+  echo "  allowed: the compute image of the release before ($from_compute)"
+  if out=$(k "${as_control[@]}" -n peat-compute patch deployment guard-probe-upgrade --type json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"docker.io/library/busybox:1.36"}]' --dry-run=server 2>&1); then fail 'the control layer was allowed a compute Deployment of an image the guard does not name after the upgrade'; fi
+  grep -q "only of the platform's compute images" <<< "$out" || fail "refused for another reason than the compute images: $out"
+  echo "  refused: an image of neither release"
+  k -n peat-compute delete deployment guard-probe-upgrade --wait=false >/dev/null
 fi
 
 echo "== the Platform deleted: the platform keeps running as it is; only the operator's own way out to the store goes"

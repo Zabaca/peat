@@ -38,6 +38,17 @@ pageserver restarts, the databases it serves are moved to the other one, and mov
 The whole platform is checked before and after every step. The Platform reads `Upgrading`, with the step it is on, and `Ready` when
 every piece runs the new release.
 
+**What the control layer may make while and after it moves.** The control layer's account is held by admission rules (the operator
+makes them; `kubectl get validatingadmissionpolicies`). One of them lets it make a compute's Deployment only of the platform's compute
+images, and a change that keeps a compute's images, a stop for one, is not judged on them. The images it names are the release's, and
+the release before it: the two ends of the last upgrade (`status.upgrade` keeps `fromImages` and `toImages` after the upgrade finishes,
+until the next one replaces them). The release before is named because a compute made on it keeps its image until its next start, and a
+[warm rollover](rollover.md) that an upgrade came in the middle of is put back by the control layer to the template the compute's
+Deployment had, which holds that release's image. Without it the API server refuses the clean-up (HTTP 422) and the Deployment keeps the
+rollover's template. Two releases back are not named, and no other image is: the rule is otherwise as strict as before (the compute
+namespace only, no host namespace, nothing privileged, no host port or volume, no account token). A change of settings is an upgrade
+of one release, so it replaces the record, and from then on only the release running is named.
+
 ## What clients see
 
 Databases stay available throughout. A connection that is open when a piece on its path restarts may be dropped, so clients should

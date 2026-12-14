@@ -237,6 +237,16 @@ If the control layer itself restarts in the middle, the one that takes over read
 back; after it, a standby that serves has the spec applied and the rollover is finished, and otherwise the cold way is taken. A
 control layer that loses its lease stops where it is and touches nothing more: the acting one goes on from the status.
 
+**When the clean-up could not put the Deployment back** (the API server refused the change, or the control layer that was doing it ended), the
+Deployment keeps the abandoned rollover's template and goes on making a pod of it. That pod is told to hold, so it is never Ready, and it
+serves nothing: the old compute is still the database's compute. The control layer does not take it for the compute, and does not wait for it
+before a rollover: on its next pass (every few seconds) it puts the Deployment back as it was (from the copy kept in the compute's Secret),
+removes the pod and the copy's keys, and only then may a rollover of the database start. Nothing is cut: the old compute is not touched. It
+says so in its log (`the pods of the rollover ... were never Ready`) and counts it (`peat_control_rollover_leftovers_cleared_total`). If the
+Deployment cannot be put back, no rollover of that database starts (a rollover keeps the Deployment's template as the one to put back, and it
+must be the compute's own), and `status.rollover.message` says why; `peat stop <db>` clears it, since the next start makes the Deployment's
+template again. A pod that is Ready is never taken for one of these.
+
 ## Read replicas
 
 A replica is not rolled over: it restarts as before. When a database moves to a higher step, its awake replicas are put to sleep once

@@ -80,6 +80,14 @@ export const identicalImages = (a: Images, b: Images) => a.storage === b.storage
 const applied = (p: Phase | undefined) => p !== undefined && p !== 'precheck' && p !== 'draining'
 /** Whether a piece's changed pod template may be applied now: only in its own step, once the step is past its check (and its drain). */
 export const stepApplies = (u: UpgradeState | undefined, step: string) => Boolean(u && !u.complete && u.step === step && applied(u.phase))
+/**
+ * The compute images at both ends of an upgrade, the one under way or the last that finished (`status.upgrade` keeps its ends after it is complete, until the next upgrade replaces it): the release the compute
+ * Deployments were last on and the one they are on now. The control layer's account is let make a Deployment of these (`guards`), so that the clean-up of a rollover an upgrade came in the middle of can put the template
+ * it had before back. A change of settings has one release at both ends and replaces the upgrade's record, so once one follows, only the release now running is in the list.
+ */
+export const computeImagesOf = (u: Pick<UpgradeState, 'fromImages' | 'toImages'> | undefined): string[] =>
+  u ? [u.fromImages, u.toImages].flatMap((i) => [i?.compute?.[18], i?.compute?.[19]]).filter((x): x is string => typeof x === 'string' && x !== '') : []
+
 /** A change of settings, not of release: one release and the very same images at both ends. */
 export const settingsOf = (u: Pick<UpgradeState, 'from' | 'to' | 'fromImages' | 'toImages'>) => u.from === u.to && identicalImages(u.fromImages, u.toImages)
 

@@ -963,6 +963,15 @@ const rolloverDrills: DrillSpec[] = [
         c.record(`fault ${fault}: how the rollover ended, seconds`, `${r.status?.phase ?? 'no status'}; ${r.seconds ?? 'NOT within 360 s'}`, said(r.status))
         await serving(`fault ${fault}`)
         c.record(`fault ${fault}: standby pods left behind`, String((await c.pods(ns, sel)).length > 1 ? 'MORE THAN ONE COMPUTE POD' : 'none'))
+        // the sequence of 2026-12-14: the acting layer ended while the standby was made, and the one that took over put the rollover back. If its clean-up leaves the Deployment on the rollover's template, a pod of it
+        // that is never Ready stays behind and no later rollover of the database starts. A rollover asked for next must start and end, and leave one Ready compute. (The refusal of the clean-up by the admission
+        // policy after an upgrade is the install test's: a drill platform is not upgraded in the middle of a rollover.)
+        if (fault === 'crash-preparing') {
+          const later = await rollOnce(c, D, null, 240)
+          c.record('fault crash-preparing: a rollover asked for next, with no fault: how it ended, seconds', `${later.status?.phase ?? 'no status'}; ${later.seconds ?? 'NOT within 240 s'}`, said(later.status))
+          const pods = await c.pods(ns, sel)
+          c.record('fault crash-preparing: the compute pods after the next rollover (one, Ready)', pods.length === 1 && pods[0]!.ready ? 'one, Ready' : `NOT ONE READY COMPUTE: ${pods.map((x) => `${x.name} ${x.ready ? 'Ready' : 'not Ready'}`).join(', ') || 'none'}`)
+        }
       }
       // (the next rollover is asked with no fault, which clears the annotation)
 

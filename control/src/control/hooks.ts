@@ -4,7 +4,7 @@ import { kube, ok, pageserverHost } from './cluster'
 import { getDb, listDbs } from './db-records'
 import { livePod, postConfigure, psConnstr, readStoredSpec, refreshSpec, storeSpec, withComputeLock } from './compute'
 import { nodeStates, replaceCompute } from './watch'
-import { isStandbyPod } from '../rollover'
+import { isNotCompute } from '../rollover'
 import { dbObjects, recordObjects } from './db-records'
 
 // ---- the compute hook: the tenant's pageserver moved. Repoint each running compute of the tenant: ask compute_ctl to reconfigure (its /configure takes a whole spec), else restart the compute.
@@ -26,7 +26,7 @@ export async function repoint(tenant: string, nodeId: number): Promise<{ repoint
     if (p.metadata.deletionTimestamp) return
     const name = p.metadata.labels.compute as string
     // a rollover's standby is made from its own spec and is pointed by the promotion, not by a hook
-    if (isStandbyPod(p, rollovers.get(name))) return
+    if (isNotCompute(p, rollovers.get(name))) return
     // a pod with no address yet (being made after a replacement) reads its spec when it starts: bring the stored one up to date
     if (!p.status?.podIP) { const dd = await getDb(name); if (dd) await refreshSpec(dd).catch(() => {}); return }
     running.add(name)

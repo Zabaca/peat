@@ -7,7 +7,7 @@ import { type Db, dbObjectPath } from '../records'
 import { isDrill, repointPending } from '../databases'
 import { markOf, planStart, type StartPlan, startedTop } from '../steps'
 import { autoscaleOf, mi, quantityBytes } from '../usage'
-import { allowsUnlogged, beforeKey, stepUpsToday, DATABASES_SQL, databasesFrom, BUDGET_LABEL, drainIsRemoval, drainReason, resizeStuckReason, FAULT_ENV, faultFor, isStandbyPod, platformStop, psqlCommand, quietFrom, QUIET_SQL, ROLL_LABEL, type RolloverStatus, rolloverActive, rolloverVerdict, type RolloverVerdict, staleReason, standbyKey, UNLOGGED_SQL, unloggedFrom, withoutComments } from '../rollover'
+import { allowsUnlogged, beforeKey, stepUpsToday, DATABASES_SQL, databasesFrom, BUDGET_LABEL, drainIsRemoval, drainReason, resizeStuckReason, FAULT_ENV, faultFor, isLeftoverPod, isNotCompute, platformStop, psqlCommand, quietFrom, QUIET_SQL, ROLL_LABEL, type RolloverStatus, rolloverActive, rolloverVerdict, type RolloverVerdict, staleReason, standbyKey, UNLOGGED_SQL, unloggedFrom, withoutComments } from '../rollover'
 import { windowAt } from '../quiet-hours'
 import { PEAT_LABEL, PEAT_LABEL_VALUE, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, COMPUTE_SETTINGS_STAMP, CACHE_RULE, CNS, QUIET_HOURS, RESTART_HOURS, ROLLOVER, STEP_SETTINGS } from './config'
 import { API, kube, ok, SA } from './cluster'
@@ -243,7 +243,8 @@ export async function reconcileRollovers(): Promise<void> {
   for (const o of objects) {
     const name = String(o.metadata.name), key = keyOf(o.metadata.namespace, name)
     const r: RolloverStatus | undefined = o.status?.rollover
-    const mine = pods.filter((p) => p.metadata.labels?.compute === name && !p.metadata.deletionTimestamp && !isStandbyPod(p, r)).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
+    // the database's compute is the newest pod that is not a standby and not a pod a rollover left behind: a pod that is never Ready must not stand for it (`rollable` would never pass)
+    const mine = pods.filter((p) => p.metadata.labels?.compute === name && !p.metadata.deletionTimestamp && !isNotCompute(p, r)).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
     const pod = mine[0]
     // a drain: the machine the compute is on is being emptied. The time it was first seen is kept, the disruption budget that holds the drain is made, and lifted when the drain has waited as long as it will
     // a budget holds a drain only for a compute the rollover handles: with rollovers off for the platform, or for a replica, a database being moved, a closed one, one with a reset or a restore pending, or a compute that is not Ready, nothing would roll it, and a drain would wait for nothing
@@ -257,6 +258,10 @@ export async function reconcileRollovers(): Promise<void> {
       if (!now || !rolloverActive(now.status?.rollover)) continue
       stopTold.delete(key); start(key, resumeRollover(now).catch((e) => console.log(`rollover ${key}: ${e}`))); continue
     }
+    // a rollover that was put back and left its template in the Deployment (its clean-up was refused or never finished): the Deployment goes on making a pod of it that is never Ready. It is taken back before anything starts,
+    // since a rollover keeps the Deployment's template as the one to put back, and it must be the compute's own
+    const left = pods.some((p) => p.metadata.labels?.compute === name && !p.metadata.deletionTimestamp && isLeftoverPod(p, r))
+    if (left && !(await clearLeftover(o))) continue
     if (!rollable(o, pod)) { if (o.status?.step?.next) await noteStep(o, undefined, null).catch(() => undefined); continue }
     const v = verdictFor(o, pod, objects, io.now(), { placeable, stop, nodes })
     await noteStep(o, pod, v, placeable).catch((e) => console.log(`rollover ${key}: its step note: ${e}`))
@@ -775,15 +780,73 @@ async function raiseEvent(o: any, reason: string, message: string): Promise<void
     reason, message: message.slice(0, 1000), type: 'Warning', source: { component: 'peat-control' }, firstTimestamp: now, lastTimestamp: now, count: 1,
   }).catch(() => undefined)
 }
-/** The Deployment as it was before the rollover (kept in the Secret before it was patched). */
-async function putDeploymentBack(c: Ctx, sec: { status: number; json: any }): Promise<void> {
+/**
+ * The Deployment as it was before the rollover (kept in the Secret before it was patched). Whether it no longer holds the rollover's template: it was put back, or was never the rollover's (a wake made its own);
+ * false when it still does and the copy of what it was is not there to put back (a Secret that lost the key): it is left as it is.
+ */
+async function putDeploymentBack(c: { name: string; id: string }, sec: { status: number; json: any }): Promise<boolean> {
   const raw = sec.status === 200 ? sec.json.data?.[beforeKey(c.id)] : undefined
   const dep = await kube('GET', depPath(c.name))
-  if (!raw || dep.status !== 200) return
-  const before = JSON.parse(Buffer.from(raw, 'base64').toString())
+  if (dep.status !== 200) return true
   // the template only while it is still the rollover's (a compute started meanwhile, by a wake, has its own template, which is left); the strategy is the compute's own either way
   const mine = dep.json.spec?.template?.metadata?.labels?.[ROLL_LABEL] === c.id
+  if (!raw) return !mine
+  const before = JSON.parse(Buffer.from(raw, 'base64').toString())
   await patchDeployment(c.name, [...(mine ? [{ op: 'replace', path: '/spec/template', value: before.template }] : []), { op: 'replace', path: '/spec/strategy', value: before.strategy }])
+  return true
+}
+/**
+ * Takes back what a rollover that did not serve left in the cluster: the Deployment's template and strategy as they were, its standby (or the pods of its template) removed and waited for, so that two never run, and its keys.
+ * `old` is the compute that serves, never removed. Every step tolerates being done already, and a lost lease ends it (NotLeading). It returns false, having removed no pod, when the Deployment still holds the rollover's
+ * template and cannot be put back.
+ */
+async function takeBack(c: { ns: string; name: string; id: string }, sec: { status: number; json: any }, old?: string): Promise<boolean> {
+  const { name, id } = c
+  const keys = async () => { if (sec.status === 200) await kube('PATCH', `/api/v1/namespaces/${CNS}/secrets/compute-${name}`, { data: { [standbyKey(id)]: null, [beforeKey(id)]: null } }, 'application/merge-patch+json') }
+  // the Deployment as it was: the standby's ReplicaSet is scaled down by the Deployment's own controller
+  if (!(await putDeploymentBack(c, sec))) return false
+  // the standby never serves: removed at once, and waited for before the rollover ends, so that two never run
+  const standbys = async () => (await podsOf(name)).filter((x) => x.metadata.labels?.[ROLL_LABEL] === id && x.metadata.name !== old)
+  for (const p of await standbys()) await kube('DELETE', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 0 })
+  for (let i = 0; i < 20; i++) { leading(`rollover ${c.ns}/${name}: the standby's end`); if ((await standbys()).length === 0) break; await io.sleep(1000) }
+  await keys()
+  return true
+}
+/**
+ * Takes back what a rollover left that ended without its standby serving and whose pods are still being made: its template is still in the Deployment (the clean-up was refused, or the control layer
+ * that ran it ended before it finished), so the Deployment goes on making a pod of it that is told to hold and is never Ready. The Deployment is put back as it was, the pods removed and the keys with them, so that the
+ * database ends with its one compute; only then may a rollover of it start (it keeps the Deployment's template as the one to put back). True when the database may go on to the rest of its turn; false, with the reason in
+ * the log and in `status.rollover.message`, when the Deployment could not be put right (a person's `peat stop` clears it: a start makes the template again).
+ */
+async function clearLeftover(o: any): Promise<boolean> {
+  const ns = String(o.metadata.namespace), name = String(o.metadata.name), key = keyOf(ns, name)
+  try {
+    // the lists were read before this database's turn: a rollover that began since is not one that left anything, and the pods are read again
+    const now = ok(await kube('GET', dbObjectPath(ns, name)), `read ${name}`, [404]).json
+    if (!now) return false
+    const r: RolloverStatus | undefined = now.status?.rollover
+    if (rolloverActive(r)) return false
+    const pods = (await podsOf(name)).filter((p) => !p.metadata.deletionTimestamp)
+    // a rollover's label on a pod that is Ready is a pod that serves (a status that was lost), never one to take away: nothing of that rollover is touched
+    const serving = new Set(pods.filter((p) => podReady(p)).map((p) => p.metadata.labels?.[ROLL_LABEL]))
+    const ids = [...new Set(pods.filter((p) => isLeftoverPod(p, r)).map((p) => String(p.metadata.labels[ROLL_LABEL])))].filter((id) => !serving.has(id))
+    for (const id of ids) {
+      leading(`rollover ${key}: a rollover's leftover`)
+      const sec = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${name}`)
+      if (!(await takeBack({ ns, name, id }, sec))) throw new Error(`the Deployment holds the template of the rollover ${id}, which ended without serving, and the copy of what it was before is not in the compute's Secret: nothing was changed`)
+      console.log(`rollover ${key}: the pods of the rollover ${id}, which ended without its standby serving, were never Ready: the Deployment is put back as it was and they are removed`)
+      bump('rollover_leftovers_cleared_total')
+      forgetDbs()
+    }
+    return true
+  } catch (e) {
+    if (e instanceof NotLeading) return false
+    const message = `an earlier rollover left its template in the compute's Deployment and it could not be put back (${String((e as any)?.message ?? e).replace(/\s+/g, ' ').slice(0, 220)}): no rollover of it starts until it is; peat stop clears it, and the compute then starts again from its own template`
+    console.log(`rollover ${key}: ${message}`)
+    const r: RolloverStatus | undefined = o.status?.rollover
+    if (r?.message !== message) await patchStatus(o, { phase: r?.phase === 'failed' || r?.phase === 'stopped' ? r.phase : 'waiting', message }).catch(() => undefined)
+    return false
+  }
 }
 /**
  * Takes back what a rollover made: its standby, the Deployment's template and strategy, the keys. Every step tolerates being done already, and a lost lease ends it (NotLeading).
@@ -807,13 +870,7 @@ async function cleanup(c: Ctx): Promise<void> {
     if (d && !c.stopped) await startCompute(d)
     return
   }
-  // the Deployment as it was: the standby's ReplicaSet is scaled down by the Deployment's own controller
-  await putDeploymentBack(c, sec)
-  // the standby never serves: removed at once, and waited for before the rollover ends, so that two never run
-  const standbys = async () => (await podsOf(name)).filter((x) => x.metadata.labels?.[ROLL_LABEL] === id && x.metadata.name !== c.old)
-  for (const p of await standbys()) await kube('DELETE', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 0 })
-  for (let i = 0; i < 20; i++) { leading(`rollover ${c.ns}/${name}: the standby's end`); if ((await standbys()).length === 0) break; await io.sleep(1000) }
-  await keys()
+  if (!(await takeBack(c, sec, c.old))) throw new Error(`the Deployment holds this rollover's template and the copy of what it was before is not in the compute's Secret`)
 }
 
 /**

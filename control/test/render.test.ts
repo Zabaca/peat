@@ -570,6 +570,16 @@ describe('the guards', () => {
     expect(compute).toContain("request.operation == 'UPDATE' && (has(object.spec.template.spec.containers) ? dyn(object.spec.template.spec.containers.map(c, c.image)) : dyn([])) == (has(oldObject.spec.template.spec.containers) ? dyn(oldObject.spec.template.spec.containers.map(c, c.image)) : dyn([]))")
     expect(compute).toContain('variables.keepsImages || (')
   })
+  test('the compute guard admits the compute images of the release before when it is given them, and nothing else beside the release\'s own', () => {
+    const before = ['ghcr.io/zabaca/peat/compute-pg18:release-2026-11-20', 'ghcr.io/zabaca/peat/compute-pg19:release-2026-11-20']
+    const text = JSON.stringify(named(render(r, KEPT, undefined, undefined, before), 'ValidatingAdmissionPolicy', COMPUTE_POLICY))
+    expect(text).toContain("c.image in ['ghcr.io/zabaca/peat/compute-pg18:release-2026-12-01', 'ghcr.io/zabaca/peat/compute-pg19:release-2026-12-01', 'ghcr.io/zabaca/peat/compute-pg18:release-2026-11-20', 'ghcr.io/zabaca/peat/compute-pg19:release-2026-11-20']")
+    // given none (a platform never upgraded), only the release's own
+    expect(JSON.stringify(named(all, 'ValidatingAdmissionPolicy', COMPUTE_POLICY))).toContain("c.image in ['ghcr.io/zabaca/peat/compute-pg18:release-2026-12-01', 'ghcr.io/zabaca/peat/compute-pg19:release-2026-12-01']")
+    // the rule is otherwise as strict as it was: the same account, the same namespace, the same shape
+    expect(text).toContain("object.metadata.namespace == 'peat-compute'")
+    expect(text).toContain('variables.keepsImages || (')
+  })
   test('each judges the control layer\'s account and no one else\'s, and fails closed', () => {
     for (const p of policies) {
       expect(p.spec.failurePolicy).toBe('Fail')

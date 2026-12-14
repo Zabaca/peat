@@ -10,7 +10,7 @@ import { dbObjects, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
 import { CACHE_FOLLOWS_MARK, cacheFollowStep, cacheInUseMb, cacheVolumeMi, dataVolumeMi, diskRequestMi, type Memory, quantityBytes, watcherScript, withConfMb } from '../usage'
 import { planStart, type StartPlan, STEP_ANNOTATION } from '../steps'
-import { isStandbyPod, ROLL_LABEL, SETTINGS_ANNOTATION } from '../rollover'
+import { isNotCompute, ROLL_LABEL, SETTINGS_ANNOTATION } from '../rollover'
 import { endpointOf, lfcConfLine, lfcSpecLines } from '../lfc'
 
 // The gateways read each database's port from `GET /services` (built from the records below): there is no Service per database in the gateways' namespace, only the one front door `pg-front`.
@@ -125,8 +125,8 @@ export const podsOf = async (name: string): Promise<any[]> => ok(await kube('GET
 /** The newest compute pod of a database that is not on its way out, or null. */
 export async function livePod(name: string): Promise<any | null> {
   const rollover = (await dbObjects()).find((o) => o.metadata.name === name)?.status?.rollover
-  // a rollover's standby is not the compute: it serves nothing until it is promoted, and the newest pod would be it
-  const pods = (await podsOf(name)).filter((p) => !p.metadata.deletionTimestamp && !isStandbyPod(p, rollover)).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
+  // a rollover's standby (or a pod it left behind) is not the compute: it serves nothing until it is promoted, and the newest pod would be it
+  const pods = (await podsOf(name)).filter((p) => !p.metadata.deletionTimestamp && !isNotCompute(p, rollover)).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
   return pods[0] ?? null
 }
 export const podReady = (p: any): boolean => !!p?.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')

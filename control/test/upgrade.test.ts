@@ -162,6 +162,51 @@ describe('an upgrade, pass by pass', () => {
     expect(guard).toContain('storage:release-a')
     expect(guard).toContain('storage:release-b')
   })
+  // the images the control layer's account may make a compute Deployment of, as the API server has them in the policy
+  const computeGuard = () => {
+    const policy = k.get('admissionregistration.k8s.io/v1', 'validatingadmissionpolicies', null, 'peat-control-computes-of-the-compute-images')
+    const list = /variables\.keepsImages \|\| .*?c\.image in \[([^\]]*)\]/.exec(policy.spec.validations[1].expression)![1]!
+    return list.split(',').map((x: string) => x.trim().replace(/^'|'$/g, '')).sort()
+  }
+  const compute = (...rels: string[]) => rels.flatMap((r) => [`ghcr.io/zabaca/peat/compute-pg18:${r}`, `ghcr.io/zabaca/peat/compute-pg19:${r}`]).sort()
+  const upgradeTo = async (release: string) => {
+    respec(release)
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release })
+  }
+  test('the control layer\'s account may make a compute Deployment of the release before, while an upgrade is under way and after it finished: the clean-up of a rollover the upgrade came in the middle of puts that template back', async () => {
+    // a platform that has not been upgraded: its own release only
+    expect(computeGuard()).toEqual(compute('release-a'))
+    respec('release-b')
+    // the control layer's own step is last: until it has moved, the control layer that runs is the old one, which names the old images; the policy holds both from the start
+    for (let i = 0; i < 6; i++) await pass()
+    expect(statusOf().upgrade.complete).toBeFalsy()
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-b' })
+    expect(image('deployments', 'peat', 'peat-control')).toBe('ghcr.io/zabaca/peat/control:release-b')
+    // finished, and the control layer on the new release: this is the state the policy refused the clean-up in (it named only the new release's images)
+    expect(statusOf().upgrade.complete).toBe(true)
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+    // and it stays so, pass after pass
+    for (let i = 0; i < 3; i++) await pass()
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+  })
+  test('only one release back: a second upgrade drops the first release\'s images from the policy', async () => {
+    await upgradeTo('release-b')
+    await upgradeTo('release-c')
+    expect(computeGuard()).toEqual(compute('release-b', 'release-c'))
+    expect(computeGuard().join()).not.toContain('release-a')
+  })
+  test('an upgrade set back half way admits both releases, as one that went forward does', async () => {
+    respec('release-b')
+    for (let i = 0; i < 12; i++) await pass()
+    respec('release-a')
+    for (let i = 0; i < 60 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-a' })
+    expect(statusOf().upgrade).toMatchObject({ direction: 'back', complete: true })
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+  })
   test('a failed check halts it at that step with why; it stays halted after the check passes again; a retry goes on', async () => {
     respec('release-b')
     await pass()
