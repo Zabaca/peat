@@ -91,6 +91,13 @@ spec:
           annotations:
             summary: "Peat: the machine {{ $labels.machine }} is counted dead"
             description: "The control layer cannot reach {{ $labels.machine }} and treats what ran there as lost."
+        - alert: PeatWitnessDown
+          expr: max by (machine) (peat_control_witness_failing) == 1
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: the machine {{ $labels.machine }}, outside the platform's, does not answer"
+            description: "The control layer cannot reach {{ $labels.machine }} (the keeper's machine or the controller's, outside the platform's), which it probes beside the platform's machines. It is never declared dead, but while it is down a lost platform machine is declared only when fewer than half of the platform's own machines fail."
         - alert: PeatControlLayerNoLeader
           expr: (sum(peat_control_is_leader) or vector(0)) != 1
           for: 5m

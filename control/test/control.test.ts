@@ -1196,7 +1196,7 @@ describe('a running compute reloads a renewed certificate (Postgres reads ssl_ce
 
 describe("when the control layer declares a platform machine dead", () => {
   const machine = () => ({ fails: 0, oks: 0, dead: false })
-  const witness = () => ({ fails: 0, oks: 0 })
+  const witness = () => ({ fails: 0, oks: 0, down: false })
   /** `rounds` of probes with the same answers (true: the kubelet answered); what was declared and recovered, over all of them. */
   const run = (platform: ReturnType<typeof machine>[], witnesses: ReturnType<typeof witness>[], platformAnswers: boolean[], witnessAnswers: boolean[], rounds = 3) => {
     const declared: ReturnType<typeof machine>[] = [], recovered: ReturnType<typeof machine>[] = []
@@ -1227,6 +1227,25 @@ describe("when the control layer declares a platform machine dead", () => {
     expect(m.some((x) => x.dead)).toBe(false)
     // and when the witness answers again the declaration follows, in the three rounds after
     expect(run(m, w, [true, false], [true, true]).declared).toEqual([m[1]!])
+  })
+  test("three platform machines and a witness that is down: one platform machine failing is declared, as it is without the witness (a witness only helps)", () => {
+    const m = [machine(), machine(), machine()], w = [witness()]
+    const done = run(m, w, [true, false, true], [false])
+    expect(done.declared).toEqual([m[1]!])
+    expect(m.map((x) => x.dead)).toEqual([false, true, false])
+  })
+  test("two platform machines and two witnesses: two of the four failing declares nothing, whichever two", () => {
+    for (const [p, wa] of [[[true, false], [true, false]], [[false, false], [true, true]], [[true, true], [false, false]]] as [boolean[], boolean[]][]) {
+      const m = [machine(), machine()], w = [witness(), witness()]
+      expect(run(m, w, p, wa).declared).toEqual([])
+      expect(m.some((x) => x.dead)).toBe(false)
+    }
+  })
+  test("a witness is told when it is down (after three failed rounds) and when it answers again, once each", () => {
+    const m = [machine(), machine(), machine()], w = [witness()]
+    const down: unknown[] = [], up: unknown[] = []
+    for (const a of [true, false, false, false, false, false, true, true, true, true]) { const o = judgeProbes(m, w, { platform: [true, true, true], witnesses: [a] }, 3); down.push(...o.witnessesDown); up.push(...o.witnessesUp) }
+    expect(down).toEqual([w[0]!]); expect(up).toEqual([w[0]!]); expect(w[0]!.down).toBe(false)
   })
   test('a witness is never declared: failing for any number of rounds, it only counts, and only a platform machine is returned', () => {
     const m = [machine(), machine(), machine()], w = [witness()]

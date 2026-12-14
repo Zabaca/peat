@@ -158,7 +158,8 @@ export function choosePlacements(spec: PlatformSpec, machines: string[], kept: P
   if (sorted.length === 0) return { errors: [`no machine carries the label ${spec.machines.label.key}=${spec.machines.label.value}: label the machines the platform may use, kubectl label node <node> ${spec.machines.label.key}=${spec.machines.label.value} (${spec.spread === 'none' ? 'one is enough with spread none' : 'three for the default spread, or one with spread none'})`] }
   // what was chosen is kept (the data is on that machine); a count raised adds members on machines not yet used; a count lowered is refused;
   // a member whose machine has left (`left`) is chosen again, keeping its id, from the free machines and then `elsewhere` (the outside machines)
-  const pick = (what: string, count: number, named: string[] | undefined, keptList: { id: number; node: string }[] | undefined, avoid: string[] = [], elsewhere: string[] = [], left: (node: string) => boolean = () => false): { id: number; node: string }[] => {
+  const pick = (what: string, count: number, named: string[] | undefined, keptList: { id: number; node: string }[] | undefined, o: { avoid?: string[]; elsewhere?: string[]; left?: (node: string) => boolean } = {}): { id: number; node: string }[] => {
+    const { avoid = [], elsewhere = [], left = () => false } = o
     if (keptList?.length && keptList.length > count) { errors.push(`${what}.count: ${count} is fewer than the ${keptList.length} the platform has; a ${what.replace(/s$/, '')} holds data, so one is removed by hand (drained first), never by lowering the count`); return keptList }
     if (named) return named.map((node, i) => ({ id: keptList?.[i]?.id ?? i + 1, node: keptList?.[i] && !left(keptList[i]!.node) ? keptList[i]!.node : node }))
     const out = (keptList ?? []).map((x) => ({ ...x }))
@@ -180,7 +181,7 @@ export function choosePlacements(spec: PlatformSpec, machines: string[], kept: P
   for (const m of sorted) if (!byZone.some((x) => zoneOf(x) === zoneOf(m))) byZone.push(m)
   const skOrder = spec.spread === 'none' ? sorted : [...byZone, ...sorted.filter((m) => !byZone.includes(m))]
   const keeperOutside = spec.safekeepers.outside?.machines ?? []
-  const safekeepers = pick('safekeepers', spec.safekeepers.count, spec.safekeepers.machines, kept.safekeepers, sorted.filter((m) => !skOrder.slice(0, spec.safekeepers.count).includes(m)), keeperOutside.filter((m) => !machines.includes(m)), (node) => !machines.includes(node) && !keeperOutside.includes(node))
+  const safekeepers = pick('safekeepers', spec.safekeepers.count, spec.safekeepers.machines, kept.safekeepers, { avoid: sorted.filter((m) => !skOrder.slice(0, spec.safekeepers.count).includes(m)), elsewhere: keeperOutside.filter((m) => !machines.includes(m)), left: (node) => !machines.includes(node) && !keeperOutside.includes(node) })
   if (spec.spread === 'machines') {
     if (pageservers.some((p) => !p.node)) errors.push(`spread machines: ${spec.pageservers.count} pageservers need ${spec.pageservers.count} machines, and ${sorted.length} carry the label`)
     if (new Set(psNodes).size !== psNodes.length) errors.push('spread machines: two pageservers on one machine')
