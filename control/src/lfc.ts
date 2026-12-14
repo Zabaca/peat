@@ -1,7 +1,9 @@
 // The local cache's hot set across a sleep: what is decided without the cluster. A compute that wakes from sleep starts with an empty cache file (it is on the pod's own volume),
 // so its first reads each wait for the pageserver. compute_ctl can save the list of pages the cache holds (`neon.get_local_cache_state()`, a few tens of bytes per MiB of cache) to an
 // "endpoint storage" and read it back at its next start (`autoprewarm`), loading those pages in the background while Postgres already serves. Peat's endpoint storage is the
-// control layer itself (src/control/lfc.ts): one Secret per database. This file holds the settings, the spec lines, the path and its checks.
+// control layer itself (src/control/lfc.ts): it answers compute_ctl's calls and keeps one object per database in the object store (the safekeepers' bucket), never in the cluster's etcd. It
+// kept a Secret per database before (`lfcSecretName`), which at thousands of large databases would fill etcd's quota; those are moved to the store by the migration in src/control/lfc.ts.
+// This file holds the settings, the spec lines, the path, the object's key and shape, and their checks.
 import { durationMs } from './api/schema'
 
 export interface LfcSettings {
@@ -24,12 +26,12 @@ export const lfcSettingsOf = (env: Record<string, string | undefined>): LfcSetti
 
 /**
  * The most chunks of the cache a saved list holds and a prewarm reads (`neon.file_cache_prewarm_limit`, which bounds both). A chunk is 1 MiB of cache (128 pages) and takes about 36 bytes in the list, so the
- * list of the hottest 16 GiB is under 600 KiB before compression, which fits the Secret that keeps it (1 MiB, base64 inflates it by a third) with room to spare. A cache larger than this prewarms its hottest 16 GiB.
+ * list of the hottest 16 GiB is under 600 KiB before compression, which fits LFC_STATE_MAX_BYTES with room to spare (and the Secret a list was kept in before the store, 1 MiB with base64's third on top, which the migration still has to read). A cache larger than this prewarms its hottest 16 GiB.
  */
 export const LFC_PREWARM_CHUNKS = 16384
 /** What a rollover asks of the old compute's cache: all of it. `neon.get_local_cache_state()` with no argument is bounded by `neon.file_cache_prewarm_limit`, which a compute with a cache now carries, so the rollover names its own maximum. */
 export const CARRY_ALL_CHUNKS = 2147483647
-/** The largest compressed list the control layer keeps: the Secret's own limit is 1 MiB, and the bytes are stored as base64. */
+/** The largest compressed list the control layer keeps and reads in one request: one list is held in this layer's memory while it is written to the store. The bound the Secret's 1 MiB gave (base64 adds a third) stays, so a list that was kept as a Secret is always within it. */
 export const LFC_STATE_MAX_BYTES = 700 * 1024
 /** How long a stop waits for the compute's last save before it ends the compute: the door is shut for longer than this anyway (STOP_SETTLE_MS), so a sleep is not made slower by it. */
 export const LFC_SAVE_WAIT_MS = 3000
@@ -42,8 +44,35 @@ export const LFC_PATH = /^\/([0-9a-f]{32})\/([0-9a-f]{32})\/(peat-[a-z][a-z0-9-]
 export const endpointOf = (name: string): string => `peat-${name}`.slice(0, 40)
 export const nameOfEndpoint = (endpoint: string): string => endpoint.slice('peat-'.length)
 
-/** The Secret that keeps a database's list. */
+/** The Secret that kept a database's list before the store did: read, copied and deleted by the migration (src/control/lfc.ts) and by nothing else. */
 export const lfcSecretName = (name: string): string => `lfc-${name}`
+/** The label the old Secrets carry, which the migration finds them by. */
+export const LFC_SECRET_LABEL = 'peat-lfc-state'
+
+/**
+ * Where a database's list is in the store: one object under a folder of the safekeepers' prefix (`prefix` is the platform's S3_PREFIX; that is the folder the control layer's key is given, and the
+ * safekeepers read only `<prefix>/<tenant>/<timeline>/`, the WAL trim lists only a timeline's own folder). Database names are unique across the platform and made of `[a-z0-9-]`, so the name alone is
+ * the key and nothing in it can climb out of the folder.
+ */
+export const LFC_FOLDER = 'cache-state'
+export const lfcObjectKey = (prefix: string, name: string): string => `${prefix}/${LFC_FOLDER}/${name}`
+/**
+ * The object's bytes: the timeline the list was taken on (32 hex characters and a newline), then compute_ctl's list as it sent it. The list belongs to a timeline (a reset or a restore in place
+ * moves the database to another), and a list of another is never given back; the timeline is kept in the object itself so that one object holds one list and one write replaces it whole.
+ */
+export const frameList = (timeline: string, state: Uint8Array): Uint8Array => {
+  const out = new Uint8Array(33 + state.length)
+  out.set(new TextEncoder().encode(`${timeline}\n`), 0)
+  out.set(state, 33)
+  return out
+}
+/** The timeline and the list of an object's bytes, or null for bytes that are not an object this layer wrote. */
+export const unframeList = (bytes: Uint8Array): { timeline: string; state: Uint8Array } | null => {
+  if (bytes.length <= 33 || bytes[32] !== 10) return null
+  const timeline = new TextDecoder().decode(bytes.subarray(0, 32))
+  return /^[0-9a-f]{32}$/.test(timeline) ? { timeline, state: bytes.subarray(33) } : null
+}
+export const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && Buffer.compare(a, b) === 0
 
 /**
  * The lines a compute's spec carries so that compute_ctl saves and reads the list: where to (the control layer), the token it presents (the database's tenant token, the one it already holds for the

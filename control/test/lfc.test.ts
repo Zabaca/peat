@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { DEFAULT_LFC_SETTINGS, endpointOf, isTenantToken, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES, lfcConfLine, lfcSettingsOf, lfcSpecLines, nameOfEndpoint, prewarmVerdict, tokenClaims } from '../src/lfc'
+import { DEFAULT_LFC_SETTINGS, endpointOf, frameList, isTenantToken, LFC_FOLDER, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES, lfcConfLine, lfcObjectKey, lfcSettingsOf, lfcSpecLines, nameOfEndpoint, prewarmVerdict, sameBytes, tokenClaims, unframeList } from '../src/lfc'
 
 // The cache's hot set across a sleep (src/lfc.ts): what is decided without the cluster. The control layer's own parts of it are tested in control-layer.test.ts, which loads the program once for all its tests.
 
@@ -23,10 +23,25 @@ describe('the settings, the spec lines and the path', () => {
     expect(lfcConfLine(DEFAULT_LFC_SETTINGS, { ...on, standbyOfPrimary: true })).toEqual([])
     expect(lfcConfLine({ ...DEFAULT_LFC_SETTINGS, enabled: false }, on)).toEqual([])
   })
-  test('the size bound: the hottest chunks a list holds fit the Secret that keeps it, base64 and all', () => {
-    // 36 bytes a chunk (a 20-byte tag and 128 page bits) before compression; a Secret holds 1 MiB
+  test('the size bound: the hottest chunks a list holds fit it, and a list an earlier release kept as a Secret (base64 and all, 1 MiB) is within it', () => {
+    // 36 bytes a chunk (a 20-byte tag and 128 page bits) before compression
     expect(LFC_PREWARM_CHUNKS * 36).toBeLessThan(LFC_STATE_MAX_BYTES)
     expect(Math.ceil((LFC_STATE_MAX_BYTES * 4) / 3)).toBeLessThan(1024 * 1024)
+  })
+  test('a database\'s list is one object under a folder of the safekeepers\' prefix, keyed by the name alone, with the timeline in its first line', () => {
+    expect(lfcObjectKey('safekeeper', 'orders')).toBe(`safekeeper/${LFC_FOLDER}/orders`)
+    // the folder is not a tenant's (32 hex characters), so it is no timeline's folder that the safekeepers read or the WAL trim lists
+    expect(LFC_FOLDER).not.toMatch(/^[0-9a-f]{32}$/)
+    const tl = 'b'.repeat(32), list = Uint8Array.from([0, 10, 255, 10, 7])
+    const framed = frameList(tl, list)
+    expect(framed.length).toBe(33 + list.length)
+    expect(unframeList(framed)).toEqual({ timeline: tl, state: list })
+    // a list whose own bytes hold a newline is read back whole: the timeline is the fixed first 32 bytes
+    expect(unframeList(frameList(tl, Uint8Array.from([10, 10, 10])))?.state).toEqual(Uint8Array.from([10, 10, 10]))
+    for (const bad of [new Uint8Array(0), new Uint8Array(33).fill(97), Buffer.from(`${'g'.repeat(32)}\nxyz`), Buffer.from(`${tl}xxxyz`), Buffer.from(`${tl}\n`)]) expect(unframeList(bad), String(bad.length)).toBeNull()
+    expect(sameBytes(framed, frameList(tl, list))).toBe(true)
+    expect(sameBytes(framed, frameList('c'.repeat(32), list))).toBe(false)
+    expect(sameBytes(framed, framed.subarray(0, framed.length - 1))).toBe(false)
   })
   test('the path is the three ids compute_ctl joins, and only a database of this platform\'s endpoint names', () => {
     const t = 'a'.repeat(32), tl = 'b'.repeat(32)

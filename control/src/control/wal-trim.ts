@@ -1,5 +1,6 @@
 // Part of the control layer's program (src/control.ts says what the program is): the WAL in the object store, trimmed by position.
 import { S3_PREFIX } from './config'
+import { s3 } from './store'
 import { attachedNode, pageserverHost, safekeepersOf, scoped } from './cluster'
 import { listDbs } from './db-records'
 import { bump } from './watch'
@@ -18,14 +19,6 @@ import { isLeader } from './leader'
 export const WAL_TRIM_EVERY_S = Number(process.env['WAL_TRIM_EVERY_S'] ?? '3600')
 const WAL_TRIM_BATCH = Number(process.env['WAL_TRIM_BATCH'] ?? '100000')
 const WAL_SEG = 16 * 1024 * 1024
-let s3client: any
-const s3 = () => {
-  if (s3client) return s3client
-  const key = process.env['AWS_ACCESS_KEY_ID'], secret = process.env['AWS_SECRET_ACCESS_KEY']
-  if (!key || !secret || !process.env['S3_BUCKET'] || !process.env['S3_ENDPOINT']) throw new Error('no object store credentials, bucket or endpoint in this pod')
-  s3client = new (Bun as any).S3Client({ accessKeyId: key, secretAccessKey: secret, bucket: process.env['S3_BUCKET'] ?? '', endpoint: process.env['S3_ENDPOINT'] ?? '', region: process.env['S3_REGION'] ?? 'auto' })
-  return s3client
-}
 const lsnOf = (t: string): bigint => { const [a, b] = t.split('/'); return (BigInt('0x' + a!) << 32n) | BigInt('0x' + b!) }
 const segnoOfName = (n: string): bigint => (BigInt('0x' + n.slice(8, 16)) * 256n) + BigInt('0x' + n.slice(16, 24))
 export const walFloors = new Map<string, bigint>() // "tenant/timeline" -> the floor read at the previous look

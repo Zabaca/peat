@@ -33,7 +33,7 @@ import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from
 import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
 import { repoint, resafekeepers, HookRetry } from './control/hooks'
 import { reconcileRollovers } from './control/rollover'
-import { lfcStateCall } from './control/lfc'
+import { lfcStateCall, migrateLfcSecrets } from './control/lfc'
 import { LFC_PATH } from './lfc'
 import { currentDuringRollover, FAULT_ENV, faultFor, ROLL_ID, rolloverActive, standbyAnswer } from './rollover'
 
@@ -445,6 +445,7 @@ void loop('pooled names', 60_000, reconcilePooledNames)
 void loop('pooler lookups', 5_000, async () => { await makeLookups() })
 void loop('databases', 2000, reconcileDatabases)
 void loop('sizes', 5000, reconcileSizes)
+void loop('move the cache lists from Secrets to the store', 30_000, migrateLfcSecrets)
 void loop('restart hours', 60_000, restartStaleComputes)
 void loop('rollovers', 2000, reconcileRollovers)
 void loop('remove held data whose hold is over', 3_600_000, async () => { if (isLeader) await purgeHeld(RECORDS, await notDeleting()) })
