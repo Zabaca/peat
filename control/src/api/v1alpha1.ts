@@ -104,6 +104,11 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
     safekeepers: store('the safekeepers'),
     records: store("the copy of the storage controller's records"),
     egressExcept: list("The address ranges the pieces' way out to the store leaves out, as CIDRs (IPv4). Default: when the endpoint is a public host, the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10), so a piece on a machine of a home or office network cannot reach that network's devices on the store's port; when it is a cluster Service, a single-label or private name, or a private address, none, so an in-cluster or private-network store keeps working. [] leaves none out.", str('A CIDR, a.b.c.d/n.', { pattern: '^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/([0-9]|[12][0-9]|3[0-2])$' })),
+    ca: obj("A certificate authority the store's certificate is signed by, when it is a private one (a store inside the cluster or on the local network that serves its own TLS). The certificate is kept in a ConfigMap in the platform namespace; every piece that reaches the store (the pageservers, the safekeepers, the storage controller, the control layer and the operator's own bucket check) trusts it in addition to the public authorities. Changing the ConfigMap's content is not noticed: set the field to a ConfigMap of another name to change it, and, like any change of the store, only while the platform is stopped.", {
+      configMap: str('A ConfigMap in the platform namespace.', { pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$', maxLength: 253 }),
+      key: str('The entry of the ConfigMap that holds the certificate (PEM; more than one in a file is fine).', { default: 'ca.crt', pattern: '^[-._a-zA-Z0-9]+$', maxLength: 253 }),
+    }, { required: ['configMap'] }),
+    concurrency: int("The most requests to the store that each pageserver, each safekeeper and the storage controller has in flight at once, reads included; the rest wait their turn. Not set (the default): each piece's own limit, 100 (Neon's). A store shared with other work, or small, is spared by a lower one. The writes alone are held by `uploads.concurrency`, which applies besides this.", { minimum: 1, maximum: 1000 }),
     uploads: obj("How the pageservers and the safekeepers send to the store. A link slower than the data written to it (a home or office uplink, shared with other work) is the case this is for: an upload that fails starts over from its first byte, and the uploads running together share the link, so a link given too many at once gives each so little that none finishes before something ends it (a timer, a router), and what was sent is lost each time. Both limits are of each pageserver and each safekeeper on its own, not of the platform: a pageserver and the one safekeeper that is sending a database's log send at the same time.", {
       concurrency: int('The most uploads (with the deletes and copies that go through the same gate) each pageserver and each safekeeper has in flight at once; the rest wait their turn. A layer is up to 128 MiB (an image layer; the newest ones reach 256 MiB when the pageserver memory limit is raised) and a segment of the log 16 MiB. Reads from the store are not held to it. With maxMbit, concurrency times 128 MiB over maxMbit must stay within the 20 minutes a request is given (1200 s), or the Platform is refused: four at once need at least 4 Mbit a second.', { minimum: 1, maximum: 100, default: DEFAULT_UPLOAD_CONCURRENCY }),
       maxMbit: int('The most megabits a second each pageserver and each safekeeper sends to the store, all its uploads together. Set it to what the link can give the platform, divided by the pieces that send at the same time (two or three), so that what else uses the link still gets through. The uploads of a piece share it, so with concurrency at once the last layer takes concurrency times 128 MiB over this rate: the Platform is refused when that is more than the 1200 s a request is given (the layer would be ended and sent again from its first byte). Not set (the default): an upload sends as fast as the link lets it.', { minimum: 1 }),
@@ -217,6 +222,7 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
   }, { default: {} }),
   // the fields of adoption, not in this release: kept in the kind so that a Platform naming them is refused, never stripped in silence
   adopt: list('Not in this release: a Platform that names it is refused (the operator takes over nothing it did not make).', obj('An object.', { kind: str('Its kind.'), namespace: str('Its namespace.'), name: str('Its name.') })),
+  stopped: bool("True: the platform is stopped as a whole, in order: the gateways (the door: new connections are refused and open ones end), the control layer, every compute (each database is put to sleep by Postgres's own shutdown), the storage controller, the pageservers (each flushes and uploads within its grace period), then the safekeepers; the status says Stopped when no piece that writes to the store runs. Set false, every piece starts at once on the Platform as it is then, and the gateways open when the storage is settled. Moving the store, which is changed only while the platform is stopped, is the use it is for (guide: Moving the store). A stop is a person's request: it waits while an upgrade or a change of settings runs, and it ignores the quiet hours.", { default: false }),
   suspend: bool('True: the operator changes nothing (it reports). The way to hand the platform back to another way of running it.', { default: false }),
   requests: obj('One-off requests: set a new value to ask again.', {
     retry: str('Go on with a halted upgrade from the step that halted.'),
@@ -230,7 +236,7 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
 
 export const platformStatus: Schema = obj('What the operator found and did.', {
   observedGeneration: int('The generation of the spec this status is about.'),
-  phase: str('Installing, Ready, Upgrading, Paused (quiet hours), Halted (a check failed: waiting for a person), Suspended or Failed.', { enum: ['Installing', 'Ready', 'Upgrading', 'Paused', 'Halted', 'Suspended', 'Failed'] }),
+  phase: str('Installing, Ready, Upgrading, Paused (quiet hours), Halted (a check failed: waiting for a person), Stopping, Stopped, Starting (the platform was set stopped, or set running again: spec.stopped), Suspended or Failed.', { enum: ['Installing', 'Ready', 'Upgrading', 'Paused', 'Halted', 'Stopping', 'Stopped', 'Starting', 'Suspended', 'Failed'] }),
   release: str('The release every piece runs, once they all run one.'),
   images: imagesSchema('The images of that release: what the next upgrade starts from.'),
   message: str('What a person reads first.'),
@@ -241,6 +247,19 @@ export const platformStatus: Schema = obj('What the operator found and did.', {
   survives: str("What the platform survives: one machine's loss, or none (spread none)."),
   firstReadyAt: str('When the platform was first Ready: the checks a first install needs from the store are made only before it.', { format: 'date-time' }),
   namespaces: obj('The namespaces the platform runs in, recorded: a Platform that names others is refused.', { platform: str('The platform namespace.'), computes: str('The computes\' namespace.'), gateways: str('The gateways\' namespace.'), databases: str('The database namespace.') }),
+  store: obj("The store the pieces run on, recorded, in the fields of objectStore: a change of the endpoint, the region, a bucket, a Secret or the ca is applied only while the platform is stopped, and until then the platform keeps this one.", {
+    endpoint: str('The endpoint.'), region: str('The region.'), bucket: str('The one bucket.'), credentialsSecret: str("The one bucket's Secret."),
+    pageservers: obj('The pageservers.', { bucket: str('The bucket.'), credentialsSecret: str('The Secret.'), prefix: str('The folder.') }),
+    safekeepers: obj('The safekeepers.', { bucket: str('The bucket.'), credentialsSecret: str('The Secret.'), prefix: str('The folder.') }),
+    records: obj("The storage controller's records copy.", { bucket: str('The bucket.'), credentialsSecret: str('The Secret.'), prefix: str('The folder.') }),
+    walTrim: obj('The WAL trim.', { credentialsSecret: str('The Secret.') }),
+    ca: obj("The store's certificate authority.", { configMap: str('The ConfigMap.'), key: str('The entry.') }),
+  }),
+  stop: obj('The stop or the start under way, or the platform stopped.', {
+    phase: str('door (gateways stopped), control (the control layer), computes (every database asleep), controller (the storage controller and the broker), pageservers, keepers, stopped; or starting (every piece started, the gateways waiting for the storage to settle).', { enum: ['door', 'control', 'computes', 'controller', 'pageservers', 'keepers', 'stopped', 'starting'] }),
+    since: str('When the platform entered this phase.', { format: 'date-time' }),
+    stoppedAt: str('When the platform was Stopped (every piece that writes to the store gone).', { format: 'date-time' }),
+  }),
   pieces: list('Every piece and the release it runs.', obj('A piece.', {
     kind: str('Its kind.'), namespace: str('Its namespace.'), name: str('Its name.'),
     release: str('The release it runs.'), ready: bool('Whether it is ready.'), message: str('Why not, when not.'),
@@ -405,7 +424,8 @@ export interface PlatformSpec {
   namespaces: { platform: string; computes: string; gateways: string; databases: string }
   machines: { label: { key: string; value: string }; taint?: { key: string; value?: string; effect: string }; deadTaint?: { key: string; value?: string; effect: string } }
   spread: 'machines' | 'none'
-  objectStore: { endpoint: string; region: string; egressExcept?: string[]; uploads: UploadLimits; bucket?: string; credentialsSecret?: string; pageservers?: Store; safekeepers?: Store; records?: Store; walTrim?: { credentialsSecret: string } }
+  stopped: boolean
+  objectStore: { endpoint: string; region: string; egressExcept?: string[]; ca?: { configMap: string; key: string }; concurrency?: number; uploads: UploadLimits; bucket?: string; credentialsSecret?: string; pageservers?: Store; safekeepers?: Store; records?: Store; walTrim?: { credentialsSecret: string } }
   pageservers: { count?: number; machines?: string[]; memory: Memory; storage: Storage }
   safekeepers: { count: 3 | 5; zoneLabel: string; machines?: string[]; outside?: { machines?: string[]; label: { key: string; value: string }; tolerations?: Record<string, unknown>[] }; memory: Memory; storage: Storage }
   controller: { records: 'kubernetes' | 'postgres'; postgres?: { urlSecret: string; key: string }; machine?: string; outside?: { machine: string; tolerations?: Record<string, unknown>[] }; memory: Memory }
@@ -439,8 +459,20 @@ export interface ObjectMeta { name: string; namespace?: string; uid?: string; ge
 export interface Platform { apiVersion: typeof API_VERSION; kind: 'Platform'; metadata: ObjectMeta; spec: PlatformSpec; status?: Record<string, unknown> }
 export interface Database { apiVersion: typeof API_VERSION; kind: 'Database'; metadata: ObjectMeta; spec: DatabaseSpec; status?: Record<string, unknown> }
 
+/**
+ * The fields that say which store the pieces run on (the endpoint, the region, every bucket and Secret, and the authority): a platform that has
+ * been Ready changes them only while it is stopped (spec.stopped). The operator holds it to the same rule where a rule cannot be written (the
+ * stop is still under way: status.stop), by keeping the store it recorded (status.store).
+ */
+export const STORE_FIELDS = ['endpoint', 'region', 'bucket', 'credentialsSecret', 'pageservers', 'safekeepers', 'records', 'walTrim', 'ca'] as const
+const sameStore = (f: string) => `(has(self.spec.objectStore.${f}) == has(oldSelf.spec.objectStore.${f}) && (!has(self.spec.objectStore.${f}) || self.spec.objectStore.${f} == oldSelf.spec.objectStore.${f}))`
+/** Rules over the whole object (they see the status too), as `rules` writes them. */
+const platformRules = rules(
+  [`!has(oldSelf.status) || !has(oldSelf.status.firstReadyAt) || (has(self.spec.stopped) && self.spec.stopped) || (has(oldSelf.status.stop) && oldSelf.status.stop.phase == 'stopped') || (${STORE_FIELDS.map(sameStore).join(' && ')})`, "the store (objectStore's endpoint, region, buckets, Secrets or ca) changes only while the platform is stopped: set spec.stopped to true first, wait for the status Stopped, change the store, then set stopped back to false (guide: Moving the store); a platform that reads Stopped may be changed whatever spec.stopped says"],
+)
+
 /** The kinds, as the CustomResourceDefinitions name them. */
 export const KINDS = {
-  Platform: { plural: 'platforms', singular: 'platform', scope: 'Cluster' as const, shortNames: ['peat'], spec: platformSpec, status: platformStatus },
-  Database: { plural: 'databases', singular: 'database', scope: 'Namespaced' as const, shortNames: ['peatdb'], spec: databaseSpec, status: databaseStatus },
+  Platform: { plural: 'platforms', singular: 'platform', scope: 'Cluster' as const, shortNames: ['peat'], spec: platformSpec, status: platformStatus, validations: platformRules['x-kubernetes-validations'] },
+  Database: { plural: 'databases', singular: 'database', scope: 'Namespaced' as const, shortNames: ['peatdb'], spec: databaseSpec, status: databaseStatus, validations: undefined },
 }

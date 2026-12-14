@@ -68,6 +68,33 @@ one every few seconds. So a taint of effect `NoSchedule` disturbs nothing runnin
 database once, when the machines are tainted: each is away from the eviction until its new pod is ready, which takes the control layer's
 next look and a compute's start (longer where the machine must pull the compute image).
 
+## Moving the store
+
+`spec.stopped` stops the platform as a whole and starts it again; [the guide](../guide/moving-the-store.md) says how to use it to move the
+store. The operator does all of it, in `src/operator/stop.ts`, one phase a pass, each left when what it stopped is gone: `door` (the
+gateways), `control` (the control layer: nothing wakes, trims, replaces a keeper or rolls a database over from here), `computes` (every
+compute's Deployment to zero and its pod deleted, as a sleep does it, then every Database marked asleep), `controller` (the storage
+controller and the broker), `pageservers` (SIGTERM, with `terminationGracePeriodSeconds` 300 so that each flushes and uploads), `keepers` (the
+safekeepers' StatefulSets, which are the control layer's and not rendered, scaled to zero), then `stopped`. A stop waits while an upgrade or a
+change of settings is under way, and an upgrade does not start while a stop is active.
+
+A start asks the store, when it changed, for each piece's bucket with its own key (the platform stays `Stopped` with the store's own error until
+every one answers), rebuilds each safekeeper's StatefulSet from `safekeeperStatefulSet` with the settings the Platform now says (a keeper
+carries the store in its command, and the operator's walk does not otherwise touch a keeper's template), scales it to one, and lets every
+other piece start from the render (`Resolved.halted` is what a phase holds at zero). The gateways stay at zero through `starting` and open when
+every piece is ready and `Storage.problems()` is empty.
+
+The store is held two ways. The status's `store` records the identity of the store (the endpoint, region, buckets, Secrets and authority) the pieces
+run on; a Platform that has been Ready whose spec names another is rendered with the recorded one, and the status says so, until it is
+`Stopped`. And the Platform kind has a rule over the whole object (`platformRules` in `src/api/v1alpha1.ts`) that refuses a change to any of
+those fields on a Platform that has been Ready unless `spec.stopped` is true in the same object or the status already reads `Stopped`. The record is written by the stop's own pass before any piece of a start begins (with the state `starting`), so that a stop asked meanwhile, or a pass that fails part way, finds every piece on one store; a stop that was called off before it reached `Stopped` starts on the recorded store, and the change asked with it stays held. A Platform made before that record existed
+takes its spec at the first pass as the record.
+
+The `ca` of `objectStore` (a ConfigMap in the platform namespace) is for a store whose certificate a private authority signed. The Rust pieces read their
+roots from the one file `SSL_CERT_FILE` names, so each makes a bundle of the image's roots and the authority (`/tmp/store-ca-bundle.pem`) before
+it starts; the Bun pieces take it through `NODE_EXTRA_CA_CERTS` (the control layer) or the `ca` option of `fetch`'s `tls` (the operator's bucket check, since
+`S3Client` takes no per-client authority). The `concurrency` of `objectStore` is Neon's `concurrency_limit` (default 100) on each piece's remote storage.
+
 ## Deleting a Platform
 
 Deleting the Platform object stops the operator acting; it does not take the platform apart. Everything it made stays as it is and keeps

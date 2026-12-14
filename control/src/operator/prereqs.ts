@@ -3,6 +3,7 @@
 // request to the store, on a first install only), the records' Postgres Secret, and cert-manager and the issuer when
 // certificates.issuer names one. And, for a piece that is not ready, why its pods are not: an image that cannot be pulled, a container
 // that cannot be made or keeps failing, a pod that cannot be placed.
+import { createHash, createHmac } from 'node:crypto'
 import { S3Client } from 'bun'
 import { ok, type Kube } from '../kube'
 import type { Resolved } from './platform'
@@ -23,9 +24,17 @@ export const storeSecrets = (r: Resolved): string[] => [...new Set([r.store.page
  * What is missing of the Secrets the pieces read: each named with the command that makes it (the operator cannot: only the installer has
  * the store's credentials, and the records' URL). The store's credentials read, by Secret, for the bucket check.
  */
-export async function secretProblems(k: Kube, r: Resolved): Promise<{ problems: string[]; creds: Map<string, { id: string; secret: string }> }> {
+export async function secretProblems(k: Kube, r: Resolved): Promise<{ problems: string[]; creds: Map<string, { id: string; secret: string }>; ca?: string }> {
   const ns = r.names.namespace
   const problems: string[] = [], creds = new Map<string, { id: string; secret: string }>()
+  // the store's own authority (objectStore.ca): its ConfigMap, read here, so a missing one is said and the bucket check trusts it
+  let ca: string | undefined
+  if (r.store.ca) {
+    const cm = ok(await k.request('GET', `/api/v1/namespaces/${ns}/configmaps/${r.store.ca.configMap}`), `read the ConfigMap ${ns}/${r.store.ca.configMap}`, [404])
+    if (cm.status === 404) problems.push(`objectStore.ca: the ConfigMap ${ns}/${r.store.ca.configMap} is missing: make it with kubectl -n ${ns} create configmap ${r.store.ca.configMap} --from-file=${r.store.ca.key}=<the authority's certificate, PEM>`)
+    else if (!String(cm.json.data?.[r.store.ca.key] ?? '').includes('BEGIN CERTIFICATE')) problems.push(`objectStore.ca: the ConfigMap ${ns}/${r.store.ca.configMap} has no certificate (PEM) in its entry ${r.store.ca.key}`)
+    else ca = String(cm.json.data[r.store.ca.key])
+  }
   const make = (name: string, keys: string) => `kubectl -n ${ns} create secret generic ${name} ${keys}`
   for (const name of storeSecrets(r)) {
     const s = await readSecret(k, ns, name)
@@ -40,7 +49,7 @@ export async function secretProblems(k: Kube, r: Resolved): Promise<{ problems: 
     if (!s.found) problems.push(`controller.postgres: the Secret ${ns}/${pg.urlSecret} is missing: make it with ${make(pg.urlSecret, `--from-literal=${pg.key}=postgresql://<user>:<password>@<host>:5432/<database>`)}`)
     else if (!s.data[pg.key]) problems.push(`controller.postgres: the Secret ${ns}/${pg.urlSecret} has no ${pg.key} (the records' database URL)`)
   }
-  return { problems, creds }
+  return { problems, creds, ...(ca ? { ca } : {}) }
 }
 
 /** With certificates.issuer: cert-manager served, and the issuer there (an Issuer in the compute namespace, or a ClusterIssuer). */
@@ -58,12 +67,48 @@ export async function issuerProblems(k: Kube, r: Resolved): Promise<string[]> {
 }
 
 /** The store's answer to one request of the pieces' kind (a list of at most one key under the piece's folder). */
-export type StoreProbe = (p: { endpoint: string; region: string; bucket: string; prefix: string; id: string; secret: string }) => Promise<{ ok: true } | { ok: false; refused: boolean; error: string }>
+export type StoreProbe = (p: { endpoint: string; region: string; bucket: string; prefix: string; id: string; secret: string; ca?: string }) => Promise<{ ok: true } | { ok: false; refused: boolean; error: string }>
 
 const PROBE_TIMEOUT_MS = 10_000
+const rfc3986 = (v: string) => encodeURIComponent(v).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+const hmac = (key: string | Buffer, data: string) => createHmac('sha256', key).update(data).digest()
+/**
+ * A signed address (AWS signature version 4, in the query) of a request that reads: the path (as the store is addressed, the bucket first) and its own
+ * query. Made here, and not by Bun's S3 client, for a list: the client's `presign` signs one key only.
+ */
+export function presignedRead(p: { endpoint: string; region: string; id: string; secret: string }, path: string, query: Record<string, string>, now: Date = new Date()): string {
+  const url = new URL(p.endpoint)
+  const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')
+  const day = stamp.slice(0, 8)
+  const scope = `${day}/${p.region}/s3/aws4_request`
+  const q: Record<string, string> = { ...query, 'X-Amz-Algorithm': 'AWS4-HMAC-SHA256', 'X-Amz-Credential': `${p.id}/${scope}`, 'X-Amz-Date': stamp, 'X-Amz-Expires': '60', 'X-Amz-SignedHeaders': 'host' }
+  const canonicalQuery = Object.keys(q).sort().map((k) => `${rfc3986(k)}=${rfc3986(q[k]!)}`).join('&')
+  const canonicalPath = path.split('/').map(rfc3986).join('/')
+  const canonical = `GET\n${canonicalPath}\n${canonicalQuery}\nhost:${url.host}\n\nhost\nUNSIGNED-PAYLOAD`
+  const toSign = `AWS4-HMAC-SHA256\n${stamp}\n${scope}\n${createHash('sha256').update(canonical).digest('hex')}`
+  const key = hmac(hmac(hmac(hmac(`AWS4${p.secret}`, day), p.region), 's3'), 'aws4_request')
+  return `${url.origin}${canonicalPath}?${canonicalQuery}&X-Amz-Signature=${hmac(key, toSign).toString('hex')}`
+}
+
 /** The store's own error text, the code and message it gave; never anything of the credentials. */
 export const bunStoreProbe: StoreProbe = async (p) => {
   const client = new S3Client({ accessKeyId: p.id, secretAccessKey: p.secret, endpoint: p.endpoint, region: p.region, bucket: p.bucket })
+  // a store with a private authority: Bun's S3 client takes its roots from the process alone (read at the start), so the request is the same list,
+  // signed here and sent by fetch with the authority given: a list of at most one key, as without one (the WAL trim's key may list and delete, never read)
+  if (p.ca) {
+    try {
+      const url = presignedRead(p, `/${p.bucket}`, { 'list-type': '2', 'max-keys': '1', prefix: p.prefix })
+      const res = await fetch(url, { tls: { ca: p.ca }, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) } as RequestInit)
+      const text = await res.text()
+      const code = /<Code>([^<]*)<\/Code>/.exec(text)?.[1] ?? ''
+      if (res.ok) return { ok: true }
+      const refused = /NoSuchBucket|InvalidAccessKeyId|SignatureDoesNotMatch|AccessDenied|InvalidBucketName|AuthorizationHeaderMalformed|PermanentRedirect/i.test(code)
+      const said = `${code || res.status}${/<Message>([^<]*)<\/Message>/.exec(text)?.[1] ? `: ${/<Message>([^<]*)<\/Message>/.exec(text)![1]}` : ''}`.replaceAll(p.secret, '<secret key>').replaceAll(p.id, '<key id>').slice(0, 300)
+      return { ok: false, refused, error: said }
+    } catch (e: any) {
+      return { ok: false, refused: false, error: `${String(e?.code ?? e?.name ?? '')}${e?.message ? `: ${String(e.message)}` : ''}`.replaceAll(p.secret, '<secret key>').replaceAll(p.id, '<key id>').slice(0, 300) }
+    }
+  }
   try {
     // a store that does not answer holds the pass no longer than this: it is said as not answered, never as a refusal
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -81,21 +126,23 @@ export const bunStoreProbe: StoreProbe = async (p) => {
 }
 
 /** For each piece's bucket and Secret, one request to the store: a bucket not found or credentials refused, with the store's error. */
-export async function storeProblems(r: Resolved, creds: Map<string, { id: string; secret: string }>, probe: StoreProbe): Promise<{ problems: string[]; unanswered: string[] }> {
+export async function storeProblems(r: Resolved, creds: Map<string, { id: string; secret: string }>, probe: StoreProbe, ca?: string): Promise<{ problems: string[]; unanswered: string[] }> {
   const problems: string[] = [], unanswered: string[] = []
   // each bucket and Secret once, all asked at the same time: a store that does not answer holds the pass for one wait, not one per bucket
   const asks = new Map<string, (typeof r.store.pageservers) & { id: string; secret: string }>()
-  for (const ref of [r.store.pageservers, r.store.safekeepers, r.store.records]) {
+  // the WAL trim lists and deletes in the safekeepers' bucket, with its own key when it has one: that key is asked for there
+  for (const ref of [r.store.pageservers, r.store.safekeepers, r.store.records, { ...r.store.safekeepers, credentialsSecret: r.store.walTrim }]) {
     const c = creds.get(ref.credentialsSecret)
     const once = `${ref.bucket}|${ref.credentialsSecret}`
     if (c && !asks.has(once)) asks.set(once, { ...ref, ...c })
   }
-  const answers = await Promise.all([...asks.values()].map(async (ref) => ({ ref, a: await probe({ endpoint: r.store.endpoint, region: r.store.region, bucket: ref.bucket, prefix: ref.prefix, id: ref.id, secret: ref.secret }) })))
+  const answers = await Promise.all([...asks.values()].map(async (ref) => ({ ref, a: await probe({ endpoint: r.store.endpoint, region: r.store.region, bucket: ref.bucket, prefix: ref.prefix, id: ref.id, secret: ref.secret, ...(ca ? { ca } : {}) }) })))
   for (const { ref, a } of answers) {
     if (a.ok) continue
     const said = `the store at ${r.store.endpoint} answered for the bucket ${ref.bucket} (with the Secret ${r.names.namespace}/${ref.credentialsSecret}): ${a.error}`
     if (a.refused) problems.push(`${said}: make the bucket, or set objectStore's bucket, endpoint or Secret to the store's`)
-    else unanswered.push(said)
+    // a certificate the platform does not trust is the one error here that the Platform itself can put right
+    else unanswered.push(/UNABLE_TO_VERIFY|SELF.SIGNED|CERT_|DEPTH_ZERO|certificate/i.test(a.error) ? `${said}: the store's certificate is not signed by an authority this platform trusts; put the authority's certificate in a ConfigMap in ${r.names.namespace} and name it in objectStore.ca${ca ? ' (the one named is not the authority of this certificate)' : ''}` : said)
   }
   return { problems, unanswered }
 }

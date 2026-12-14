@@ -11,6 +11,7 @@ export interface Schema {
   additionalProperties?: Schema | boolean
   enum?: (string | number)[]
   pattern?: string
+  maxLength?: number
   minimum?: number
   maximum?: number
   minItems?: number
@@ -65,6 +66,7 @@ export function check(schema: Schema, value: unknown, path = ''): string[] {
     case 'string':
       if (typeof value !== 'string') return [`${at}: is a string`]
       if (schema.pattern && !new RegExp(schema.pattern).test(value)) errors.push(`${at}: ${JSON.stringify(value)} does not match ${schema.pattern}`)
+      if (schema.maxLength !== undefined && value.length > schema.maxLength) errors.push(`${at}: is at most ${schema.maxLength} characters`)
       break
     case 'integer':
       if (!Number.isInteger(value)) return [`${at}: is a whole number`]

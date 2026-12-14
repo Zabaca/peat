@@ -26,7 +26,8 @@ export const DEFAULT_UPLOAD_CONCURRENCY = 4
 export const LAYER_BYTES = 128 * 1024 * 1024
 
 /** The limits on the uploads of one pageserver or one safekeeper (`objectStore.uploads`). */
-export interface UploadLimits { concurrency: number; maxMbit?: number }
+/** `requests` is not of the uploads: the most requests of any kind a piece has in flight at once (`objectStore.concurrency`, Neon's `concurrency_limit`). It rides in the same tail of a `remote_storage` setting. */
+export interface UploadLimits { concurrency: number; maxMbit?: number; requests?: number }
 
 /**
  * Why a pair of limits would have a layer ended by the request's timeout and sent again from its first byte, or null when it would not. The
@@ -50,14 +51,14 @@ export function uploadLimitsProblem(u: UploadLimits): string | null {
  * other keys.
  */
 export const uploadLimits = (u: UploadLimits): string =>
-  `, write_concurrency_limit=${u.concurrency}${u.maxMbit ? `, upload_bytes_per_second=${u.maxMbit * 125_000}` : ''}`
+  `, write_concurrency_limit=${u.concurrency}${u.maxMbit ? `, upload_bytes_per_second=${u.maxMbit * 125_000}` : ''}${u.requests ? `, concurrency_limit=${u.requests}` : ''}`
 
 /**
  * A safekeeper's command with the upload limits the Platform says now (`uploads`): only the end of its `--remote-storage` changes, so one made
  * before the limits existed, or under others, is given them without being made again. The command itself when it has no such end.
  */
 export const withUploadLimits = (script: string, u: UploadLimits): string =>
-  script.replace(/(--remote-storage "\{[^}"]*?)(?:, write_concurrency_limit=\d+)?(?:, upload_bytes_per_second=\d+)?(\}")/, (_m, a: string, b: string) => `${a}${uploadLimits(u)}${b}`)
+  script.replace(/(--remote-storage "\{[^}"]*?)(?:, write_concurrency_limit=\d+)?(?:, upload_bytes_per_second=\d+)?(?:, concurrency_limit=\d+)?(\}")/, (_m, a: string, b: string) => `${a}${uploadLimits(u)}${b}`)
 
 /** What a safekeeper pod asks for and may use: the platform's three at the start and every replacement the control layer makes. */
 export const SAFEKEEPER_RESOURCES = { requests: { cpu: '100m', memory: '128Mi' }, limits: { memory: '512Mi' } }
@@ -105,7 +106,7 @@ export interface SafekeeperOptions {
   /** The control layer's URL, for the empty-disk guard. */
   controlUrl: string
   /** The object store: its endpoint, bucket, region and the folder of the bucket the safekeepers write under. */
-  remote: { endpoint: string; bucket: string; region: string; prefix: string; uploads: UploadLimits }
+  remote: { endpoint: string; bucket: string; region: string; prefix: string; uploads: UploadLimits; /** The store's own certificate authority (a ConfigMap of the namespace and its entry). */ ca?: { configMap: string; key: string } }
   /** The Secret that holds the store's key for the safekeepers (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` entries), the Secret of Neon's public key and the one of the safekeepers' own token. */
   secrets: { store: string; auth: string; tokens: string }
   /** The nodeSelector and tolerations every platform pod carries (`placement` in names.ts). The pin to the machine is added to the selector here. */
@@ -130,6 +131,9 @@ export interface SafekeeperOptions {
  */
 export const hostDir = (path: string, create = false) => ({ path, type: create ? '' : 'Directory' })
 
+/** Where the store's authority is mounted in a safekeeper, and the bundle it is made into with the image's public roots (the Rust client reads its roots from the one file SSL_CERT_FILE names). */
+export const SK_STORE_CA_MOUNT = '/store-ca'
+export const SK_STORE_CA_BUNDLE = '/tmp/store-ca-bundle.pem'
 /** The command the container runs: the guard, then the safekeeper. */
 export function safekeeperScript(o: Pick<SafekeeperOptions, 'id' | 'namespace' | 'controlUrl' | 'remote' | 'walBackupParallelJobs'>): string {
   return `set -eu
@@ -153,7 +157,7 @@ if [ -f $d/identity ] && [ "$(cat $d/identity)" != "$id" ]; then
   exit 1
 fi
 echo "$id" > $d/identity
-exec /usr/local/bin/safekeeper -D $d --id "$id" \\
+${o.remote.ca ? `{ cat /etc/ssl/certs/ca-certificates.crt; echo; cat ${SK_STORE_CA_MOUNT}/${o.remote.ca.key}; } > ${SK_STORE_CA_BUNDLE}\nexport SSL_CERT_FILE=${SK_STORE_CA_BUNDLE}\n` : ''}exec /usr/local/bin/safekeeper -D $d --id "$id" \\
   --listen-pg 0.0.0.0:5454 --listen-http 0.0.0.0:7676 \\
   --advertise-pg "safekeeper-w\${id}-0.safekeeper.${o.namespace}.svc.cluster.local:5454" \\
   --availability-zone "sk-\${id}" \\
@@ -219,10 +223,11 @@ export function safekeeperStatefulSet(o: SafekeeperOptions): Record<string, any>
                 { name: 'volume', mountPath: '/vol' },
                 { name: 'auth', mountPath: '/auth' },
                 { name: 'tok', mountPath: '/tok' },
+                ...(o.remote.ca ? [{ name: 'store-ca', mountPath: SK_STORE_CA_MOUNT, readOnly: true }] : []),
               ],
             },
           ],
-          volumes: [volume, { name: 'auth', secret: { secretName: o.secrets.auth } }, { name: 'tok', secret: { secretName: o.secrets.tokens } }],
+          volumes: [volume, { name: 'auth', secret: { secretName: o.secrets.auth } }, { name: 'tok', secret: { secretName: o.secrets.tokens } }, ...(o.remote.ca ? [{ name: 'store-ca', configMap: { name: o.remote.ca.configMap, items: [{ key: o.remote.ca.key, path: o.remote.ca.key }] } }] : [])],
         },
       },
     },

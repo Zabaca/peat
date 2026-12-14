@@ -11,7 +11,8 @@ import { ok, pathOf, serverApply, serverApplyPreview, type Kube } from '../kube'
 import { NONCE_ANNOTATION, Owned } from './owned'
 import { issuerCaFindings, keyProblems, makeMissing, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
 import { issuerProblems, podReasons, secretProblems, storeProblems, type StoreProbe } from './prereqs'
-import { choosePlacements, imagesOf, resolve, specOf, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved } from './platform'
+import { choosePlacements, imagesOf, resolve, sameStore, specOf, storeIdentity, withRecordedStore, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved, type StoreIdentity } from './platform'
+import { haltedAt, stopPass, type StopState } from './stop'
 import { storageOf, type Storage } from './storage'
 import { UNRECORDED, decide, identicalImages, imagesFor, pageserverOf, sameImages, settingsOf, stepApplies, stepsOf, type UpgradeState } from './upgrade'
 import { piecesOf, podReady, runStep, safekeeperOps, safekeeperOutdated } from './upgrade-run'
@@ -345,9 +346,12 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const ordered = [...all].sort((a, b) => String(a.metadata.creationTimestamp).localeCompare(String(b.metadata.creationTimestamp)) || a.metadata.name.localeCompare(b.metadata.name))
   const p = ordered[0]!
   for (const other of ordered.slice(1)) await writeStatus(k, other, { phase: 'Failed', message: `a cluster holds one platform: ${p.metadata.name} is the one acted on` })
-  const done = async (phase: string, message: string, more: Record<string, unknown> = {}, counts = { applied: 0, pruned: 0, refused: [] as string[] }): Promise<PassResult> => {
+  // said at the end of every message: a stop that was asked for and waits (set once the stop's pass has run)
+  let tail = ''
+  const done = async (phase: string, said: string, more: Record<string, unknown> = {}, counts = { applied: 0, pruned: 0, refused: [] as string[] }): Promise<PassResult> => {
     // the first time it is Ready, kept: from then on it is a platform that has run, never a first install
     const first = phase === 'Ready' && !(p.status as any)?.firstReadyAt ? { firstReadyAt: now.toISOString() } : {}
+    const message = said + tail
     await writeStatus(k, p, { phase, message, ...more, ...first })
     return { platform: p.metadata.name, phase, message, ...counts }
   }
@@ -363,7 +367,16 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   await liftBudgetsOfAbsentControl(k, (p.status as any)?.namespaces?.platform, recordedComputes, now).catch((e) => console.log(`budgets: ${String(e).slice(0, 200)}`))
   const checked = specOf(p)
   if ('errors' in checked) return failed(`the Platform is not valid: ${checked.errors.join('; ')}`, recordedComputes)
-  const spec = checked.spec
+  const asked = checked.spec
+  // the store: a platform that has run keeps the store it recorded until it is stopped; a change of it (the endpoint, a bucket, a Secret, the
+  // authority) is applied only while it is Stopped, and from the start that follows (stop.ts)
+  const st0 = (p.status ?? {}) as any
+  const stopState = st0.stop as StopState | undefined
+  const recorded = st0.store as Partial<StoreIdentity> | undefined
+  const storeChanged = Boolean(st0.firstReadyAt && recorded && !sameStore(storeIdentity(asked), recorded))
+  const storeApplies = !storeChanged || stopState?.phase === 'stopped'
+  const spec = storeChanged && !storeApplies ? withRecordedStore(asked, recorded!) : asked
+  const storeNote = storeChanged && !storeApplies ? `; the store in the Platform (${asked.objectStore.endpoint}) is not applied: the platform keeps running on the store it has (${spec.objectStore.endpoint}) until it is stopped (set stopped to true, wait for Stopped, then set it false: guide, Moving the store)` : ''
   // the operator's own namespace holds its record of what it made: none of the platform's may be it
   const mine = Object.entries(spec.namespaces).find(([, ns]) => ns === k.namespace)
   if (mine) return failed(`the Platform is not valid: namespaces.${mine[0]}: ${k.namespace} is the operator's own namespace; the platform needs namespaces of its own`, recordedComputes)
@@ -454,7 +467,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const st = (p.status ?? {}) as any
   const firstInstall = !st.firstReadyAt && !st.release && !st.upgrade
   if (!outside.length && deps.storeProbe && firstInstall) {
-    const store = await storeProblems(r, secrets.creds, deps.storeProbe)
+    const store = await storeProblems(r, secrets.creds, deps.storeProbe, secrets.ca)
     outside.push(...store.problems)
     for (const u of store.unanswered) console.log(`the store check: ${u}`)
   }
@@ -489,6 +502,25 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // the release is recorded under the spec's name)
   const unstartable = seeded?.disagree.length ? `the pieces do not all run the same images (${seeded.disagree.slice(0, 4).join('; ')}): nothing is recorded or started until they do`
     : running?.release === UNRECORDED && !sameImages(running.images, r.images) ? `the pieces run images no release records (storage ${running.images.storage}, control ${running.images.control}): pin spec.images to what runs (the release is then recorded under the spec's name), then change it` : ''
+  // a stop or a start (spec.stopped): the phase it is in decides which pieces are held at nothing, and an upgrade neither starts nor goes on meanwhile
+  const stop = await stopPass(k, r, {
+    wanted: asked.stopped === true,
+    state: stopState,
+    busy: Boolean(status.upgrade && !status.upgrade.complete),
+    now,
+    storeChanged,
+    storeCheck: async () => {
+      if (!deps.storeProbe) return []
+      const found = await storeProblems(r, secrets.creds, deps.storeProbe, secrets.ca)
+      return [...found.problems, ...found.unanswered]
+    },
+    piecesNotReady: async () => (await pieces(k, r, render(r, keys))).filter((x) => !x.ready).map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`),
+    storage: () => (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!)))(r, keys),
+    begin: async (state) => { await writeStatus(k, p, { stop: state, store: storeIdentity(spec) }) },
+  })
+  r.halted = haltedAt(stop.state?.phase)
+  tail = stop.refusal ? `; ${stop.refusal}` : ''
+  const stopActive = stop.state !== undefined || stop.finishedStart === true
   const sks = await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`)
   const skNames = sks.status === 200 ? (sks.json.items as any[]).map((x) => String(x.metadata.name)) : []
   // a safekeeper is the control layer's StatefulSet, made once from the placement of its day: one made before the machines' label or taint
@@ -540,8 +572,9 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   }
   const canon = (x: unknown): string => JSON.stringify(x, (_k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v))
   const templateChanges = async (m: Manifest): Promise<boolean> => {
-    // a platform that has never been Ready serves nothing yet: its install changes its pieces freely
-    if (!status.firstReadyAt) return false
+    // a platform that has never been Ready serves nothing yet: its install changes its pieces freely; a stopped one, and one that is starting,
+    // runs no piece to move, so every piece starts on the template as it is now
+    if (!status.firstReadyAt || stopActive) return false
     const now2 = await k.request('GET', pathOf(m))
     if (now2.status !== 200) return false
     // an object the operator did not make is refused by the apply, whatever its template: never a piece to move
@@ -553,12 +586,12 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const under = status.upgrade && !status.upgrade.complete ? (status.upgrade as UpgradeState) : undefined
   // read while no upgrade of release is under way (it holds each piece to its own step by itself): the pieces rendered at what runs
   const changed: string[] = []
-  if (!under || settingsOf(under)) {
+  if (!stopActive && (!under || settingsOf(under))) {
     const base = under?.toImages ?? running?.images ?? r.images
     for (const m of render(r, keys, () => base)) { const s = stepOfWorkload(m); if (s && !changed.includes(s) && (await templateChanges(m))) changed.push(s) }
     for (const x of skToPlace) changed.push(String(x.metadata.name))
   }
-  const decision = decide({ release: spec.release, images: r.images, running, state: status.upgrade as UpgradeState | undefined, steps: stepsOf(r.placements.pageservers.map((x) => x.id), skNames), changed, retry: spec.requests?.retry, quietHours: spec.upgrades.quietHours, now })
+  const decision: ReturnType<typeof decide> = stopActive ? { kind: 'none' } : decide({ release: spec.release, images: r.images, running, state: status.upgrade as UpgradeState | undefined, steps: stepsOf(r.placements.pageservers.map((x) => x.id), skNames), changed, retry: spec.requests?.retry, quietHours: spec.upgrades.quietHours, now })
   // an upgrade (none under way: one finished keeps complete) does not start from pieces it cannot start from
   const startHeld = (!status.upgrade || status.upgrade.complete) && decision.kind !== 'none' && decision.kind !== 'finish' && Boolean(unstartable)
   let upgrade: UpgradeState | undefined = decision.kind === 'none' || startHeld ? undefined : decision.state
@@ -633,11 +666,13 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // told when it trips, once (the status written below carries `stopped`, so the next pass does not tell it again): `kubectl describe platform` and `kubectl get events` show it
   if (!rolloversStopped) toldStop = ''
   else if (!status.rollover?.stopped && toldStop !== rolloversStopped.message) { toldStop = rolloversStopped.message; await tellPlatform(k, p, 'RolloverStopped', rolloversStopped.message) }
-  const more = { pieces: ps, survives: r.survives, rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}) }
+  // the store recorded is the one the pieces run on: written while none is under way, and by the stop's own pass before a start begins (stop.ts, `begin`); a refused stop is said beside the status
+  const more = { pieces: ps, survives: r.survives, rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}), stop: stop.state ?? null, ...(stop.state ? {} : { store: storeIdentity(spec) }) }
   // while an upgrade is under way no one release is what every piece runs: status.release is cleared until it ends (the upgrade holds both ends)
   const midway = live ? { release: null, images: null } : {}
   // a change of settings reads as one: it has one release at both ends, and no way back of its own
   const ofSettings = Boolean(live && settingsOf(live)) || (decision.kind === 'finish' && settingsOf(decision.state))
+  if (stop.phase) return done(stop.phase, stop.message + (stop.phase === 'Stopped' ? '' : storeNote), { ...more, ...midway }, counts)
   if (live?.halted && ofSettings) return done('Halted', `the change of settings on ${live.to} halted at ${live.halted.step}: ${live.halted.reason}. peat retry goes on from there`, { ...more, ...midway }, counts)
   if (decision.kind === 'pause' && live && ofSettings) return done('Paused', `the change of settings on ${live.to} waits for the quiet hours (${decision.window}) to end: ${live.steps.length - live.moved.length} of ${live.steps.length} pieces still to change`, { ...more, ...midway }, counts)
   if (live && ofSettings) return done('Upgrading', `a change of settings on ${live.to}, one piece at a time: ${stepMessage}`, { ...more, ...midway }, counts)
@@ -659,7 +694,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // a Platform made before the cache's ceiling was each database's own holds a stored default in computes.cache: it is not read, and the status says so
   const cacheNote = spec.computes.cache !== undefined && quantityBytes(spec.computes.cache) !== 0 ? `; computes.cache (${spec.computes.cache}) is not read any more, only 0 (the cache off) is: a compute's cache is as large as its database's ceiling (the most of its range, or the top of its step for a fixed size), and computes.cacheMax is the bound an operator sets` : ''
   const heldNote = heldBack.length ? `; ${heldBack.join(', ')} ${heldBack.length > 1 ? 'keep their' : 'keeps its'} running settings until a step applies the change` : ''
-  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + heldNote + cacheNote + mapNote + apiNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
+  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + heldNote + cacheNote + mapNote + apiNote + storeNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
   // the release every piece runs, recorded once all are ready on it, whatever is refused: what the next upgrade starts from; never a
   // release no record names, nor images the pieces do not agree on (the images recorded under the release recorded)
   const record = !notReady.length && !status.release && (decision.kind === 'none' || startHeld) && !unstartable && running?.release !== UNRECORDED
