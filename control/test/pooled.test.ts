@@ -346,7 +346,7 @@ describe('the pooler\'s keeper', () => {
 })
 
 describe('the front door at a pooled name', () => {
-  async function door(opts: { ensure?: (db: string) => Promise<{ ok: true } | { ok: false; error: string }>; own?: Record<string, number>; maxClients?: number; poolClosesOnData?: boolean } = {}) {
+  async function door(opts: { ensure?: (db: string) => Promise<{ ok: true } | { ok: false; error: string }>; own?: Record<string, number>; maxClients?: number; poolClosesOnData?: boolean; handshakeMs?: number } = {}) {
     const ca = newCa()
     const leaf = newLeaf(ca, ['orders-pooled.peat-db.svc'], new Date(), 90)
     const [frontPort, poolPort] = [await freePort(), await freePort()]
@@ -363,6 +363,7 @@ describe('the front door at a pooled name', () => {
         cert: async (db) => (db === 'orders' ? { cert: leaf.certPem, key: leaf.keyPem } : null),
         upstream: { host: '127.0.0.1', port: poolPort },
         maxClients: opts.maxClients,
+        handshakeMs: opts.handshakeMs,
       },
     })
     closers.push(() => front.close())
@@ -377,6 +378,7 @@ describe('the front door at a pooled name', () => {
       raw.write(SSL_REQUEST)
       await new Promise<void>((resolve) => raw.once('data', () => resolve()))
       const tls = tlsConnect({ socket: raw, servername: name, ca: ca.certPem })
+      tls.on('error', () => {})
       closers.push(() => tls.destroy())
       return tls
     }
@@ -457,6 +459,24 @@ describe('the front door at a pooled name', () => {
     for (let i = 0; i < 100 && !tls.destroyed; i++) { tls.write(Buffer.from('X\0\0\0\x04')); await new Promise((res) => setTimeout(res, 1)) }
     await new Promise((res) => setTimeout(res, 200))
     expect(errors.filter((e) => /ECONNRESET|EPIPE/.test(e))).toEqual([])
+  })
+  test('a pooled connection that does not get its startup message sent in the handshake time (a client that stops in the handshake, or after it) is ended, and its place is free again', async () => {
+    const d = await door({ maxClients: 1, handshakeMs: 300 })
+    const stuck = await d.client('orders-pooled.peat-db.svc')
+    await secure(stuck) // the handshake done, and nothing more sent
+    const t0 = Date.now()
+    await new Promise((res) => setTimeout(res, 100))
+    // the place is taken: another connection is refused
+    const other = await d.client('orders-pooled.peat-db.svc')
+    other.on('error', () => {})
+    expect(await secure(other).then(() => false, () => true)).toBe(true)
+    expect(d.front.counts.refusedFull).toBe(1)
+    await new Promise((res) => setTimeout(res, 700))
+    expect(Date.now() - t0).toBeGreaterThan(300)
+    // the stuck one is gone (the door ended it), and one more is taken
+    const again = await d.client('orders-pooled.peat-db.svc')
+    await secure(again)
+    expect(again.authorized).toBe(true)
   })
   test('a door that holds as many pooled connections as the pooler takes refuses one more before any TLS is made for it, and takes one again when a connection ends', async () => {
     const d = await door({ maxClients: 2 })

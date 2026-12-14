@@ -79,7 +79,7 @@ rolled for a step either: it is stale, and the same restart hours replace it.
 
 - **Fixed size:** the step of that size. `peat resize orders --memory 6Gi` puts the database in step 4 (4 to 8 GiB) at its next start, or at once by a [warm rollover](rollover.md) when it is awake.
 - **A range** (`--min` and `--max`): the step is the one holding what the database held, inside the range; the connection limit is the
-  step's, cut to the most the database may have. A database whose range is inside one step always starts in that step.
+  step's, cut to the most the database may have (at a start; a [warm rollover](rollover.md) keeps the higher limit of the compute it replaces). A database whose range is inside one step always starts in that step.
 - **What it held:** every start looks at the most memory the database needed for 15 minutes in a row in its last awake period (what its
   sessions held, or the data it read, whichever was more) and takes the step holding that, never below its least or past its most. A
   database that has not been awake for 15 minutes, or never held more than the step below, starts in the step of its least.
