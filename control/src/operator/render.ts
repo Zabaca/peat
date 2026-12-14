@@ -86,7 +86,21 @@ function policy(r: Resolved, namespace: string, app: string, ingress: { from: un
 }
 const secretEnv = (name: string, secret: string, key: string) => ({ name, valueFrom: { secretKeyRef: { name: secret, key } } })
 const storeEnv = (secret: string) => [secretEnv('AWS_ACCESS_KEY_ID', secret, 'AWS_ACCESS_KEY_ID'), secretEnv('AWS_SECRET_ACCESS_KEY', secret, 'AWS_SECRET_ACCESS_KEY')]
-const remoteStorage = (r: Resolved, s: { bucket: string; prefix: string }) => `{ endpoint='${r.store.endpoint}', bucket_name='${s.bucket}', bucket_region='${r.store.region}', prefix_in_bucket='${s.prefix}', timeout='20m' }`
+const remoteStorage = (r: Resolved, s: { bucket: string; prefix: string }) => `{ endpoint='${r.store.endpoint}', bucket_name='${s.bucket}', bucket_region='${r.store.region}', prefix_in_bucket='${s.prefix}', timeout='20m'${r.store.concurrency ? `, concurrency_limit=${r.store.concurrency}` : ''} }`
+/**
+ * The store's own certificate authority (objectStore.ca): a ConfigMap of the platform namespace, mounted into every piece that reaches the store. The Rust
+ * pieces read their trusted roots from the one file SSL_CERT_FILE names, and from it alone, so each makes a bundle of the image's public roots and the given
+ * certificate before it starts, and is given the bundle's path; the control layer's runtime takes extra roots in addition to its own (NODE_EXTRA_CA_CERTS).
+ * The ConfigMap's entry is a name the schema holds to a file name, so it is safe in a shell line.
+ */
+export const STORE_CA_MOUNT = '/store-ca'
+export const STORE_CA_BUNDLE = '/tmp/store-ca-bundle.pem'
+const SYSTEM_ROOTS = '/etc/ssl/certs/ca-certificates.crt'
+export const storeCaVolume = (r: Resolved) => (r.store.ca ? [{ name: 'store-ca', configMap: { name: r.store.ca.configMap, items: [{ key: r.store.ca.key, path: r.store.ca.key }] } }] : [])
+export const storeCaMount = (r: Resolved) => (r.store.ca ? [{ name: 'store-ca', mountPath: STORE_CA_MOUNT, readOnly: true }] : [])
+/** The shell lines that make the bundle of a Rust piece (the storage image's public roots, then the store's authority); none without objectStore.ca. */
+export const storeCaBundle = (r: Resolved) => (r.store.ca ? `{ cat ${SYSTEM_ROOTS}; echo; cat ${STORE_CA_MOUNT}/${r.store.ca.key}; } > ${STORE_CA_BUNDLE}\n` : '')
+export const storeCaEnv = (r: Resolved) => (r.store.ca ? [{ name: 'SSL_CERT_FILE', value: STORE_CA_BUNDLE }] : [])
 /** A pod on the platform's machines: the label selected, the taint tolerated, no service account token unless it calls the API, no service links. */
 function platformPod(names: Names, extra: Record<string, any> = {}, apiAccess = false) {
   const p = placement(names)
@@ -176,7 +190,7 @@ export function broker(r: Resolved, image = r.images.storage): Manifest[] {
     service(r, 'storage-broker', 'storage-broker', [{ name: 'grpc', port: PORTS.brokerGrpc }]),
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'storage-broker', r.names.namespace),
-      spec: { replicas: 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: controllerPod(r, {
+      spec: { replicas: r.halted.controller ? 0 : 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: controllerPod(r, {
         nodeSelector: pinTo(r.placements.controller),
         containers: [{ name: 'storage-broker', image, command: ['/usr/local/bin/storage_broker', '--listen-addr', `0.0.0.0:${PORTS.brokerGrpc}`], ports: [{ containerPort: PORTS.brokerGrpc }], resources: { requests: { cpu: '50m', memory: '32Mi' }, limits: { memory: '128Mi' } }, readinessProbe: { tcpSocket: { port: PORTS.brokerGrpc }, periodSeconds: 5 } }],
       }) } },
@@ -218,13 +232,15 @@ export function controller(r: Resolved, image = r.images.storage): Manifest[] {
     ] : []),
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'storage-controller', n.namespace),
-      spec: { replicas: 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: controllerPod(r, {
+      spec: { replicas: r.halted.controller ? 0 : 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: controllerPod(r, {
         serviceAccountName: CONTROLLER_ACCOUNT,
         nodeSelector: pinTo(r.placements.controller),
+        ...(r.store.ca && kubernetes ? { volumes: storeCaVolume(r) } : {}),
         containers: [{
           name: 'storage-controller', image,
-          command: ['/usr/local/bin/storage_controller', '--listen', `0.0.0.0:${PORTS.controller}`, ...records, '--control-plane-url', `http://peat-control.${n.namespace}.svc:${PORTS.control}/hook`, '--timelines-onto-safekeepers', `--timeline-safekeeper-count=${r.spec.safekeepers.count}`, '--handle-ps-local-disk-loss', '--max-warming-up-interval=30s'],
-          env: [...recordsEnv, secretEnv('PUBLIC_KEY', SECRETS.authPublic, 'auth_public_key.pem'), secretEnv('PAGESERVER_JWT_TOKEN', t, 'storcon_to_pageservers.jwt'), secretEnv('SAFEKEEPER_JWT_TOKEN', t, 'storcon_to_safekeepers.jwt'), secretEnv('CONTROL_PLANE_JWT_TOKEN', t, 'storcon_to_control_plane.jwt'), secretEnv('PEER_JWT_TOKEN', t, 'storcon_peer.jwt')],
+          command: [...(r.store.ca && kubernetes ? ['/bin/sh', '-c', `set -eu\n${storeCaBundle(r)}exec "$@"`, 'sh'] : []), '/usr/local/bin/storage_controller', '--listen', `0.0.0.0:${PORTS.controller}`, ...records, '--control-plane-url', `http://peat-control.${n.namespace}.svc:${PORTS.control}/hook`, '--timelines-onto-safekeepers', `--timeline-safekeeper-count=${r.spec.safekeepers.count}`, '--handle-ps-local-disk-loss', '--max-warming-up-interval=30s'],
+          ...(r.store.ca && kubernetes ? { volumeMounts: storeCaMount(r) } : {}),
+          env: [...(kubernetes ? storeCaEnv(r) : []), ...recordsEnv, secretEnv('PUBLIC_KEY', SECRETS.authPublic, 'auth_public_key.pem'), secretEnv('PAGESERVER_JWT_TOKEN', t, 'storcon_to_pageservers.jwt'), secretEnv('SAFEKEEPER_JWT_TOKEN', t, 'storcon_to_safekeepers.jwt'), secretEnv('CONTROL_PLANE_JWT_TOKEN', t, 'storcon_to_control_plane.jwt'), secretEnv('PEER_JWT_TOKEN', t, 'storcon_peer.jwt')],
           ports: [{ containerPort: PORTS.controller }],
           resources: { requests: { cpu: '50m', memory: r.spec.controller.memory.request }, limits: { memory: r.spec.controller.memory.limit } },
           readinessProbe: { httpGet: { path: '/status', port: PORTS.controller }, periodSeconds: 5 },
@@ -240,6 +256,8 @@ export function controller(r: Resolved, image = r.images.storage): Manifest[] {
  * registers itself with the controller from) and REFUSES when the directory already holds another node's identity. It restarts only when
  * its pod is deleted (OnDelete): an image change never restarts two at once, and an upgrade restarts each in turn, drained first.
  */
+/** How long a pageserver has to flush and upload when it is stopped. */
+export const PAGESERVER_GRACE_S = 300
 export function pageserver(r: Resolved, at: { id: number; node: string }, image = r.images.storage): Manifest {
   const n = r.names
   const id = at.id
@@ -251,7 +269,7 @@ export function pageserver(r: Resolved, at: { id: number; node: string }, image 
   const script = `set -eu
 id=${id}
 mkdir -p /vol/neon
-if [ -f /vol/neon/identity.toml ] && [ "$(cat /vol/neon/identity.toml)" != "id=$id" ]; then
+${storeCaBundle(r)}if [ -f /vol/neon/identity.toml ] && [ "$(cat /vol/neon/identity.toml)" != "id=$id" ]; then
   echo "refusing to start: this directory belongs to $(cat /vol/neon/identity.toml), not id=$id" >&2
   exit 1
 fi
@@ -280,19 +298,22 @@ printf '{"host":"%s","http_host":"%s","http_port":${PORTS.pageserverHttp},"port"
   return {
     apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: meta(r, pageserverPiece(id), n.namespace),
     spec: {
-      serviceName: 'pageserver', replicas: 1, updateStrategy: { type: 'OnDelete' }, selector: { matchLabels: labels },
+      serviceName: 'pageserver', replicas: r.halted.pageservers ? 0 : 1, updateStrategy: { type: 'OnDelete' }, selector: { matchLabels: labels },
       template: { metadata: { labels }, spec: platformPod(n, {
         nodeSelector: pinTo(at.node),
+        // a stop (spec.stopped) ends it by SIGTERM: it flushes what it holds and uploads it to the store within this time, and a platform whose
+        // store is moved starts on a copy made after that (Kubernetes' own 30 s is short for a pageserver with a backlog on a slow line)
+        terminationGracePeriodSeconds: PAGESERVER_GRACE_S,
         initContainers: [
           // the volume's root too is the pageserver's (uid 1000): a pageserver whose folder was wiped under it makes it again as it restarts
           { name: 'prep', image, securityContext: { runAsUser: 0 }, command: ['/bin/sh', '-c', 'set -eu; chown 1000:1000 /vol; mkdir -p /vol/neon; chown 1000:1000 /vol/neon'], volumeMounts: [{ name: 'volume', mountPath: '/vol' }] },
-          { name: 'config', image, env: [{ name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }], command: ['/bin/sh', '-c'], args: [script], volumeMounts: [{ name: 'volume', mountPath: '/vol' }, { name: 'tok', mountPath: '/tok' }] },
+          { name: 'config', image, env: [{ name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }], command: ['/bin/sh', '-c'], args: [script], volumeMounts: [{ name: 'volume', mountPath: '/vol' }, { name: 'tok', mountPath: '/tok' }, ...storeCaMount(r)] },
         ],
         containers: [{
           name: 'pageserver', image,
           // the config script again before the pageserver (the same identity guard): a restart after the folder was wiped writes it afresh, as
           // a pod made again would, and the pageserver re-attaches its tenants from the controller
-          env: [...storeEnv(r.store.pageservers.credentialsSecret), secretEnv('NEON_AUTH_TOKEN', SECRETS.pageserverTokens, 'pageserver_to_safekeepers.jwt'), { name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }],
+          env: [...storeEnv(r.store.pageservers.credentialsSecret), ...storeCaEnv(r), secretEnv('NEON_AUTH_TOKEN', SECRETS.pageserverTokens, 'pageserver_to_safekeepers.jwt'), { name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }],
           command: ['/bin/sh', '-c', `${script}exec /usr/local/bin/pageserver -D /vol/neon\n`],
           ports: [{ containerPort: PORTS.pageserverPg }, { containerPort: PORTS.pageserverHttp }],
           resources: { requests: { cpu: '500m', memory: r.spec.pageservers.memory.request }, limits: { memory: r.spec.pageservers.memory.limit } },
@@ -300,12 +321,13 @@ printf '{"host":"%s","http_host":"%s","http_port":${PORTS.pageserverHttp},"port"
           // its folder or its identity gone under it (a volume wiped, a disk replaced): the kubelet restarts it, and the command above makes them again
           // 5 s for each look, three missed in a row (30 to 35 s): a stall of the disk is not taken for a wipe
           livenessProbe: { exec: { command: ['/bin/sh', '-c', 'test -f /vol/neon/identity.toml'] }, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3 },
-          volumeMounts: [{ name: 'volume', mountPath: '/vol' }, { name: 'auth', mountPath: '/auth' }, { name: 'tok', mountPath: '/tok' }],
+          volumeMounts: [{ name: 'volume', mountPath: '/vol' }, { name: 'auth', mountPath: '/auth' }, { name: 'tok', mountPath: '/tok' }, ...storeCaMount(r)],
         }],
         volumes: [
           { name: 'volume', hostPath: hostDir(vol.path, vol.create) },
           { name: 'auth', secret: { secretName: SECRETS.authPublic } },
           { name: 'tok', secret: { secretName: SECRETS.pageserverTokens } },
+          ...storeCaVolume(r),
         ],
       }) },
     },
@@ -414,6 +436,9 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'S3_BUCKET', value: sk.bucket },
     { name: 'S3_PREFIX', value: sk.prefix },
     { name: 'S3_REGION', value: r.store.region },
+    // the store's own authority: this layer's runtime trusts it in addition to its own roots (the WAL trim's client), and the safekeepers it makes are given it and the cap on their requests
+    ...(r.store.ca ? [{ name: 'NODE_EXTRA_CA_CERTS', value: `${STORE_CA_MOUNT}/${r.store.ca.key}` }, { name: 'S3_CA_CONFIGMAP', value: r.store.ca.configMap }, { name: 'S3_CA_KEY', value: r.store.ca.key }] : []),
+    ...(r.store.concurrency ? [{ name: 'S3_CONCURRENCY', value: String(r.store.concurrency) }] : []),
     { name: 'WAL_TRIM_EVERY_S', value: '3600' },
     // the safekeepers: the control layer makes the first ones when none exists and replaces a lost one after 30 minutes away
     { name: 'SAFEKEEPER_SEED', value: r.placements.safekeepers.map((m) => `${m.id}=${m.node}`).join(',') },
@@ -486,7 +511,7 @@ export function control(r: Resolved, images = r.images): Manifest[] {
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'peat-control', n.namespace),
       spec: {
-        replicas: r.spec.control.replicas, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }, selector: { matchLabels: labels },
+        replicas: r.halted.control ? 0 : r.spec.control.replicas, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }, selector: { matchLabels: labels },
         // `peat-ha` marks the pods the control layer replaces at once when their machine is declared dead
         template: { metadata: { labels: { ...labels, 'peat-ha': 'true' } }, spec: platformPod(n, {
           serviceAccountName: CONTROL_ACCOUNT,
@@ -497,9 +522,9 @@ export function control(r: Resolved, images = r.images): Manifest[] {
             name: 'control', image: images.control, args: ['control'], env: controlEnv(r, images), ports: [{ containerPort: PORTS.control }],
             resources: { requests: { cpu: '20m', memory: r.spec.control.memory.request }, limits: { memory: r.spec.control.memory.limit } },
             securityContext: RESTRICTED_CONTAINER, readinessProbe: probe, livenessProbe: { ...probe, failureThreshold: 10 },
-            volumeMounts: [{ name: 'key', mountPath: '/keys', readOnly: true }, ...(ca ? [{ name: 'ca', mountPath: '/ca', readOnly: true }] : []), { name: 'tmp', mountPath: '/tmp' }],
+            volumeMounts: [{ name: 'key', mountPath: '/keys', readOnly: true }, ...(ca ? [{ name: 'ca', mountPath: '/ca', readOnly: true }] : []), ...storeCaMount(r), { name: 'tmp', mountPath: '/tmp' }],
           }],
-          volumes: [{ name: 'key', secret: { secretName: SECRETS.controlKey } }, ...(ca ? [{ name: 'ca', secret: { secretName: ca } }] : []), { name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }],
+          volumes: [{ name: 'key', secret: { secretName: SECRETS.controlKey } }, ...(ca ? [{ name: 'ca', secret: { secretName: ca } }] : []), ...storeCaVolume(r), { name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }],
         }, true) },
       },
     },
@@ -548,7 +573,7 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'peat-gateway', n.gatewayNamespace),
       spec: {
-        replicas: r.spec.gateways.count, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }, selector: { matchLabels: labels },
+        replicas: r.halted.gateways ? 0 : r.spec.gateways.count, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }, selector: { matchLabels: labels },
         template: { metadata: { labels: { ...labels, 'peat-ha': 'true' } }, spec: platformPod(n, {
           ...twoMachines(r.spec.spread, labels),
           tolerations: LEAVE_A_DEAD_MACHINE,

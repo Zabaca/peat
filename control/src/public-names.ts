@@ -189,6 +189,8 @@ const CODE_PROPERTIES = new Set([
   'host', // a database's host (status.host)
   'storage', // the storage image (images.storage)
   'direct', // a wake's direct dial (wake.direct)
+  'ca', // the store's authority (objectStore.ca)
+  'store', // the store the pieces run on, recorded (status.store)
 ])
 
 /** The findings of one file. `path` is relative to the folder scanned; `exists` says whether a path relative to the repository's root is in it. */

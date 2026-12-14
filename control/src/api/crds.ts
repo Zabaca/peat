@@ -45,7 +45,7 @@ export function crds(): Record<string, unknown>[] {
         storage: true,
         subresources: { status: {} },
         additionalPrinterColumns: COLUMNS[kind],
-        schema: { openAPIV3Schema: { type: 'object', description: k.spec.description, required: ['spec'], properties: { apiVersion: { type: 'string' }, kind: { type: 'string' }, metadata: { type: 'object' }, spec: structural(k.spec), status: structural(k.status) } } },
+        schema: { openAPIV3Schema: { type: 'object', description: k.spec.description, required: ['spec'], ...(k.validations ? { 'x-kubernetes-validations': k.validations } : {}), properties: { apiVersion: { type: 'string' }, kind: { type: 'string' }, metadata: { type: 'object' }, spec: structural(k.spec), status: structural(k.status) } } },
       }],
     },
   }))

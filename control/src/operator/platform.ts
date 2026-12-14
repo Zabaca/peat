@@ -1,7 +1,7 @@
 // A Platform object made ready to act on: its defaults filled in, checked, its images named, its names (src/names.ts), and the machine of
 // each pinned piece chosen. Pure: the operator reads the cluster (the labelled nodes, its own record of placements) and passes what it read.
 import { check, withDefaults } from '../api/schema'
-import { platformSpec, type Platform, type PlatformSpec, type Store } from '../api/v1alpha1'
+import { platformSpec, STORE_FIELDS, type Platform, type PlatformSpec, type Store } from '../api/v1alpha1'
 import { DEFAULT_NAMES, type Names, type Taint } from '../names'
 
 /** A release and its images: what each piece is stamped with and runs. */
@@ -58,12 +58,31 @@ export interface Placements {
   controller: string
 }
 
+/** The pieces a stop holds at nothing (stop.ts says when). */
+export interface Halted { gateways: boolean; control: boolean; controller: boolean; pageservers: boolean }
+export const NOT_HALTED: Halted = { gateways: false, control: false, controller: false, pageservers: false }
+
+/** The fields of objectStore that say which store the pieces run on, as the status records them (an absent one is null). */
+export type StoreIdentity = Record<(typeof STORE_FIELDS)[number], unknown>
+export const storeIdentity = (spec: PlatformSpec): StoreIdentity => Object.fromEntries(STORE_FIELDS.map((f) => [f, (spec.objectStore as Record<string, unknown>)[f] ?? null])) as StoreIdentity
+const canonical = (v: unknown): unknown => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v as Record<string, unknown>).filter(([, x]) => x !== null && x !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)).map(([a, x]) => [a, canonical(x)])) : v)
+/** Whether two records of the store (one may be read from a status, with nulls and gaps) name the same store. */
+export const sameStore = (a: Partial<StoreIdentity>, b: Partial<StoreIdentity>): boolean => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b))
+/** The spec with its store as recorded, which is what a platform keeps running on until it is stopped. */
+export const withRecordedStore = (spec: PlatformSpec, recorded: Partial<StoreIdentity>): PlatformSpec => {
+  const objectStore: Record<string, unknown> = { ...spec.objectStore }
+  for (const f of STORE_FIELDS) { const v = recorded[f]; if (v === null || v === undefined) delete objectStore[f]; else objectStore[f] = v }
+  return { ...spec, objectStore: objectStore as PlatformSpec['objectStore'] }
+}
+
 export interface Resolved {
   name: string
   spec: PlatformSpec
   names: Names
   images: Images
-  store: { endpoint: string; region: string; egressExcept: string[]; pageservers: StoreRef; safekeepers: StoreRef; records: StoreRef; walTrim: string }
+  store: { endpoint: string; region: string; egressExcept: string[]; ca?: { configMap: string; key: string }; concurrency?: number; pageservers: StoreRef; safekeepers: StoreRef; records: StoreRef; walTrim: string }
+  /** The pieces held at nothing by a stop under way, or stopped. */
+  halted: Halted
   /**
    * How the pieces reach the cluster itself: the API server's addresses and ports (the Platform's network.apiServer, else the cluster's own
    * endpoint for it; none known: any address on 443 and 6443), and the labelled machines' addresses, for the kubelet port (none known: any).
@@ -217,11 +236,14 @@ export function resolve(p: Platform, spec: PlatformSpec, placements: Placements,
       endpoint: spec.objectStore.endpoint,
       region: spec.objectStore.region,
       egressExcept: storeEgressExcept(spec.objectStore.endpoint, spec.objectStore.egressExcept),
+      ...(spec.objectStore.ca ? { ca: spec.objectStore.ca } : {}),
+      ...(spec.objectStore.concurrency ? { concurrency: spec.objectStore.concurrency } : {}),
       pageservers: storeRef(spec, spec.objectStore.pageservers, 'pageserver'),
       safekeepers: storeRef(spec, spec.objectStore.safekeepers, 'safekeeper'),
       records: storeRef(spec, spec.objectStore.records, 'storage-controller'),
       walTrim: spec.objectStore.walTrim?.credentialsSecret ?? storeRef(spec, spec.objectStore.safekeepers, 'safekeeper').credentialsSecret,
     },
+    halted: NOT_HALTED,
     network: { apiServer, apiServerFrom, machines: cluster.machines?.length ? [...cluster.machines].sort() : ['0.0.0.0/0'] },
     placements,
     survives: spec.spread === 'none' ? "no machine's loss: every piece is on one machine (spread none)" : "one machine's loss",

@@ -63,7 +63,7 @@ export interface SafekeeperOptions {
   /** The control layer's URL, for the empty-disk guard. */
   controlUrl: string
   /** The object store: its endpoint, bucket, region and the folder of the bucket the safekeepers write under. */
-  remote: { endpoint: string; bucket: string; region: string; prefix: string }
+  remote: { endpoint: string; bucket: string; region: string; prefix: string; /** The store's own certificate authority (a ConfigMap of the namespace and its entry) and the cap on the safekeeper's concurrent requests to the store. */ ca?: { configMap: string; key: string }; concurrency?: number }
   /** The Secret that holds the store's key for the safekeepers (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` entries), the Secret of Neon's public key and the one of the safekeepers' own token. */
   secrets: { store: string; auth: string; tokens: string }
   /** The nodeSelector and tolerations every platform pod carries (`placement` in names.ts). The pin to the machine is added to the selector here. */
@@ -88,6 +88,9 @@ export interface SafekeeperOptions {
  */
 export const hostDir = (path: string, create = false) => ({ path, type: create ? '' : 'Directory' })
 
+/** Where the store's authority is mounted in a safekeeper, and the bundle it is made into with the image's public roots (the Rust client reads its roots from the one file SSL_CERT_FILE names). */
+export const SK_STORE_CA_MOUNT = '/store-ca'
+export const SK_STORE_CA_BUNDLE = '/tmp/store-ca-bundle.pem'
 /** The command the container runs: the guard, then the safekeeper. */
 export function safekeeperScript(o: Pick<SafekeeperOptions, 'id' | 'namespace' | 'controlUrl' | 'remote' | 'walBackupParallelJobs'>): string {
   return `set -eu
@@ -111,7 +114,7 @@ if [ -f $d/identity ] && [ "$(cat $d/identity)" != "$id" ]; then
   exit 1
 fi
 echo "$id" > $d/identity
-exec /usr/local/bin/safekeeper -D $d --id "$id" \\
+${o.remote.ca ? `{ cat /etc/ssl/certs/ca-certificates.crt; echo; cat ${SK_STORE_CA_MOUNT}/${o.remote.ca.key}; } > ${SK_STORE_CA_BUNDLE}\nexport SSL_CERT_FILE=${SK_STORE_CA_BUNDLE}\n` : ''}exec /usr/local/bin/safekeeper -D $d --id "$id" \\
   --listen-pg 0.0.0.0:5454 --listen-http 0.0.0.0:7676 \\
   --advertise-pg "safekeeper-w\${id}-0.safekeeper.${o.namespace}.svc.cluster.local:5454" \\
   --availability-zone "sk-\${id}" \\
@@ -119,7 +122,7 @@ exec /usr/local/bin/safekeeper -D $d --id "$id" \\
   --pg-auth-public-key-path /auth/auth_public_key.pem --pg-tenant-only-auth-public-key-path /auth/auth_public_key.pem --http-auth-public-key-path /auth/auth_public_key.pem \\
   --auth-token-path /tok/safekeeper_peer.jwt \\
   --enable-offload --delete-offloaded-wal --wal-backup-parallel-jobs ${o.walBackupParallelJobs} \\
-  --remote-storage "{endpoint='${o.remote.endpoint}', bucket_name='${o.remote.bucket}', bucket_region='${o.remote.region}', prefix_in_bucket='${o.remote.prefix}', timeout='20m'}"
+  --remote-storage "{endpoint='${o.remote.endpoint}', bucket_name='${o.remote.bucket}', bucket_region='${o.remote.region}', prefix_in_bucket='${o.remote.prefix}', timeout='20m'${o.remote.concurrency ? `, concurrency_limit=${o.remote.concurrency}` : ''}}"
 `
 }
 
@@ -177,10 +180,11 @@ export function safekeeperStatefulSet(o: SafekeeperOptions): Record<string, any>
                 { name: 'volume', mountPath: '/vol' },
                 { name: 'auth', mountPath: '/auth' },
                 { name: 'tok', mountPath: '/tok' },
+                ...(o.remote.ca ? [{ name: 'store-ca', mountPath: SK_STORE_CA_MOUNT, readOnly: true }] : []),
               ],
             },
           ],
-          volumes: [volume, { name: 'auth', secret: { secretName: o.secrets.auth } }, { name: 'tok', secret: { secretName: o.secrets.tokens } }],
+          volumes: [volume, { name: 'auth', secret: { secretName: o.secrets.auth } }, { name: 'tok', secret: { secretName: o.secrets.tokens } }, ...(o.remote.ca ? [{ name: 'store-ca', configMap: { name: o.remote.ca.configMap, items: [{ key: o.remote.ca.key, path: o.remote.ca.key }] } }] : [])],
         },
       },
     },
