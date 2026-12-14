@@ -7,7 +7,8 @@ import { join } from 'node:path'
 import { API_VERSION } from '../src/api/v1alpha1'
 import { resolve, specOf } from '../src/operator/platform'
 import { controlEnv, safekeeperPlacement } from '../src/operator/render'
-import { placementDiffers } from '../src/storage-spec'
+import { placementDiffers, safekeeperScript, withUploadLimits } from '../src/storage-spec'
+import { safekeeperOutdated } from '../src/operator/upgrade-run'
 import { newCa, newLeaf } from '../src/operator/keys'
 import { CACHE_FOLLOWS_MARK, quantityBytes } from '../src/usage'
 import { FakeKube } from './fake-kube'
@@ -64,6 +65,25 @@ describe('the safekeeper placement rule, as the operator renders it and as the c
     expect(skStatefulSet(7, 'machine-1').spec.template.spec.nodeSelector).toEqual({ 'example.com/pool': 'db', 'kubernetes.io/hostname': 'machine-1' })
     expect(skStatefulSet(7, 'machine-1').spec.template.spec.tolerations).toEqual([{ key: taint.key, operator: 'Equal', value: taint.value, effect: taint.effect }])
     expect(skStatefulSet(7, 'outside-1').spec.template.spec.tolerations).toEqual([keeperToleration])
+  })
+  test('the pod the control layer makes carries the upload limits the operator compares it against, and the operator reads no difference in it', async () => {
+    const { skStatefulSet } = await import('../src/control/safekeepers')
+    for (const node of ['machine-1', 'outside-1']) {
+      const made = skStatefulSet(7, node)
+      expect(made.spec.template.spec.containers[0].args[0]).toContain(`timeout='20m', write_concurrency_limit=4}"`)
+      expect(safekeeperOutdated(r, made), node).toBe(false)
+    }
+    // the check is not vacuous: a platform that says another limit finds the same pod outdated, and the patch it makes ends that
+    const cappedSpec = specOf({ ...platform, spec: { ...platform.spec, objectStore: { ...platform.spec.objectStore, uploads: { concurrency: 2, maxMbit: 8 } } } } as any)
+    if (!('spec' in cappedSpec)) throw new Error(cappedSpec.errors.join('; '))
+    const capped = resolve(platform as any, cappedSpec.spec, { pageservers: [], safekeepers: [], controller: 'machine-3' } as any)
+    expect(safekeeperOutdated(capped, skStatefulSet(7, 'machine-1'))).toBe(true)
+  })
+  test('a command is given the limits by its end alone, and one with no such end is left as it is', () => {
+    const script = (u: string) => safekeeperScript({ id: 1, namespace: 'peat', controlUrl: 'http://c', walBackupParallelJobs: 2, remote: { endpoint: 'http://s', bucket: 'b', region: 'auto', prefix: 'p', uploads: { concurrency: 7 } } }).replace(', write_concurrency_limit=7', u)
+    expect(withUploadLimits(script(''), { concurrency: 4, maxMbit: 8 })).toBe(script(', write_concurrency_limit=4, upload_bytes_per_second=1000000'))
+    expect(withUploadLimits(script(', write_concurrency_limit=2, upload_bytes_per_second=5'), { concurrency: 4 })).toBe(script(', write_concurrency_limit=4'))
+    expect(withUploadLimits('sleep 1', { concurrency: 4 })).toBe('sleep 1')
   })
 })
 

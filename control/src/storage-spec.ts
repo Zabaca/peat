@@ -26,6 +26,13 @@ import { X509Certificate } from 'node:crypto'
 export const uploadLimits = (u: { concurrency: number; maxMbit?: number }): string =>
   `, write_concurrency_limit=${u.concurrency}${u.maxMbit ? `, upload_bytes_per_second=${u.maxMbit * 125_000}` : ''}`
 
+/**
+ * A safekeeper's command with the upload limits the Platform says now (`uploads`): only the end of its `--remote-storage` changes, so one made
+ * before the limits existed, or under others, is given them without being made again. The command itself when it has no such end.
+ */
+export const withUploadLimits = (script: string, u: { concurrency: number; maxMbit?: number }): string =>
+  script.replace(/(timeout='20m')[^}"]*(\}")/, (_m, a: string, b: string) => `${a}${uploadLimits(u)}${b}`)
+
 /** What a safekeeper pod asks for and may use: the platform's three at the start and every replacement the control layer makes. */
 export const SAFEKEEPER_RESOURCES = { requests: { cpu: '100m', memory: '128Mi' }, limits: { memory: '512Mi' } }
 

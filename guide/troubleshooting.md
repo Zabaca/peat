@@ -83,7 +83,7 @@ give each about a third of what the link can spare (a link of 35 Mbit with a thi
 `maxMbit` an upload sends as fast as the link lets it. A lower `concurrency` suits a link of a few Mbit (one at a time, if a
 single layer, about 50 MiB, takes more than a few minutes at the piece's rate); a platform in a data centre can raise it.
 
-Changing it restarts the pageservers and safekeepers, one at a time, as any change of their settings does.
+Changing it restarts each pageserver and each safekeeper, one at a time and checked in between, as any change of their settings does (`peat status` shows the steps).
 
 A database deleted while its uploads were failing used to stay stuck ("Tenant is being modified concurrently") until its
 pageserver was restarted: the pageserver waited for the uploads that were under way to finish, which could take as long as their
