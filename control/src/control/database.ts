@@ -4,7 +4,7 @@ import { randomBytes, X509Certificate } from 'node:crypto'
 import { newLeaf } from '../operator/keys'
 import { type Db, dbObjectPath } from '../records'
 import { computeImageFor, startVerdict, within } from '../storage-spec'
-import { CA_DIR, CERT_ISSUER, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR, STEP_SETTINGS } from './config'
+import { CA_DIR, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR, STEP_SETTINGS, certIssuer } from './config'
 import { apply, kube, ok } from './cluster'
 import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus, recordObjects, recordOf } from './db-records'
 import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, sizeFor, startOf, storedTimeline, writeSpec } from './compute'
@@ -15,7 +15,7 @@ import { MOVE_TARGET_LABEL } from '../move'
 import { markOf, type StartPlan, stepIndexOf } from '../steps'
 import { quantityBytes } from '../usage'
 import { mayBePooled, POOLED_SUFFIX, pooledName } from '../pooling'
-import { hasPooledAddress, poolingOffered, poolingSwitchedOff } from './pooling'
+import { hasPooledAddress, pooledDnsNames, pooledTlsSecret, poolingOffered, poolingSwitchedOff } from './pooling'
 import { saveBeforeStop } from './lfc'
 
 // ---- a database's name and certificate
@@ -27,14 +27,15 @@ import { saveBeforeStop } from './lfc'
 // both go with the database.
 export const tlsSecret = (name: string) => `tls-${name}`
 const dnsNamesOf = (name: string) => [`${name}.${DB_NS}.svc`, `${name}.${DB_NS}.svc.cluster.local`, ...(DB_DOMAIN ? [`${name}.${DB_DOMAIN}`] : [])]
-const certificate = (name: string) => {
-  const [kind, issuer] = CERT_ISSUER.includes('/') ? CERT_ISSUER.split('/', 2) : ['Issuer', CERT_ISSUER]
+/** The Certificate the issuer is asked for: `secretName` is also its name. */
+const certificate = (secretName: string, dnsNames: string[], label: string) => {
+  const [kind, issuer] = certIssuer().includes('/') ? certIssuer().split('/', 2) : ['Issuer', certIssuer()]
   return {
     apiVersion: 'cert-manager.io/v1', kind: 'Certificate',
-    metadata: { name: tlsSecret(name), namespace: CNS, labels: { 'peat-db-cert': 'true' } },
+    metadata: { name: secretName, namespace: CNS, labels: { [label]: 'true' } },
     spec: {
-      secretName: tlsSecret(name), issuerRef: { name: issuer, kind },
-      dnsNames: dnsNamesOf(name),
+      secretName, issuerRef: { name: issuer, kind },
+      dnsNames,
       duration: '8760h', renewBefore: '720h', privateKey: { algorithm: 'ECDSA', size: 256 }, usages: ['digital signature', 'key encipherment', 'server auth'],
     },
   }
@@ -44,9 +45,9 @@ let caPair: { certPem: string; keyPem: string } | undefined
 const ca = () => (caPair ??= { certPem: readFileSync(`${CA_DIR}/tls.crt`, 'utf8'), keyPem: readFileSync(`${CA_DIR}/tls.key`, 'utf8') })
 /** The database's certificate exists and is not about to expire: made once by the issuer, or signed here and renewed here. */
 async function ensureCertificate(name: string): Promise<void> {
-  if (CERT_ISSUER) {
+  if (certIssuer()) {
     // created once and left to cert-manager to renew: a replace of a custom resource needs its resourceVersion (found 2026-11-19, the first wake: 422), so an existing one is not touched
-    ok(await kube('POST', `/apis/cert-manager.io/v1/namespaces/${CNS}/certificates`, certificate(name)), `create certificate ${tlsSecret(name)}`, [409])
+    ok(await kube('POST', `/apis/cert-manager.io/v1/namespaces/${CNS}/certificates`, certificate(tlsSecret(name), dnsNamesOf(name), 'peat-db-cert')), `create certificate ${tlsSecret(name)}`, [409])
     return
   }
   const got = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/${tlsSecret(name)}`)
@@ -60,7 +61,7 @@ async function ensureCertificate(name: string): Promise<void> {
 }
 /** Every database's own certificate renewed in time (this layer signs them when no issuer does): the acting layer, once an hour. */
 export async function renewOwnCerts() {
-  if (!isLeader || CERT_ISSUER) return
+  if (!isLeader || certIssuer()) return
   for (const d of await listDbs()) await ensureCertificate(d.name).catch((e) => console.log(`cert ${d.name}: ${e}`)) // a replica's compute has a certificate of its own too
 }
 export const nameService = (name: string) => ({
@@ -74,15 +75,23 @@ export const pooledNameService = (name: string) => ({
   metadata: { name: `${name}${POOLED_SUFFIX}`, namespace: DB_NS, labels: { 'peat-route': 'true', 'peat-pooled': 'true' } },
   spec: { type: 'ExternalName', externalName: FRONT_DOOR },
 })
+/** With an issuer, the pooled names' certificate asked for (once, as the database's own is): the gateways take it from its Secret (control/pooling.ts). Without one this layer signs it when a gateway asks, and there is nothing to make. */
+export async function ensurePooledCertificate(name: string): Promise<void> {
+  if (!certIssuer()) return
+  ok(await kube('POST', `/apis/cert-manager.io/v1/namespaces/${CNS}/certificates`, certificate(pooledTlsSecret(name), pooledDnsNames(name), 'peat-pooled-cert')), `create certificate ${pooledTlsSecret(name)}`, [409])
+}
 /** A database's names made: its own, and the pooled one where the platform offers the pooled address (a replica has none: its lookup is its primary's, which it has only once the primary was readied). */
 export async function applyNames(name: string, replica = false): Promise<void> {
   await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))
-  if (!replica && poolingOffered() && await hasPooledAddress(name)) await apply(`/api/v1/namespaces/${DB_NS}/services`, `${name}${POOLED_SUFFIX}`, pooledNameService(name))
+  if (!replica && poolingOffered() && await hasPooledAddress(name)) {
+    await apply(`/api/v1/namespaces/${DB_NS}/services`, `${name}${POOLED_SUFFIX}`, pooledNameService(name))
+    await ensurePooledCertificate(name)
+  }
 }
 /**
  * Every database has its pooled name: the acting layer, every minute (a database made before the pooled address, or a name that was removed). Names whose database is gone, or that opted out
- * (`spec.pooled: false`), are removed. With the pooler switched off (`gateways.pooler.enabled: false`, or certificates from an issuer) every pooled name is removed and none is made; what was
- * written into the databases before is left (guide/upgrading.md).
+ * (`spec.pooled: false`), are removed, and with them, on a platform whose certificates come from an issuer, their Certificates and Secrets. With the pooler switched off (`gateways.pooler.enabled: false`, or an issuer
+ * whose certificate `keys.caSecret` does not give) every pooled name is removed and none is made; what was written into the databases before is left (guide/upgrading.md).
  */
 export async function reconcilePooledNames(): Promise<void> {
   if (!isLeader || !(poolingOffered() || poolingSwitchedOff())) return
@@ -93,6 +102,17 @@ export async function reconcilePooledNames(): Promise<void> {
   const names = new Set(poolingOffered() ? (await listDbs()).filter((d) => d.port && !d.closed && d.mode !== 'replica' && mayBePooled(d.name) && !all.has(pooledName(d.name)) && !optedOut.has(d.name)).map((d) => d.name) : [])
   const present = new Set(have.map((x) => String(x.metadata.name)))
   for (const n of names) if (!present.has(`${n}${POOLED_SUFFIX}`)) await apply(`/api/v1/namespaces/${DB_NS}/services`, `${n}${POOLED_SUFFIX}`, pooledNameService(n)).catch((e) => console.log(`pooled name of ${n}: ${e}`))
+  // a pooled name's certificate (an issuer's) is asked for with its name, and is taken away, with its Secret (cert-manager leaves it), when no database has the name any more
+  if (certIssuer()) {
+    for (const n of names) await ensurePooledCertificate(n).catch((e) => console.log(`pooled certificate of ${n}: ${e}`))
+    const certs = ok(await kube('GET', `/apis/cert-manager.io/v1/namespaces/${CNS}/certificates?labelSelector=${encodeURIComponent('peat-pooled-cert=true')}`), 'list the pooled certificates').json.items as any[]
+    for (const c of certs) {
+      if ([...names].some((n) => pooledTlsSecret(n) === c.metadata.name)) continue
+      // the Certificate and its Secret have one name (`certificate`)
+      await kube('DELETE', `/apis/cert-manager.io/v1/namespaces/${CNS}/certificates/${c.metadata.name}`).catch(() => undefined)
+      await kube('DELETE', `/api/v1/namespaces/${CNS}/secrets/${c.metadata.name}`).catch(() => undefined)
+    }
+  }
   for (const x of have) {
     const n = String(x.metadata.name).slice(0, -POOLED_SUFFIX.length)
     if (names.has(n)) continue

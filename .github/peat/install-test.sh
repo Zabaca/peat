@@ -13,6 +13,10 @@
 # bun and psql on the PATH (KIND names another kind). KEEP=1 keeps the cluster afterwards; it is deleted otherwise, pass or fail.
 # UPGRADE_FROM=<a release in the registry> installs that release first (its storage and compute images, this control image) and, after
 # the databases' checks, upgrades the platform to the images given, with a writer and a reader running throughout.
+# ISSUER=1 is the leg for a platform whose certificates come from an issuer: cert-manager is installed first, with a ClusterIssuer of a
+# throwaway authority, and the Platform names it (certificates.issuer, with keys.caSecret holding the authority's certificate alone).
+# The run ends after the first database's direct and pooled addresses have each been used with sslmode=verify-full against that
+# authority: the pooled name's certificate is the issuer's, and the pooler checks the compute against the issuer's certificate.
 set -euo pipefail
 storage=${1:?storage image}; compute18=${2:?compute 18 image}; compute19=${3:?compute 19 image}; control=${4:?control image}
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd)
@@ -141,6 +145,29 @@ k -n peat-system rollout status deployment/peat-operator --timeout=180s
 
 echo "== the platform: its namespace and the store's Secret first, then one Platform"
 k get namespace peat >/dev/null 2>&1 || k create namespace peat  # the install file makes it
+if [ -n "${ISSUER:-}" ]; then
+  echo "== an issuer: cert-manager (a pinned release), and a ClusterIssuer of a throwaway authority"
+  cert_manager=https://github.com/cert-manager/cert-manager/releases/download/v1.18.2/cert-manager.yaml
+  curl -fsSLo "$work/cert-manager.yaml" "$cert_manager"
+  echo "0546b64bc806237885ccc80e345bce1585eb2ec2f476a7af593f030abdb3a16f  $work/cert-manager.yaml" | sha256sum -c -
+  k apply -f "$work/cert-manager.yaml" >/dev/null
+  for d in cert-manager cert-manager-cainjector cert-manager-webhook; do k -n cert-manager rollout status "deployment/$d" --timeout=300s; done
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 -subj '/CN=peat issuer test' \
+    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$work/issuer.key" -out "$work/issuer.crt" 2>/dev/null
+  k -n cert-manager create secret tls issuer-ca-keypair --cert="$work/issuer.crt" --key="$work/issuer.key"
+  # the Secret the Platform names: the authority's certificate alone, its key is never given to the platform
+  k -n peat create secret generic issuer-ca --from-file=ca.crt="$work/issuer.crt"
+  # the webhook takes a moment after its pod is ready: the issuer is made until it is accepted
+  t0=$(date +%s)
+  until k apply -f - >/dev/null 2>&1 <<ISSUER_YAML
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: { name: ca-issuer }
+spec: { ca: { secretName: issuer-ca-keypair } }
+ISSUER_YAML
+  do [ "$(since "$t0")" -lt 120 ] || fail 'the issuer was not accepted in 2 minutes'; sleep 3; done
+  k wait --for=condition=Ready clusterissuer/ca-issuer --timeout=120s
+fi
 store_secret() { k -n peat create secret generic peat-store --from-literal=AWS_ACCESS_KEY_ID=peat-test --from-literal=AWS_SECRET_ACCESS_KEY=peat-test-secret; }
 # a fresh install (no UPGRADE_FROM) meets what a newcomer can get wrong first: the Platform is applied before the store's Secret, and
 # names a bucket the store does not have; each is said in its status with what to do, then put right
@@ -167,7 +194,7 @@ spec:
   gateways: { count: 1 }
   control: { replicas: 1 }
   computes: { idleAfter: 1m }
-  databases: { deleteHold: 1h }
+  databases: { deleteHold: 1h }$(if [ -n "${ISSUER:-}" ]; then printf '\n  certificates: { issuer: { name: ca-issuer, kind: ClusterIssuer } }\n  keys: { caSecret: issuer-ca }'; fi)
 EOF
 if [ -n "$newcomer" ]; then
   echo "== what a first install needs, said with what to do: the store's Secret, then the bucket"
@@ -388,6 +415,14 @@ pooled_sql "insert into pooled_t values ('through the pooler')"
 [ "$(pooled_sql 'select payload from pooled_t')" = 'through the pooler' ] || fail 'the row written through the pooled address was not read back through it'
 [ "$(sql 'select payload from pooled_t')" = 'through the pooler' ] || fail 'the row written through the pooled address was not seen through the direct one'
 echo "  the pooled address: a connection made, a row written and read back through it, and seen on the direct address"
+if [ -n "${ISSUER:-}" ]; then
+  # the issuer's platform: the pooled name's certificate is one the issuer made (not the platform's own authority's), and peat-ca is the issuer's certificate
+  [ "$(k -n peat-compute get certificate pooled-tls-first -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ] || fail "the issuer did not make the pooled name's certificate"
+  [ "$(k -n peat-compute get certificate pooled-tls-first -o jsonpath='{.spec.issuerRef.name}')" = ca-issuer ] || fail "the pooled name's certificate is not the issuer's"
+  [ "$(cat "$work/ca.crt")" = "$(cat "$work/issuer.crt")" ] || fail "peat-ca does not carry the issuer's certificate"
+  echo "  the issuer's platform: both addresses verified (sslmode=verify-full) against the issuer's own certificate; the run ends here"
+  exit 0
+fi
 if [ -n "$map" ]; then
   got=$(k -n peat-compute get pods -l compute=first -o jsonpath='{.items[0].spec.containers[0].image}')
   [ "$got" = "$compute18" ] || [ "$got" = "$compute19" ] || fail "the first database's compute runs $got, not one of the map's compute images"

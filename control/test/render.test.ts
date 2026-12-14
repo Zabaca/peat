@@ -296,13 +296,33 @@ describe('the ways out to the cluster itself, and the front door\'s way in', () 
     const ctl = (ms: Manifest[]) => Object.fromEntries(named(ms, 'Deployment', 'peat-control').spec.template.spec.containers[0].env.map((e: any) => [e.name, e.value]))
     expect(ctl(at({}, {}))).toMatchObject({ POOLER_ENABLED: 'true' })
     expect(ctl(at({ gateways: { pooler: { enabled: false, poolSize: 20, maxClients: 10000, handshakeSeconds: 15 } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false' })
+    // an issuer: offered only when keys.caSecret gives its certificate
+    const issuer = { certificates: { issuer: { name: 'ca-issuer', kind: 'ClusterIssuer' } } }
+    expect(ctl(at(issuer, {}))).toMatchObject({ POOLER_ENABLED: 'false', CERT_ISSUER: 'ClusterIssuer/ca-issuer' })
+    expect(ctl(at({ ...issuer, keys: { caSecret: 'issuer-ca' } }, {}))).toMatchObject({ POOLER_ENABLED: 'true', CERT_ISSUER: 'ClusterIssuer/ca-issuer' })
+  })
+  test('the control layer reads the authority at /ca: the platform\'s own with its key, or with an issuer that offers the pooled address the issuer\'s certificate alone, and with an issuer that does not, nothing', () => {
+    const issuer = { certificates: { issuer: { name: 'ca-issuer', kind: 'ClusterIssuer' } } }
+    const mount = (ms: Manifest[]) => { const spec = named(ms, 'Deployment', 'peat-control').spec.template.spec; return { mounted: spec.containers[0].volumeMounts.some((v: any) => v.mountPath === '/ca'), secret: spec.volumes.find((v: any) => v.name === 'ca')?.secret?.secretName as string | undefined } }
+    expect(mount(at({}, {}))).toEqual({ mounted: true, secret: 'peat-ca-key' })
+    expect(mount(at(issuer, {}))).toEqual({ mounted: false, secret: undefined })
+    expect(mount(at({ ...issuer, keys: { caSecret: 'issuer-ca' } }, {}))).toEqual({ mounted: true, secret: 'peat-issuer-ca' })
+    expect(mount(at({ ...issuer, keys: { caSecret: 'issuer-ca' }, gateways: { pooler: { enabled: false, poolSize: 20, maxClients: 10000, handshakeSeconds: 15 } } }, {}))).toEqual({ mounted: false, secret: undefined })
+    // the Secret holds the certificate and never a key
+    const held = named(at({ ...issuer, keys: { caSecret: 'issuer-ca' } }, {}), 'Secret', 'peat-issuer-ca')
+    expect(Object.keys(held.stringData)).toEqual(['tls.crt'])
+    expect(at(issuer, {}).some((m) => m.metadata.name === 'peat-issuer-ca')).toBe(false)
   })
   test('the pooled address: the gateway is told its pooler\'s settings, and the control layer may reach a gateway\'s pooler (the one port) to hold a database around a rollover', () => {
     const env = (ms: Manifest[]) => Object.fromEntries(named(ms, 'Deployment', 'peat-gateway').spec.template.spec.containers[0].env.map((e: any) => [e.name, e.value]))
     expect(env(at({}, {}))).toMatchObject({ POOLER_ENABLED: 'true', POOLER_POOL_SIZE: '20', POOLER_MAX_CLIENTS: '10000', POOLER_HANDSHAKE_S: '15' })
     expect(env(at({ gateways: { pooler: { enabled: false, poolSize: 50, maxClients: 500, handshakeSeconds: 40 } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false', POOLER_POOL_SIZE: '50', POOLER_MAX_CLIENTS: '500', POOLER_HANDSHAKE_S: '40' })
-    // certificates from an issuer: the control layer has no key of its own to sign a pooled name with, so the gateways do not start a pooler (and ask for its login again and again)
+    // certificates from an issuer with no certificate of its authority given (keys.caSecret): the pooler has nothing to check the computes against, so the gateways do not start one (and ask for its login again and again)
     expect(env(at({ certificates: { issuer: { name: 'ca-issuer', kind: 'ClusterIssuer' } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false' })
+    // with the issuer's certificate given, the pooled address is offered on an issuer's platform too, as the control layer is told
+    const issuerWithCa = { certificates: { issuer: { name: 'ca-issuer', kind: 'ClusterIssuer' } }, keys: { caSecret: 'issuer-ca' } }
+    expect(env(at(issuerWithCa, {}))).toMatchObject({ POOLER_ENABLED: 'true' })
+    expect(env(at({ ...issuerWithCa, gateways: { pooler: { enabled: false, poolSize: 20, maxClients: 10000, handshakeSeconds: 15 } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false' })
     const metricsFrom = named(at({}, {}), 'NetworkPolicy', 'peat-gateway').spec.ingress.find((i: any) => i.ports.some((x: any) => x.port === 9090)).from
     expect(JSON.stringify(metricsFrom)).toContain('peat-control')
     const toGateways = named(at({}, {}), 'NetworkPolicy', 'peat-control').spec.egress.filter((e: any) => e.ports?.some((x: any) => x.port === 9090))

@@ -353,7 +353,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         const s = ok(await k.request('GET', `/api/v1/namespaces/${o.metadata.namespace}/secrets/${secret}`), `read ${secret}`).json
         const field = opts['pooled'] ? 'pooledUrl' : 'url'
         const url = Buffer.from(String(s.data?.[field] ?? ''), 'base64').toString()
-        if (!url && opts['pooled']) throw new Refused(`${a}'s login has no pooled address: the platform offers none (gateways.pooler.enabled is false, or its certificates come from an issuer), or the login is not yet updated`)
+        if (!url && opts['pooled']) throw new Refused(`${a}'s login has no pooled address: the platform offers none (gateways.pooler.enabled is false, or its certificates come from an issuer and keys.caSecret does not give the issuer's certificate), or the login is not yet updated`)
         out.line(url)
         return 0
       }

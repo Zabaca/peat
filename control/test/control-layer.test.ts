@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { X509Certificate, generateKeyPairSync } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { connect as tlsConnect, createServer as createTlsServer } from 'node:tls'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { API_VERSION } from '../src/api/v1alpha1'
@@ -32,13 +33,14 @@ const r = resolve(platform as any, checked.spec, { pageservers: [{ id: 1, node: 
 const saved = new Map<string, string | undefined>()
 const set = (name: string, value: string) => { if (!saved.has(name)) saved.set(name, process.env[name]); process.env[name] = value }
 let dir = ''
+let authority: ReturnType<typeof newCa>
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'peat-control-layer-'))
   writeFileSync(join(dir, 'auth_private_key.pem'), generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }))
   for (const e of controlEnv(r)) if (e.value !== undefined) set(e.name, e.value)
   set('KEY_DIR', dir)
   // the platform's own authority, mounted where the control layer reads it (the pooled address is offered when it is there)
-  const authority = newCa()
+  authority = newCa()
   writeFileSync(join(dir, 'tls.crt'), authority.certPem)
   writeFileSync(join(dir, 'tls.key'), authority.keyPem)
   set('CA_DIR', dir)
@@ -4129,6 +4131,80 @@ describe('the pooled address, on the control layer\'s side', () => {
     await database.reconcilePooledNames()
     expect(api.get('v1', 'services', dbNs, `keeper${pooledSuffix}`)).toBeUndefined()
     expect(api.get('v1', 'services', dbNs, `other${pooledSuffix}`)).toBeDefined()
+  })
+
+  test('on a platform whose certificates come from an issuer: a pooled name\'s certificate is asked of that issuer (no key of its own needed), taken from its Secret, and a client of the pooled name verifies it with the issuer\'s certificate; an opt-out or a removed database takes the Certificate and its Secret away', async () => {
+    const forget = async () => (await import('../src/control/db-records')).forgetDbs()
+    const mk = (name: string, spec: Record<string, unknown> = {}) => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: dbNs }, spec, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, port: 15080, tenant, timeline, created: new Date().toISOString() } } })
+    const cert = (n: string) => api.get('cert-manager.io/v1', 'certificates', cns, `pooled-tls-${n}`)
+    const secret = (n: string) => api.get('v1', 'secrets', cns, `pooled-tls-${n}`)
+    /** What cert-manager does: signs the Certificate's names with the issuer's key, and writes the Secret the Certificate names. */
+    const issue = (n: string) => {
+      const asked = cert(n)
+      const leaf = newLeaf(authority, asked.spec.dnsNames)
+      api.put({ apiVersion: 'v1', kind: 'Secret', type: 'kubernetes.io/tls', metadata: { name: asked.spec.secretName, namespace: cns }, data: { 'tls.crt': Buffer.from(leaf.certPem).toString('base64'), 'tls.key': Buffer.from(leaf.keyPem).toString('base64'), 'ca.crt': Buffer.from(authority.certPem).toString('base64') } })
+      return leaf
+    }
+    // the issuer's key is never here: only its certificate is mounted (as the operator renders it)
+    renameSync(join(dir, 'tls.key'), join(dir, 'tls.key.away'))
+    process.env['CERT_ISSUER'] = 'ClusterIssuer/ca-issuer'
+    try {
+      expect(pooling.poolingOffered()).toBe(true)
+      mk('orders'); mk('keeper', { pooled: false })
+      await forget()
+      await database.applyNames('orders'); await database.applyNames('keeper')
+      // the pooled name and its Certificate, from the issuer the databases' own come from, for the pooled names alone
+      expect(api.get('v1', 'services', dbNs, `orders${pooledSuffix}`)).toBeDefined()
+      expect(cert('orders').spec).toMatchObject({ secretName: 'pooled-tls-orders', issuerRef: { name: 'ca-issuer', kind: 'ClusterIssuer' }, dnsNames: ['orders-pooled.peat-db.svc', 'orders-pooled.peat-db.svc.cluster.local'] })
+      expect(cert('orders').metadata.labels['peat-pooled-cert']).toBe('true')
+      // a database that opted out has no Certificate, no name and no certificate to give
+      expect(cert('keeper')).toBeUndefined()
+      expect(api.get('v1', 'services', dbNs, `keeper${pooledSuffix}`)).toBeUndefined()
+      expect(await pooling.pooledCert('keeper')).toBeNull()
+      // not issued yet: no certificate (the gateway asks again at the next connection); asking again does not make a second Certificate
+      expect(await pooling.pooledCert('orders')).toBeNull()
+      expect(api.all('certificates').filter((c) => c.metadata.name === 'pooled-tls-orders')).toHaveLength(1)
+      expect(await pooling.pooledCert('nobody')).toBeNull()
+      // issued: the gateway gets it, the one the issuer signed
+      const leaf = issue('orders')
+      expect(await pooling.pooledCert('orders')).toEqual({ cert: leaf.certPem, key: leaf.keyPem })
+      // a client of the pooled name verifies it with the issuer's certificate (peat-ca) and the pooled name, as sslmode=verify-full does, and not another database's name
+      const served = (await pooling.pooledCert('orders'))!
+      const server = createTlsServer({ cert: served.cert, key: served.key }, (sock) => { sock.end('ok') })
+      await new Promise<void>((res) => server.listen(0, '127.0.0.1', () => res()))
+      try {
+        const port = (server.address() as { port: number }).port
+        const dial = (servername: string) => new Promise<string>((res) => { const s = tlsConnect({ host: '127.0.0.1', port, servername, ca: authority.certPem }, () => { s.destroy(); res('verified') }); s.on('error', (e) => res(String(e.message))) })
+        expect(await dial('orders-pooled.peat-db.svc')).toBe('verified')
+        expect(await dial('orders.peat-db.svc')).toContain('does not match')
+      } finally { server.close() }
+      // the sweep keeps what a database has, and takes the rest: a Certificate and Secret of a database that is gone, and (for a database opted out later) its own
+      issue('orders')
+      mk('gone'); await forget(); await database.applyNames('gone'); issue('gone')
+      api.objects.delete([...api.objects.keys()].find((k) => k.endsWith('|databases|gone') && k.includes(dbNs))!); await forget()
+      await database.reconcilePooledNames()
+      expect(cert('orders')).toBeDefined(); expect(secret('orders')).toBeDefined()
+      expect(cert('gone')).toBeUndefined(); expect(secret('gone')).toBeUndefined(); expect(api.get('v1', 'services', dbNs, `gone${pooledSuffix}`)).toBeUndefined()
+      mk('orders', { pooled: false }); await forget()
+      await database.reconcilePooledNames()
+      expect(cert('orders')).toBeUndefined(); expect(secret('orders')).toBeUndefined(); expect(api.get('v1', 'services', dbNs, `orders${pooledSuffix}`)).toBeUndefined()
+      // the setting off: every pooled name and Certificate goes, and none is made
+      mk('orders'); await forget(); await database.applyNames('orders'); issue('orders')
+      process.env['POOLER_ENABLED'] = 'false'
+      try {
+        expect(pooling.poolingOffered()).toBe(false)
+        await database.reconcilePooledNames()
+        expect(cert('orders')).toBeUndefined(); expect(secret('orders')).toBeUndefined()
+        await database.applyNames('orders')
+        expect(cert('orders')).toBeUndefined()
+      } finally { process.env['POOLER_ENABLED'] = 'true' }
+      // a platform that signs its own has no pooled Certificate: with the issuer gone and the key still away, the pooled address is not offered
+      delete process.env['CERT_ISSUER']
+      expect(pooling.poolingOffered()).toBe(false)
+    } finally {
+      delete process.env['CERT_ISSUER']
+      renameSync(join(dir, 'tls.key.away'), join(dir, 'tls.key'))
+    }
   })
 
   test('a refused Database of the same name in another namespace (spec.pooled false, no record) is not its owner\'s word: the real database keeps its pooled name, certificate, readying and lookup', async () => {

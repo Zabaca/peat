@@ -86,8 +86,8 @@ export const S3_PREFIX = (process.env['S3_PREFIX'] || 'safekeeper').replace(/\/+
 // A database's certificate: a cert-manager issuer (`Issuer/<name>` or `ClusterIssuer/<name>`) signs it, or, with none, this layer signs it
 // with the platform's own authority (its certificate and key mounted at CA_DIR). DB_DOMAIN, when set, is the domain a client outside the
 // cluster reaches the databases under: `<db>.<DB_DOMAIN>` is in each certificate too.
-export const CERT_ISSUER = process.env['CERT_ISSUER'] ?? ''
-// `gateways.pooler.enabled` (the Platform's setting): false and the control layer writes nothing for the pooled address (no pooler Secret, no pooled Services, nothing in any database)
+export const certIssuer = (): string => process.env['CERT_ISSUER'] ?? ''
+// The pooled address is offered (the operator's `poolerOffered`, pooling.ts): false and the control layer writes nothing for it (no pooler Secret, no pooled Services, no pooled certificates, nothing in any database)
 export const poolerEnabled = (): boolean => process.env['POOLER_ENABLED'] !== 'false'
 export const CA_DIR = process.env['CA_DIR'] ?? '/ca'
 export const DB_DOMAIN = process.env['DB_DOMAIN'] ?? ''

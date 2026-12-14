@@ -19,6 +19,13 @@ export const POOLER_ADMIN_DB = 'pgbouncer'
 /** Whether a name could have a pooled address at all: it does not end in `-pooled` (a database made before the refusal keeps its direct name only), and is not the admin console's. A database whose pooled name another database has as its own has none either (control/pooling.ts). */
 export const mayBePooled = (database: string): boolean => !database.endsWith(POOLED_SUFFIX) && database !== POOLER_ADMIN_DB
 
+/**
+ * Whether a platform offers the pooled address: the setting is on (`gateways.pooler.enabled`) and the pooler has an authority to check the computes' certificates against, which the
+ * platform's own authority is, and an issuer's is only when `keys.caSecret` gives its certificate (the operator's pass and the pieces it renders both ask this one question).
+ */
+export const poolerOffered = (s: { gateways: { pooler: { enabled: boolean } }; certificates: { issuer?: unknown }; keys: { caSecret?: string } }): boolean =>
+  s.gateways.pooler.enabled && (!s.certificates.issuer || Boolean(s.keys.caSecret))
+
 /** The schema and function the pooler calls in each database to look a verifier up (made there by the control layer, in control/pooling.ts). */
 export const POOLER_SCHEMA = 'peat_pool'
 export const POOLER_LOOKUP = `${POOLER_SCHEMA}.lookup`

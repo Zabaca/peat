@@ -17,6 +17,7 @@ import { durationMs } from '../api/schema'
 import { GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
 import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, type Placement } from '../storage-spec'
 import { quantityBytes } from '../usage'
+import { poolerOffered } from '../pooling'
 import { MOVE_SCRIPT, moveExecRole, MOVE_SCRIPT_CONFIG_MAP, MOVE_SCRIPT_PATH, MOVE_TARGET_LABEL } from '../move'
 import type { Resolved } from './platform'
 import { TOKENS, type Holder } from './keys'
@@ -39,6 +40,8 @@ export const SECRETS = {
   pageserverTokens: 'peat-pageserver-tokens',
   safekeeperTokens: 'peat-safekeeper-tokens',
   caKey: 'peat-ca-key',
+  /** With an issuer and `keys.caSecret`: the issuer's certificate alone (no key), which the control layer's pooler login hands the gateways to check the computes' certificates against. */
+  issuerCa: 'peat-issuer-ca',
 } as const
 /** The ConfigMap of the authority's public certificate (ca.crt) a client verifies the databases with (sslmode=verify-full): never its key. */
 export const CA_CONFIG_MAP = 'peat-ca'
@@ -143,6 +146,8 @@ export function keySecrets(r: Resolved, kept: Record<string, string>): Manifest[
     secret(SECRETS.safekeeperTokens, n.namespace, tokens('safekeeper')),
     // the authority's key is in the platform namespace alone, where the control layer signs each database's certificate with it (when no issuer is named)
     ...(r.spec.certificates.issuer ? [] : [secret(SECRETS.caKey, n.namespace, { 'tls.crt': kept['ca.crt'] ?? '', 'tls.key': kept['ca.key'] ?? '' }, 'kubernetes.io/tls')]),
+    // with an issuer that offers the pooled address, the issuer's certificate alone (its key is never kept), for the pooler (control/pooling.ts) to check the computes against
+    ...(r.spec.certificates.issuer && poolerOffered(r.spec) ? [secret(SECRETS.issuerCa, n.namespace, { 'tls.crt': kept['ca.crt'] ?? '' })] : []),
     // and its public certificate, for clients, in the database namespace (where each database's name is): the authority that signs the
     // databases' certificates, so with an issuer only when keys.caSecret names the issuer's authority (the platform's own would sign nothing)
     ...(r.spec.certificates.issuer && !r.spec.keys.caSecret ? [] : [{ apiVersion: 'v1', kind: 'ConfigMap', metadata: meta(r, CA_CONFIG_MAP, n.dbNamespace), data: { 'ca.crt': kept['ca.crt'] ?? '' } } as Manifest]),
@@ -390,7 +395,7 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
     { name: 'SPREAD', value: s.spread },
     { name: 'CERT_ISSUER', value: issuer ? `${issuer.kind}/${issuer.name}` : '' },
-    { name: 'POOLER_ENABLED', value: String(s.gateways.pooler.enabled) },
+    { name: 'POOLER_ENABLED', value: String(poolerOffered(s)) },
     { name: 'DB_DOMAIN', value: s.gateways.domain ?? '' },
     // the WAL trim's key (it may list and delete in the safekeepers' bucket), once an hour, every timeline
     ...storeEnv(r.store.walTrim),
@@ -460,7 +465,8 @@ export function control(r: Resolved, images = r.images): Manifest[] {
   const n = r.names
   const labels = { app: 'peat-control' }
   const probe = { httpGet: { path: '/healthz', port: PORTS.control }, periodSeconds: 3 }
-  const issuer = r.spec.certificates.issuer
+  // the authority's certificate (and, when this layer signs with it, its key) at /ca: the platform's own, or with an issuer (and the pooled address) the one keys.caSecret gives
+  const ca = r.spec.certificates.issuer ? (poolerOffered(r.spec) ? SECRETS.issuerCa : undefined) : SECRETS.caKey
   return [
     ...controlAccount(r),
     { apiVersion: 'v1', kind: 'Service', metadata: meta(r, 'peat-control', n.namespace), spec: { selector: labels, ports: [{ name: 'http', port: PORTS.control }] } },
@@ -478,9 +484,9 @@ export function control(r: Resolved, images = r.images): Manifest[] {
             name: 'control', image: images.control, args: ['control'], env: controlEnv(r, images), ports: [{ containerPort: PORTS.control }],
             resources: { requests: { cpu: '20m', memory: r.spec.control.memory.request }, limits: { memory: r.spec.control.memory.limit } },
             securityContext: RESTRICTED_CONTAINER, readinessProbe: probe, livenessProbe: { ...probe, failureThreshold: 10 },
-            volumeMounts: [{ name: 'key', mountPath: '/keys', readOnly: true }, ...(issuer ? [] : [{ name: 'ca', mountPath: '/ca', readOnly: true }]), { name: 'tmp', mountPath: '/tmp' }],
+            volumeMounts: [{ name: 'key', mountPath: '/keys', readOnly: true }, ...(ca ? [{ name: 'ca', mountPath: '/ca', readOnly: true }] : []), { name: 'tmp', mountPath: '/tmp' }],
           }],
-          volumes: [{ name: 'key', secret: { secretName: SECRETS.controlKey } }, ...(issuer ? [] : [{ name: 'ca', secret: { secretName: SECRETS.caKey } }]), { name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }],
+          volumes: [{ name: 'key', secret: { secretName: SECRETS.controlKey } }, ...(ca ? [{ name: 'ca', secret: { secretName: ca } }] : []), { name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }],
         }, true) },
       },
     },
@@ -538,7 +544,7 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
           containers: [{
             name: 'gateway', image: images.control, args: ['gateway'],
             env: [...toEnv(n), { name: 'HOME', value: '/tmp' }, { name: 'IDLE_MINUTES', value: String(idleMinutesOf(r.spec.computes.idleAfter)) }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
-              { name: 'POOLER_ENABLED', value: String(r.spec.gateways.pooler.enabled && !r.spec.certificates.issuer) }, { name: 'POOLER_POOL_SIZE', value: String(r.spec.gateways.pooler.poolSize) }, { name: 'POOLER_MAX_CLIENTS', value: String(r.spec.gateways.pooler.maxClients) }, { name: 'POOLER_HANDSHAKE_S', value: String(r.spec.gateways.pooler.handshakeSeconds) }],
+              { name: 'POOLER_ENABLED', value: String(poolerOffered(r.spec)) }, { name: 'POOLER_POOL_SIZE', value: String(r.spec.gateways.pooler.poolSize) }, { name: 'POOLER_MAX_CLIENTS', value: String(r.spec.gateways.pooler.maxClients) }, { name: 'POOLER_HANDSHAKE_S', value: String(r.spec.gateways.pooler.handshakeSeconds) }],
             ports: [{ name: 'pg', containerPort: PORTS.gatewayPg }, { name: 'metrics', containerPort: PORTS.gatewayMetrics }],
             resources: { requests: { cpu: '20m', memory: r.spec.gateways.memory.request }, limits: { memory: r.spec.gateways.memory.limit } },
             securityContext: RESTRICTED_CONTAINER, readinessProbe: probe, livenessProbe: { ...probe, failureThreshold: 10 },
