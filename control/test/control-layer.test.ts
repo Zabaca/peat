@@ -6,10 +6,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { API_VERSION } from '../src/api/v1alpha1'
 import { resolve, specOf } from '../src/operator/platform'
-import { controlEnv, safekeeperPlacement } from '../src/operator/render'
+import { controlEnv, render, safekeeperPlacement } from '../src/operator/render'
 import { placementDiffers, safekeeperScript, withUploadLimits } from '../src/storage-spec'
 import { safekeeperOutdated } from '../src/operator/upgrade-run'
-import { newCa, newLeaf } from '../src/operator/keys'
+import { makeMissing, newCa, newLeaf } from '../src/operator/keys'
+import { computeImagesOf } from '../src/operator/upgrade'
 import { CACHE_FOLLOWS_MARK, quantityBytes } from '../src/usage'
 import { FakeKube } from './fake-kube'
 import { CARRY_ALL_CHUNKS, frameList, LFC_FOLDER, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES, lfcObjectKey, unframeList } from '../src/lfc'
@@ -2652,6 +2653,280 @@ describe('the warm rollover', () => {
     expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeUndefined()
     expect(podsNow().filter((p) => p.metadata.labels['peat.zabaca.com/roll'])).toEqual([])
     expect(ctlCalls.some((c) => c.path === '/terminate' || c.path === '/promote')).toBe(false)
+  })
+
+  // ---- an upgrade in the middle of a rollover (2026-12-14): the clean-up is refused by the admission policy, and the surge pod it leaves blocks every later rollover
+  //
+  // The API server's judgement of the compute policy's second validation (the one that refused the clean-up) is played here from the policy the operator renders, read back from the object: the list of images
+  // it names, and the rule that a change keeping every image of a compute is not judged on them. The install test applies the real policy to a real API server (.github/peat/install-test.sh).
+  const BEFORE_RELEASE = 'ghcr.io/zabaca/peat/compute-pg19:release-0'
+  /** The policy as the operator renders it for the platform at `release-a`, after an upgrade from `release-0` (the fix) or as it rendered it before (no earlier release): the images it names. */
+  const policyImages = (afterUpgrade: boolean): string[] => {
+    const before = { ...r.images, release: 'release-0', compute: { 18: 'ghcr.io/zabaca/peat/compute-pg18:release-0', 19: BEFORE_RELEASE } }
+    const policy = render(r, makeMissing({}), undefined, undefined, afterUpgrade ? computeImagesOf({ fromImages: before, toImages: r.images }) : []).find((m) => m.metadata.name === 'peat-control-computes-of-the-compute-images' && m.kind === 'ValidatingAdmissionPolicy')!
+    const list = /variables\.keepsImages \|\| .*?c\.image in \[([^\]]*)\]/.exec((policy.spec as any).validations[1].expression)![1]!
+    return list.split(',').map((x) => x.trim().replace(/^'|'$/g, ''))
+  }
+  /** The API server refusing (422) what the policy refuses of the control layer's account: a compute Deployment made to hold an image the policy does not name, unless it keeps the images it had. */
+  const judging = (allowed: string[]) => {
+    // a policy replaces the one before it (the operator renders one at a time), so it is put over the API server itself, never over an earlier policy
+    const request = ((api as any).unjudged ??= api.request.bind(api)) as typeof api.request
+    const imagesOf = (t: any): string[] => [...(t?.spec?.containers ?? []), ...(t?.spec?.initContainers ?? [])].map((c: any) => c.image)
+    api.request = (m: string, path: string, body?: unknown, ct?: string) => {
+      const name = /\/apis\/apps\/v1\/namespaces\/[^/]+\/deployments\/([^/?]+)$/.exec(path)?.[1]
+      const ops = ct === 'application/json-patch+json' && Array.isArray(body) ? (body as any[]) : []
+      const made = ops.find((o) => o.path === '/spec/template')?.value ?? (name && m !== 'GET' && m !== 'DELETE' ? (body as any)?.spec?.template : undefined)
+      if (name && made) {
+        const live = api.get('apps/v1', 'deployments', cns, name)
+        const keeps = !!live && JSON.stringify(imagesOf(live.spec?.template)) === JSON.stringify(imagesOf(made))
+        if (!keeps && !imagesOf(made).every((i) => allowed.includes(i))) return Promise.resolve({ status: 422, json: { message: `ValidatingAdmissionPolicy 'peat-control-computes-of-the-compute-images' with binding 'peat-control-computes-of-the-compute-images' denied request: the control layer's account may make a Deployment only of the platform's compute images (a change that keeps a compute's images is not judged on them)` } })
+      }
+      return request(m, path, body, ct) as any
+    }
+  }
+  /** The compute as an upgrade left it: made on the release before, so its Deployment and its pod hold that release's image, and the control layer now names the new one. */
+  const onTheReleaseBefore = () => {
+    const dep = deployment()
+    for (const c of dep.spec.template.spec.containers) c.image = BEFORE_RELEASE
+    api.put(dep)
+    const pod = api.get('v1', 'pods', cns, 'compute-orders-old')
+    for (const c of pod.spec.containers) c.image = BEFORE_RELEASE
+    api.put(pod)
+  }
+  const containerImages = (t: any): string[] => t.spec.containers.map((c: any) => c.image)
+  /** The acting layer ended while the standby is made, and the other replica put the rollover back: what the layer taking over finds and does (the log of a drain of 2026-12-14). */
+  const endedWhileTheStandbyIsMade = async () => {
+    afterSleeps(1, loseLease)
+    await start('release')
+    expect(status().phase).toBe('preparing')
+    expect(podsNow().length).toBe(2)
+    await regainLease()
+    ;(await import('../src/control/db-records')).forgetDbs()
+    roll.io.sleep = async (ms: number) => { clock += ms; worldStep() }
+    await quietly(() => roll.resumeRollover(dbObj()))
+  }
+  const asked = (n: string) => { api.put({ ...dbObj(), spec: { ...dbObj().spec, requests: { rollover: n } } }); return (async () => (await import('../src/control/db-records')).forgetDbs())() }
+
+  test('an upgrade, a rollover started, the acting control layer ended while the standby is made: the clean-up is admitted, the database ends with one Ready compute and no surge pod, and a later rollover starts and ends', async () => {
+    database()
+    await awake()
+    onTheReleaseBefore()
+    judging(policyImages(true))
+    const before = structuredClone(deployment().spec.template)
+    await endedWhileTheStandbyIsMade()
+    // the clean-up was admitted: no refusal in the status, the Deployment holds the template it had (the release before's image, no rollover's label), and the rollover's keys are gone
+    expect(status().phase).toBe('waiting')
+    expect(status().message).not.toContain('the cleanup did not finish')
+    expect(deployment().spec.template).toEqual(before)
+    expect(containerImages(deployment().spec.template)).toEqual([BEFORE_RELEASE])
+    expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
+    // one compute, Ready, and no surge pod (the Deployment makes none: its template is the old pod's)
+    worldStep()
+    expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    expect(podsNow().every((p) => p.status.conditions.some((c: any) => c.type === 'Ready' && c.status === 'True'))).toBe(true)
+    // a later rollover (a person's) starts and ends: the compute is replaced by one of the new release's image
+    await asked('again-1')
+    await tick()
+    expect(status()).toMatchObject({ phase: 'done', kind: 'command' })
+    expect(containerImages(deployment().spec.template)).toEqual([r.images.compute[19]])
+    expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
+  })
+
+  test('the same sequence under the policy as it was (the previous release not named): the clean-up is refused and the Deployment keeps the rollover\'s template, which is the state the defect left', async () => {
+    database()
+    await awake()
+    onTheReleaseBefore()
+    judging(policyImages(false))
+    await endedWhileTheStandbyIsMade()
+    expect(status().message).toContain('the cleanup did not finish')
+    expect(status().message).toContain('422')
+    expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeDefined()
+    expect(secretKeys().filter((k) => k !== 'config.json').length).toBe(2)
+  })
+
+  describe('a pod a rollover left behind, never Ready (the Deployment kept the abandoned template)', () => {
+    /** The state the refused clean-up left: the Deployment on the rollover's template and strategy, its keys in the Secret, the old compute serving, and the surge pod of the template, newest and never Ready. */
+    let template: any
+    const leftBehind = async () => {
+      onTheReleaseBefore()
+      template = structuredClone(deployment().spec.template)
+      judging(policyImages(false))
+      await endedWhileTheStandbyIsMade()
+      worldStep()
+      const surge = podsNow().filter((p) => p.metadata.labels['peat.zabaca.com/roll'])
+      expect(surge.length).toBe(1)
+      expect(surge[0]!.status.conditions[0]).toMatchObject({ type: 'Ready', status: 'False' })
+      return surge[0]!.metadata.name as string
+    }
+    /** The operator has rendered the policy as it now does (the clean-up is admitted). */
+    const policyFixed = () => judging(policyImages(true))
+
+    test('it is no compute of the database: the compute is the old pod, the gateways read it Ready, and no stuck replacement judges it', async () => {
+      database()
+      await awake()
+      const surge = await leftBehind()
+      ;(await import('../src/control/db-records')).forgetDbs(); view.forgetClusters(); view.forgetAddrs()
+      expect((await compute.livePod('orders'))?.metadata.name).toBe('compute-orders-old')
+      expect((await view.clusterOne('orders')).status).toMatchObject({ readyInstances: 1, currentPrimary: 'compute-orders-old' })
+      expect((await view.computeAddrs())['orders']).toBe(OLD_IP)
+      expect(rollover.rolloverOwns(podsNow().find((p) => p.metadata.name === surge), dbObj().status.rollover)).toBe(true)
+      expect(rollover.currentDuringRollover(podsNow().find((p) => p.metadata.name === surge), dbObj().status.rollover)).toBe(false)
+    })
+
+    test('the loop takes it back before anything starts: the Deployment is put back, the pod removed and the keys gone, and a person\'s rollover then starts and ends', async () => {
+      database()
+      await awake()
+      await leftBehind()
+      policyFixed()
+      await asked('again-1')
+      const before = ctlCalls.length
+      await tick()
+      expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
+      expect(status()).toMatchObject({ phase: 'done', kind: 'command' })
+      // the rollover it then ran made its standby after the Deployment was right, so its saved template was the compute's own and not the abandoned one
+      expect(ctlCalls.length).toBeGreaterThan(before)
+      expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBe(status().id)
+      expect(deployment().spec.strategy.rollingUpdate).toEqual({ maxSurge: 1, maxUnavailable: 1 })
+    })
+
+    test('with no rollover asked, one pass leaves the database as a compute alone: the Deployment on its own template, one Ready pod, no keys', async () => {
+      database()
+      await awake()
+      const surge = await leftBehind()
+      policyFixed()
+      const lines: string[] = []
+      const log = console.log
+      console.log = (...a: unknown[]) => { lines.push(a.join(' ')) }
+      try { await roll.reconcileRollovers(); await Promise.all([...roll.rolloversRunning.values()]) } finally { console.log = log }
+      expect(lines.some((l) => l.includes('rollover peat-db/orders: the pods of the rollover') && l.includes('were never Ready'))).toBe(true)
+      expect(deployment().spec.template).toEqual(template)
+      expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
+      worldStep()
+      expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+      expect(podsNow().some((p) => p.metadata.name === surge)).toBe(false)
+      expect(watch.counters['rollover_leftovers_cleared_total']).toBeGreaterThan(0)
+    })
+
+    test('while the Deployment cannot be put back (the policy still refuses it) no rollover starts, nothing is torn down, and the status says why', async () => {
+      database()
+      await awake()
+      const surge = await leftBehind()
+      await asked('again-1')
+      const calls = ctlCalls.length
+      await tick()
+      expect(status().message).toContain('an earlier rollover left its template in the compute\'s Deployment and it could not be put back')
+      expect(status().message).toContain('no rollover of it starts until it is')
+      // no standby was made for the person's request, the old compute serves on, the surge pod is left for the Deployment to hold
+      expect(ctlCalls.length).toBe(calls)
+      expect(podsNow().some((p) => p.metadata.name === 'compute-orders-old')).toBe(true)
+      expect(status().phase).not.toBe('preparing')
+      expect(podsNow().some((p) => p.metadata.name === surge)).toBe(true)
+    })
+
+    test('a pod that is Ready under the label of a rollover that is over is a compute that serves (a status that was lost): nothing of that rollover is touched', async () => {
+      database()
+      await awake()
+      const surge = await leftBehind()
+      policyFixed()
+      // the surge pod serves, as a promoted standby does whose rollover's status is gone
+      const p = podsNow().find((x) => x.metadata.name === surge)!
+      api.put({ ...p, status: { ...p.status, conditions: [{ type: 'Ready', status: 'True' }] } })
+      const dep = structuredClone(deployment().spec.template)
+      await tick()
+      expect(deployment().spec.template).toEqual(dep)
+      expect(podsNow().some((x) => x.metadata.name === surge)).toBe(true)
+      expect(secretKeys().filter((k) => k !== 'config.json').length).toBe(2)
+    })
+
+    test('a Deployment that holds the abandoned template with no copy of what it was in the Secret is left as it is: nothing is removed, and the status says so', async () => {
+      database()
+      await awake()
+      const surge = await leftBehind()
+      policyFixed()
+      const secret = api.get('v1', 'secrets', cns, 'compute-orders')
+      for (const k of Object.keys(secret.data)) if (k.startsWith('before-')) delete secret.data[k]
+      api.put(secret)
+      await tick()
+      expect(status().message).toContain('the copy of what it was before is not in the compute\'s Secret')
+      expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeDefined()
+      expect(podsNow().some((p) => p.metadata.name === surge)).toBe(true)
+    })
+
+    for (const code of [500, 429]) {
+      test(`the API server failing for a moment (HTTP ${code} reading the Deployment) is no sign it is gone: nothing is removed and the copy's keys stay, and the next pass, when it answers, puts the Deployment back`, async () => {
+        database()
+        await awake()
+        const surge = await leftBehind()
+        policyFixed()
+        const keys = secretKeys().filter((k) => k !== 'config.json')
+        expect(keys.length).toBe(2)
+        const cleared = watch.counters['rollover_leftovers_cleared_total'] ?? 0
+        api.forced.set(`GET /apis/apps/v1/namespaces/${cns}/deployments/compute-orders`, { status: code, json: {} })
+        await tick()
+        expect(status().message).toContain(`HTTP ${code}`)
+        expect(status().message).toContain('no rollover of it starts until it is')
+        // the template was not restored, so the pod of it is still there to be taken back, and the copy that restores it is still kept
+        expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeDefined()
+        expect(podsNow().some((p) => p.metadata.name === surge)).toBe(true)
+        expect(secretKeys().filter((k) => k !== 'config.json')).toEqual(keys)
+        expect(watch.counters['rollover_leftovers_cleared_total'] ?? 0).toBe(cleared)
+        // the API server answers again: the Deployment is put back as it was, and the pod and the keys go
+        api.forced.delete(`GET /apis/apps/v1/namespaces/${cns}/deployments/compute-orders`)
+        await tick()
+        expect(deployment().spec.template).toEqual(template)
+        expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
+        expect(podsNow().some((p) => p.metadata.name === surge)).toBe(false)
+      })
+    }
+
+    test('a Deployment that is gone (404) has no template to put back: the pods of the rollover and its keys are removed', async () => {
+      database()
+      await awake()
+      const surge = await leftBehind()
+      policyFixed()
+      api.forced.set(`GET /apis/apps/v1/namespaces/${cns}/deployments/compute-orders`, { status: 404, json: {} })
+      await tick()
+      expect(status().message ?? '').not.toContain('could not be put back')
+      expect(podsNow().some((p) => p.metadata.name === surge)).toBe(false)
+      expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
+    })
+
+    test('a compute started since the Deployment was read (a wake made its own template) is not overwritten: the patch is made only while the template is still the rollover\'s, and nothing is removed', async () => {
+      database()
+      await awake()
+      const surge = await leftBehind()
+      policyFixed()
+      const request = api.request.bind(api)
+      let woke = false
+      api.request = (m: string, path: string, body?: unknown, ct?: string) => {
+        // between the read and the patch, a wake makes its own template (no rollover's label)
+        if (m === 'PATCH' && ct === 'application/json-patch+json' && path.endsWith('/deployments/compute-orders') && !woke) {
+          woke = true
+          const dep = deployment()
+          delete dep.spec.template.metadata.labels['peat.zabaca.com/roll']
+          dep.spec.template.metadata.labels['woke'] = 'yes'
+          api.put(dep)
+        }
+        return request(m, path, body, ct) as any
+      }
+      await tick()
+      expect(woke).toBe(true)
+      expect(deployment().spec.template.metadata.labels['woke']).toBe('yes')
+      expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeUndefined()
+      expect(podsNow().some((p) => p.metadata.name === surge)).toBe(true)
+      expect(secretKeys().filter((k) => k !== 'config.json').length).toBe(2)
+    })
+
+    test('the same refusal met pass after pass is told once in the log, and again when its message changes', async () => {
+      database()
+      await awake()
+      await leftBehind()
+      const lines: string[] = []
+      const log = console.log
+      console.log = (...a: unknown[]) => { lines.push(a.join(' ')) }
+      try { for (let i = 0; i < 3; i++) { await roll.reconcileRollovers(); await Promise.all([...roll.rolloversRunning.values()]); (await import('../src/control/db-records')).forgetDbs() } } finally { console.log = log }
+      expect(lines.filter((l) => l.includes('could not be put back')).length).toBe(1)
+    })
   })
 
   test('what fails after the status says done is told and not undone: the promoted compute that serves is never taken down, and the old template is not put back', async () => {

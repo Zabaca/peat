@@ -633,9 +633,11 @@ export function keeperPrep(r: Resolved, image = r.images.storage): Manifest[] {
  *     the one before while an upgrade is under way), no host namespaces, nothing privileged or with added capabilities, no host port, only
  *     the default account, no unconfined seccomp profile, and a hostPath only on the safekeepers' volume: the safekeeper's shape.
  *   - Services: ClusterIP or ExternalName only, no external IPs, and an ExternalName only in the database namespace and only to the front door.
- *   - Deployments: only in the compute namespace, of the compute images (`computeImages`), with no host namespace, nothing privileged, no
- *     host port or volume and no account token. A change that keeps every image of a compute is not judged on its images: a compute made
- *     on the release before an upgrade keeps that image until its next start, and is stopped on it.
+ *   - Deployments: only in the compute namespace, of the compute images (`computeImages`: the release's, and the one before it, which the last
+ *     upgrade's two ends name), with no host namespace, nothing privileged, no host port or volume and no account token. A change that keeps
+ *     every image of a compute is not judged on its images: a compute made on the release before an upgrade keeps that image until its next
+ *     start, and is stopped on it. The release before is admitted so that the clean-up of a rollover an upgrade came in the middle of can put
+ *     back the template the Deployment had (it holds the release before's image); two releases back is not.
  */
 export const NODE_POLICY = 'peat-control-keeps-to-peat-nodes'
 export const STATEFULSET_POLICY = 'peat-control-statefulsets-keep-to-the-safekeeper'
@@ -795,8 +797,8 @@ const stamped = (ms: Manifest[], release: (m: Manifest) => string): Manifest[] =
   ms.map((m) => (m.kind === 'Deployment' || m.kind === 'StatefulSet' ? { ...m, metadata: { ...m.metadata, annotations: { ...(m.metadata.annotations ?? {}), [RELEASE_ANNOTATION]: release(m) } } } : m))
 
 /** Every object of the platform, in the order it is applied: the base first, the guards before the account they hold. */
-export function render(r: Resolved, kept: Record<string, string>, at: ImagesAt = () => r.images, storageImages: string[] = [r.images.storage]): Manifest[] {
-  return stamped([...base(r), ...keySecrets(r, kept), ...guards(r, [...new Set(storageImages)], [...new Set([r.images.compute[18], r.images.compute[19], at('control').compute[18], at('control').compute[19]])]), ...storage(r, at), ...keeperPrep(r, at('control').storage), ...control(r, at('control')), ...gateways(r, at('gateways'))], (m) => at(pieceOf(m)).release)
+export function render(r: Resolved, kept: Record<string, string>, at: ImagesAt = () => r.images, storageImages: string[] = [r.images.storage], earlierCompute: string[] = []): Manifest[] {
+  return stamped([...base(r), ...keySecrets(r, kept), ...guards(r, [...new Set(storageImages)], [...new Set([r.images.compute[18], r.images.compute[19], at('control').compute[18], at('control').compute[19], ...earlierCompute])]), ...storage(r, at), ...keeperPrep(r, at('control').storage), ...control(r, at('control')), ...gateways(r, at('gateways'))], (m) => at(pieceOf(m)).release)
 }
 
 export { SAFEKEEPER_RESOURCES }

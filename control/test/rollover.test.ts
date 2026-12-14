@@ -3,6 +3,8 @@ import {
   allowsUnlogged, AUTOMATIC_EVERY_MS, drainReason, PLATFORM_STOP_WINDOW_MS, resizeStuckReason, conninfoOf, databasesFrom, DATABASES_SQL, psqlCommand, UNLOGGED_SQL, unloggedFrom, currentDuringRollover, DEFAULT_ROLLOVER_SETTINGS, failuresToday, faultFor, isStandbyPod, platformStop, quietFrom, ROLL_LABEL, rolloverHandles, type RolloverFacts, rolloverExecPods, rolloverOwns, rolloverSettingsOf, type RolloverStatus,
   rolloverVerdict, waitText, SETTINGS_ANNOTATION, settingsStamp, staleReason, standbyAnswer, stepUpsToday, withoutComments,
 } from '../src/rollover'
+// (its own line, so that a change to the list above does not meet this one)
+import { isLeftoverPod, isNotCompute } from '../src/rollover'
 
 const NOW = Date.parse('2026-12-12T12:00:00Z')
 const facts = (over: Partial<RolloverFacts> = {}): RolloverFacts => ({
@@ -34,6 +36,41 @@ describe('the standby of a rollover is told apart from the compute', () => {
     expect(currentDuringRollover(standby(), under)).toBe(false)
     expect(currentDuringRollover(standby(), { ...under, phase: 'done', completed: under.id })).toBe(true)
     expect(currentDuringRollover(old, undefined)).toBe(true)
+  })
+})
+
+describe('a pod a rollover left behind is no compute, and never the one the loop waits for', () => {
+  const under: RolloverStatus = { id: 'r-aaaaaaaaaaaa', phase: 'preparing', oldPod: 'compute-orders-old' }
+  const ended = (over: Partial<RolloverStatus> = {}): RolloverStatus => ({ ...under, phase: 'waiting', ...over })
+  const notReady = (id: string, name = 'compute-orders-surge') => ({ metadata: { name, labels: { [ROLL_LABEL]: id } }, status: { conditions: [{ type: 'Ready', status: 'False' }] } })
+  const ready = (id: string) => ({ metadata: { name: 'compute-orders-new', labels: { [ROLL_LABEL]: id } }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })
+  test('the pod of a rollover that was put back, never Ready, is left behind: not a standby (its rollover is over), and the loop, the gateways and the compute reconciler treat it as no one\'s compute', () => {
+    for (const r of [ended(), ended({ phase: 'failed' }), ended({ phase: 'stopped' }), ended({ id: 'r-bbbbbbbbbbbb' }), undefined]) {
+      expect(isStandbyPod(notReady('r-aaaaaaaaaaaa'), r)).toBe(false)
+      expect(isLeftoverPod(notReady('r-aaaaaaaaaaaa'), r)).toBe(true)
+      expect(isNotCompute(notReady('r-aaaaaaaaaaaa'), r)).toBe(true)
+      expect(rolloverOwns(notReady('r-aaaaaaaaaaaa'), r)).toBe(true)
+      expect(currentDuringRollover(notReady('r-aaaaaaaaaaaa'), r)).toBe(false)
+    }
+  })
+  test('never a pod that serves, one of the rollover under way, one the last finished rollover made, or one made by no rollover', () => {
+    // under way: it is the standby (or the old compute), not a leftover
+    expect(isLeftoverPod(notReady('r-aaaaaaaaaaaa'), under)).toBe(false)
+    expect(isLeftoverPod(notReady('r-aaaaaaaaaaaa'), { ...under, phase: 'switching' })).toBe(false)
+    // the last rollover that ended with its standby serving made the compute that is there now, and a pod of its template that starts again is the compute
+    expect(isLeftoverPod(notReady('r-aaaaaaaaaaaa'), ended({ phase: 'done', completed: 'r-aaaaaaaaaaaa' }))).toBe(false)
+    expect(isLeftoverPod(notReady('r-aaaaaaaaaaaa'), ended({ id: 'r-bbbbbbbbbbbb', completed: 'r-aaaaaaaaaaaa' }))).toBe(false)
+    // Ready is serving: whatever label it carries (a status that was lost) it is never taken for a leftover
+    expect(isLeftoverPod(ready('r-aaaaaaaaaaaa'), ended())).toBe(false)
+    expect(isLeftoverPod(ready('r-aaaaaaaaaaaa'), undefined)).toBe(false)
+    // a compute made by a start has no rollover's label
+    expect(isLeftoverPod({ metadata: { name: 'compute-orders-x', labels: {} }, status: { conditions: [{ type: 'Ready', status: 'False' }] } }, ended())).toBe(false)
+    expect(isLeftoverPod({ metadata: { name: 'compute-orders-x' } }, ended())).toBe(false)
+  })
+  test('the old compute of a rollover under way is not one, even when an earlier rollover\'s label is on it', () => {
+    const olds = { metadata: { name: 'compute-orders-old', labels: { [ROLL_LABEL]: 'r-0000000000000' } }, status: { conditions: [{ type: 'Ready', status: 'True' }] } }
+    expect(isNotCompute(olds, { ...under, completed: 'r-0000000000000' })).toBe(false)
+    expect(isNotCompute(olds, under)).toBe(false)
   })
 })
 

@@ -859,7 +859,7 @@ describe('the numbers the buffer measurement reads', () => {
     const run = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
     await drill.run(new FakeCtx(run, 'rollover', 1), {} as any)
     const asks = run.actions.filter((a) => /^rollover of /.test(a.what)).map((a) => a.what)
-    expect(asks).toEqual(['rollover of drill-roll', 'rollover of drill-roll', 'rollover of drill-roll with the fault standby-stuck', 'rollover of drill-roll with the fault promote', 'rollover of drill-roll with the fault crash-preparing', 'rollover of drill-roll with the fault crash-after-terminate', 'rollover of drill-roll', 'rollover of drill-roll', 'rollover of drill-roll2'])
+    expect(asks).toEqual(['rollover of drill-roll', 'rollover of drill-roll', 'rollover of drill-roll with the fault standby-stuck', 'rollover of drill-roll with the fault promote', 'rollover of drill-roll with the fault crash-preparing', 'rollover of drill-roll', 'rollover of drill-roll with the fault crash-after-terminate', 'rollover of drill-roll', 'rollover of drill-roll', 'rollover of drill-roll2'])
     // the step phase: the owner's memory raised to a fixed 2 GiB, which is in the step above the first
     expect(run.actions.some((a) => /^set drill-roll: memory 2048Mi/.test(a.what))).toBe(true)
   })

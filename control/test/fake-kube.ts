@@ -131,7 +131,8 @@ export class FakeKube implements Kube {
       if (!live) return { status: 404, json: { message: 'not found' } }
       const next = clone(live)
       for (const op of parsed as { op: string; path: string; value: unknown }[]) {
-        const parts = op.path.split('/').slice(1)
+        // (a pointer's `~1` is a `/` and `~0` a `~` in a name, as RFC 6901 has it)
+        const parts = op.path.split('/').slice(1).map((x) => x.replace(/~1/g, '/').replace(/~0/g, '~'))
         let at: any = next
         for (const part of parts.slice(0, -1)) at = at[part]
         // a `test` that does not hold refuses the whole patch (422), as the API server has it

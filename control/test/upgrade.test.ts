@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { reconcile } from '../src/operator/reconcile'
 import { differences } from '../src/operator/differences'
 import type { Storage } from '../src/operator/storage'
-import { decide, imagesFor, nextPhase, sameImage, stepsOf, type UpgradeState } from '../src/operator/upgrade'
+import { computeImagesOf, decide, earlierOf, imagesFor, nextPhase, sameImage, stepsOf, type UpgradeState } from '../src/operator/upgrade'
 import { FakeKube, storeSecret } from './fake-kube'
 
 // The ordered upgrade, first as decisions, then as passes of the operator over an API server in memory with a stand-in storage: the order,
@@ -161,6 +161,95 @@ describe('an upgrade, pass by pass', () => {
     const guard = JSON.stringify(k.get('admissionregistration.k8s.io/v1', 'validatingadmissionpolicies', null, 'peat-control-statefulsets-keep-to-the-safekeeper'))
     expect(guard).toContain('storage:release-a')
     expect(guard).toContain('storage:release-b')
+  })
+  // the images the control layer's account may make a compute Deployment of, as the API server has them in the policy
+  const computeGuard = () => {
+    const policy = k.get('admissionregistration.k8s.io/v1', 'validatingadmissionpolicies', null, 'peat-control-computes-of-the-compute-images')
+    const list = /variables\.keepsImages \|\| .*?c\.image in \[([^\]]*)\]/.exec(policy.spec.validations[1].expression)![1]!
+    return list.split(',').map((x: string) => x.trim().replace(/^'|'$/g, '')).sort()
+  }
+  const compute = (...rels: string[]) => rels.flatMap((r) => [`ghcr.io/zabaca/peat/compute-pg18:${r}`, `ghcr.io/zabaca/peat/compute-pg19:${r}`]).sort()
+  const upgradeTo = async (release: string) => {
+    respec(release)
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release })
+  }
+  test('the control layer\'s account may make a compute Deployment of the release before, while an upgrade is under way and after it finished: the clean-up of a rollover the upgrade came in the middle of puts that template back', async () => {
+    // a platform that has not been upgraded: its own release only
+    expect(computeGuard()).toEqual(compute('release-a'))
+    respec('release-b')
+    // the control layer's own step is last: until it has moved, the control layer that runs is the old one, which names the old images; the policy holds both from the start
+    for (let i = 0; i < 6; i++) await pass()
+    expect(statusOf().upgrade.complete).toBeFalsy()
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-b' })
+    expect(image('deployments', 'peat', 'peat-control')).toBe('ghcr.io/zabaca/peat/control:release-b')
+    // finished, and the control layer on the new release: this is the state the policy refused the clean-up in (it named only the new release's images)
+    expect(statusOf().upgrade.complete).toBe(true)
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+    // and it stays so, pass after pass
+    for (let i = 0; i < 3; i++) await pass()
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+  })
+  test('only one release back: a second upgrade drops the first release\'s images from the policy', async () => {
+    await upgradeTo('release-b')
+    await upgradeTo('release-c')
+    expect(computeGuard()).toEqual(compute('release-b', 'release-c'))
+    expect(computeGuard().join()).not.toContain('release-a')
+  })
+  test('a change of settings after an upgrade keeps the release before in the policy, through any number of them, and the next upgrade of release drops it: never more than one release back', async () => {
+    await upgradeTo('release-b')
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+    // a settings change (the control layer's memory) replaces the record with one that has one release at both ends: it carries the release before
+    const memory = (limit: string) => ({ control: { memory: { request: '64Mi', limit } } })
+    respec('release-b', memory('300Mi'))
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready' || statusOf().upgrade.complete !== true); i++) { await pass(); expect(computeGuard()).toEqual(compute('release-a', 'release-b')) }
+    expect(statusOf().upgrade).toMatchObject({ from: 'release-b', to: 'release-b', complete: true })
+    expect(statusOf().upgrade.earlierCompute).toEqual(compute('release-a'))
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+    // and a second change of settings carries it again, still the one release back
+    respec('release-b', memory('310Mi'))
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready' || statusOf().upgrade.complete !== true); i++) await pass()
+    expect(image('deployments', 'peat', 'peat-control')).toBe('ghcr.io/zabaca/peat/control:release-b')
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+    for (let i = 0; i < 3; i++) await pass()
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
+    // the next upgrade of release starts a record of its own: release-a is two releases back now
+    await upgradeTo('release-c')
+    expect(statusOf().upgrade.earlierCompute).toBeUndefined()
+    expect(computeGuard()).toEqual(compute('release-b', 'release-c'))
+    // and a change of settings after it carries release-b, not release-a
+    respec('release-c', memory('320Mi'))
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready' || statusOf().upgrade.complete !== true || statusOf().upgrade.to !== 'release-c' || statusOf().upgrade.from !== 'release-c'); i++) await pass()
+    expect(computeGuard()).toEqual(compute('release-b', 'release-c'))
+  })
+  test('the release before a way back is the one carried by a change of settings after it; none is carried on a platform that was never upgraded', () => {
+    const done = (over: Partial<UpgradeState>): UpgradeState => ({ from: 'a', to: 'b', fromImages: img('a'), toImages: img('b'), direction: 'forward', steps, moved: [], startedAt: NOW.toISOString(), complete: true, ...over })
+    expect(earlierOf(undefined)).toBeUndefined()
+    expect(earlierOf(done({}))).toEqual(['p18:a', 'p19:a'])
+    expect(earlierOf(done({ direction: 'back' }))).toEqual(['p18:b', 'p19:b'])
+    // a change of settings carries what the one before it carried, and has none to carry when nothing did
+    const settings = done({ from: 'b', to: 'b', fromImages: img('b'), toImages: img('b'), earlierCompute: ['p18:a', 'p19:a'] })
+    expect(earlierOf(settings)).toEqual(['p18:a', 'p19:a'])
+    expect(earlierOf({ ...settings, earlierCompute: undefined })).toBeUndefined()
+    const start = (state?: UpgradeState) => decide({ release: 'b', images: img('b'), running: { release: 'b', images: img('b') }, state, steps, changed: ['control'], quietHours: [], now: NOW }) as any
+    expect(start(done({})).state).toMatchObject({ from: 'b', to: 'b', earlierCompute: ['p18:a', 'p19:a'] })
+    expect(start(settings).state).toMatchObject({ earlierCompute: ['p18:a', 'p19:a'] })
+    expect(start(undefined).state.earlierCompute).toBeUndefined()
+    // a real upgrade after one never carries it
+    const next = decide({ release: 'c', images: img('c'), running: { release: 'b', images: img('b') }, state: settings, steps, quietHours: [], now: NOW }) as any
+    expect(next.state.earlierCompute).toBeUndefined()
+    expect(computeImagesOf(next.state)).toEqual(['p18:b', 'p19:b', 'p18:c', 'p19:c'])
+  })
+  test('an upgrade set back half way admits both releases, as one that went forward does', async () => {
+    respec('release-b')
+    for (let i = 0; i < 12; i++) await pass()
+    respec('release-a')
+    for (let i = 0; i < 60 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-a' })
+    expect(statusOf().upgrade).toMatchObject({ direction: 'back', complete: true })
+    expect(computeGuard()).toEqual(compute('release-a', 'release-b'))
   })
   test('a failed check halts it at that step with why; it stays halted after the check passes again; a retry goes on', async () => {
     respec('release-b')

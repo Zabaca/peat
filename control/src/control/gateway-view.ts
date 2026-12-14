@@ -8,7 +8,7 @@ import { computeSelector, depPath, podReady } from './compute'
 import { isStopping } from './database'
 import { nodeStates } from './watch'
 import { usageLines } from '../usage'
-import { isStandbyPod, type RolloverStatus } from '../rollover'
+import { isNotCompute, type RolloverStatus } from '../rollover'
 
 // ---- what the gateway copy reads: a database as a CloudNativePG "Cluster" (annotations and status), so that the gateway program runs on it as it is
 // A database as a CloudNativePG "Cluster" (annotations and status), built from its record, its Deployment's replicas and its compute pods.
@@ -24,8 +24,8 @@ const idleMinutesFor = (o: any): string => {
 }
 
 function clusterRow(d: Db, pods: any[], replicas: number | undefined, idleMinutes: string = IDLE_MINUTES, stopping = false, rollover?: RolloverStatus) {
-  // a rollover's standby is not the database's compute until it is promoted: it never makes the row not ready, nor the newest pod
-  const mine = pods.filter((p) => p.metadata.labels?.compute === d.name && !p.metadata.deletionTimestamp && !isStandbyPod(p, rollover)).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
+  // a rollover's standby is not the database's compute until it is promoted, nor is a pod a rollover left behind: neither makes the row not ready, nor the newest pod
+  const mine = pods.filter((p) => p.metadata.labels?.compute === d.name && !p.metadata.deletionTimestamp && !isNotCompute(p, rollover)).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
   // a pod on a machine that stopped answering still reads Ready until Kubernetes notices (about 50 s): a machine this layer has declared dead does not count
   const pod = mine.find((p) => !nodeStates.get(p.spec?.nodeName)?.dead) ?? mine[0]
   const ready = podReady(pod) && !nodeStates.get(pod?.spec?.nodeName)?.dead ? 1 : 0

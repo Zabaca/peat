@@ -278,6 +278,7 @@ export const platformStatus: Schema = obj('What the operator found and did.', {
     retried: str('The last retry request answered.'),
     refill: int('A pageserver whose drain the way back dropped: filled again before the next step.'),
     reason: str('Why the way back was taken without the earlier release being set.'),
+    earlierCompute: list('Only on a change of settings: the compute images of the release before the last upgrade of release, kept so that the admission rule goes on naming them.', str('A compute image.')),
   }),
   conditions: list('Conditions.', condition),
 })

@@ -132,6 +132,19 @@ export function isStandbyPod(pod: any, rollover: RolloverStatus | undefined): bo
 }
 
 /**
+ * Whether a compute pod was made for a rollover that is over without it serving, and is not Ready: it carries the label of a rollover that is neither under way nor the last that ended with its
+ * standby serving (`completed`). That is what a rollover that was put back leaves when the Deployment keeps its template (the clean-up was refused, or never finished): the Deployment goes on making
+ * a pod of that template, which is told to hold (`standbyAnswer`) and is never Ready. It is nobody's compute, and no rollover waits for it. A Ready pod is never one: it is serving.
+ */
+export function isLeftoverPod(pod: any, rollover: RolloverStatus | undefined): boolean {
+  const id = pod?.metadata?.labels?.[ROLL_LABEL]
+  if (!id || rollover?.completed === id || (rolloverActive(rollover) && rollover!.id === id)) return false
+  return !pod.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')
+}
+/** Whether a compute pod is no compute of its database and never will be: a rollover's standby, or a pod a rollover left behind. The database's compute is the newest pod that is not one of these. */
+export const isNotCompute = (pod: any, rollover: RolloverStatus | undefined): boolean => isStandbyPod(pod, rollover) || isLeftoverPod(pod, rollover)
+
+/**
  * What a compute pod that was made for a rollover is told when it starts (it asks the control layer, `GET /compute/standby`): `standby` while its rollover is under way (it starts as a
  * replica on the standby spec), `primary` once its rollover ended with it serving (it starts from the stored spec, as every compute does), and `hold` otherwise (a rollover that was
  * put back, or another's: it starts nothing, and is removed). Never `primary` for a pod whose rollover did not end with it serving: that is how two writers would come.
@@ -147,7 +160,7 @@ export function standbyAnswer(roll: string, rollover: RolloverStatus | undefined
 
 /** Whether the control layer's `/compute/current` may say yes for a pod: never for the old compute once its rollover is switching (its compute_ctl has ended or is about to, and it is never started again), nor for a standby. */
 export function currentDuringRollover(pod: any, rollover: RolloverStatus | undefined): boolean {
-  if (isStandbyPod(pod, rollover)) return false
+  if (isNotCompute(pod, rollover)) return false
   if (rollover?.phase === 'switching' && pod?.metadata?.name === rollover.oldPod) return false
   return true
 }
@@ -363,8 +376,8 @@ export function rolloverExecPods(db: { metadata: { name: string; deletionTimesta
   return [...new Set(named)].filter((n) => { const p = byName.get(n); return !!p && !p.deleting && p.labels['app'] === 'peat-compute' && p.labels['compute'] === db.metadata.name }).sort().slice(0, 2)
 }
 
-/** Whether a pod is the rollover's to judge, not the compute reconciler's: the standby, and the old compute while the switch stops it (neither is Ready by design). */
-export const rolloverOwns = (pod: any, rollover: RolloverStatus | undefined): boolean => isStandbyPod(pod, rollover) || (rollover?.phase === 'switching' && pod?.metadata?.name === rollover.oldPod)
+/** Whether a pod is the rollover's to judge, not the compute reconciler's: the standby, the old compute while the switch stops it (neither is Ready by design), and a pod a rollover left behind (the rollover loop removes it). */
+export const rolloverOwns = (pod: any, rollover: RolloverStatus | undefined): boolean => isNotCompute(pod, rollover) || (rollover?.phase === 'switching' && pod?.metadata?.name === rollover.oldPod)
 
 /** Comment lines out of a spec's settings: compute_ctl's own parser of them (a build for testing) takes every line for `name=value`. */
 export const withoutComments = (conf: string): string => conf.split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n')
