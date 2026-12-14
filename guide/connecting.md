@@ -108,6 +108,8 @@ password for every database (see below), the key of the control layer's pause ca
 already passes every direct connection through, and holds no database's password, no authority key and no storage credential. Use `sslmode=verify-full` with the platform's authority on both addresses, so that a
 certificate for a name that is not the one asked for is refused.
 
+A pooled client has 15 seconds from connecting to finish its TLS handshake and send its startup message; a client that has not by then is cut (this keeps connections that start and stop from filling the gateway's `maxClients`). A client on a slow or lossy network can be given longer with `gateways.pooler.handshakeSeconds`.
+
 A gateway may ask the control layer to ready any database for pooling (`POST /pooling/<database>`, which the front door makes for a client of a pooled name before the client has logged in). That wakes the database and returns its pooler password, whether or not the gateway has a client for it. With that password a holder logs in directly to the database as `peat_pool_<database>` and reads the stored verifier of every role in it (the lookup function is the one thing that user may run, and it returns any role's verifier). So a taken-over gateway reaches the pooler password of every database, not only of those it serves. The control layer cannot tell which databases a gateway has a client for, so it cannot limit the call to them; a password for each database, never shared between databases, is what keeps one database's password from opening another. The verifiers it reads do not hand over a password, but a short or common password can be guessed from one, so give logins long passwords.
 
 ## The first connection after a sleep

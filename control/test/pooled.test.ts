@@ -478,6 +478,18 @@ describe('the front door at a pooled name', () => {
     await secure(again)
     expect(again.authorized).toBe(true)
   })
+  test('by default a pooled client has 15 s, not 5, to get its startup message sent (a phone on a slow network that loses a packet)', async () => {
+    const d = await door({ maxClients: 1 })
+    const slow = await d.client('orders-pooled.peat-db.svc')
+    await secure(slow)
+    await new Promise((res) => setTimeout(res, 6000))
+    // 6 s on, the connection is still the door's: its place is taken
+    expect(slow.destroyed).toBe(false)
+    const other = await d.client('orders-pooled.peat-db.svc')
+    other.on('error', () => {})
+    expect(await secure(other).then(() => false, () => true)).toBe(true)
+    expect(d.front.counts.refusedFull).toBe(1)
+  }, 20_000)
   test('a door that holds as many pooled connections as the pooler takes refuses one more before any TLS is made for it, and takes one again when a connection ends', async () => {
     const d = await door({ maxClients: 2 })
     const a = await d.client('orders-pooled.peat-db.svc'); await secure(a)

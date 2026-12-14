@@ -294,8 +294,8 @@ describe('the ways out to the cluster itself, and the front door\'s way in', () 
   })
   test('the pooled address: the gateway is told its pooler\'s settings, and the control layer may reach a gateway\'s pooler (the one port) to hold a database around a rollover', () => {
     const env = (ms: Manifest[]) => Object.fromEntries(named(ms, 'Deployment', 'peat-gateway').spec.template.spec.containers[0].env.map((e: any) => [e.name, e.value]))
-    expect(env(at({}, {}))).toMatchObject({ POOLER_ENABLED: 'true', POOLER_POOL_SIZE: '20', POOLER_MAX_CLIENTS: '10000' })
-    expect(env(at({ gateways: { pooler: { enabled: false, poolSize: 50, maxClients: 500 } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false', POOLER_POOL_SIZE: '50', POOLER_MAX_CLIENTS: '500' })
+    expect(env(at({}, {}))).toMatchObject({ POOLER_ENABLED: 'true', POOLER_POOL_SIZE: '20', POOLER_MAX_CLIENTS: '10000', POOLER_HANDSHAKE_S: '15' })
+    expect(env(at({ gateways: { pooler: { enabled: false, poolSize: 50, maxClients: 500, handshakeSeconds: 40 } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false', POOLER_POOL_SIZE: '50', POOLER_MAX_CLIENTS: '500', POOLER_HANDSHAKE_S: '40' })
     // certificates from an issuer: the control layer has no key of its own to sign a pooled name with, so the gateways do not start a pooler (and ask for its login again and again)
     expect(env(at({ certificates: { issuer: { name: 'ca-issuer', kind: 'ClusterIssuer' } } }, {}))).toMatchObject({ POOLER_ENABLED: 'false' })
     const metricsFrom = named(at({}, {}), 'NetworkPolicy', 'peat-gateway').spec.ingress.find((i: any) => i.ports.some((x: any) => x.port === 9090)).from
