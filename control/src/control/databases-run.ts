@@ -8,7 +8,7 @@ import { cacheCeilingMb, type HeldState, heldNeed, heldSample, markOf, ownWithSt
 import { type MemberProbe, ownMemberProbe, refusedForMemory, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
 import { CACHE_RULE, CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE, STEP_SETTINGS } from './config'
 import { apply, hex32, kube, kubeletSummary, ok, scoped, storcon } from './cluster'
-import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
+import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordObjects, recordOf, RECORDS, saveDb } from './db-records'
 import { depPath, followCacheToMemory, livePod, notReadyFor, podReady } from './compute'
 import { applyNames, lowerStep, startCompute, stopCompute, stopThroughDoor } from './database'
 import { bump } from './watch'
@@ -368,7 +368,7 @@ export async function clearSpentCap(p: any, o: any): Promise<void> {
 }
 export async function reconcileSizes() {
   if (!isLeader) return
-  const objects = new Map((await dbObjects()).map((o) => [String(o.metadata.name), o]))
+  const objects = new Map((await recordObjects()).map((o) => [String(o.metadata.name), o]))
   const allPods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
   const pods = allPods
     .filter((p) => !p.metadata.deletionTimestamp && p.status?.phase === 'Running' && p.metadata.labels?.[MOVE_TARGET_LABEL] !== 'target' && !rolloverOwns(p, objects.get(String(p.metadata.labels?.compute))?.status?.rollover))

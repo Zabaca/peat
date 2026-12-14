@@ -5,7 +5,7 @@ import { getDb, listDbs } from './db-records'
 import { livePod, postConfigure, psConnstr, readStoredSpec, refreshSpec, storeSpec, withComputeLock } from './compute'
 import { nodeStates, replaceCompute } from './watch'
 import { isStandbyPod } from '../rollover'
-import { dbObjects } from './db-records'
+import { dbObjects, recordObjects } from './db-records'
 
 // ---- the compute hook: the tenant's pageserver moved. Repoint each running compute of the tenant: ask compute_ctl to reconfigure (its /configure takes a whole spec), else restart the compute.
 // Every compute of the tenant is handled at once (a compute on a machine that is gone must not hold the others' repoint for its 20 s). A sleeping database's spec is NOT refreshed here (a wake writes a fresh one):
@@ -19,7 +19,7 @@ export async function repoint(tenant: string, nodeId: number): Promise<{ repoint
   const pods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute%2Ctenant%3D${tenant}`), 'list pods').json.items as any[]
   const running = new Set<string>()
   const unwritten: string[] = []
-  const rollovers = new Map((await dbObjects()).map((o) => [String(o.metadata.name), o.status?.rollover]))
+  const rollovers = new Map((await recordObjects()).map((o) => [String(o.metadata.name), o.status?.rollover]))
   // a rollover's switch stops the old compute and promotes the standby with a spec of its own, built from where the tenant is attached then: a hook that came meanwhile is asked again (the controller does), and finds the new compute
   if (pods.some((p) => rollovers.get(String(p.metadata.labels?.compute))?.phase === 'switching')) throw new HookRetry('a compute of the tenant is being rolled over: asked again')
   await Promise.all(pods.map(async (p) => {

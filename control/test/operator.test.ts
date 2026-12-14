@@ -638,6 +638,25 @@ describe('what a client of a database needs, in its own namespace', () => {
     expect(k.get('v1', 'secrets', 'shop', 'keeper-login').data.pooledUrl).toBeUndefined()
     expect(decode(k.get('v1', 'secrets', 'shop', 'other-login'), 'pooledHost')).toBe('other-pooled.db.example.com')
   })
+  test('a database that opts out after its login carried the pooled address loses pooledUrl, pooledHost and pooledServiceHost from that login (an applied stringData leaves its old keys in data)', async () => {
+    const DB = 'peat.zabaca.com/v1alpha1'
+    k.put(platform({ gateways: { domain: 'db.example.com' } }))
+    await reconcile(k)
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-keeper-login', namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    k.put({ apiVersion: DB, kind: 'Database', metadata: { name: 'keeper', namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, port: 15001 } } })
+    await reconcile(k)
+    for (const key of ['pooledUrl', 'pooledHost', 'pooledServiceHost']) expect(k.get('v1', 'secrets', 'shop', 'keeper-login').data[key]).toBeDefined()
+    const live = k.get(DB, 'databases', 'shop', 'keeper')
+    k.put({ ...live, spec: { pooled: false } })
+    await reconcile(k)
+    const data = k.get('v1', 'secrets', 'shop', 'keeper-login').data
+    for (const key of ['pooledUrl', 'pooledHost', 'pooledServiceHost']) expect(data[key]).toBeUndefined()
+    expect(Object.keys(data).sort()).toEqual(['dbname', 'host', 'password', 'port', 'serviceHost', 'url', 'username'])
+    // and back in: opting in again writes them again
+    k.put({ ...k.get(DB, 'databases', 'shop', 'keeper'), spec: {} })
+    await reconcile(k)
+    expect(k.get('v1', 'secrets', 'shop', 'keeper-login').data.pooledUrl).toBeDefined()
+  })
   test('a database the control layer made and left Creating until its login is published is Ready once the login is there, and not before; a close that came meanwhile is not written over', async () => {
     k.put(platform({ gateways: { domain: 'db.example.com' } }))
     await reconcile(k)

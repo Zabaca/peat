@@ -15,7 +15,7 @@ import { type Db } from '../records'
 import { POOL_KEY_HEADER, mayBePooled, POOLED_SUFFIX, POOLER_LOOKUP, POOLER_SCHEMA, poolerRoleOf, pooledName } from '../pooling'
 import { CA_DIR, CERT_ISSUER, DB_DOMAIN, DB_NS, GW_NS, NS, poolerEnabled } from './config'
 import { kube, ok } from './cluster'
-import { dbObjects, getDb, listDbs } from './db-records'
+import { dbObjects, getDb, listDbs, recordObjects } from './db-records'
 import { isLeader } from './leader'
 import { livePod, podReady, scram } from './compute'
 import { startPlaced } from './database'
@@ -198,9 +198,8 @@ export async function makeLookups(): Promise<Promise<void>[]> {
 /** Whether a database has a pooled address: its name may have one, and no database has that name as its own (one made before names ending in -pooled were refused). */
 export async function hasPooledAddress(name: string): Promise<boolean> {
   if (!mayBePooled(name)) return false
-  const objects = await dbObjects()
-  // a database whose owner opted it out (`spec.pooled: false`) has none either: nothing is made for it, in it or around it
-  if (objects.some((o) => o.metadata?.name === name && o.spec?.pooled === false)) return false
+  // a database whose owner opted it out (`spec.pooled: false`) has none either: nothing is made for it, in it or around it (read from the object that holds its record: a refused Database of the same name in another namespace is not its owner's word)
+  if ((await recordObjects()).some((o) => o.metadata?.name === name && o.spec?.pooled === false)) return false
   return !(await getDb(pooledName(name)))
 }
 /** Whether a platform that does not offer the pooled address has switched it off (the setting, or certificates from an issuer): its pooled Services are then taken away. A platform that only lacks its authority's files for a moment is left as it is. */

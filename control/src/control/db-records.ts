@@ -27,6 +27,11 @@ export const dbObjects = (): Promise<any[]> => {
   items.catch(() => { if (dbCache?.items === items) dbCache = undefined })
   return items
 }
+/**
+ * The Database objects that hold a database's record: the one a name belongs to. A Database made under a name another namespace already owns is refused and stays as a Failed object with no record,
+ * and is listed by `dbObjects` like the rest: anything that reads a spec or a status by a database's name reads it from these, never from that object.
+ */
+export const recordObjects = async (): Promise<any[]> => (await dbObjects()).filter((o) => recordOf(o) !== null)
 export const forgetDbs = () => { dbCache = undefined; forgetRoutes(); forgetClusters() }
 export const getDb = async (name: string): Promise<Db | null> => (await dbObjects()).map(recordOf).find((d) => d?.name === name) ?? null
 export const listDbs = async (): Promise<Db[]> => (await dbObjects()).map(recordOf).filter((d): d is Db => d !== null)

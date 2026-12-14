@@ -4131,6 +4131,25 @@ describe('the pooled address, on the control layer\'s side', () => {
     expect(api.get('v1', 'services', dbNs, `other${pooledSuffix}`)).toBeDefined()
   })
 
+  test('a refused Database of the same name in another namespace (spec.pooled false, no record) is not its owner\'s word: the real database keeps its pooled name, certificate, readying and lookup', async () => {
+    const forget = async () => (await import('../src/control/db-records')).forgetDbs()
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: dbNs }, spec: {}, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, port: 15070 } } })
+    // tenant B's: refused because the name is taken, and left as a Failed object with no record
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'tenant-b' }, spec: { pooled: false }, status: { phase: 'Failed', message: 'a database named orders exists in another namespace' } })
+    await forget()
+    await database.applyNames('orders')
+    expect(api.get('v1', 'services', dbNs, `orders${pooledSuffix}`)).toBeDefined()
+    expect(await pooling.hasPooledAddress('orders')).toBe(true)
+    expect(await pooling.pooledCert('orders')).not.toBeNull()
+    await database.reconcilePooledNames()
+    expect(api.get('v1', 'services', dbNs, `orders${pooledSuffix}`)).toBeDefined()
+    // the same for what else is read by a database's name: the four loops that key their objects by name read the objects that hold a record
+    for (const f of [(await import('../src/control/hooks')).repoint, (await import('../src/control/databases-run')).reconcileSizes, (await import('../src/control/gateway-view')).clusters, (await import('../src/control/watch')).reconcileComputes]) {
+      expect(String(f)).toContain('recordObjects()')
+      expect(String(f)).not.toMatch(/new Map\(\(await dbObjects\(\)\)/)
+    }
+  })
+
   test('with the pooler switched off (gateways.pooler.enabled false) the control layer offers no pooled address and writes nothing for it: no Secret, no pooled Service, no login in any database; the pooled Services there are taken away', async () => {
     const mk = (name: string) => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: dbNs }, spec: {}, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, port: 15060, tenant, timeline, created: new Date().toISOString() } } })
     mk('offdb'); ;(await import('../src/control/db-records')).forgetDbs()

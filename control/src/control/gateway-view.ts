@@ -3,7 +3,7 @@ import { durationMs } from '../api/schema'
 import { type Db } from '../records'
 import { CNS, HIBERNATION, IDLE_MINUTES, NS, ROUTE_ANNOTATION, SLEEP_ENABLED, SLEEP_IDLE_MINUTES } from './config'
 import { kube, ok } from './cluster'
-import { dbObjects, getDb, listDbs } from './db-records'
+import { dbObjects, getDb, listDbs, recordObjects } from './db-records'
 import { computeSelector, depPath, podReady } from './compute'
 import { isStopping } from './database'
 import { nodeStates } from './watch'
@@ -51,7 +51,7 @@ export async function clusters(): Promise<any[]> {
     const dbs = await listDbs()
     const pods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
     const deps = new Map((ok(await kube('GET', `/apis/apps/v1/namespaces/${CNS}/deployments?labelSelector=peat-compute-deploy`), 'list deployments').json.items as any[]).map((x) => [x.metadata.labels.compute as string, x.spec.replicas as number]))
-    const objects = new Map((await dbObjects()).map((o) => [String(o.metadata.name), o]))
+    const objects = new Map((await recordObjects()).map((o) => [String(o.metadata.name), o]))
     return dbs.map((d) => clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover))
   })()
   clustersCache = { at: Date.now(), rows }
