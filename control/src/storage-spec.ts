@@ -638,6 +638,15 @@ export function certNeedsReload(o: { notBeforeMs: number; startedAtMs: number; n
 
 // ---- the machines' probes: which platform machine is declared dead
 
+/**
+ * How many seconds beyond the lease's own this control layer pod waits before it contends for the lease: none when no machine is preferred
+ * (the default) or when this pod is on the preferred one, `waitS` on any other. So the preferred pod's contention comes first when the lease
+ * is missing or its holder has gone; a pod that holds the lease renews it at once, whoever it is, and is never handed over by this.
+ */
+export function leaseWaitS(preferred: string, own: string, waitS: number): number {
+  return preferred && own !== preferred ? waitS : 0
+}
+
 /** What a round of probes keeps of one machine: the answers in a row, and for a platform machine whether it is declared dead. */
 export interface Probed { fails: number; oks: number }
 export interface ProbedPlatform extends Probed { dead: boolean }

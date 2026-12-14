@@ -217,9 +217,13 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
     caSecret: str("A Secret in the platform namespace holding the certificate authority that signs the databases' certificates (tls.crt, tls.key): the platform namespace holds every key; clients get only its certificate (the ConfigMap peat-ca). With certificates.issuer, a Secret holding the issuer's certificate alone (ca.crt, the authority above an intermediate issuer, or tls.crt), so peat-ca carries the certificate that signs the databases': its key is never needed or kept, and a Secret that holds it (tls.key) is refused. The status warns 30 days before the certificate expires."),
   }, { default: {} }),
   control: obj('The control layer.', {
-    replicas: int('How many pods; one acts at a time.', { minimum: 1, maximum: 5, default: 2 }),
+    replicas: int('How many pods; one acts at a time. With outside, no more than the machines it names.', { minimum: 1, maximum: 5, default: 2 }),
+    outside: obj("Named machines outside the platform's for the control layer's pods, so that a drain or the loss of a platform machine cannot take the acting one (the machine of a control plane and a workstation's virtual machine, say). Default: the pods run on the platform's machines, on distinct ones. Here a pod is placed on one of these machines by its node name, at most one on each, and nothing else of the platform is placed on them (they carry no machine label); a machine that is lost leaves its pod waiting for it, as the pod is not made elsewhere. The first machine named is preferred to act: its pod takes the lease when none holds it or its holder has gone, and the others wait a few seconds before they contend. A pod that holds the lease keeps it, so after a failover the pod that took over goes on acting until it ends (delete it to hand the lease back). Everything the acting pod does it does from its own machine: on a machine far from the platform each call to the storage, the computes and the API server crosses that link, so name the nearest machine first. The control layer probes the machines named here, except the one it runs on, beside the platform's, and counts them in the rule that nothing is declared dead when half or more of the machines fail at once; it never declares one dead and never taints it.", {
+      machines: list('The machines, by node name, the preferred one first. Each must exist, must not carry the machine label, and is named once.', str('A node name.'), { minItems: 1, maxItems: 5 }),
+      tolerations,
+    }, { required: ['machines'] }),
     memory: memory('a control layer pod', '64Mi', '256Mi'),
-  }, { default: {} }),
+  }, { default: {}, ...rules(['!has(self.outside) || !has(self.replicas) || self.replicas <= size(self.outside.machines)', 'control.replicas is more than the machines control.outside.machines names: a pod goes on one machine, at most one on each']) }),
   // the fields of adoption, not in this release: kept in the kind so that a Platform naming them is refused, never stripped in silence
   adopt: list('Not in this release: a Platform that names it is refused (the operator takes over nothing it did not make).', obj('An object.', { kind: str('Its kind.'), namespace: str('Its namespace.'), name: str('Its name.') })),
   stopped: bool("True: the platform is stopped as a whole, in order: the gateways (the door: new connections are refused and open ones end), the control layer, every compute (each database is put to sleep by Postgres's own shutdown), the storage controller, the pageservers (each flushes and uploads within its grace period), then the safekeepers; the status says Stopped when no piece that writes to the store runs. Set false, every piece starts at once on the Platform as it is then, and the gateways open when the storage is settled. Moving the store, which is changed only while the platform is stopped, is the use it is for (guide: Moving the store). A stop is a person's request: it waits while an upgrade or a change of settings runs, and it ignores the quiet hours.", { default: false }),
@@ -436,7 +440,7 @@ export interface PlatformSpec {
   databases: { deleteHold: string }
   upgrades: { quietHours: Window[]; restartHours: Window[]; checkTimeout: string }
   keys: { authSecret?: string; caSecret?: string }
-  control: { replicas: number; memory: Memory }
+  control: { replicas: number; outside?: { machines: string[]; tolerations?: Record<string, unknown>[] }; memory: Memory }
   adopt?: unknown[]
   suspend: boolean
   requests?: { retry?: string; applyPending?: string }

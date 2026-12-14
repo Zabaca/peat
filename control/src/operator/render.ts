@@ -118,6 +118,29 @@ function controllerPod(r: Resolved, extra: Record<string, any>, apiAccess = fals
   return { automountServiceAccountToken: apiAccess, enableServiceLinks: false, ...extra, tolerations: outside.tolerations ?? [] }
 }
 /**
+ * The pod of the control layer. By default a platform pod, and with spread `machines` no two on one machine. With `control.outside`, pods on
+ * the machines it names and no others, by node name (`matchFields` on `metadata.name`: a node's hostname label may be another thing), at
+ * most one on each (the anti-affinity is kept whatever the spread: the count was checked against the names), the first machine preferred
+ * by the scheduler too (it matters when more machines are named than pods run), with the tolerations the Platform gives besides the
+ * one that makes a pod leave a lost machine. The machines carry no platform label and no other piece is placed on them by name.
+ */
+function controlPod(r: Resolved, labels: Record<string, string>, extra: Record<string, any>) {
+  const outside = r.spec.control.outside
+  if (!outside) return platformPod(r.names, { ...extra, ...twoMachines(r.spec.spread, labels), tolerations: LEAVE_A_DEAD_MACHINE }, true)
+  const named = (machines: string[]) => [{ key: 'metadata.name', operator: 'In', values: machines }]
+  return {
+    automountServiceAccountToken: true, enableServiceLinks: false, ...extra,
+    affinity: {
+      nodeAffinity: {
+        requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchFields: named(outside.machines) }] },
+        preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 100, preference: { matchFields: named([outside.machines[0]!]) } }],
+      },
+      ...apart(labels),
+    },
+    tolerations: [...LEAVE_A_DEAD_MACHINE, ...(outside.tolerations ?? [])],
+  }
+}
+/**
  * Where the safekeeper on `node` may run, as the control layer makes it from the environment this operator gives it (`placementFor`):
  * the keeper's label and tolerations on a keeper machine, the platform's label and taint everywhere else. The machine pin is not part of it.
  */
@@ -133,7 +156,8 @@ const LEAVE_A_DEAD_MACHINE = [
 ]
 const RESTRICTED_CONTAINER = { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } }
 const RESTRICTED_POD = { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: 'RuntimeDefault' } }
-const twoMachines = (spread: string, labels: Record<string, string>) => spread === 'none' ? {} : { affinity: { podAntiAffinity: { requiredDuringSchedulingIgnoredDuringExecution: [{ labelSelector: { matchLabels: labels }, topologyKey: 'kubernetes.io/hostname' }] } } }
+const apart = (labels: Record<string, string>) => ({ podAntiAffinity: { requiredDuringSchedulingIgnoredDuringExecution: [{ labelSelector: { matchLabels: labels }, topologyKey: 'kubernetes.io/hostname' }] } })
+const twoMachines = (spread: string, labels: Record<string, string>) => spread === 'none' ? {} : { affinity: apart(labels) }
 
 // ---- the base
 
@@ -458,6 +482,12 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'KEEPER_TOLERATIONS', value: JSON.stringify(outside?.tolerations ?? []) },
     // the controller's machine when it is outside the platform's: a witness (probed and counted, never declared dead or tainted)
     { name: 'CONTROLLER_OUTSIDE_MACHINE', value: s.controller.outside?.machine ?? '' },
+    // the control layer on named machines (none rendered otherwise): they are witnesses too, each pod leaving out the machine it is on (NODE_NAME), and the first one named is preferred to act
+    ...(s.control.outside ? [
+      { name: 'CONTROL_MACHINES', value: s.control.outside.machines.join(',') },
+      { name: 'CONTROL_PREFERRED_MACHINE', value: s.control.outside.machines[0]! },
+      { name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } },
+    ] : []),
   ]
 }
 
@@ -515,10 +545,8 @@ export function control(r: Resolved, images = r.images): Manifest[] {
       spec: {
         replicas: r.halted.control ? 0 : r.spec.control.replicas, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }, selector: { matchLabels: labels },
         // `peat-ha` marks the pods the control layer replaces at once when their machine is declared dead
-        template: { metadata: { labels: { ...labels, 'peat-ha': 'true' } }, spec: platformPod(n, {
+        template: { metadata: { labels: { ...labels, 'peat-ha': 'true' } }, spec: controlPod(r, labels, {
           serviceAccountName: CONTROL_ACCOUNT,
-          ...twoMachines(r.spec.spread, labels),
-          tolerations: LEAVE_A_DEAD_MACHINE,
           securityContext: RESTRICTED_POD,
           containers: [{
             name: 'control', image: images.control, args: ['control'], env: controlEnv(r, images), ports: [{ containerPort: PORTS.control }],
@@ -527,7 +555,7 @@ export function control(r: Resolved, images = r.images): Manifest[] {
             volumeMounts: [{ name: 'key', mountPath: '/keys', readOnly: true }, ...(ca ? [{ name: 'ca', mountPath: '/ca', readOnly: true }] : []), ...storeCaMount(r), { name: 'tmp', mountPath: '/tmp' }],
           }],
           volumes: [{ name: 'key', secret: { secretName: SECRETS.controlKey } }, ...(ca ? [{ name: 'ca', secret: { secretName: ca } }] : []), ...storeCaVolume(r), { name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }],
-        }, true) },
+        }) },
       },
     },
     ...controlPolicies(r),

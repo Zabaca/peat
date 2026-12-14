@@ -98,9 +98,10 @@ async function forgetOwnStoreRule(k: Kube): Promise<number> {
 /**
  * What the network rules need of the cluster: the API server's endpoint (the EndpointSlice kubernetes in default, its addresses and
  * its ports; unread or empty: none, and the rules allow any address on 443 and 6443), and the internal addresses of the machines the
- * control layer probes (the labelled ones, the outside keepers' and the controller's outside machine).
+ * control layer probes (the labelled ones, the outside keepers', the controller's outside machine and the control layer's own outside machines:
+ * `named`, the nodes read by their names).
  */
-async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[], controllerOutside?: any): Promise<ClusterRead> {
+async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[], named: any[] = []): Promise<ClusterRead> {
   // a read that fails (the API server busy: a 429, a 5xx) stops the pass, so the rules stay as they are; only a cluster with no such slice gets the any-address rule
   const slice = ok(await k.request('GET', '/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes'), "read the API server's endpoint", [404])
   const host = (a: string) => (a.includes(':') ? `${a}/128` : `${a}/32`)
@@ -110,7 +111,7 @@ async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[], control
     ports: [...new Set(((slice.json.ports ?? []) as any[]).map((x) => Number(x.port)).filter((x) => x > 0))].sort((a, b) => a - b),
   } : undefined
   const outside = spec.safekeepers.outside ? (await labelledMachines(k, spec.safekeepers.outside.label)).nodes : []
-  const machines = [...new Set([...labelled, ...outside, ...(controllerOutside ? [controllerOutside] : [])].flatMap((n) => ((n.status?.addresses ?? []) as any[]).filter((a) => a.type === 'InternalIP').map((a) => host(String(a.address)))))]
+  const machines = [...new Set([...labelled, ...outside, ...named].flatMap((n) => ((n.status?.addresses ?? []) as any[]).filter((a) => a.type === 'InternalIP').map((a) => host(String(a.address)))))]
   return { ...(apiServer ? { apiServer } : {}), machines }
 }
 
@@ -402,15 +403,21 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const kept = await readPlacements(k, spec.namespaces.platform)
   const zones = Object.fromEntries(machines.nodes.map((n) => [String(n.metadata.name), String(n.metadata?.labels?.[spec.safekeepers.zoneLabel] ?? n.metadata.name)]))
   // the controller's machine outside the platform's must exist (a name that matches no node would leave the controller Pending for ever)
-  let controllerOutside: any
+  const named: any[] = []
   if (spec.controller.outside) {
     const got = ok(await k.request('GET', `/api/v1/nodes/${encodeURIComponent(spec.controller.outside.machine)}`), `read the machine ${spec.controller.outside.machine}`, [404])
     if (got.status === 404) return failed(`controller.outside.machine: no machine named ${spec.controller.outside.machine}`, spec.namespaces.computes)
-    controllerOutside = got.json
+    named.push(got.json)
+  }
+  // and the control layer's own, by the same rule: a name that matches no node leaves its pod Pending, and with the other pod up that goes unseen
+  for (const machine of spec.control.outside?.machines ?? []) {
+    const got = ok(await k.request('GET', `/api/v1/nodes/${encodeURIComponent(machine)}`), `read the machine ${machine}`, [404])
+    if (got.status === 404) return failed(`control.outside.machines: no machine named ${machine}`, spec.namespaces.computes)
+    named.push(got.json)
   }
   const chosen = choosePlacements(spec, machines.names, kept, zones)
   if ('errors' in chosen) return failed(chosen.errors.join('; '), spec.namespaces.computes)
-  const r = resolve(p, spec, chosen.placements, deps.releaseImages, await clusterRead(k, spec, machines.nodes, controllerOutside))
+  const r = resolve(p, spec, chosen.placements, deps.releaseImages, await clusterRead(k, spec, machines.nodes, named))
 
   // the record of what the operator made, in its own namespace; a record that cannot be read stops the pass here
   const owned = await Owned.load(k, k.namespace)

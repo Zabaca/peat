@@ -120,6 +120,12 @@ export function specOf(p: Platform): { spec: PlatformSpec } | { errors: string[]
   if (spec.safekeepers.machines && spec.safekeepers.machines.length !== spec.safekeepers.count) errors.push(`safekeepers.machines: names ${spec.safekeepers.machines.length} machines for ${spec.safekeepers.count} safekeepers`)
   if (spec.pageservers.machines && spec.pageservers.machines.length !== spec.pageservers.count) errors.push(`pageservers.machines: names ${spec.pageservers.machines.length} machines for ${spec.pageservers.count} pageservers`)
   if (spec.pageservers.storage.storageClass || spec.safekeepers.storage.storageClass) errors.push('storage.storageClass: not supported yet; use hostPath')
+  // the control layer's pods on named machines: one on each, so the count must fit the names (the kind's own rule says the same to a cluster that judges it)
+  const control = spec.control.outside?.machines
+  if (control) {
+    if (spec.control.replicas > control.length) errors.push(`control.replicas: ${spec.control.replicas} pods do not fit the ${control.length} ${control.length === 1 ? 'machine' : 'machines'} control.outside.machines names (a pod goes on one machine, at most one on each): name ${spec.control.replicas - control.length === 1 ? 'one more' : `${spec.control.replicas - control.length} more`}, or lower control.replicas to ${control.length}`)
+    for (const m of new Set(control.filter((x, i) => control.indexOf(x) !== i))) errors.push(`control.outside.machines: ${m} is named more than once (at most one pod goes on a machine)`)
+  }
   return errors.length ? { errors } : { spec }
 }
 
@@ -151,7 +157,8 @@ const storeRef = (spec: PlatformSpec, own: Store | undefined, prefix: string): S
  * A pageserver's kept machine that has left is refused, as its data is there.
  *
  * The controller's outside machine (`controller.outside`) is no platform machine: it holds the controller and the broker and nothing else,
- * so it is never in `machines`, is never chosen for another piece, and must not carry the label.
+ * so it is never in `machines`, is never chosen for another piece, and must not carry the label. The control layer's (`control.outside`) are
+ * the same: placed by their names alone, no pinned piece is ever chosen for them, and they must not carry the label.
  */
 export function choosePlacements(spec: PlatformSpec, machines: string[], kept: Partial<Placements> = {}, zones: Record<string, string> = {}): { placements: Placements } | { errors: string[] } {
   const errors: string[] = []
@@ -195,6 +202,8 @@ export function choosePlacements(spec: PlatformSpec, machines: string[], kept: P
     else if (new Set(sk).size !== sk.length) errors.push('spread machines: two safekeepers on one machine (a machine lost would take two of a timeline\'s members)')
     else if (new Set(sk.map(zoneOf)).size !== sk.length) errors.push(`spread machines: ${spec.safekeepers.count} safekeepers need ${spec.safekeepers.count} zones of ${spec.safekeepers.zoneLabel}, and their machines are in ${new Set(sk.map(zoneOf)).size} (the controller picks a timeline's members from distinct zones)`)
   }
+  // the control layer's machines outside the platform's: placed by name and outside the platform's, so none may carry the platform's label (the keeper's and the controller's outside machines may be among them)
+  for (const m of spec.control.outside?.machines ?? []) if (machines.includes(m)) errors.push(`control.outside.machines: ${m} carries the label ${spec.machines.label.key}=${spec.machines.label.value}, so it is one of the platform's machines (the control layer runs on the platform's machines when control.outside is not set; give machines that do not carry the label)`)
   if (ctlOutside) {
     if (machines.includes(ctlOutside)) errors.push(`controller.outside.machine: ${ctlOutside} carries the label ${spec.machines.label.key}=${spec.machines.label.value}, so it is one of the platform's machines (name it in controller.machine, or give a machine that does not carry the label)`)
     if (psNodes.includes(ctlOutside)) errors.push(`controller.outside.machine: ${ctlOutside} is a pageserver's machine`)

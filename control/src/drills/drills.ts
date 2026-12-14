@@ -141,6 +141,16 @@ const podDrills: DrillSpec[] = [
     run: (c) => failureDrill(c, { clientNode: clientMachine, fault: async () => { const p = (await c.pods(c.g.names.namespace, 'app=storage-controller'))[0]!; await c.g.killPod(c.g.names.namespace, p.name) } }),
   },
   {
+    name: 'ctl-leader', group: 'pod', title: 'the acting control layer pod killed, as the drain of its machine does: the other takes the lease within a minute. No machine is cut, so it runs where the control layer is on machines outside the platform\'s (control.outside) too', minutes: 4, clear: false, machineCut: false,
+    run: (c) => failureDrill(c, { clientNode: clientMachine, fault: async () => {
+      const l = await c.controlLeader()
+      c.note(`killing the acting control layer pod ${l.pod} on ${l.node}`)
+      await c.g.killPod(c.g.names.namespace, l.pod)
+      await c.sleep(40)
+      c.note(`40 s later the lease is held by ${await c.controlLeader().then((x) => `${x.pod} on ${x.node}`, (e) => `a pod that cannot be read (${String(e).slice(0, 120)})`)}`)
+    } }),
+  },
+  {
     name: 'broker', group: 'pod', title: 'the storage broker killed; its Deployment brings it back', minutes: 4, clear: false, machineCut: false,
     run: (c) => failureDrill(c, { clientNode: clientMachine, fault: async () => { const p = (await c.pods(c.g.names.namespace, 'app=storage-broker'))[0]!; await c.g.killPod(c.g.names.namespace, p.name) } }),
   },
@@ -407,7 +417,12 @@ const machineDrills: DrillSpec[] = [
   },
   {
     name: 'worker-ctl', group: 'machine', title: 'the machine of the acting control layer cut', minutes: 12, clear: true, machineCut: true,
-    run: (c) => failureDrill(c, { clientNode: (i) => notCut(i, i.leaderNode, clientMachine(i)), fault: (i) => cutAndRestore(c, i.leaderNode, i) }),
+    async run(c) {
+      const i = await gather(c)
+      // with control.outside the acting layer is on a machine that is not the platform's, and a drill cuts a platform machine only (the guard refuses any other, whatever is asked)
+      if (!i.machines.includes(i.leaderNode)) throw new Error(`the acting control layer is on ${i.leaderNode}, which is not one of the platform's machines (control.outside names machines of its own): a drill cuts only a platform machine, so nothing was cut. Run ctl-leader instead, which kills the acting pod.`)
+      await failureDrill(c, { clientNode: () => notCut(i, i.leaderNode, clientMachine(i)), fault: (j) => cutAndRestore(c, i.leaderNode, j) })
+    },
   },
   {
     name: 'worker-w3', group: 'machine', title: 'the storage controller\'s machine cut: no failover can happen while it is down', minutes: 12, clear: true, machineCut: true,

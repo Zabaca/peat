@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { X509Certificate, generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { connect as tlsConnect, createServer as createTlsServer } from 'node:tls'
@@ -12,6 +12,7 @@ import { safekeeperOutdated } from '../src/operator/upgrade-run'
 import { newCa, newLeaf } from '../src/operator/keys'
 import { CACHE_FOLLOWS_MARK, quantityBytes } from '../src/usage'
 import { FakeKube } from './fake-kube'
+import { leaseWaitS } from '../src/storage-spec'
 import { CARRY_ALL_CHUNKS, frameList, LFC_FOLDER, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES, lfcObjectKey, unframeList } from '../src/lfc'
 
 // The control layer's own modules, loaded as the program loads them: from the environment the operator hands its Deployment (`controlEnv`),
@@ -4375,6 +4376,123 @@ describe('the machines probed with the platform\'s: witnesses', () => {
       expect(patches().filter((c) => c.includes('outside-1') || c.includes('control-plane-1'))).toEqual([])
     } finally { listener.stop(true); for (const n of [...watch.nodeStates.keys()]) watch.nodeStates.delete(n); for (const n of [...watch.witnessStates.keys()]) watch.witnessStates.delete(n) }
   }, 30_000)
+})
+
+describe('the control layer on named machines: what each pod reads from its environment', () => {
+  // The program is loaded as a pod loads it, in a process of its own: the environment the operator renders for the Deployment, and the machine
+  // the scheduler put this pod on (NODE_NAME, which the pod's spec fills in from `spec.nodeName`).
+  const on = (() => {
+    const p = { ...platform, spec: { ...platform.spec, control: { outside: { machines: ['control-plane-1', 'vm-1'] } } } }
+    const c = specOf(p as any)
+    if (!('spec' in c)) throw new Error(c.errors.join('; '))
+    return resolve(p as any, c.spec, { pageservers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }], safekeepers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }, { id: 3, node: 'outside-1' }], controller: 'control-plane-1' })
+  })()
+  const podOn = (node: string | undefined, env: Record<string, string> = {}): { witnesses: string[]; wait: number } => {
+    const rendered = Object.fromEntries(controlEnv(on).filter((e) => e.value !== undefined).map((e) => [e.name, e.value!]))
+    const script = "const c = await import('./src/control/config'); const l = await import('./src/control/leader'); console.log(JSON.stringify({ witnesses: c.WITNESS_MACHINES, wait: l.LEASE_WAIT_S }))"
+    const out = Bun.spawnSync([process.execPath, '-e', script], { cwd: join(import.meta.dir, '..'), env: { ...rendered, KEY_DIR: dir, ...(node ? { NODE_NAME: node } : {}), ...env }, stdout: 'pipe', stderr: 'pipe' })
+    if (out.exitCode !== 0) throw new Error(out.stderr.toString())
+    return JSON.parse(out.stdout.toString())
+  }
+  test('the machines named are witnesses with the keeper\'s and the controller\'s, except the one this pod is on: it always answers its own probe, so it is no evidence about the link that matters', () => {
+    // on the machine of the control plane (which is the controller's machine too): the keeper's machine and the other control machine
+    expect(podOn('control-plane-1').witnesses).toEqual(['outside-1', 'vm-1'])
+    // on the other: the keeper's machine and the control plane's
+    expect(podOn('vm-1').witnesses).toEqual(['outside-1', 'control-plane-1'])
+    // a pod on a platform machine (the node name is not one named): all of them, as before
+    expect(podOn('machine-1').witnesses.sort()).toEqual(['control-plane-1', 'outside-1', 'vm-1'])
+  })
+  test('the first machine named is preferred to act: its pod waits for nothing and the other waits the few seconds more; with none named nobody waits', () => {
+    expect(podOn('control-plane-1').wait).toBe(0)
+    expect(podOn('vm-1').wait).toBe(5)
+    expect(podOn('vm-1', { LEASE_PREFER_WAIT_S: '8' }).wait).toBe(8)
+    expect(leader.LEASE_WAIT_S).toBe(0)
+    expect(Object.keys(Object.fromEntries(controlEnv(r).map((e) => [e.name, 1])))).not.toContain('CONTROL_PREFERRED_MACHINE')
+  })
+  test('the pure rule: none preferred, or this pod on the preferred machine, no wait; any other machine, the wait', () => {
+    expect(leaseWaitS('', 'vm-1', 5)).toBe(0)
+    expect(leaseWaitS('cp-1', 'cp-1', 5)).toBe(0)
+    expect(leaseWaitS('cp-1', 'vm-1', 5)).toBe(5)
+    expect(leaseWaitS('cp-1', '', 5)).toBe(5)
+  })
+})
+
+describe('the lease of the acting control layer, with a machine preferred', () => {
+  const NSP = 'peat'
+  const realNow = Date.now
+  let now = 0
+  const lease = () => api.get('coordination.k8s.io/v1', 'leases', NSP, 'peat-control-leader')
+  const holdAt = (holder: string) => api.put({ apiVersion: 'coordination.k8s.io/v1', kind: 'Lease', metadata: { name: 'peat-control-leader', namespace: NSP }, spec: { holderIdentity: holder, leaseDurationSeconds: 10 } })
+  const take = (holder: string, waitS: number) => leader.acquireLease(NSP, 'peat-control-leader', holder, 10, waitS)
+  beforeEach(() => { api = new FakeKube(); leader.leaseSeen.clear(); leader.leaseMissingSince.clear(); now = 1_000_000; Date.now = () => now })
+  afterEach(() => { Date.now = realNow })
+  afterAll(async () => { api = new FakeKube(); leader.leaseSeen.clear(); const log = console.log; console.log = () => {}; try { await leader.leaderTick(0) } finally { console.log = log } })
+
+  test('no lease yet: the pod on another machine waits, the preferred pod makes it at once, and the waiting one then finds it held', async () => {
+    expect(await take('on-vm', 5)).toBe(false)
+    now += 2000
+    expect(await take('on-vm', 5)).toBe(false)
+    expect(lease()).toBeUndefined()
+    expect(await take('on-cp', 0)).toBe(true)
+    expect(lease().spec.holderIdentity).toBe('on-cp')
+    now += 3000
+    expect(await take('on-vm', 5)).toBe(false)
+    expect(lease().spec.holderIdentity).toBe('on-cp')
+  })
+  test('the preferred machine\'s pod is not there: the other makes the lease when the wait is over', async () => {
+    expect(await take('on-vm', 5)).toBe(false)
+    now += 4900
+    expect(await take('on-vm', 5)).toBe(false)
+    now += 200
+    expect(await take('on-vm', 5)).toBe(true)
+    expect(lease().spec.holderIdentity).toBe('on-vm')
+  })
+  test('a lease whose holder has gone: the preferred pod takes it when it is stale, the other only after the wait besides', async () => {
+    holdAt('gone')
+    // the preferred pod's own clock: stale after 10 s
+    expect(await take('on-cp', 0)).toBe(false)
+    now += 10_000
+    expect(await take('on-cp', 0)).toBe(false)
+    now += 100
+    expect(await take('on-cp', 0)).toBe(true)
+    // the other pod, in its own process (its own memory of what it saw), alone: not at 10 s, not at 14.9, at 15.1
+    holdAt('gone')
+    leader.leaseSeen.clear()
+    now += 1000
+    expect(await take('on-vm', 5)).toBe(false)
+    now += 14_900
+    expect(await take('on-vm', 5)).toBe(false)
+    now += 200
+    expect(await take('on-vm', 5)).toBe(true)
+    expect(lease().spec.holderIdentity).toBe('on-vm')
+  })
+  test('a pod that holds the lease keeps it whichever machine it is on: it renews at once, and nothing is handed back to the preferred pod', async () => {
+    expect(await take('on-vm', 0)).toBe(true)
+    for (let i = 0; i < 20; i++) {
+      now += 2000
+      expect(await take('on-vm', 5)).toBe(true)
+      // the preferred pod comes back and contends at every tick: the lease is held, renewed, and it stays where it is
+      expect(await take('on-cp', 0)).toBe(false)
+    }
+    expect(lease().spec.holderIdentity).toBe('on-vm')
+  })
+  test('the election tick takes the wait it is given: with none made, a pod that waits is not the acting one until the wait is over', async () => {
+    const log = console.log; console.log = () => {}
+    try {
+      await leader.leaderTick(5)
+      expect(leader.isLeader).toBe(false)
+      expect(lease()).toBeUndefined()
+      now += 5100
+      await leader.leaderTick(5)
+      expect(leader.isLeader).toBe(true)
+      expect(lease().spec.holderIdentity).toBe(leader.ME)
+    } finally { console.log = log }
+  })
+  test('the default is the election as it was: no wait, the lease is made at the first look', async () => {
+    const log = console.log; console.log = () => {}
+    try { await leader.leaderTick(); expect(leader.isLeader).toBe(true) } finally { console.log = log }
+    expect(await take('another', 0)).toBe(false)
+  })
 })
 
 describe('the pooled address, on the control layer\'s side', () => {

@@ -59,6 +59,50 @@ member, so the platform runs on the two that are left until the machine returns.
 
 A one-machine trial (`spread: none`) runs everything on one node. It works fully, and its status says it survives no machine's loss.
 
+## The control layer on machines of its own
+
+By default the two control layer pods run on two of the platform's machines, and one of them acts. That is the machines a drain, a
+reboot or a crash takes: a drain that evicts the acting pod in the middle of a rollover or a move ends what it was doing, and the other
+pod goes on from the status. To keep the control layer off the platform's machines, name machines for it:
+
+```yaml
+spec:
+  control:
+    outside:
+      machines: [control-plane-1, workstation-vm-1]   # node names; the one that should act first
+      tolerations:                                    # what those machines carry, if they are tainted
+        - { key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }
+```
+
+Use it when the platform's machines are drained or restarted often (a shared cluster, machines of a home or office), and a control
+plane or a machine that is not one of the platform's is steadier. Leave it out otherwise: the default is simpler and needs no machine
+beyond the platform's.
+
+- **The machines** must exist, must not carry the platform's machine label (they are not the platform's), and are named once. The
+  pods go on them by name, one on each machine at most, so `control.replicas` (2 by default) may not be more than the machines named;
+  the Platform is refused otherwise, with the count and what to change. Nothing else of the platform is ever placed on them.
+- **The first machine named is the preferred one.** When no pod holds the lease (a start, or the acting pod gone), its pod takes it
+  and the other waits five seconds more before it contends. This is a preference of that moment only: a pod that holds the lease keeps
+  it. After a failover the pod that took over goes on acting until it ends; to hand the lease back, delete the acting pod (the other
+  waits for the lease to go stale, about ten seconds, and the preferred pod, when it is up, takes it first). Handing it back by itself
+  would end every move, rollover and replacement under way on the pod that gives it up, as a failure does, so it is left to a person.
+- **A replica on a distant machine runs everything across that link while it acts.** Every call of the acting pod (to the Kubernetes API
+  server, the storage controller, the pageservers, the safekeepers, the computes, the gateways' pooler and the object store) is made from
+  its machine. A pod on a machine far from the platform, a workstation's virtual machine over a VPN, makes each of them over that
+  link: wakes, rollovers and moves are slower, and a link that drops makes the acting pod unable to do any of them until the other
+  takes the lease (about ten seconds when the other is the preferred pod, fifteen when it is not). Name the machine nearest the platform
+  first, and put a distant one second as the spare.
+- **A machine that is lost** leaves its pod waiting for it: Kubernetes ends the pod there after about a minute and, since the other
+  machines are not named, does not make it elsewhere. The other pod acts meanwhile (the `PeatWitnessDown` alert says which machine does
+  not answer). When the machine returns, its pod is made again.
+- **The machines are probed as the keeper's and the controller's outside machines are,** and counted in the rule that nothing is
+  declared dead when half or more of the machines fail at once: each pod leaves out the machine it runs on, which always answers its
+  own probe and would hide the very thing the rule is for (this pod's link to the platform being cut). The control layer never declares
+  one of them dead and never taints it.
+- **Changing it** is a change of settings (where a piece may run): the control layer takes it in its own step, one pod at a time, and
+  a pod on a machine no longer named is made again on one that is. While a pod waits for its machine `peat status` reads the control
+  layer as 1 of 2 ready, and an upgrade, whose checks want every piece ready, waits for it.
+
 ## Where things live
 
 | Namespace | What is in it |

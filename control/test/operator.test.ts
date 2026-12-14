@@ -1241,3 +1241,62 @@ describe('a platform of two machines, with a controller and a keeper outside the
     expect(r.message).toContain('machine-3 does not carry the label')
   })
 })
+
+describe('the control layer on machines outside the platform\'s', () => {
+  const cpToleration = { key: 'node-role.example.com/control-plane', operator: 'Exists', effect: 'NoSchedule' }
+  const outsideNode = (name: string, ip: string, labelled = false) => ({ apiVersion: 'v1', kind: 'Node', metadata: { name, labels: { 'kubernetes.io/hostname': name, ...(labelled ? LABEL : {}) } }, status: { addresses: [{ type: 'InternalIP', address: ip }], conditions: [{ type: 'Ready', status: 'True' }] } })
+  const shape = (control: Record<string, unknown> = {}) => platform({ control: { outside: { machines: ['cp-1', 'vm-1'], tolerations: [cpToleration] }, ...control } })
+  const controlDeployment = () => k.get('apps/v1', 'deployments', 'peat', 'peat-control')
+  beforeEach(() => {
+    k.put(outsideNode('cp-1', '198.51.100.40'))
+    k.put(outsideNode('vm-1', '198.51.100.50'))
+  })
+
+  test('the control layer is made on those machines alone, the storage on the platform\'s; its kubelet rule and its environment carry them', async () => {
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).not.toBe('Failed')
+    const pod = controlDeployment().spec.template.spec
+    expect(pod.nodeSelector).toBeUndefined()
+    expect(pod.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms).toEqual([{ matchFields: [{ key: 'metadata.name', operator: 'In', values: ['cp-1', 'vm-1'] }] }])
+    expect(pod.tolerations).toContainEqual(cpToleration)
+    expect(controlDeployment().spec.replicas).toBe(2)
+    expect(env(controlDeployment())).toMatchObject({ CONTROL_MACHINES: 'cp-1,vm-1', CONTROL_PREFERRED_MACHINE: 'cp-1' })
+    expect(pod.containers[0].env.find((e: any) => e.name === 'NODE_NAME').valueFrom).toEqual({ fieldRef: { fieldPath: 'spec.nodeName' } })
+    // nothing else is on them, and the storage is on the labelled machines as before
+    const onThem = [...k.all('deployments'), ...k.all('statefulsets'), ...k.all('jobs')].filter((o) => /cp-1|vm-1/.test(JSON.stringify(o.spec.template.spec))).map((o) => o.metadata.name)
+    expect(onThem).toEqual(['peat-control'])
+    // the machines are probed with the platform's: the control layer's rule for the kubelet port has their addresses
+    const kubelet = k.get('networking.k8s.io/v1', 'networkpolicies', 'peat', 'peat-control').spec.egress.filter((e: any) => e.ports?.some((x: any) => x.port === 10250))[0].to.map((x: any) => x.ipBlock.cidr)
+    expect(kubelet).toEqual(expect.arrayContaining(['198.51.100.40/32', '198.51.100.50/32']))
+  })
+  test('a platform that names none keeps the control layer on the platform\'s machines, as before', async () => {
+    k.put(platform())
+    await reconcile(k)
+    expect(controlDeployment().spec.template.spec.nodeSelector).toEqual({ 'peat.zabaca.com/machine': 'true' })
+    expect(controlDeployment().spec.template.spec.affinity.nodeAffinity).toBeUndefined()
+    expect(env(controlDeployment())['CONTROL_MACHINES']).toBeUndefined()
+  })
+  test('a machine that does not exist is refused by name, and nothing is made (a pod on it would wait for ever, unseen while the other runs)', async () => {
+    k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('|vm-1'))!)
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('control.outside.machines: no machine named vm-1')
+    expect(k.all('deployments')).toEqual([])
+  })
+  test('a machine that carries the platform label is refused', async () => {
+    k.put(outsideNode('vm-1', '198.51.100.50', true))
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('control.outside.machines: vm-1 carries the label')
+    expect(k.all('deployments')).toEqual([])
+  })
+  test('more pods than machines is refused, with the count and what to do', async () => {
+    k.put(shape({ replicas: 3 }))
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('control.replicas: 3 pods do not fit the 2 machines')
+  })
+})

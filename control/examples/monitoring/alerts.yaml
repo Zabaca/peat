@@ -97,7 +97,7 @@ spec:
           labels: { severity: warning }
           annotations:
             summary: "Peat: the machine {{ $labels.machine }}, outside the platform's, does not answer"
-            description: "The control layer cannot reach {{ $labels.machine }} (the keeper's machine or the controller's, outside the platform's), which it probes beside the platform's machines. It is never declared dead, but while it is down a lost platform machine is declared only when fewer than half of the platform's own machines fail."
+            description: "The control layer cannot reach {{ $labels.machine }} (the keeper's machine, the controller's or one the control layer runs on, outside the platform's; each control layer pod leaves out its own machine), which it probes beside the platform's machines. It is never declared dead, but while it is down a lost platform machine is declared only when fewer than half of the platform's own machines fail."
         - alert: PeatControlLayerNoLeader
           expr: (sum(peat_control_is_leader) or vector(0)) != 1
           for: 5m

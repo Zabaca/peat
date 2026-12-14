@@ -130,6 +130,12 @@ deleted from the cluster for good takes its placement with it: the next pass of 
 to the outside keeper machine, and no keeper starts, stops or moves because of it), and a pageserver's machine that has left is still
 refused, as its data was there.
 
+With the control layer on machines of its own (`spec.control.outside`, [how it works](how-it-works.md#the-control-layer-on-machines-of-its-own)),
+the loss of one of those machines leaves its pod waiting for it and the other pod acting: `peat status` reads the control layer as 1 of
+2 ready and the `PeatWitnessDown` alert names the machine. Nothing is made elsewhere, as the platform's machines are not named for it;
+when the machine returns, its pod is made again. If the machine or the link of the acting pod is lost, the other pod takes the lease after about ten
+seconds when it is the preferred one, fifteen when it is not, and goes on acting after the first returns, until it is deleted.
+
 ## Watching it over time
 
 A dashboard and alerts are in [Monitoring](monitoring.md).
