@@ -37,7 +37,7 @@ const RELEASE = process.env['RELEASE'] ?? ''
 export const skStatefulSet = (id: number, node: string) => {
   const o = safekeeperStatefulSet({
     id, node, namespace: NS, image: STORAGE_IMAGE, controlUrl: CONTROL_URL,
-    remote: { endpoint: process.env['S3_ENDPOINT'] ?? '', bucket: process.env['S3_BUCKET'] ?? '', region: process.env['S3_REGION'] ?? 'auto', prefix: S3_PREFIX, ...(process.env['S3_CA_CONFIGMAP'] ? { ca: { configMap: process.env['S3_CA_CONFIGMAP'], key: process.env['S3_CA_KEY'] || 'ca.crt' } } : {}), ...(Number(process.env['S3_CONCURRENCY']) ? { concurrency: Number(process.env['S3_CONCURRENCY']) } : {}) },
+    remote: { endpoint: process.env['S3_ENDPOINT'] ?? '', bucket: process.env['S3_BUCKET'] ?? '', region: process.env['S3_REGION'] ?? 'auto', prefix: S3_PREFIX, uploads: { concurrency: Number(process.env['SK_UPLOAD_CONCURRENCY'] || '4'), maxMbit: Number(process.env['SK_UPLOAD_MAX_MBIT']) || undefined, requests: Number(process.env['S3_CONCURRENCY']) || undefined }, ...(process.env['S3_CA_CONFIGMAP'] ? { ca: { configMap: process.env['S3_CA_CONFIGMAP'], key: process.env['S3_CA_KEY'] || 'ca.crt' } } : {}) },
     secrets: SK_SECRETS,
     placement: placementFor(node, { keeperMachines: KEEPER_MACHINES, platform: PLACEMENT, keeper: KEEPER_PLACEMENT }), volumeRoot: SK_VOLUME, volumeCreate: SK_VOLUME_CREATE, walBackupParallelJobs: Number(process.env['SK_WAL_BACKUP_JOBS'] ?? '2'),
     resources: SK_RESOURCES,

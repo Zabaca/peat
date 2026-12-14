@@ -71,7 +71,7 @@ a ConfigMap of another name and name it here, then stop and start the platform.
 
 `concurrency` caps how many requests each piece has open to the store at once (reads and writes, a whole number from 1 to 1000; Neon's own
 default is 30). Set it when the store, or the link to it, is slow and answers many requests worse than a few. It is a cap on each piece's
-requests, not on the whole platform's.
+requests, not on the whole platform's, and it applies besides `objectStore.uploads`, which holds the writes alone for a slow link.
 
 If the store is on a private address, the pieces' network policies leave private ranges out unless you say otherwise:
 `objectStore.egressExcept: []` lets them reach it.

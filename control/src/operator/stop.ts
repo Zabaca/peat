@@ -114,7 +114,7 @@ export async function startKeepers(k: Kube, r: Resolved): Promise<void> {
     if (!id || !hostname || !container.image) throw new Error(`the safekeeper ${live.metadata.name} is not as the control layer makes one (no machine, image or number): left stopped`)
     const made = safekeeperStatefulSet({
       id, node: hostname, image: String(container.image), namespace: ns, controlUrl: controlUrl(r.names),
-      remote: { endpoint: r.store.endpoint, bucket: sk.bucket, region: r.store.region, prefix: sk.prefix, ...(r.store.ca ? { ca: r.store.ca } : {}), ...(r.store.concurrency ? { concurrency: r.store.concurrency } : {}) },
+      remote: { endpoint: r.store.endpoint, bucket: sk.bucket, region: r.store.region, prefix: sk.prefix, uploads: r.store.uploads, ...(r.store.ca ? { ca: r.store.ca } : {}) },
       secrets: { store: sk.credentialsSecret, auth: SECRETS.authPublic, tokens: SECRETS.safekeeperTokens },
       placement: { nodeSelector: selector, tolerations: (spec.tolerations ?? []) as object[] },
       volumeRoot: String(volume.path ?? ''), volumeCreate: volume.type === '', walBackupParallelJobs: 2, resources: container.resources ?? {},

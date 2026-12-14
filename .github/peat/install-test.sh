@@ -570,6 +570,32 @@ t0=$(date +%s); until [ "$(k -n shop get database orders-in-place -o jsonpath='{
 t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$in_place_host" 2>/dev/null)" = 2 ]; do [ "$(since "$t0")" -lt 180 ] || fail "LSN restore did not return to $restore_lsn (wanted rows 1 and 3)"; sleep 3; done
 echo "  reset discarded its child-only row; in-place restore reached a timestamp and LSN, with the name, host, port and login unchanged"
 
+step "a restore in place that keeps what it replaces as a database, and the way back to it"
+# the rows are 1 and 3; 5 and 6 are written, the restore goes back to just after 5, and 6 is what the kept copy holds
+in_place 'insert into points values (5)' "$in_place_host"
+sleep 2; keep_at=$(date -u +%Y-%m-%dT%H:%M:%SZ); sleep 2
+in_place 'insert into points values (6)' "$in_place_host"
+identity=$(k -n shop get database orders-in-place -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')
+keep_id=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+k -n shop patch database orders-in-place --type merge -p "{\"spec\":{\"requests\":{\"restore\":{\"id\":\"$keep_id\",\"source\":\"orders-in-place\",\"at\":\"$keep_at\",\"preserveAs\":\"orders-in-place-before\"}}}}" >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-in-place -o jsonpath='{.status.answered.restore}')" = "$keep_id" ]; do [ "$(since "$t0")" -lt 180 ] || fail "orders-in-place did not answer the restore that keeps a copy: $(k -n shop get database orders-in-place -o yaml | sed -n '/^status:/,$p')"; sleep 2; done
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.status.repoint.state}')" = done ] || fail "the restore that keeps a copy was refused or failed: $(k -n shop get database orders-in-place -o jsonpath='{.status.message}')"
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.status.repoint.preservedAs}')" = orders-in-place-before ] || fail "the restore did not say where it kept what it replaced: $(k -n shop get database orders-in-place -o jsonpath='{.status.repoint}')"
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')" = "$identity" ] || fail "the restore that keeps a copy changed orders-in-place's connection identity"
+t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$in_place_host" 2>/dev/null)" = 3 ]; do [ "$(since "$t0")" -lt 180 ] || fail "the restore that keeps a copy did not return to $keep_at (wanted rows 1, 3 and 5)"; sleep 3; done
+kept_host=orders-in-place-before.peat-db.svc
+[ "$(k -n shop get database orders-in-place-before -o jsonpath='{.status.timeline}')" != "$(k -n shop get database orders-in-place -o jsonpath='{.status.timeline}')" ] || fail 'the kept copy names the restored timeline'
+t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$kept_host" 2>/dev/null)" = 4 ]; do [ "$(since "$t0")" -lt 180 ] || fail "the kept copy does not hold the four rows orders-in-place held when it was restored: $(in_place 'select count(*) from points' "$kept_host" 2>&1 | tail -1)"; sleep 3; done
+# the way back: the copy as it stands (the merge patch takes the moment and the name of the request before it away)
+back_id=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+k -n shop patch database orders-in-place --type merge -p "{\"spec\":{\"requests\":{\"restore\":{\"id\":\"$back_id\",\"source\":\"orders-in-place-before\",\"at\":null,\"preserveAs\":null}}}}" >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-in-place -o jsonpath='{.status.answered.restore}')" = "$back_id" ]; do [ "$(since "$t0")" -lt 180 ] || fail "orders-in-place did not answer the way back: $(k -n shop get database orders-in-place -o yaml | sed -n '/^status:/,$p')"; sleep 2; done
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.status.repoint.state}')" = done ] || fail "the way back was refused or failed: $(k -n shop get database orders-in-place -o jsonpath='{.status.message}')"
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')" = "$identity" ] || fail "the way back changed orders-in-place's connection identity"
+t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$in_place_host" 2>/dev/null)" = 4 ]; do [ "$(since "$t0")" -lt 180 ] || fail 'the way back did not return orders-in-place to the four rows its kept copy holds'; sleep 3; done
+[ "$(in_place 'select count(*) from points where id = 6' "$in_place_host")" = 1 ] || fail 'the row written after the restore point did not come back'
+echo "  the restore kept what it replaced as orders-in-place-before (4 rows, its own address); the way back put orders-in-place on them again, its connection details unchanged"
+
 step "a read replica: through the front door by its own name, its primary's rows, writes refused, asleep and woken"
 ro=orders-ro.peat-db.svc
 dbobj orders-ro 'replicaOf: orders'

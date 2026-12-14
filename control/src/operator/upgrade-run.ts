@@ -6,7 +6,7 @@ import { ok, type Kube } from '../kube'
 import type { Resolved } from './platform'
 import type { Storage } from './storage'
 import { RELEASE_ANNOTATION, safekeeperPlacement } from './render'
-import { placementDiffers, placementPatch } from '../storage-spec'
+import { placementDiffers, placementPatch, withUploadLimits } from '../storage-spec'
 import { nextPhase, overdue, pageserverOf, settingsOf, type Phase, type UpgradeState } from './upgrade'
 
 export interface StepWork { state: UpgradeState; message: string }
@@ -27,10 +27,22 @@ export const podReady = (p: any) => !!p?.status?.conditions?.some((c: any) => c.
 
 /** The machine a safekeeper's StatefulSet is pinned to. */
 const pinnedTo = (sts: any): string => String(sts?.spec?.template?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? '')
-/** Whether a safekeeper's StatefulSet no longer carries where the Platform says it may run (a changed machine label or taint): its step changes it. */
-export const safekeeperMisplaced = (r: Resolved, sts: any): boolean => placementDiffers(sts?.spec?.template?.spec, safekeeperPlacement(r, pinnedTo(sts)))
-/** The patch that gives a safekeeper's StatefulSet the placement the Platform says, its machine pin kept; none when it has it. */
-export const safekeeperPlacementOps = (r: Resolved, sts: any): object[] => placementPatch(sts?.spec?.template?.spec, safekeeperPlacement(r, pinnedTo(sts)), pinnedTo(sts) || undefined)
+/** The patch that gives a safekeeper's StatefulSet the upload limits the Platform says (objectStore.uploads); none when it has them. */
+const safekeeperUploadOps = (r: Resolved, sts: any): object[] => {
+  const args = sts?.spec?.template?.spec?.containers?.[0]?.args as unknown
+  const script = Array.isArray(args) && typeof args[0] === 'string' ? args[0] : ''
+  const want = withUploadLimits(script, r.store.uploads)
+  return want === script ? [] : [{ op: 'replace', path: '/spec/template/spec/containers/0/args/0', value: want }]
+}
+/**
+ * Whether a safekeeper's StatefulSet no longer carries what the Platform says of it: where it may run (a changed machine label or taint) or
+ * the limits on its uploads. Its step changes it.
+ */
+export const safekeeperOutdated = (r: Resolved, sts: any): boolean => placementDiffers(sts?.spec?.template?.spec, safekeeperPlacement(r, pinnedTo(sts))) || safekeeperUploadOps(r, sts).length > 0
+/** The patch that gives a safekeeper's StatefulSet the placement and the upload limits the Platform says, its machine pin kept; none when it has them. */
+export const safekeeperOps = (r: Resolved, sts: any): object[] => [...placementOps(r, sts), ...safekeeperUploadOps(r, sts)]
+/** Only the placement part of those (the machine must carry it before a serving member is given it). */
+const placementOps = (r: Resolved, sts: any): object[] => placementPatch(sts?.spec?.template?.spec, safekeeperPlacement(r, pinnedTo(sts)), pinnedTo(sts) || undefined)
 
 /**
  * What a safekeeper's own machine lacks of the placement its step is about to give it, said for a person; null when the machine carries
@@ -145,12 +157,12 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
       const live = ok(await k.request('GET', path), `read ${step}`).json
       // a placement its machine cannot satisfy is not given: it would restart a serving member onto a template its pod cannot be placed
       // from, down until a person labels the machine. The step waits, bounded like every wait (the image waits with it: one patch, one restart)
-      const placement = safekeeperPlacementOps(r, live)
-      if (placement.length) {
+      const placement = safekeeperOps(r, live)
+      if (placementOps(r, live).length) {
         const lacks = await machineLacks(k, r, live)
         if (lacks) return wait(lacks)
       }
-      // and where it may run: a changed machine label or taint reaches a safekeeper here, in its own step, as any other piece's settings do
+      // and where it may run (and the limits on its uploads): a changed machine label or taint reaches a safekeeper here, in its own step, as any other piece's settings do
       const ops = [
         ...((live.spec.template.spec.containers ?? []) as any[]).map((_: unknown, i: number) => ({ op: 'replace', path: `/spec/template/spec/containers/${i}/image`, value: target.storage })),
         ...((live.spec.template.spec.initContainers ?? []) as any[]).map((_: unknown, i: number) => ({ op: 'replace', path: `/spec/template/spec/initContainers/${i}/image`, value: target.storage })),

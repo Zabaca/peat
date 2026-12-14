@@ -15,7 +15,7 @@
 // would otherwise take the pieces with it). Each object carries the operator's own two labels and nothing of the Platform's.
 import { durationMs } from '../api/schema'
 import { GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
-import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, type Placement } from '../storage-spec'
+import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, uploadLimits, type Placement } from '../storage-spec'
 import { quantityBytes } from '../usage'
 import { poolerOffered } from '../pooling'
 import { MOVE_SCRIPT, moveExecRole, MOVE_SCRIPT_CONFIG_MAP, MOVE_SCRIPT_PATH, MOVE_TARGET_LABEL } from '../move'
@@ -86,7 +86,7 @@ function policy(r: Resolved, namespace: string, app: string, ingress: { from: un
 }
 const secretEnv = (name: string, secret: string, key: string) => ({ name, valueFrom: { secretKeyRef: { name: secret, key } } })
 const storeEnv = (secret: string) => [secretEnv('AWS_ACCESS_KEY_ID', secret, 'AWS_ACCESS_KEY_ID'), secretEnv('AWS_SECRET_ACCESS_KEY', secret, 'AWS_SECRET_ACCESS_KEY')]
-const remoteStorage = (r: Resolved, s: { bucket: string; prefix: string }) => `{ endpoint='${r.store.endpoint}', bucket_name='${s.bucket}', bucket_region='${r.store.region}', prefix_in_bucket='${s.prefix}', timeout='20m'${r.store.concurrency ? `, concurrency_limit=${r.store.concurrency}` : ''} }`
+const remoteStorage = (r: Resolved, s: { bucket: string; prefix: string }, uploads = '') => `{ endpoint='${r.store.endpoint}', bucket_name='${s.bucket}', bucket_region='${r.store.region}', prefix_in_bucket='${s.prefix}', timeout='20m'${uploads} }`
 /**
  * The store's own certificate authority (objectStore.ca): a ConfigMap of the platform namespace, mounted into every piece that reaches the store. The Rust
  * pieces read their trusted roots from the one file SSL_CERT_FILE names, and from it alone, so each makes a bundle of the image's public roots and the given
@@ -220,7 +220,7 @@ export function controller(r: Resolved, image = r.images.storage): Manifest[] {
     // inline table, which it refuses ("invalid key"). `--address-for-peers` is this pod's own address, named in the Leader record: the
     // copy's writer waits until the record names this controller and stops when it names another, a new controller asks the one the
     // record names to step down, and the records' copy tool finds it there. The Service's address would be every pod's at once.
-    ? ['--records', 'kubernetes', '--records-namespace', n.namespace, '--records-copy-storage', `remote_storage=${remoteStorage(r, r.store.records)}`, '--address-for-peers', `http://$(POD_IP):${PORTS.controller}`]
+    ? ['--records', 'kubernetes', '--records-namespace', n.namespace, '--records-copy-storage', `remote_storage=${remoteStorage(r, r.store.records, r.store.uploads.requests ? `, concurrency_limit=${r.store.uploads.requests}` : '')}`, '--address-for-peers', `http://$(POD_IP):${PORTS.controller}`]
     : ['--database-url', '$(DATABASE_URL)']
   const recordsEnv = kubernetes ? [...storeEnv(r.store.records.credentialsSecret), { name: 'POD_IP', valueFrom: { fieldRef: { fieldPath: 'status.podIP' } } }] : [secretEnv('DATABASE_URL', r.spec.controller.postgres!.urlSecret, r.spec.controller.postgres!.key)]
   return [
@@ -286,7 +286,7 @@ pg_auth_type='NeonJWT'
 http_auth_type='NeonJWT'
 auth_validation_public_key_path='/auth/auth_public_key.pem'
 control_plane_api_token='$(cat /tok/pageserver_to_controller.jwt)'
-remote_storage=${remoteStorage(r, r.store.pageservers)}
+remote_storage=${remoteStorage(r, r.store.pageservers, uploadLimits(r.store.uploads))}
 page_cache_size=${tune.pageCachePages}
 [tenant_config]
 checkpoint_distance=${tune.checkpointDistance}
@@ -438,13 +438,15 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'S3_REGION', value: r.store.region },
     // the store's own authority: this layer's runtime trusts it in addition to its own roots (the WAL trim's client), and the safekeepers it makes are given it and the cap on their requests
     ...(r.store.ca ? [{ name: 'NODE_EXTRA_CA_CERTS', value: `${STORE_CA_MOUNT}/${r.store.ca.key}` }, { name: 'S3_CA_CONFIGMAP', value: r.store.ca.configMap }, { name: 'S3_CA_KEY', value: r.store.ca.key }] : []),
-    ...(r.store.concurrency ? [{ name: 'S3_CONCURRENCY', value: String(r.store.concurrency) }] : []),
+    ...(r.store.uploads.requests ? [{ name: 'S3_CONCURRENCY', value: String(r.store.uploads.requests) }] : []),
     { name: 'WAL_TRIM_EVERY_S', value: '3600' },
     // the safekeepers: the control layer makes the first ones when none exists and replaces a lost one after 30 minutes away
     { name: 'SAFEKEEPER_SEED', value: r.placements.safekeepers.map((m) => `${m.id}=${m.node}`).join(',') },
     { name: 'SK_GONE_S', value: '1800' },
     { name: 'SK_MIGRATE_PARALLEL', value: '16' },
     { name: 'SK_WAL_BACKUP_JOBS', value: '2' },
+    { name: 'SK_UPLOAD_CONCURRENCY', value: String(r.store.uploads.concurrency) },
+    { name: 'SK_UPLOAD_MAX_MBIT', value: String(r.store.uploads.maxMbit ?? '') },
     { name: 'SAFEKEEPER_STORE_SECRET', value: sk.credentialsSecret },
     { name: 'SAFEKEEPER_VOLUME', value: s.safekeepers.storage.hostPath!.path },
     { name: 'SAFEKEEPER_VOLUME_TYPE', value: s.safekeepers.storage.hostPath!.create ? 'DirectoryOrCreate' : 'Directory' },

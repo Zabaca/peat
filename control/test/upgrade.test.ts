@@ -1042,6 +1042,55 @@ describe('a taint given to the machines, the release kept', () => {
   })
 })
 
+describe('the limits on uploads (objectStore.uploads), the release kept', () => {
+  const keeper = (id: number) => k.get('apps/v1', 'statefulsets', 'peat', `safekeeper-w${id}`).spec.template.spec.containers[0]
+  const remote = (uploads: string) => `--remote-storage "{endpoint='http://s', bucket_name='b', bucket_region='auto', prefix_in_bucket='p', timeout='20m'${uploads}}"`
+  const script = (uploads: string) => `set -eu\nexec /usr/local/bin/safekeeper -D /vol/sk-1 \\\n  ${remote(uploads)}\n`
+  /** The safekeepers as the control layer made them before the limits existed: their command ends the way it did then. */
+  const madeBefore = () => { for (const i of [1, 2, 3]) { keeper(i).args = [script('')]; k.get('apps/v1', 'statefulsets', 'peat', `safekeeper-w${i}`).metadata.generation++ } }
+
+  test('reaches the safekeepers made before it, each in its step, one at a time, and changes nothing else of them', async () => {
+    madeBefore()
+    const before = [1, 2, 3].map((i) => ({ ...keeper(i), args: undefined }))
+    respec('release-a', { objectStore: { endpoint: 'https://s3.example.com', bucket: 'b', credentialsSecret: 's', uploads: { concurrency: 4, maxMbit: 8 } } })
+    const seen: string[] = []
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) {
+      await pass()
+      const u = statusOf().upgrade
+      if (u?.step?.startsWith('safekeeper-w')) seen.push(`${u.step} ${[1, 2, 3].map((n) => keeper(n).args[0].includes('upload_bytes_per_second=1000000')).join(' ')}`)
+    }
+    // at every pass of a safekeeper's step, those before it have the limits, those after it do not, and it is the only one in between
+    for (const n of [1, 2, 3]) {
+      const own = seen.filter((x) => x.startsWith(`safekeeper-w${n} `))
+      expect(own.length, `safekeeper-w${n} was in its step`).toBeGreaterThan(0)
+      for (const x of own) {
+        const flags = x.split(' ').slice(1).map((f) => f === 'true')
+        expect(flags.slice(0, n - 1).every(Boolean), x).toBe(true)
+        expect(flags.slice(n).some(Boolean), x).toBe(false)
+      }
+    }
+    for (const i of [1, 2, 3]) {
+      expect(keeper(i).args).toEqual([script(', write_concurrency_limit=4, upload_bytes_per_second=1000000')])
+      expect({ ...keeper(i), args: undefined }).toEqual(before[i - 1])
+    }
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-a' })
+    // and the next pass has nothing left to change
+    await pass()
+    expect(statusOf().upgrade.complete).toBe(true)
+  })
+  test('a safekeeper that has the limits is not changed again, and one whose command the operator cannot read is left alone', async () => {
+    for (const i of [1, 2, 3]) keeper(i).args = [script(', write_concurrency_limit=4')]
+    k.get('apps/v1', 'statefulsets', 'peat', 'safekeeper-w3').spec.template.spec.containers[0].args = ['sleep 1']
+    const calls: string[] = []
+    const request = k.request.bind(k)
+    k.request = (async (m: string, path: string, ...rest: any[]) => { if (m === 'PATCH' && path.includes('safekeeper-w')) calls.push(`${m} ${path}`); return (request as any)(m, path, ...rest) }) as any
+    respec('release-a', {})
+    for (let i = 0; i < 6; i++) await pass()
+    expect(calls).toEqual([])
+    expect(statusOf().phase).toBe('Ready')
+  })
+})
+
 describe('a safekeeper\'s step does not restart a serving member onto a placement its own machine cannot satisfy', () => {
   // a keeper machine: outside the platform's, carrying the keeper's label and not the machines' label, holding safekeeper-w3
   const KEEPER_LABEL = { 'example.com/keeper': 'true' }

@@ -107,7 +107,11 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
       configMap: str('A ConfigMap in the platform namespace.', { pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$', maxLength: 253 }),
       key: str('The entry of the ConfigMap that holds the certificate (PEM; more than one in a file is fine).', { default: 'ca.crt', pattern: '^[-._a-zA-Z0-9]+$', maxLength: 253 }),
     }, { required: ['configMap'] }),
-    concurrency: int("The most requests to the store that each pageserver, each safekeeper and the storage controller has in flight at once, reads included; the rest wait their turn. Not set (the default): each piece's own limit, 30. A store shared with other work, or small, is spared by a lower one; a piece never needs more than a few dozen.", { minimum: 1, maximum: 1000 }),
+    concurrency: int("The most requests to the store that each pageserver, each safekeeper and the storage controller has in flight at once, reads included; the rest wait their turn. Not set (the default): each piece's own limit, 30. A store shared with other work, or small, is spared by a lower one; a piece never needs more than a few dozen. The writes alone are held by `uploads.concurrency`, which applies besides this.", { minimum: 1, maximum: 1000 }),
+    uploads: obj("How the pageservers and the safekeepers send to the store. A link slower than the data written to it (a home or office uplink, shared with other work) is the case this is for: an upload that fails starts over from its first byte, and the uploads running together share the link, so a link given too many at once gives each so little that none finishes before something ends it (a timer, a router), and what was sent is lost each time. Both limits are of each pageserver and each safekeeper on its own, not of the platform: a pageserver and the one safekeeper that is sending a database's log send at the same time.", {
+      concurrency: int('The most uploads (with the deletes and copies that go through the same gate) each pageserver and each safekeeper has in flight at once; the rest wait their turn. A layer is about 50 MiB and a segment of the log 16 MiB, so on a link of 10 Mbit a second four at once take about a minute each. Reads from the store are not held to it.', { minimum: 1, maximum: 100, default: 4 }),
+      maxMbit: int('The most megabits a second each pageserver and each safekeeper sends to the store, all its uploads together. Set it to what the link can give the platform, divided by the pieces that send at the same time (two or three), so that what else uses the link still gets through. Not set (the default): an upload sends as fast as the link lets it.', { minimum: 1 }),
+    }, { default: { concurrency: 4 } }),
     walTrim: obj("The key the control layer's WAL trim lists and deletes the safekeepers' old WAL with, when it is not the safekeepers' own.", { credentialsSecret: str('A Secret holding AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.') }, { required: ['credentialsSecret'] }),
   }, { required: ['endpoint'], ...rules(['(has(self.bucket) && has(self.credentialsSecret)) || (has(self.pageservers) && has(self.safekeepers) && has(self.records))', 'the store needs the one bucket and its credentialsSecret, or a bucket of their own for the pageservers, the safekeepers and the records']) }),
   pageservers: obj('The pageservers: where the databases\' pages are kept and served.', {
@@ -304,11 +308,12 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
     moveBack: str('Go back to the version the last move came from, while its old copy is kept: refused when the database was written since the move (a new value asks again).'),
     rollover: str('Replace its running compute now by a warm one (a new value asks again; peat rollover <name> sets it), at any hour. It waits for a free machine and for a moment with no long transaction; one that ends well clears the failures and the stop counted against the database (one that is only put off clears nothing). A database with unlogged tables that hold rows is not rolled unless the value ends in " unlogged" (peat rollover <name> --unlogged): their rows are in no log, and come up empty.'),
     reset: str('Reset a child to its parent\'s current head, retaining the database name, address, port and login.'),
-    restore: obj('Restore this database from a point in its own history, retaining its connection identity.', {
+    restore: obj('Restore this database in place from a point in its own history, or from a copy one of its own restores kept, retaining its connection identity.', {
       id: str('The operation id.'),
-      source: str('The source database. The first version supports self-restore only.', { pattern: DATABASE_NAME }),
-      at: str('The RFC 3339 timestamp or LSN (X/Y) to restore to.'),
-    }, { required: ['id', 'source', 'at'] }),
+      source: str('The source database: this database itself, or a copy that one of its own restores kept with preserveAs (the way back from that restore). Any other is refused.', { pattern: DATABASE_NAME }),
+      at: str('The RFC 3339 timestamp or LSN (X/Y) to restore to. Required when the source is this database; with a kept copy as the source, none restores to the copy as it stands.'),
+      preserveAs: str('A new database name: what the restore replaces is kept under it, as a database of its own with no compute until a client connects, so the restore can be undone (a later restore of this database with that name as its source brings it back). The name must be free, or the request is refused before anything changes. The copy is never deleted by the platform: delete it when it is not wanted (its data is then held for databases.deleteHold). None: what was written after the restore point stays in storage but is reached by no time or log position.', { pattern: DATABASE_NAME }),
+    }, { required: ['id', 'source'] }),
   }),
 }, rules(
   ['!has(self.at) || has(self.parent)', 'at is the moment of a parent: name the parent'],
@@ -379,6 +384,7 @@ export const databaseStatus: Schema = obj('The database as it is.', {
     fromTimeline: str('The timeline replaced.'),
     toTimeline: str('The replacement timeline.'),
     lsn: str('The resolved restore LSN, when a point was resolved.'),
+    preservedAs: str('The database that keeps what a restore replaced (its preserveAs), once it is made; none when no copy was asked for or the name was taken before the switch ended (the message says, and the timeline is held as a reset\'s is).'),
     message: str('What happened.'),
   }),
   move: obj('The move to a newer Postgres version under way, or the last one (or the last rehearsal).', {
@@ -418,7 +424,7 @@ export interface PlatformSpec {
   machines: { label: { key: string; value: string }; taint?: { key: string; value?: string; effect: string }; deadTaint?: { key: string; value?: string; effect: string } }
   spread: 'machines' | 'none'
   stopped: boolean
-  objectStore: { endpoint: string; region: string; egressExcept?: string[]; ca?: { configMap: string; key: string }; concurrency?: number; bucket?: string; credentialsSecret?: string; pageservers?: Store; safekeepers?: Store; records?: Store; walTrim?: { credentialsSecret: string } }
+  objectStore: { endpoint: string; region: string; egressExcept?: string[]; ca?: { configMap: string; key: string }; concurrency?: number; uploads: { concurrency: number; maxMbit?: number }; bucket?: string; credentialsSecret?: string; pageservers?: Store; safekeepers?: Store; records?: Store; walTrim?: { credentialsSecret: string } }
   pageservers: { count?: number; machines?: string[]; memory: Memory; storage: Storage }
   safekeepers: { count: 3 | 5; zoneLabel: string; machines?: string[]; outside?: { machines?: string[]; label: { key: string; value: string }; tolerations?: Record<string, unknown>[] }; memory: Memory; storage: Storage }
   controller: { records: 'kubernetes' | 'postgres'; postgres?: { urlSecret: string; key: string }; machine?: string; outside?: { machine: string; tolerations?: Record<string, unknown>[] }; memory: Memory }
@@ -446,7 +452,7 @@ export interface DatabaseSpec {
   keepOldFor: string
   moveVerify?: 'counts' | 'full'
   rollover?: { automatic?: boolean }
-  requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; rollover?: string; reset?: string; restore?: { id: string; source: string; at: string } }
+  requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; rollover?: string; reset?: string; restore?: { id: string; source: string; at?: string; preserveAs?: string } }
 }
 export interface ObjectMeta { name: string; namespace?: string; uid?: string; generation?: number; resourceVersion?: string; labels?: Record<string, string>; annotations?: Record<string, string>; finalizers?: string[]; deletionTimestamp?: string; creationTimestamp?: string }
 export interface Platform { apiVersion: typeof API_VERSION; kind: 'Platform'; metadata: ObjectMeta; spec: PlatformSpec; status?: Record<string, unknown> }

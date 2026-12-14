@@ -3,6 +3,7 @@
 import { check, withDefaults } from '../api/schema'
 import { platformSpec, STORE_FIELDS, type Platform, type PlatformSpec, type Store } from '../api/v1alpha1'
 import { DEFAULT_NAMES, type Names, type Taint } from '../names'
+import type { Limits } from '../storage-spec'
 
 /** A release and its images: what each piece is stamped with and runs. */
 export interface Images { release: string; storage: string; control: string; compute: { 18: string; 19: string } }
@@ -80,7 +81,7 @@ export interface Resolved {
   spec: PlatformSpec
   names: Names
   images: Images
-  store: { endpoint: string; region: string; egressExcept: string[]; ca?: { configMap: string; key: string }; concurrency?: number; pageservers: StoreRef; safekeepers: StoreRef; records: StoreRef; walTrim: string }
+  store: { endpoint: string; region: string; egressExcept: string[]; ca?: { configMap: string; key: string }; uploads: Limits; pageservers: StoreRef; safekeepers: StoreRef; records: StoreRef; walTrim: string }
   /** The pieces held at nothing by a stop under way, or stopped. */
   halted: Halted
   /**
@@ -238,7 +239,7 @@ export function resolve(p: Platform, spec: PlatformSpec, placements: Placements,
       region: spec.objectStore.region,
       egressExcept: storeEgressExcept(spec.objectStore.endpoint, spec.objectStore.egressExcept),
       ...(spec.objectStore.ca ? { ca: spec.objectStore.ca } : {}),
-      ...(spec.objectStore.concurrency ? { concurrency: spec.objectStore.concurrency } : {}),
+      uploads: { ...spec.objectStore.uploads, ...(spec.objectStore.concurrency ? { requests: spec.objectStore.concurrency } : {}) },
       pageservers: storeRef(spec, spec.objectStore.pageservers, 'pageserver'),
       safekeepers: storeRef(spec, spec.objectStore.safekeepers, 'safekeeper'),
       records: storeRef(spec, spec.objectStore.records, 'storage-controller'),

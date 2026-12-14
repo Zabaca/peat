@@ -48,7 +48,7 @@ describe('a store with an authority of its own (the ca field)', () => {
     expect(plain).not.toContain('store-ca')
     expect(plain).not.toContain('SSL_CERT_FILE')
     expect(plain).not.toContain('NODE_EXTRA_CA_CERTS')
-    expect(plain).not.toContain('concurrency_limit')
+    expect(plain).not.toContain(', concurrency_limit')
   })
   test('a pageserver makes a bundle of the image\'s public roots and the store\'s authority before it starts, and reads its roots from that one file', () => {
     const ps = named(all, 'StatefulSet', 'pageserver-w1')
@@ -92,9 +92,9 @@ describe('a store with an authority of its own (the ca field)', () => {
       id: 1, node: 'machine-1', image: 'storage:x', namespace: 'peat', controlUrl: 'http://peat-control.peat.svc:8080', secrets: { store: 's', auth: 'a', tokens: 't' },
       placement: { nodeSelector: {}, tolerations: [] }, volumeRoot: '/v', walBackupParallelJobs: 2, resources: {},
     }
-    const without = safekeeperStatefulSet({ ...o, remote: { endpoint: 'https://store.example.com', bucket: 'b', region: 'r', prefix: 'safekeeper' } })
+    const without = safekeeperStatefulSet({ ...o, remote: { endpoint: 'https://store.example.com', bucket: 'b', region: 'r', prefix: 'safekeeper', uploads: { concurrency: 4 } } })
     expect(JSON.stringify(without)).not.toContain('store-ca')
-    const sts = safekeeperStatefulSet({ ...o, remote: { endpoint: 'https://store.example.com', bucket: 'b', region: 'r', prefix: 'safekeeper', ca: { configMap: 'store-ca', key: 'ca.crt' } } })
+    const sts = safekeeperStatefulSet({ ...o, remote: { endpoint: 'https://store.example.com', bucket: 'b', region: 'r', prefix: 'safekeeper', uploads: { concurrency: 4 }, ca: { configMap: 'store-ca', key: 'ca.crt' } } })
     const script = String(sts.spec.template.spec.containers[0].args[0])
     expect(script).toContain(`> ${STORE_CA_BUNDLE}\nexport SSL_CERT_FILE=${STORE_CA_BUNDLE}\nexec /usr/local/bin/safekeeper`)
     expect(sts.spec.template.spec.containers[0].volumeMounts).toContainEqual({ name: 'store-ca', mountPath: '/store-ca', readOnly: true })
@@ -102,7 +102,7 @@ describe('a store with an authority of its own (the ca field)', () => {
   })
   test('every command the authority is put into is a shell script that parses', () => {
     const scripts = [scriptOf(named(all, 'StatefulSet', 'pageserver-w1')), String(mainOf(named(all, 'Deployment', 'storage-controller')).command[2]),
-      safekeeperScript({ id: 1, namespace: 'peat', controlUrl: 'http://c', walBackupParallelJobs: 2, remote: { endpoint: 'https://e', bucket: 'b', region: 'r', prefix: 'p', ca: { configMap: 'store-ca', key: 'ca.crt' }, concurrency: 16 } })]
+      safekeeperScript({ id: 1, namespace: 'peat', controlUrl: 'http://c', walBackupParallelJobs: 2, remote: { endpoint: 'https://e', bucket: 'b', region: 'r', prefix: 'p', uploads: { concurrency: 4, requests: 16 }, ca: { configMap: 'store-ca', key: 'ca.crt' } } })]
     for (const s of scripts) expect(Bun.spawnSync(['sh', '-n', '-c', s]).exitCode).toBe(0)
   })
   test('the field names a ConfigMap and an entry, both of the forms Kubernetes accepts and a shell line cannot be broken by', () => {
@@ -118,15 +118,15 @@ describe('a cap on the requests each piece makes to the store', () => {
   const r = resolved({ concurrency: 16 })
   const all = render(r, KEPT)
   test('the pageserver\'s and the controller\'s remote storage carry it, and nothing is said when none is set', () => {
-    expect(scriptOf(named(all, 'StatefulSet', 'pageserver-w1'))).toContain("timeout='20m', concurrency_limit=16 }")
+    expect(scriptOf(named(all, 'StatefulSet', 'pageserver-w1'))).toContain("timeout='20m', write_concurrency_limit=4, concurrency_limit=16 }")
     const cmd = mainOf(named(all, 'Deployment', 'storage-controller')).command as string[]
     const args = cmd[cmd.indexOf('--records-copy-storage') + 1]
     expect(args).toContain("concurrency_limit=16")
-    expect(scriptOf(named(render(resolved(), KEPT), 'StatefulSet', 'pageserver-w1'))).not.toContain('concurrency_limit')
+    expect(scriptOf(named(render(resolved(), KEPT), 'StatefulSet', 'pageserver-w1'))).not.toContain(', concurrency_limit')
   })
   test('the control layer hands it to the safekeepers it makes, which carry it in their command', () => {
     expect(envOf(mainOf(named(all, 'Deployment', 'peat-control')))['S3_CONCURRENCY']).toBe('16')
-    expect(safekeeperScript({ id: 1, namespace: 'peat', controlUrl: 'http://c', walBackupParallelJobs: 2, remote: { endpoint: 'https://e', bucket: 'b', region: 'r', prefix: 'p', concurrency: 16 } })).toContain("timeout='20m', concurrency_limit=16}")
+    expect(safekeeperScript({ id: 1, namespace: 'peat', controlUrl: 'http://c', walBackupParallelJobs: 2, remote: { endpoint: 'https://e', bucket: 'b', region: 'r', prefix: 'p', uploads: { concurrency: 4, requests: 16 } } })).toContain("timeout='20m', write_concurrency_limit=4, concurrency_limit=16}")
   })
   test('a whole number from 1 to 1000', () => {
     const base = { endpoint: 'https://s', bucket: 'b', credentialsSecret: 's' }
@@ -331,7 +331,7 @@ beforeEach(async () => {
   for (const [i, m] of MACHINES.entries()) {
     k.put(safekeeperStatefulSet({
       id: i + 1, node: m, image: 'ghcr.io/zabaca/peat/storage:release-a', namespace: 'peat', controlUrl: 'http://peat-control.peat.svc:8080',
-      remote: { endpoint: 'https://s3.example.com', bucket: 'b', region: 'us-east-1', prefix: 'safekeeper' }, secrets: { store: 's', auth: 'peat-auth-public', tokens: 'peat-safekeeper-tokens' },
+      remote: { endpoint: 'https://s3.example.com', bucket: 'b', region: 'us-east-1', prefix: 'safekeeper', uploads: { concurrency: 4 } }, secrets: { store: 's', auth: 'peat-auth-public', tokens: 'peat-safekeeper-tokens' },
       placement: { nodeSelector: LABEL, tolerations: [] }, volumeRoot: '/var/lib/peat/safekeeper', walBackupParallelJobs: 2,
       resources: { requests: { cpu: '100m', memory: '128Mi' }, limits: { memory: '512Mi' } }, labels: { 'peat-sk': 'true' },
     }))
