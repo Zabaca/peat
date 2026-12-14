@@ -4051,6 +4051,36 @@ describe('the pooled address, on the control layer\'s side', () => {
     expect(sweep).not.toMatch(/await ensureLookup[^]*\n\s*for\b/)
   })
 
+  test('the sweep goes on after the database it started last and waits longer after each failure in a row: 40 hostile databases of one owner cannot keep every place ahead of a new database', () => {
+    expect(pooling.lookupBackoffMs(1)).toBe(15_000)
+    expect(pooling.lookupBackoffMs(2)).toBe(30_000)
+    expect(pooling.lookupBackoffMs(3)).toBe(60_000)
+    expect(pooling.lookupBackoffMs(20)).toBe(300_000)
+    // the circle: after `b`, then round
+    expect(pooling.lookupOrder(['c', 'a', 'b', 'd'], 'b', new Set(), new Map(), 0)).toEqual(['c', 'd', 'a', 'b'])
+    expect(pooling.lookupOrder(['c', 'a', 'b', 'd'], 'd', new Set(), new Map(), 0)).toEqual(['a', 'b', 'c', 'd'])
+    expect(pooling.lookupOrder(['a', 'b', 'c'], '', new Set(['b']), new Map([['c', { at: 0, n: 1 }]]), 5_000)).toEqual(['a'])
+    expect(pooling.lookupOrder(['a', 'b', 'c'], '', new Set(), new Map([['c', { at: 0, n: 1 }]]), 20_000)).toEqual(['a', 'b', 'c'])
+    // a simulation of the passes (every 5 s): 40 hostile databases named h01..h40 that fail 10 s after they start, and a new database `z-new` that sorts after all of them; 16 places
+    const hostile = Array.from({ length: 40 }, (_, i) => `h${String(i + 1).padStart(2, '0')}`)
+    const names = [...hostile, 'z-new']
+    const busy = new Map<string, number>() // name -> when its task ends
+    const failed = new Map<string, { at: number; n: number }>()
+    let after = ''
+    let started: number | null = null
+    for (let t = 0; t < 120_000 && started === null; t += 5_000) {
+      for (const [n, end] of busy) if (end <= t) { busy.delete(n); if (n !== 'z-new') failed.set(n, { at: t, n: (failed.get(n)?.n ?? 0) + 1 }) }
+      for (const n of pooling.lookupOrder(names, after, new Set(busy.keys()), failed, t)) {
+        if (busy.size >= 16) break
+        busy.set(n, t + (n === 'z-new' ? 1_000 : 10_000))
+        after = n
+        if (n === 'z-new') started = t
+      }
+    }
+    expect(started).not.toBeNull()
+    expect(started!).toBeLessThanOrEqual(20_000) // behind three rounds of the hostile ones (16 places, 10 s each), not behind them for ever
+  })
+
   test('a client that has not logged in is told only that the pooled address is not ready, never why', () => {
     const src = pooling.readyForPooling.toString()
     expect(src).not.toMatch(/error: `[^`]*(cannot start|was not Ready)/)

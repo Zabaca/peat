@@ -132,7 +132,7 @@ export interface FrontOptions {
     upstream: { host: string; port: number }
     /** The most pooled connections the door holds at once (what the pooler takes): one more is refused before any TLS is made for it, so that a flood of them costs the gateway no more memory than the full number does. */
     maxClients?: number
-    /** How long a pooled connection has to finish its TLS handshake and send its startup message (default 5 s): a client that starts one and stops is not held for the runtime's own limit (120 s), which would let unfinished handshakes fill `maxClients`. */
+    /** How long a pooled connection has to finish its TLS handshake and send its startup message (default 15 s): a client that starts one and stops is not held for the runtime's own limit (120 s), which would let unfinished handshakes fill `maxClients`. */
     handshakeMs?: number
   }
 }
@@ -254,7 +254,7 @@ export function startFront(o: FrontOptions) {
         await new Promise<void>((resolve, reject) => { inner.once('connect', () => resolve()); inner.once('error', reject) })
         const leg = inner.localPort
         if (leg !== undefined) {
-          handshaking.set(leg, setTimeout(() => { handshaking.delete(leg); c.destroy() }, o.pooled.handshakeMs ?? 5000))
+          handshaking.set(leg, setTimeout(() => { handshaking.delete(leg); c.destroy() }, o.pooled.handshakeMs ?? 15_000))
           inner.once('close', () => { clearTimeout(handshaking.get(leg)); handshaking.delete(leg) })
         }
         rd.stop()

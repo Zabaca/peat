@@ -141,36 +141,50 @@ export async function ensureLookup(d: Db, podIP: string, secret: string): Promis
   })
 }
 const inFlight = new Set<string>() // databases whose lookup is being looked at or made now
-const failedAt = new Map<string, number>() // database -> when its lookup last failed (it is tried again after LOOKUP_RETRY_MS)
+const failures = new Map<string, { at: number; n: number }>() // database -> when its lookup last failed, and how many times in a row
+let lastStarted = '' // the database whose lookup the last pass started last: the next pass goes on after it
 const LOOKUP_RETRY_MS = 15_000
+const LOOKUP_RETRY_MAX_MS = 300_000
 const LOOKUPS_AT_ONCE = 16
+/** How long a database whose lookup failed `n` times in a row waits before it is tried again: 15 s, then twice as long each time, to 5 minutes. */
+export const lookupBackoffMs = (n: number): number => Math.min(LOOKUP_RETRY_MAX_MS, LOOKUP_RETRY_MS * 2 ** Math.max(0, n - 1))
+/**
+ * The databases a pass looks at, in order: the names in a circle that goes on after the one the last pass started last (so that a crowd of databases that are slow, or made slow by one owner, cannot
+ * keep the first places of every pass ahead of everyone), without those being looked at now or waiting out the backoff of a failure.
+ */
+export function lookupOrder(names: string[], after: string, busy: ReadonlySet<string>, failed: ReadonlyMap<string, { at: number; n: number }>, now: number): string[] {
+  const sorted = [...names].sort()
+  const at = sorted.findIndex((n) => n > after)
+  const circle = at < 0 ? sorted : [...sorted.slice(at), ...sorted.slice(0, at)]
+  return circle.filter((n) => { const f = failed.get(n); return !busy.has(n) && !(f && now - f.at < lookupBackoffMs(f.n)) })
+}
 /**
  * Make the lookup in every awake database that has none (the acting layer, every few seconds). It is the only thing that writes to a database for the pooled address, and it is not asked by
  * a client: a database has its lookup whether or not anyone has come to its pooled name. A database that sleeps keeps its lookup (it is in its data), so a wake needs nothing made.
  * Each database is its own task with its own short budget (LOOKUP_BUDGET_MS), up to LOOKUPS_AT_ONCE at a time, and a pass does not wait for them: a database that is slow or hostile holds up
- * no other, and one that failed is tried again after LOOKUP_RETRY_MS, not at every pass. Returns the tasks it started.
+ * no other, and one that failed is tried again after a wait that doubles with each failure in a row (lookupBackoffMs). A pass starts where the last one left off (lookupOrder), so a crowd of slow databases cannot hold the first places. Returns the tasks it started.
  */
 export async function makeLookups(): Promise<Promise<void>[]> {
   if (!isLeader || !poolingOffered()) return []
   const secret = await master()
   const awake = new Set((await dbObjects()).filter((o) => o.status?.awake).map((o) => String(o.metadata?.name ?? '')))
+  const dbs = new Map((await listDbs()).filter((d) => awake.has(d.name) && !d.closed && d.mode !== 'replica' && mayBePooled(d.name)).map((d) => [d.name, d]))
   const tasks: Promise<void>[] = []
-  for (const d of await listDbs()) {
-    const name = d.name
+  for (const name of lookupOrder([...dbs.keys()], lastStarted, inFlight, failures, Date.now())) {
     if (inFlight.size >= LOOKUPS_AT_ONCE) break
-    if (inFlight.has(name) || !awake.has(name) || d.closed || d.mode === 'replica' || !mayBePooled(name)) continue
-    if (Date.now() - (failedAt.get(name) ?? 0) < LOOKUP_RETRY_MS) continue
+    const d = dbs.get(name)!
     const pod = await livePod(name).catch(() => null)
     if (!pod || !podReady(pod) || !pod.status?.podIP || checkedRecently(name, String(pod.metadata.name))) continue
     if (!(await hasPooledAddress(name))) continue
     inFlight.add(name)
+    lastStarted = name
     tasks.push((async () => {
       try {
         await ensureLookup(d, String(pod.status.podIP), secret)
         madeFor.set(name, { pod: String(pod.metadata.name), at: Date.now() })
-        failedAt.delete(name)
+        failures.delete(name)
       } catch (e) {
-        failedAt.set(name, Date.now())
+        failures.set(name, { at: Date.now(), n: (failures.get(name)?.n ?? 0) + 1 })
         console.log(`pooling: the lookup of ${name} was not made: ${String((e as any)?.message ?? e).slice(0, 200)}`)
       } finally { inFlight.delete(name) }
     })())
