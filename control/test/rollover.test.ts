@@ -85,7 +85,7 @@ describe('when a rollover starts, and what stops it', () => {
   })
   test('automatic rollovers that fall due together start one at a time across the platform (computes.rollover.concurrency, 1 by default): the others wait, and are not put off', () => {
     expect(DEFAULT_ROLLOVER_SETTINGS.concurrency).toBe(1)
-    for (const due of [{ stepUp: true }, { stepGrowth: 'it needed more than its step holds' }, { stale: 'its image is old', restartHours: [{ start: '11:00', end: '13:00' }] }, { stale: 'its image is old', status: { staleSince: new Date(NOW - 2 * 86_400_000).toISOString() } }] as Partial<RolloverFacts>[]) {
+    for (const due of [{ stepGrowth: 'it needed more than its step holds' }, { stale: 'its image is old', restartHours: [{ start: '11:00', end: '13:00' }] }, { stale: 'its image is old', status: { staleSince: new Date(NOW - 2 * 86_400_000).toISOString() } }] as Partial<RolloverFacts>[]) {
       expect(rolloverVerdict(facts({ ...due, underWay: 0 })), JSON.stringify(due)).toMatchObject({ kind: 'start' })
       const v = rolloverVerdict(facts({ ...due, underWay: 1 }))
       expect(v, JSON.stringify(due)).toMatchObject({ kind: 'wait' })
@@ -95,10 +95,18 @@ describe('when a rollover starts, and what stops it', () => {
     }
     // a small concurrency a platform may set: the second runs beside the first, the third waits
     const two = { ...DEFAULT_ROLLOVER_SETTINGS, concurrency: 2 }
-    expect(rolloverVerdict(facts({ stepUp: true, settings: two, underWay: 1 }))).toMatchObject({ kind: 'start' })
-    expect(rolloverVerdict(facts({ stepUp: true, settings: two, underWay: 2 }))).toMatchObject({ kind: 'wait' })
+    expect(rolloverVerdict(facts({ stepGrowth: 'it needed more than its step holds', settings: two, underWay: 1 }))).toMatchObject({ kind: 'start' })
+    expect(rolloverVerdict(facts({ stepGrowth: 'it needed more than its step holds', settings: two, underWay: 2 }))).toMatchObject({ kind: 'wait' })
     // facts that do not say how many are under way (a caller that does not count) hold nothing
     expect(rolloverVerdict(facts({ stepUp: true }))).toMatchObject({ kind: 'start' })
+  })
+  test('the owner\'s resize is not held by the platform\'s limit: a larger size and a size its machine cannot hold go at once, whoever is under way, as a person\'s do', () => {
+    expect(rolloverVerdict(facts({ stepUp: true, underWay: 3 }))).toMatchObject({ kind: 'start', trigger: 'step' })
+    expect(rolloverVerdict(facts({ resizeStuck: 'its new size does not fit its machine', underWay: 3 }))).toMatchObject({ kind: 'start', trigger: 'resize' })
+    // a larger size with growth also saying it: still the owner's, not growth
+    expect(rolloverVerdict(facts({ stepUp: true, stepGrowth: 'it needed more than its step holds', underWay: 3 }))).toMatchObject({ kind: 'start', trigger: 'step' })
+    // but a rollover on its own machine is still waited for
+    expect(rolloverVerdict(facts({ stepUp: true, underWay: 3, busyNodes: new Set(['machine-1']) }))).toMatchObject({ kind: 'wait' })
   })
   test('a person\'s request and a drain are not held by the others under way: one waits for no one but a rollover on its own machine', () => {
     expect(rolloverVerdict(facts({ command: true, underWay: 3 }))).toMatchObject({ kind: 'start', trigger: 'command' })

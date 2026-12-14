@@ -109,12 +109,12 @@ old compute is not touched.
 Automatic rollovers (a larger size, a resize that does not fit, a stale compute) happen at most once an hour for a database, counted from the end of the last automatic one; a
 person's own rollover does not hold your resize's.
 
-**One at a time across the platform.** Automatic rollovers that fall due together (a release that makes many computes stale, a day on which
-several databases pass the top of their step) start one after another, not all in one pass: an automatic rollover begins only while fewer than
+**One at a time across the platform.** Rollovers the platform starts by itself that fall due together (a release that makes many computes stale, a day on which
+several databases pass the top of their step by their use) start one after another, not all in one pass: such a rollover begins only while fewer than
 `computes.rollover.concurrency` (1) rollovers of any kind are under way on the platform, and the others say in `status.rollover` that they
 wait for another rollover to end and start as soon as it has ended. Waiting this way is not a put-off: it counts
 against nothing, and it does not move the time a put-off, a stale compute's day or the hour between two automatic rollovers is counted
-from. A person's request and a drain are never held by it.
+from. A person's request, a drain and your own resize (a larger size, or one its machine cannot hold) are never held by it.
 
 ## Drains
 
@@ -173,7 +173,7 @@ A rollover does not start, or waits, when:
 
 - it is a stale compute's and it is inside `upgrades.quietHours` (a person's request and your resize are not held by them);
 - another rollover is using the machine its compute is on (one at a time on a machine);
-- it is an automatic one and `computes.rollover.concurrency` rollovers are already under way on the platform (above): it starts when one ends;
+- it is a stale compute's or a growth's and `computes.rollover.concurrency` rollovers are already under way on the platform (above): it starts when one ends;
 - no machine has room for the standby beside the compute: after the scheduler's refusal has stood for half a minute it is put off
   and tried again after the put-off (15 minutes, `putOff`), without counting a failure. A rollover that is put off or has failed is
   tried again after the put-off, a stale compute included;

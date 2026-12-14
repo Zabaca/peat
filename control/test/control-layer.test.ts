@@ -2406,6 +2406,41 @@ describe('the warm rollover', () => {
     // a database that is not under way is not counted, and neither is the one asking
     expect(roll.rolloversUnderWay([{ metadata: { namespace: 'peat-db', name: 'a' }, status: { rollover: { phase: 'done' } } }, under('z', ago(1000))], 'z', clock)).toBe(0)
   })
+  test('a run that goes on longer than a rollover takes is seen: told once in the log and in a counter while it holds back the other automatic rollovers, and told again for no one when it ends; a status with no run behind it is told as no longer counted', async () => {
+    const { counters } = await import('../src/control/watch')
+    const told = async (f: () => void) => { const lines: string[] = []; const log = console.log; console.log = (...a: unknown[]) => { lines.push(a.join(' ')) }; try { f() } finally { console.log = log } return lines }
+    database()
+    await awake()
+    dueStale()
+    await fresh()
+    let open!: () => void
+    const gate = new Promise<void>((res) => { open = res })
+    const realPsql = roll.io.psql
+    roll.io.psql = async (pod, sql, t, db) => { if (sql.includes('pg_stat_activity')) await gate; return realPsql(pod, sql, t, db) }
+    const before = counters['rollover_stuck_total'] ?? 0
+    try {
+      await quietly(() => roll.reconcileRollovers())
+      expect(await told(() => roll.warnStuck([dbObj()], clock + 60_000))).toEqual([])
+      const later = clock + roll.UNDER_WAY_MAX_MS + 60_000
+      const lines = await told(() => roll.warnStuck([dbObj()], later))
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toContain('rollover peat-db/orders: its rollover has run for 61 min')
+      expect(lines[0]).toContain('holds back every other automatic rollover')
+      expect(counters['rollover_stuck_total']).toBe(before + 1)
+      // once, not every pass
+      expect(await told(() => roll.warnStuck([dbObj()], later + 2000))).toEqual([])
+      expect(counters['rollover_stuck_total']).toBe(before + 1)
+      open()
+      await Promise.all(roll.rolloversRunning.values())
+    } finally { open(); roll.io.psql = realPsql }
+    expect(status().phase).toBe('done')
+    expect(await told(() => roll.warnStuck([dbObj()], clock + 2 * roll.UNDER_WAY_MAX_MS))).toEqual([])
+    // a status that says under way and no run is behind it: told once, and not counted
+    const orphan = { metadata: { namespace: 'peat-db', name: 'gone' }, status: { rollover: { phase: 'switching', startedAt: new Date(clock - 2 * 3_600_000).toISOString() } } }
+    const lines = await told(() => { roll.warnStuck([orphan], clock); roll.warnStuck([orphan], clock) })
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('rollover peat-db/gone: its status has said a rollover is under way for 120 min and no run of this layer is behind it')
+  })
   test('a database that is being reset or restored in place is left alone, a person\'s request too: its compute is about to be stopped and its timeline changed', async () => {
     database({ memory: { limit: '768Mi' }, requests: { rollover: 'now-1' } }, {}, { repoint: { kind: 'reset', request: 'r1', state: 'preparing' } })
     await awake()
