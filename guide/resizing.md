@@ -97,11 +97,11 @@ A database that grows steadily from under 1 GiB to 64 GiB steps up six times in 
 **A change of the width moves no running compute at once.** A compute is judged against the step it started in (its pod records the step's
 bottom and top), never against the table of now, so the change starts no rollover by itself and the owner's own resize is judged the same
 way. The width is one of the settings a compute is made from, though, so a compute made under the other width is stale like any made from
-settings the platform has since changed: it is rolled [warm](rollover.md) inside the restart hours (or `computes.rollover.staleAfter` after it
-was first seen, when there are none), never in the quiet hours, and the new compute takes the step of the new width that holds its memory. A
-database that started under the 4 times wider steps and sits in 1 to 4 GiB is therefore replaced once, warm, in the restart hours, and
+settings the platform has since changed: it is rolled [warm](rollover.md) as soon as the platform sees it stale (inside the restart hours when you set them,
+or `computes.rollover.staleAfter` after it was first seen when you set a wait; never in the quiet hours when you set them), and the new compute takes the step of the new width that holds its memory. A
+database that started under the 4 times wider steps and sits in 1 to 4 GiB is therefore replaced once, warm, and
 meanwhile runs in the step it started in. A compute with no step recorded at all (made by a release older than the memory steps) is not
-rolled for a step either: it is stale, and the same restart hours replace it.
+rolled for a step either: it is stale, and is replaced the same way.
 
 - **Fixed size:** the step of that size. `peat resize orders --memory 6Gi` puts the database in step 4 (4 to 8 GiB) at its next start, or at once by a [warm rollover](rollover.md) when it is awake.
 - **A range** (`--min` and `--max`): the step is the one holding what the database held, inside the range; the connection limit is the
@@ -133,7 +133,7 @@ with. A start is a wake from sleep or a [warm rollover](rollover.md), which repl
 stays awake. The exceptions that move an awake database up are its owner's size: when you give an awake database a size or a range whose least is in a higher step than its compute started
 in, the platform replaces its compute by a [warm rollover](rollover.md), so that it has the higher step's buffer and connection limit
 within seconds, with no cold start. A database with a range whose memory need has passed the top of its step for 15 minutes in a row takes the
-step it needs by a warm rollover too, outside the quiet hours and at most once an hour and three times a day ([when it starts](rollover.md#when-it-starts));
+step it needs by a warm rollover too, outside the quiet hours when you set them and at most once an hour and three times a day ([when it starts](rollover.md#when-it-starts));
 `peat show` and `status.step.next` say that it is coming, or what holds it. The size loop never steps a running compute down. A warm rollover for another reason (a release, a person's request, a drain) can
 take an awake database into a smaller step, when what it held for 15 minutes fits one: the new compute has the smaller step's buffer and
 memory floor, but keeps the memory the old compute holds at that moment (autoscale lowers it later, down to the new floor) and never gets a

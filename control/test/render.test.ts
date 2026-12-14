@@ -444,6 +444,8 @@ describe('sizes and settings', () => {
     expect(defaults['ROLLOVER_STEP_UP']).toBe('true')
     expect(defaults['ROLLOVER_STEP_UPS_PER_DAY']).toBe('3')
     expect(defaults['ROLLOVER_CONCURRENCY']).toBe('1')
+    // a stale compute is handed over at once unless the platform sets a wait (the control layer's own default, DEFAULT_ROLLOVER_SETTINGS, says the same)
+    expect(defaults['ROLLOVER_STALE_AFTER']).toBe('0s')
     expect(defaults['QUIET_HOURS']).toBe('[]')
     const set = env(render(resolved({ computes: { rollover: { enabled: false, longTransaction: '9s', wait: '1m', putOff: '30m', failuresPerDay: 5, staleAfter: '48h', drainWait: '3m', stepUp: false, stepUpsPerDay: 5, concurrency: 2, resumeAfter: '2026-12-01T00:00:00Z' } }, upgrades: { quietHours: quiet } }), KEPT))
     expect(set['ROLLOVER_RESUME_AFTER']).toBe('2026-12-01T00:00:00Z')

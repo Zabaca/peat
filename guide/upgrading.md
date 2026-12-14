@@ -59,21 +59,24 @@ The gateways' memory limit stays what your Platform holds: the default was raise
 A gateway takes only as many pooled clients as its limit holds (it says so in its log, and refuses the next before any TLS is made for it); set `gateways.memory.limit` to `512Mi` (or more) to take the 10,000.
 
 A database's own compute takes the new release the next time it starts. One that stays awake is replaced by a
-[warm rollover](rollover.md): a compute that is already running is promoted in place of the old one, inside `upgrades.restartHours`
-if you set them, else a day after the platform first saw it stale. An upgrade replaces no running compute itself.
+[warm rollover](rollover.md): a compute that is already running is promoted in place of the old one, as soon as the platform sees the
+old one stale (inside `upgrades.restartHours` if you set them, or after `computes.rollover.staleAfter` if you set a wait). An upgrade replaces no running compute itself.
 
-**Before you upgrade: within a day of an upgrade the platform rolls every awake database's compute onto the new release by itself**
-(a day after it first sees the compute stale, or inside `upgrades.restartHours` when you set them, never inside
-`upgrades.quietHours`), unless you turn it off. **A rollover ends the sessions that are open at the switch**; applications reconnect,
+**Before you upgrade: after an upgrade the platform rolls every awake database's compute onto the new release by itself**
+(as soon as it sees the compute stale, one at a time, waiting for a moment with no long transaction), unless you turn it off. It waits
+only for what you have set: inside `upgrades.restartHours`, after `computes.rollover.staleAfter` (`24h` is the day it used to wait),
+and never inside `upgrades.quietHours`; with none of them set, nothing holds it back. **A Platform made before this default holds
+`computes.rollover.staleAfter: 24h`** (the API server stored the old default, and it cannot be told from a wait you chose), so it still
+waits a day until you set `staleAfter: 0s` (or remove the field); its status says so. **A rollover ends the sessions that are open at the switch**; applications reconnect,
 and a connection made during the switch waits a few seconds. What it skips: a database whose unlogged tables hold rows is not rolled
 by the platform (a rollover empties them, as any restart does; it waits for the next sleep, the restart hours or a person), a replica
 is restarted as before, and a database that is asleep takes the release when it wakes. How to keep it from happening: set
 `computes.rollover.enabled: false` on the Platform to stop every automatic rollover, or `spec.rollover.automatic: false` on a Database
 to opt that one out (it is then replaced at its next sleep or in the restart hours, as before rollovers).
 
-An upgrade from a release made before the [memory steps](resizing.md#memory-steps) replaces no database at once: the computes it made record no
-step, so none is rolled for a step whatever size its owner gave it, and each is replaced, warm, in the restart hours like any stale compute. With no restart hours set it is 24 hours after the platform first saw it stale
-(`computes.rollover.staleAfter`), so a database that never sleeps is replaced within a day and not before.
+An upgrade from a release made before the [memory steps](resizing.md#memory-steps) rolls no database for its step: the computes it made record no
+step, so none is rolled for a step whatever size its owner gave it, and each is replaced, warm, like any stale compute: as soon as the platform sees it stale, one at a time, or in the restart hours or after
+`computes.rollover.staleAfter` when you set them (`24h` waits a day, which is what it was before the default was `0s`).
 
 Draining a machine (`kubectl drain`) does not cut an awake database either: each awake compute has a disruption budget, the compute rolls
 to another machine, and the drain goes on once it has (after `computes.rollover.drainWait`, 10 minutes, it goes on anyway). The budget

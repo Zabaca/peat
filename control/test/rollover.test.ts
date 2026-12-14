@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   allowsUnlogged, AUTOMATIC_EVERY_MS, drainReason, PLATFORM_STOP_WINDOW_MS, resizeStuckReason, conninfoOf, databasesFrom, DATABASES_SQL, psqlCommand, UNLOGGED_SQL, unloggedFrom, currentDuringRollover, DEFAULT_ROLLOVER_SETTINGS, failuresToday, faultFor, isStandbyPod, platformStop, quietFrom, ROLL_LABEL, rolloverHandles, type RolloverFacts, rolloverExecPods, rolloverOwns, rolloverSettingsOf, type RolloverStatus,
-  rolloverVerdict, SETTINGS_ANNOTATION, settingsStamp, staleReason, standbyAnswer, stepUpsToday, withoutComments,
+  rolloverVerdict, waitText, SETTINGS_ANNOTATION, settingsStamp, staleReason, standbyAnswer, stepUpsToday, withoutComments,
 } from '../src/rollover'
 
 const NOW = Date.parse('2026-12-12T12:00:00Z')
@@ -118,7 +118,8 @@ describe('when a rollover starts, and what stops it', () => {
     const putOff = { phase: 'waiting', message: 'put off: no room', putOffUntil: new Date(NOW + 600_000).toISOString() } as RolloverStatus
     expect(rolloverVerdict(facts({ stepUp: true, status: putOff, underWay: 1 }))).toMatchObject({ kind: 'wait', message: 'put off: no room', until: NOW + 600_000 })
     // a stale compute that is not yet due is told so, and its clock is kept, whoever is under way: the wait for the platform does not start it
-    const early = rolloverVerdict(facts({ stale: 'its image is old', underWay: 1 }))
+    const aDay = { ...DEFAULT_ROLLOVER_SETTINGS, staleAfterMs: 86_400_000 }
+    const early = rolloverVerdict(facts({ stale: 'its image is old', settings: aDay, underWay: 1 }))
     expect(early).toMatchObject({ kind: 'wait', staleSince: NOW })
     expect((early as any).message).toContain('rolled 24 h after it was first seen')
     // the stops are the database's and the platform's own, not a place in a queue
@@ -287,15 +288,36 @@ describe('when a rollover starts, and what stops it', () => {
     expect(rolloverVerdict(facts({ stepUp: true, status: { ...status, putOffUntil: new Date(NOW - 1).toISOString() } }))).toMatchObject({ kind: 'start' })
     expect(rolloverVerdict(facts({ command: true, status }))).toMatchObject({ kind: 'start' })
   })
-  test('a stale compute is rolled inside the restart hours when there are some, else a day after it was first seen', () => {
+  test('a stale compute is rolled inside the restart hours when there are some, else at once, or `staleAfter` after it was first seen when that is set', () => {
     const inside = [{ start: '11:00', end: '13:00' }], outside = [{ start: '01:00', end: '02:00' }]
     expect(rolloverVerdict(facts({ stale: 'its image is old', restartHours: inside }))).toMatchObject({ kind: 'start', trigger: 'release' })
     expect(rolloverVerdict(facts({ stale: 'its image is old', restartHours: outside }))).toMatchObject({ kind: 'wait', staleSince: NOW })
-    // no hours: first seen now, so a day away; first seen a day ago, so now
-    const first = rolloverVerdict(facts({ stale: 'its image is old' }))
-    expect(first).toMatchObject({ kind: 'wait', staleSince: NOW })
-    expect(rolloverVerdict(facts({ stale: 'its image is old', status: { staleSince: new Date(NOW - 23 * 3_600_000).toISOString() } }))).toMatchObject({ kind: 'wait' })
-    expect(rolloverVerdict(facts({ stale: 'its image is old', status: { staleSince: new Date(NOW - 25 * 3_600_000).toISOString() } }))).toMatchObject({ kind: 'start', trigger: 'release' })
+    // no hours and the default: first seen now, so now
+    expect(DEFAULT_ROLLOVER_SETTINGS.staleAfterMs).toBe(0)
+    expect(rolloverVerdict(facts({ stale: 'its image is old' }))).toMatchObject({ kind: 'start', trigger: 'release' })
+    expect(rolloverVerdict(facts({ stale: 'its image is old', status: { staleSince: new Date(NOW - 5_000).toISOString() } }))).toMatchObject({ kind: 'start', trigger: 'release' })
+    // no hours and a day set: first seen now, so a day away; first seen a day ago, so now
+    const aDay = { ...DEFAULT_ROLLOVER_SETTINGS, staleAfterMs: 86_400_000 }
+    expect(rolloverVerdict(facts({ stale: 'its image is old', settings: aDay }))).toMatchObject({ kind: 'wait', staleSince: NOW })
+    expect(rolloverVerdict(facts({ stale: 'its image is old', settings: aDay, status: { staleSince: new Date(NOW - 23 * 3_600_000).toISOString() } }))).toMatchObject({ kind: 'wait' })
+    expect(rolloverVerdict(facts({ stale: 'its image is old', settings: aDay, status: { staleSince: new Date(NOW - 25 * 3_600_000).toISOString() } }))).toMatchObject({ kind: 'start', trigger: 'release' })
+  })
+  test('an immediate rollover keeps the stops that are not about time: the quiet hours when the platform sets them, a machine another rollover uses, and one at a time across the platform', () => {
+    const stale = { stale: 'its image is old' }
+    expect(rolloverVerdict(facts({ ...stale, quiet: [{ start: '11:00', end: '13:00' }] }))).toMatchObject({ kind: 'wait', message: expect.stringContaining('quiet hours') })
+    expect(rolloverVerdict(facts({ ...stale, quiet: [{ start: '01:00', end: '02:00' }] }))).toMatchObject({ kind: 'start' })
+    expect(rolloverVerdict(facts({ ...stale, busyNodes: new Set(['machine-1']) }))).toMatchObject({ kind: 'wait' })
+    expect(rolloverVerdict(facts({ ...stale, underWay: 1 }))).toMatchObject({ kind: 'wait', message: expect.stringContaining('computes.rollover.concurrency') })
+  })
+  test('the wait of a stale compute is told in the unit it was set in', () => {
+    expect(waitText(86_400_000)).toBe('24 h')
+    expect(waitText(3_600_000)).toBe('1 h')
+    expect(waitText(5_400_000)).toBe('90 min')
+    expect(waitText(30_000)).toBe('30 s')
+    const early = (ms: number) => String((rolloverVerdict(facts({ stale: 'its image is old', settings: { ...DEFAULT_ROLLOVER_SETTINGS, staleAfterMs: ms } })) as any).message)
+    expect(early(5_400_000)).toBe('stale (its image is old): rolled 90 min after it was first seen')
+    expect(early(48 * 3_600_000)).toContain('rolled 48 h after')
+    expect(early(0)).not.toContain('after it was first seen')
   })
   test('rollovers switched off: nothing starts by itself, a person\'s request still does', () => {
     const settings = { ...DEFAULT_ROLLOVER_SETTINGS, enabled: false }
