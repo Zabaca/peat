@@ -97,6 +97,22 @@ export function busyNodes(objects: any[], except?: string): Set<string> {
 }
 
 /**
+ * How many rollovers other than `except`'s are under way on the platform: every Database's status says one is (read by every layer), and this layer's own runs count at once, before any status shows them (the loop
+ * starts a rollover and goes on to the next database in the same pass, with the list it read before). One rollover is one, whether its status, its run or both say so. A status that says under way for longer than a rollover can take
+ * (`UNDER_WAY_MAX_MS`) and that no run of this layer is behind is a record left by a layer that is gone: it holds no one else back (one run that is behind it counts as long as it runs).
+ */
+export const UNDER_WAY_MAX_MS = 3_600_000
+export function rolloversUnderWay(objects: any[], except?: string, now = io.now()): number {
+  const keys = new Set<string>()
+  for (const o of objects) {
+    const r: RolloverStatus | undefined = o.status?.rollover, began = Date.parse(String(r?.startedAt ?? ''))
+    if (o.metadata.name !== except && rolloverActive(r) && !(Number.isFinite(began) && now - began > UNDER_WAY_MAX_MS)) keys.add(keyOf(o.metadata.namespace, String(o.metadata.name)))
+  }
+  for (const k of [...rolloversRunning.keys(), ...holding.keys()]) if (!except || !k.endsWith(`/${except}`)) keys.add(k)
+  return keys.size
+}
+
+/**
  * The bottom of the step the owner's range or size gives, by the rules of a start that held nothing: the floor of what the compute should run in. It is the step a start would take (`sizeFor`): a step no machine can place is
  * not the owner's step (`placeable`, the most memory any machine gives), nor is one a start was capped below (`status.step.cap`), or a database whose size no machine holds would be rolled again and again.
  */
@@ -137,7 +153,7 @@ export function verdictFor(o: any, pod: any, objects: any[], now = io.now(), mor
     // a database whose need passed its step's top: the platform's switch (a drill database is stepped whatever it says)
     stepGrowth: ROLLOVER.stepUp || isDrill(o) ? growthWhy(o, pod, more.placeable) : null,
     stale: stamp.image ? staleReason(pod, stamp) : null,
-    busyNodes: busyNodes(objects, String(o.metadata.name)), node: pod?.spec?.nodeName,
+    busyNodes: busyNodes(objects, String(o.metadata.name)), underWay: rolloversUnderWay(objects, String(o.metadata.name), now), node: pod?.spec?.nodeName,
     optOut: o.spec?.rollover?.automatic === false, platformStop: more.stop ?? null,
     drain: drainReason(more.nodes?.get(String(pod?.spec?.nodeName)), pod?.spec?.tolerations), drainRemoval: drainIsRemoval(more.nodes?.get(String(pod?.spec?.nodeName)), pod?.spec?.tolerations), resizeStuck: resizeStuckReason(pod),
   })

@@ -438,6 +438,9 @@ export const computePodTemplate = (d: Db, plan: Pick<StartPlan, 'memory' | 'auto
       securityContext: { fsGroup: 1000 }, // the postgres user's group: the key file is root-owned with group read, as Postgres allows
       nodeSelector: COMPUTE_PLACEMENT.nodeSelector,
       tolerations: COMPUTE_PLACEMENT.tolerations,
+      // a rollover's standby prefers the machine its own database's compute is on (the pods of this database, by machine), so that standbys of rollovers started together do not land on one another's machines;
+      // only a preference: a machine with no room for it, a cordoned one, or one too small for a larger size is left to the scheduler's other choices. A plain compute's template has none, so the next start's replaces this one.
+      ...(roll ? { affinity: { podAffinity: { preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 100, podAffinityTerm: { topologyKey: 'kubernetes.io/hostname', labelSelector: { matchLabels: { app: 'peat-compute', compute: d.name } } } }] } } } : {}),
       containers: [{
         name: 'compute', image: computeImageFor(d.pg, COMPUTE_IMAGES),
         // compute_ctl is run by a small shell. When compute_ctl exits on its own (a crash, or a fence by a newer compute) the shell asks the control layer whether this pod is still the current compute of its database

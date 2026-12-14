@@ -386,6 +386,7 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'ROLLOVER_DRAIN_WAIT', value: s.computes.rollover.drainWait },
     { name: 'ROLLOVER_STEP_UP', value: String(s.computes.rollover.stepUp) },
     { name: 'ROLLOVER_STEP_UPS_PER_DAY', value: String(s.computes.rollover.stepUpsPerDay) },
+    { name: 'ROLLOVER_CONCURRENCY', value: String(s.computes.rollover.concurrency) },
     ...(s.computes.rollover.resumeAfter !== undefined ? [{ name: 'ROLLOVER_RESUME_AFTER', value: s.computes.rollover.resumeAfter }] : []),
     { name: 'QUIET_HOURS', value: JSON.stringify(s.upgrades.quietHours) },
     // a compute waits 10 s, not Neon's 150 s, on a pageserver that stopped answering, and a dial to a machine that lost power gives up after 5 s
