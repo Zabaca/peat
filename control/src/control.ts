@@ -341,7 +341,7 @@ Bun.serve({
         for (const [id, n] of Object.entries(missingAttached)) lines.push(`peat_control_attached_tenants_missing{node="${id}"} ${n}`)
         for (const [id, sec] of Object.entries(nodeWarming)) lines.push(`peat_control_node_warming_up_seconds{node="${id}"} ${sec}`)
         for (const s of nodeStates.values()) lines.push(`peat_control_machine_dead{machine="${s.name}"} ${s.dead ? 1 : 0}`)
-        for (const s of witnessStates.values()) lines.push(`peat_control_witness_failing{machine="${s.name}"} ${s.fails > 0 ? 1 : 0}`)
+        for (const s of witnessStates.values()) lines.push(`peat_control_witness_failing{machine="${s.name}"} ${s.down ? 1 : 0}`)
         // the databases' computes, from the pod that acts only (a sum over the pods is then the platform's); a list that fails leaves them out of this reading
         if (isLeader) lines.push(...await computeUsage().catch(() => []))
         return new Response(lines.join('\n') + '\n', { headers: { 'content-type': 'text/plain' } })

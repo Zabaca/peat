@@ -109,6 +109,7 @@ The same label applies as for the monitors. Each alert is something a person sho
 | `PeatWritesAtRisk` | Two safekeepers are down: with three, databases cannot commit. |
 | `PeatSafekeeperGone`, `PeatSafekeeperReplacementBlocked` | A lost safekeeper is not being replaced. |
 | `PeatMachineDead` | A machine is unreachable and treated as lost. |
+| `PeatWitnessDown` | A machine outside the platform's (the keeper's, the controller's) does not answer the control layer's probes. |
 | `PeatControlLayerNoLeader` | No control layer pod is acting, or more than one. |
 | `PeatDatabasesNotAttached` | Databases that no pageserver serves. |
 | `PeatStorageControllerStuck` | A move of a database between pageservers has not finished. |

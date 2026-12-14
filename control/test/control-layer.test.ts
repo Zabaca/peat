@@ -4087,7 +4087,8 @@ describe('the machines probed with the platform\'s: witnesses', () => {
   const UP = '127.0.0.1', DOWN = '127.0.0.2'
   const nodeOf = (name: string, ip: string, labelled: boolean) => ({ apiVersion: 'v1', kind: 'Node', metadata: { name, labels: labelled ? { 'example.com/pool': 'db' } : {} }, spec: {}, status: { addresses: [{ type: 'InternalIP', address: ip }] } })
   const patches = () => api.calls.filter((c) => c.startsWith('PATCH /api/v1/nodes/'))
-  const rounds = async (n: number) => { const log = console.log; console.log = () => {}; try { for (let i = 0; i < n; i++) await watch.probeNodes() } finally { console.log = log } }
+  const lines: string[] = []
+  const rounds = async (n: number) => { const log = console.log; console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')) }; try { for (let i = 0; i < n; i++) await watch.probeNodes() } finally { console.log = log } }
   test('the keeper\'s machine and the controller\'s are read by name and counted, never declared dead and never tainted; a platform machine is, once two machines and two witnesses weigh it', async () => {
     const listener = Bun.listen({ hostname: UP, port: 10250, socket: { open() {}, data() {}, close() {}, error() {} } })
     try {
@@ -4119,6 +4120,9 @@ describe('the machines probed with the platform\'s: witnesses', () => {
       await rounds(4)
       expect(watch.nodeStates.get('machine-2')!.dead).toBe(false)
       expect(watch.witnessStates.get('control-plane-1')!.fails).toBeGreaterThanOrEqual(3)
+      // told once that it does not answer, and never each probe
+      expect(lines.filter((l) => l.includes('witness control-plane-1') && l.includes('does not answer'))).toHaveLength(1)
+      expect(lines.filter((l) => l.includes('witness outside-1'))).toEqual([])
       expect(patches().filter((c) => c.includes('outside-1') || c.includes('control-plane-1'))).toEqual([])
     } finally { listener.stop(true); for (const n of [...watch.nodeStates.keys()]) watch.nodeStates.delete(n); for (const n of [...watch.witnessStates.keys()]) watch.witnessStates.delete(n) }
   }, 30_000)

@@ -77,8 +77,10 @@ the storage controller moves the lost pageserver's databases to the other. `peat
 
 With two machines of the platform and machines outside them for a keeper and the storage controller, the same holds: the control layer
 declares a lost platform machine dead after a few seconds, with the two outside machines counted as witnesses, and replaces its
-databases at once. If a witness is down too, half the machines fail at once and nothing is declared: Kubernetes' own eviction replaces
-the databases after about a minute, and the control layer's declaration follows when the witness answers again. A platform machine
+databases at once. A witness that is down too (the `PeatWitnessDown` alert, and a line in the control layer's log) matters only for two
+platform machines: with one of the two lost and a witness down, two of the four machines fail, which is half, so nothing is declared;
+Kubernetes' own eviction replaces the databases after about a minute, and the control layer's declaration follows when the witness
+answers again. With three platform machines a witness that is down never holds a declaration back. A platform machine
 deleted from the cluster for good takes its placement with it: the next pass of the operator chooses it again (a keeper's slot goes
 to the outside keeper machine, and no keeper starts, stops or moves because of it), and a pageserver's machine that has left is still
 refused, as its data was there.

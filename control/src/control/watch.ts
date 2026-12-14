@@ -20,7 +20,7 @@ export const nodeStates = new Map<string, NodeState>()
 // The machines outside the platform's that are probed too (WITNESS_MACHINES: a keeper's outside machine, the controller's): they weigh in the rule below
 // and are never declared dead or tainted, and no other part of this layer reads them as machines of the platform (the replacement pools and the
 // gateway view read `nodeStates` alone).
-interface WitnessState { name: string; ip: string; fails: number; oks: number }
+interface WitnessState { name: string; ip: string; fails: number; oks: number; down: boolean }
 export const witnessStates = new Map<string, WitnessState>()
 let nodesRead = 0
 export const counters: Record<string, number> = {}
@@ -55,10 +55,13 @@ export async function probeNodes() {
   const all = [...nodeStates.values()]
   const outside = [...witnessStates.values()]
   const [platformAnswers, witnessAnswers] = await Promise.all([Promise.all(all.map((s) => tcpUp(s.ip, 10250, 1500))), Promise.all(outside.map((w) => tcpUp(w.ip, 10250, 1500)))])
-  // "everything is down" is more likely this program's own network than every machine: nothing is declared dead when half or more of the machines (the witnesses too) fail at once
-  const { declared, recovered } = judgeProbes(all, outside, { platform: platformAnswers, witnesses: witnessAnswers }, DEAD_AFTER)
+  // "everything is down" is more likely this program's own network than every machine: nothing is declared dead when half or more of the machines fail at once, read over the platform's alone or over all of them, the witnesses too (a witness can help a declaration, never stop one)
+  const { declared, recovered, witnessesDown, witnessesUp } = judgeProbes(all, outside, { platform: platformAnswers, witnesses: witnessAnswers }, DEAD_AFTER)
   for (const s of declared) { console.log(`reconcile: machine ${s.name} (${s.ip}) is dead: ${s.fails} probes of its kubelet failed`); bump('machines_declared_dead_total') }
   for (const s of recovered) console.log(`reconcile: machine ${s.name} answers again`)
+  // a witness is told when it stops answering and when it answers again (never each probe): one that is down is a reading the control layer cannot take, and says nothing else
+  for (const w of witnessesDown) { console.log(`reconcile: witness ${w.name} (${w.ip}) does not answer: ${w.fails} probes of its kubelet failed; it is never declared dead, and it counts against a declaration only where the platform's machines alone would not allow it`); bump('witnesses_down_total') }
+  for (const w of witnessesUp) console.log(`reconcile: witness ${w.name} answers again`)
   for (const s of all) {
     // only the acting control layer changes a machine's taints (it also repairs one a former leader left behind)
     if (isLeader && s.dead !== s.tainted) { s.tainted = s.dead; await taintNode(s.name, s.dead).catch((e) => { s.tainted = !s.dead; console.log(`taint ${s.name}: ${e}`) }) }
@@ -79,7 +82,7 @@ async function readWitnesses() {
     if (!ip) continue
     const w = witnessStates.get(name)
     if (w) w.ip = ip
-    else witnessStates.set(name, { name, ip, fails: 0, oks: 0 })
+    else witnessStates.set(name, { name, ip, fails: 0, oks: 0, down: false })
   }
 }
 
