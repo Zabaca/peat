@@ -1393,6 +1393,21 @@ describe('the warm rollover', () => {
     expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-ro').spec.replicas).toBe(0)
   })
 
+  test('the Deployment a rollover patches gives the standby its own database\'s machine as a preference, and the old pod, which the Deployment made without it, is not touched by that', async () => {
+    database()
+    await awake()
+    expect(deployment().spec.template.spec.affinity).toBeUndefined()
+    let during: any
+    const realCtl = roll.io.ctl
+    roll.io.ctl = async (ip, method, path, body, t) => { if (path === '/lfc/prewarm') during = structuredClone(deployment().spec.template.spec.affinity); return realCtl(ip, method, path, body, t) }
+    await start()
+    expect(status().phase).toBe('done')
+    expect(during.podAffinity.preferredDuringSchedulingIgnoredDuringExecution).toEqual([{ weight: 100, podAffinityTerm: { topologyKey: 'kubernetes.io/hostname', labelSelector: { matchLabels: { app: 'peat-compute', compute: 'orders' } } } }])
+    expect(during.podAffinity.requiredDuringSchedulingIgnoredDuringExecution).toBeUndefined()
+    // the old pod was made before the rollover and keeps what it was made with
+    expect(podsNow().find((p) => p.metadata.name === 'compute-orders-old')!.spec.affinity).toBeUndefined()
+  })
+
   test('the standby never runs: the rollover is put back after the wait, the Deployment is as it was, the old compute was never touched, and it counts toward the database\'s own stop only, never the platform\'s', async () => {
     database()
     await awake()
@@ -1495,6 +1510,25 @@ describe('the warm rollover', () => {
     // every pod says what settings it was made from, so that a settings change makes it stale
     expect(plain.metadata.annotations['peat.zabaca.com/settings']).toMatch(/^[0-9a-f]{8}$/)
     expect(rolled.metadata.annotations['peat.zabaca.com/settings']).toBe(plain.metadata.annotations['peat.zabaca.com/settings'])
+  })
+  test('the standby prefers the machine its own database\'s compute is on, and can be placed on any other: a preferred pod affinity to its own database\'s pods, never a required one, and none on a plain compute pod', async () => {
+    const d: any = { name: 'orders', tenant, mode: 'primary', pg: 19 }
+    const plan: any = { memory: { request: '512Mi', limit: '1Gi' }, autoscaled: false, cacheMb: 0, mark: undefined }
+    const plain: any = compute.computePodTemplate(d, plan)
+    const rolled: any = compute.computePodTemplate(d, plan, false, 'r-0123456789ab')
+    expect(plain.spec.affinity).toBeUndefined()
+    const affinity = rolled.spec.affinity
+    // soft: a machine with no room for the standby (or one that is cordoned, or too small for the larger size) is left to the scheduler's other choices
+    expect(Object.keys(affinity)).toEqual(['podAffinity'])
+    expect(Object.keys(affinity.podAffinity)).toEqual(['preferredDuringSchedulingIgnoredDuringExecution'])
+    const terms = affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution
+    expect(terms).toHaveLength(1)
+    expect(terms[0].weight).toBe(100)
+    // the machine of the compute being replaced: the pods of this database only, by machine
+    expect(terms[0].podAffinityTerm).toEqual({ topologyKey: 'kubernetes.io/hostname', labelSelector: { matchLabels: { app: 'peat-compute', compute: 'orders' } } })
+    // the rest of the placement is the plain pod's: the platform's machines only
+    expect(rolled.spec.nodeSelector).toEqual(plain.spec.nodeSelector)
+    expect(rolled.spec.tolerations).toEqual(plain.spec.tolerations)
   })
   test('the pageserver a start is pointed at is the one that serves the tenant, not the storage controller\'s intent while a migration is in flight', async () => {
     const cluster = await import('../src/control/cluster')
@@ -2290,6 +2324,122 @@ describe('the warm rollover', () => {
     ;(await import('../src/control/db-records')).forgetDbs()
     await quietly(() => roll.reconcileRollovers())
     expect(ctlCalls).toEqual([])
+  })
+  /** A stale compute that is due (first seen stale more than a day ago): an automatic rollover the loop would start. */
+  const dueStale = () => api.put({ ...dbObj(), status: { ...dbObj().status, rollover: { phase: 'waiting', staleSince: new Date(clock - 26 * 3_600_000).toISOString() } } })
+  /** Another database whose rollover is under way, on machines this one is not on, so that only the platform's own limit can hold this one. */
+  const otherRolling = (rollover: Record<string, unknown> = { id: 'r-cccccccccccc', phase: 'preparing', nodes: ['machine-8', 'machine-9'], oldPod: 'x' }) => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'other', namespace: 'peat-db' }, status: { rollover } })
+  const fresh = async () => { (await import('../src/control/db-records')).forgetDbs() }
+  test('the platform starts one automatic rollover at a time: a due stale compute waits, saying so and not put off, while another database\'s rollover is under way on other machines, and starts as that one ends', async () => {
+    database()
+    await awake()
+    dueStale()
+    otherRolling()
+    await fresh()
+    await quietly(() => roll.reconcileRollovers())
+    await Promise.all(roll.rolloversRunning.values())
+    expect(status()).toMatchObject({ phase: 'waiting' })
+    expect(status().message).toContain('another rollover on the platform')
+    expect(status().putOffUntil).toBeUndefined()
+    expect(status().staleSince).toBeDefined()
+    expect(ctlCalls).toEqual([])
+    expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
+    // its end: the next pass starts this one (nothing was put off, so nothing waits for the put-off)
+    api.put({ ...api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'other'), status: { rollover: { id: 'r-cccccccccccc', phase: 'done', completed: 'r-cccccccccccc', endedAt: new Date(clock).toISOString() } } })
+    await fresh()
+    await quietly(() => roll.reconcileRollovers())
+    await Promise.all(roll.rolloversRunning.values())
+    expect(status()).toMatchObject({ phase: 'done', kind: 'release' })
+  })
+  test('a person\'s request is not held by another database\'s rollover on the platform', async () => {
+    database({ memory: { limit: '768Mi' }, requests: { rollover: 'now-1' } })
+    await awake()
+    otherRolling()
+    await fresh()
+    await quietly(() => roll.reconcileRollovers())
+    await Promise.all(roll.rolloversRunning.values())
+    expect(status()).toMatchObject({ phase: 'done', kind: 'command' })
+  })
+  test('computes.rollover.concurrency lets that many automatic rollovers run together: with 2, one other under way does not hold a due one', async () => {
+    const { ROLLOVER } = await import('../src/control/config')
+    database()
+    await awake()
+    dueStale()
+    otherRolling()
+    await fresh()
+    ROLLOVER.concurrency = 2
+    try {
+      await quietly(() => roll.reconcileRollovers())
+      await Promise.all(roll.rolloversRunning.values())
+    } finally { ROLLOVER.concurrency = 1 }
+    expect(status()).toMatchObject({ phase: 'done', kind: 'release' })
+  })
+  test('a rollover this pass started counts at once, from its machine and its status both and never twice, so that the next database of the same pass waits; the one that is itself under way is not counted against itself', async () => {
+    database()
+    await awake()
+    dueStale()
+    await fresh()
+    // held where it begins (its first look at the sessions), so that what the loop knows of it is read while it is under way
+    let open!: () => void
+    const gate = new Promise<void>((res) => { open = res })
+    const realPsql = roll.io.psql
+    roll.io.psql = async (pod, sql, t, db) => { if (sql.includes('pg_stat_activity')) await gate; return realPsql(pod, sql, t, db) }
+    try {
+      await quietly(() => roll.reconcileRollovers())
+      expect(roll.rolloversUnderWay([], 'someone-else')).toBe(1)
+      expect(status().phase).toBe('preparing')
+      expect(roll.rolloversUnderWay([dbObj()], 'someone-else')).toBe(1)
+      expect(roll.rolloversUnderWay([dbObj()], 'orders')).toBe(0)
+      open()
+      await Promise.all(roll.rolloversRunning.values())
+    } finally { open(); roll.io.psql = realPsql }
+    expect(status().phase).toBe('done')
+    expect(roll.rolloversUnderWay([dbObj()], 'someone-else')).toBe(0)
+  })
+  test('a status that says under way for longer than a rollover takes, with no run behind it, holds no one back: a record a layer that is gone left must not stop every automatic rollover on the platform', () => {
+    const under = (name: string, startedAt?: string) => ({ metadata: { namespace: 'peat-db', name }, status: { rollover: { phase: 'switching', id: 'r-cccccccccccc', ...(startedAt ? { startedAt } : {}) } } })
+    const ago = (ms: number) => new Date(clock - ms).toISOString()
+    expect(roll.rolloversUnderWay([under('a', ago(60_000)), under('b', ago(30 * 60_000))], 'z', clock)).toBe(2)
+    expect(roll.rolloversUnderWay([under('a', ago(roll.UNDER_WAY_MAX_MS + 1000))], 'z', clock)).toBe(0)
+    // one that says nothing of when it began is counted (it cannot be judged old)
+    expect(roll.rolloversUnderWay([under('a')], 'z', clock)).toBe(1)
+    // a database that is not under way is not counted, and neither is the one asking
+    expect(roll.rolloversUnderWay([{ metadata: { namespace: 'peat-db', name: 'a' }, status: { rollover: { phase: 'done' } } }, under('z', ago(1000))], 'z', clock)).toBe(0)
+  })
+  test('a run that goes on longer than a rollover takes is seen: told once in the log and in a counter while it holds back the other automatic rollovers, and told again for no one when it ends; a status with no run behind it is told as no longer counted', async () => {
+    const { counters } = await import('../src/control/watch')
+    const told = async (f: () => void) => { const lines: string[] = []; const log = console.log; console.log = (...a: unknown[]) => { lines.push(a.join(' ')) }; try { f() } finally { console.log = log } return lines }
+    database()
+    await awake()
+    dueStale()
+    await fresh()
+    let open!: () => void
+    const gate = new Promise<void>((res) => { open = res })
+    const realPsql = roll.io.psql
+    roll.io.psql = async (pod, sql, t, db) => { if (sql.includes('pg_stat_activity')) await gate; return realPsql(pod, sql, t, db) }
+    const before = counters['rollover_stuck_total'] ?? 0
+    try {
+      await quietly(() => roll.reconcileRollovers())
+      expect(await told(() => roll.warnStuck([dbObj()], clock + 60_000))).toEqual([])
+      const later = clock + roll.UNDER_WAY_MAX_MS + 60_000
+      const lines = await told(() => roll.warnStuck([dbObj()], later))
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toContain('rollover peat-db/orders: its rollover has run for 61 min')
+      expect(lines[0]).toContain('holds back every other automatic rollover')
+      expect(counters['rollover_stuck_total']).toBe(before + 1)
+      // once, not every pass
+      expect(await told(() => roll.warnStuck([dbObj()], later + 2000))).toEqual([])
+      expect(counters['rollover_stuck_total']).toBe(before + 1)
+      open()
+      await Promise.all(roll.rolloversRunning.values())
+    } finally { open(); roll.io.psql = realPsql }
+    expect(status().phase).toBe('done')
+    expect(await told(() => roll.warnStuck([dbObj()], clock + 2 * roll.UNDER_WAY_MAX_MS))).toEqual([])
+    // a status that says under way and no run is behind it: told once, and not counted
+    const orphan = { metadata: { namespace: 'peat-db', name: 'gone' }, status: { rollover: { phase: 'switching', startedAt: new Date(clock - 2 * 3_600_000).toISOString() } } }
+    const lines = await told(() => { roll.warnStuck([orphan], clock); roll.warnStuck([orphan], clock) })
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('rollover peat-db/gone: its status has said a rollover is under way for 120 min and no run of this layer is behind it')
   })
   test('a database that is being reset or restored in place is left alone, a person\'s request too: its compute is about to be stopped and its timeline changed', async () => {
     database({ memory: { limit: '768Mi' }, requests: { rollover: 'now-1' } }, {}, { repoint: { kind: 'reset', request: 'r1', state: 'preparing' } })

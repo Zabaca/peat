@@ -23,7 +23,9 @@ default/orders: rolled over; writes waited about 3.0 s; 4 session(s) were open
 ## What happens
 
 1. A standby is started beside the running compute, from the same timeline. It reads the log from the safekeepers as a read replica
-   does, with the settings of the step the database is going to. It is never Ready, so no client is sent to it.
+   does, with the settings of the step the database is going to. It is never Ready, so no client is sent to it. It prefers the machine
+   its own database's compute is on (a preference, not a rule: where that machine has no room for it, is cordoned, or is too small for
+   a larger size, the scheduler puts it on another), so that standbys of rollovers that run together do not land on one another's machines.
 2. The old compute's cache is carried to it: it reads the same pages again from storage.
 3. When no transaction has been open for a moment and the standby is caught up, new connections are held (as for a database that is
    starting) and the standby's lag is measured once more, with the door shut. If it is not within a short distance and replaying, or cannot catch up within a few seconds, the old
@@ -74,7 +76,7 @@ old compute is not touched.
   15 minutes in a row (what its sessions hold, or the data it reads when that is more) is rolled warm into the step that holds what it
   needs, within its most: a jump of several steps is one rollover. It is the platform's own doing, so it follows the rules a stale compute
   does: never inside `upgrades.quietHours`, one automatic rollover an hour, not for a database whose owner turned automatic rollovers off,
-  one machine at a time, and only where a machine has room for the standby. The standby never starts with less memory than the compute it
+  one machine at a time (and `computes.rollover.concurrency` across the platform), and only where a machine has room for the standby. The standby never starts with less memory than the compute it
   replaces holds now, and never with a lower connection limit than that compute had (a rollover may take a smaller step, with a smaller buffer
   and less memory, but the apps that are connected must find their connections again when they reconnect; a wake from sleep may still go lower), and takes the step of what the database held for 15 minutes in the compute's own period: a short spike that autoscale
   grew the compute for does not lift it into a step it does not use. Only a compute that has measured no need yet (one made by the earlier
@@ -106,6 +108,13 @@ old compute is not touched.
 
 Automatic rollovers (a larger size, a resize that does not fit, a stale compute) happen at most once an hour for a database, counted from the end of the last automatic one; a
 person's own rollover does not hold your resize's.
+
+**One at a time across the platform.** Rollovers the platform starts by itself that fall due together (a release that makes many computes stale, a day on which
+several databases pass the top of their step by their use) start one after another, not all in one pass: such a rollover begins only while fewer than
+`computes.rollover.concurrency` (1) rollovers of any kind are under way on the platform, and the others say in `status.rollover` that they
+wait for another rollover to end and start as soon as it has ended. Waiting this way is not a put-off: it counts
+against nothing, and it does not move the time a put-off, a stale compute's day or the hour between two automatic rollovers is counted
+from. A person's request, a drain and your own resize (a larger size, or one its machine cannot hold) are never held by it.
 
 ## Drains
 
@@ -164,6 +173,7 @@ A rollover does not start, or waits, when:
 
 - it is a stale compute's and it is inside `upgrades.quietHours` (a person's request and your resize are not held by them);
 - another rollover is using the machine its compute is on (one at a time on a machine);
+- it is a stale compute's or a growth's and `computes.rollover.concurrency` rollovers are already under way on the platform (above): it starts when one ends;
 - no machine has room for the standby beside the compute: after the scheduler's refusal has stood for half a minute it is put off
   and tried again after the put-off (15 minutes, `putOff`), without counting a failure. A rollover that is put off or has failed is
   tried again after the put-off, a stale compute included;
@@ -235,6 +245,6 @@ connections as its primary).
 
 ## Settings
 
-`computes.rollover` on the Platform: `enabled`, `longTransaction`, `wait`, `putOff`, `failuresPerDay`, `staleAfter`, `drainWait`, `resumeAfter`. With
+`computes.rollover` on the Platform: `enabled`, `longTransaction`, `wait`, `putOff`, `failuresPerDay`, `staleAfter`, `drainWait`, `concurrency`, `resumeAfter`. With
 `enabled: false` nothing starts by itself and `peat rollover` still works. `spec.rollover.automatic: false` on a Database opts it out;
 see [Settings](settings.md).

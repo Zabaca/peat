@@ -100,8 +100,10 @@ export interface RolloverSettings {
   stepUp: boolean
   /** How many times a day a database steps up by itself (growth): a database that keeps filling whatever memory it is given is not followed up the table for ever. */
   stepUpsPerDay: number
+  /** How many rollovers may be under way at once across the platform when one the platform starts by itself (a stale compute, a database that outgrew its step) begins: those that fall due together start one after another, not all in one pass. A person's request, a drain, and the owner's resize (a larger size, a size its machine cannot hold) are never held by it. */
+  concurrency: number
 }
-export const DEFAULT_ROLLOVER_SETTINGS: RolloverSettings = { enabled: true, longTransactionMs: 5000, waitMs: 120_000, putOffMs: 900_000, failuresPerDay: 3, staleAfterMs: 86_400_000, drainWaitMs: 600_000, resumeAfter: 0, stepUp: true, stepUpsPerDay: 3 }
+export const DEFAULT_ROLLOVER_SETTINGS: RolloverSettings = { enabled: true, longTransactionMs: 5000, waitMs: 120_000, putOffMs: 900_000, failuresPerDay: 3, staleAfterMs: 86_400_000, drainWaitMs: 600_000, resumeAfter: 0, stepUp: true, stepUpsPerDay: 3, concurrency: 1 }
 export const rolloverSettingsOf = (env: Record<string, string | undefined>): RolloverSettings => {
   const n = (k: string, f: number) => { const v = Number(env[k]); return env[k] && Number.isFinite(v) && v >= 0 ? v : f }
   const ms = (k: string, f: number) => { try { return env[k] ? durationMs(String(env[k])) : f } catch { return f } }
@@ -116,6 +118,7 @@ export const rolloverSettingsOf = (env: Record<string, string | undefined>): Rol
     resumeAfter: Number.isFinite(Date.parse(String(env['ROLLOVER_RESUME_AFTER'] ?? ''))) ? Date.parse(String(env['ROLLOVER_RESUME_AFTER'])) : 0,
     stepUp: env['ROLLOVER_STEP_UP'] !== 'false',
     stepUpsPerDay: Math.max(1, Math.floor(n('ROLLOVER_STEP_UPS_PER_DAY', DEFAULT_ROLLOVER_SETTINGS.stepUpsPerDay))),
+    concurrency: Math.max(1, Math.floor(n('ROLLOVER_CONCURRENCY', DEFAULT_ROLLOVER_SETTINGS.concurrency))),
   }
 }
 
@@ -184,6 +187,8 @@ export interface RolloverFacts {
   stale: string | null
   /** The machines other rollovers hold. */
   busyNodes: Set<string>
+  /** How many other rollovers are under way on the platform now, of any kind (those the control layer has just started count too). Not given: not counted, and nothing is held for them. */
+  underWay?: number
   /** The machine the compute is on. */
   node: string | undefined
   /** The owner opted this database out of automatic rollovers (`spec.rollover.automatic: false`): only a person's request rolls it. */
@@ -262,6 +267,10 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
       if (!windowAt(f.restartHours, new Date(f.now))) return { kind: 'wait', message: `stale (${trigger.why}): rolled in the restart hours`, staleSince: first }
     } else if (f.now - first < f.settings.staleAfterMs) return { kind: 'wait', message: `stale (${trigger.why}): rolled ${Math.round(f.settings.staleAfterMs / 3_600_000)} h after it was first seen`, staleSince: first }
   }
+  // the rollovers the platform starts by itself (a stale compute, growth past a step) that fall due together start one after another, not all in one pass: each standby needs room beside its compute, and standbys of
+  // rollovers started together land on one another's machines and are put off. The owner's larger size and a resize its machine cannot hold are the owner's doing, and go at once as a person's do. Last, so that only a
+  // rollover that would start waits for its turn: the put-off, the stale clock and the stops above are as they were, and nothing here is put off or counted (it is asked again at the next pass).
+  if ((trigger.kind === 'release' || growth) && (f.underWay ?? 0) >= f.settings.concurrency) return { kind: 'wait', message: `waits for another rollover on the platform to end (computes.rollover.concurrency: ${f.settings.concurrency} at a time)`, until: f.now + 10_000 }
   return { kind: 'start', trigger: trigger.kind, why: trigger.why, ...(growth ? { growth: true } : {}), ...(trigger.kind === 'drain' && f.drainRemoval ? { force: true } : {}) }
 }
 

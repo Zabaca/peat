@@ -83,6 +83,48 @@ describe('when a rollover starts, and what stops it', () => {
     expect((v as any).message).toContain('machine-1')
     expect(rolloverVerdict(facts({ command: true, busyNodes: new Set(['machine-2']) }))).toMatchObject({ kind: 'start' })
   })
+  test('automatic rollovers that fall due together start one at a time across the platform (computes.rollover.concurrency, 1 by default): the others wait, and are not put off', () => {
+    expect(DEFAULT_ROLLOVER_SETTINGS.concurrency).toBe(1)
+    for (const due of [{ stepGrowth: 'it needed more than its step holds' }, { stale: 'its image is old', restartHours: [{ start: '11:00', end: '13:00' }] }, { stale: 'its image is old', status: { staleSince: new Date(NOW - 2 * 86_400_000).toISOString() } }] as Partial<RolloverFacts>[]) {
+      expect(rolloverVerdict(facts({ ...due, underWay: 0 })), JSON.stringify(due)).toMatchObject({ kind: 'start' })
+      const v = rolloverVerdict(facts({ ...due, underWay: 1 }))
+      expect(v, JSON.stringify(due)).toMatchObject({ kind: 'wait' })
+      expect((v as any).message).toContain('another rollover on the platform')
+      expect((v as any).message).toContain('computes.rollover.concurrency')
+      expect((v as any).until).toBeGreaterThan(NOW)
+    }
+    // a small concurrency a platform may set: the second runs beside the first, the third waits
+    const two = { ...DEFAULT_ROLLOVER_SETTINGS, concurrency: 2 }
+    expect(rolloverVerdict(facts({ stepGrowth: 'it needed more than its step holds', settings: two, underWay: 1 }))).toMatchObject({ kind: 'start' })
+    expect(rolloverVerdict(facts({ stepGrowth: 'it needed more than its step holds', settings: two, underWay: 2 }))).toMatchObject({ kind: 'wait' })
+    // facts that do not say how many are under way (a caller that does not count) hold nothing
+    expect(rolloverVerdict(facts({ stepUp: true }))).toMatchObject({ kind: 'start' })
+  })
+  test('the owner\'s resize is not held by the platform\'s limit: a larger size and a size its machine cannot hold go at once, whoever is under way, as a person\'s do', () => {
+    expect(rolloverVerdict(facts({ stepUp: true, underWay: 3 }))).toMatchObject({ kind: 'start', trigger: 'step' })
+    expect(rolloverVerdict(facts({ resizeStuck: 'its new size does not fit its machine', underWay: 3 }))).toMatchObject({ kind: 'start', trigger: 'resize' })
+    // a larger size with growth also saying it: still the owner's, not growth
+    expect(rolloverVerdict(facts({ stepUp: true, stepGrowth: 'it needed more than its step holds', underWay: 3 }))).toMatchObject({ kind: 'start', trigger: 'step' })
+    // but a rollover on its own machine is still waited for
+    expect(rolloverVerdict(facts({ stepUp: true, underWay: 3, busyNodes: new Set(['machine-1']) }))).toMatchObject({ kind: 'wait' })
+  })
+  test('a person\'s request and a drain are not held by the others under way: one waits for no one but a rollover on its own machine', () => {
+    expect(rolloverVerdict(facts({ command: true, underWay: 3 }))).toMatchObject({ kind: 'start', trigger: 'command' })
+    expect(rolloverVerdict(facts({ drain: 'its machine machine-1 is cordoned (being emptied)', underWay: 3 }))).toMatchObject({ kind: 'start', trigger: 'drain' })
+    expect(rolloverVerdict(facts({ command: true, underWay: 3, busyNodes: new Set(['machine-1']) }))).toMatchObject({ kind: 'wait' })
+  })
+  test('the platform\'s wait comes after the rest of the verdict, so that put-off, the stale clock and the stops keep meaning what they did', () => {
+    // a put-off an earlier rollover left holds first, with its own message and time
+    const putOff = { phase: 'waiting', message: 'put off: no room', putOffUntil: new Date(NOW + 600_000).toISOString() } as RolloverStatus
+    expect(rolloverVerdict(facts({ stepUp: true, status: putOff, underWay: 1 }))).toMatchObject({ kind: 'wait', message: 'put off: no room', until: NOW + 600_000 })
+    // a stale compute that is not yet due is told so, and its clock is kept, whoever is under way: the wait for the platform does not start it
+    const early = rolloverVerdict(facts({ stale: 'its image is old', underWay: 1 }))
+    expect(early).toMatchObject({ kind: 'wait', staleSince: NOW })
+    expect((early as any).message).toContain('rolled 24 h after it was first seen')
+    // the stops are the database's and the platform's own, not a place in a queue
+    expect(rolloverVerdict(facts({ stepUp: true, platformStop: 'every automatic rollover is stopped', underWay: 1 }))).toMatchObject({ kind: 'wait', message: 'every automatic rollover is stopped' })
+    expect(rolloverVerdict(facts({ stepUp: true, status: { phase: 'stopped', stoppedAt: new Date(NOW - 1000).toISOString() }, underWay: 1 }))).toMatchObject({ kind: 'stopped' })
+  })
   test('three failures in a day stop a database\'s automatic rollovers until a person asks: the stop does not age out', () => {
     const failed = (ago: number): RolloverStatus => ({ phase: 'failed', failures: 3, failuresSince: new Date(NOW - ago).toISOString() })
     const v = rolloverVerdict(facts({ stepUp: true, status: failed(3_600_000) }))
@@ -360,7 +402,10 @@ describe('the step-up by growth: a database whose memory need passed the top of 
 describe('the settings, from the environment the operator hands the control layer', () => {
   test('defaults, and a value that is no duration or number is the default', () => {
     expect(rolloverSettingsOf({})).toEqual(DEFAULT_ROLLOVER_SETTINGS)
-    expect(rolloverSettingsOf({ ROLLOVER_LONG_TRANSACTION: '10s', ROLLOVER_WAIT: '30s', ROLLOVER_PUT_OFF: '5m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h', ROLLOVER_DRAIN_WAIT: '3m', ROLLOVER_ENABLED: 'false', ROLLOVER_RESUME_AFTER: '2026-12-01T00:00:00Z', ROLLOVER_STEP_UP: 'false', ROLLOVER_STEP_UPS_PER_DAY: '5' })).toEqual({ enabled: false, longTransactionMs: 10_000, waitMs: 30_000, putOffMs: 300_000, failuresPerDay: 5, staleAfterMs: 48 * 3_600_000, drainWaitMs: 180_000, resumeAfter: Date.parse('2026-12-01T00:00:00Z'), stepUp: false, stepUpsPerDay: 5 })
-    expect(rolloverSettingsOf({ ROLLOVER_WAIT: 'soon', ROLLOVER_FAILURES_PER_DAY: 'many' })).toEqual(DEFAULT_ROLLOVER_SETTINGS)
+    expect(rolloverSettingsOf({ ROLLOVER_LONG_TRANSACTION: '10s', ROLLOVER_WAIT: '30s', ROLLOVER_PUT_OFF: '5m', ROLLOVER_FAILURES_PER_DAY: '5', ROLLOVER_STALE_AFTER: '48h', ROLLOVER_DRAIN_WAIT: '3m', ROLLOVER_ENABLED: 'false', ROLLOVER_RESUME_AFTER: '2026-12-01T00:00:00Z', ROLLOVER_STEP_UP: 'false', ROLLOVER_STEP_UPS_PER_DAY: '5', ROLLOVER_CONCURRENCY: '2' })).toEqual({ enabled: false, longTransactionMs: 10_000, waitMs: 30_000, putOffMs: 300_000, failuresPerDay: 5, staleAfterMs: 48 * 3_600_000, drainWaitMs: 180_000, resumeAfter: Date.parse('2026-12-01T00:00:00Z'), stepUp: false, stepUpsPerDay: 5, concurrency: 2 })
+    expect(rolloverSettingsOf({ ROLLOVER_WAIT: 'soon', ROLLOVER_FAILURES_PER_DAY: 'many', ROLLOVER_CONCURRENCY: 'all' })).toEqual(DEFAULT_ROLLOVER_SETTINGS)
+    // never below one (nothing would start), and a fraction is a whole number
+    expect(rolloverSettingsOf({ ROLLOVER_CONCURRENCY: '0' }).concurrency).toBe(1)
+    expect(rolloverSettingsOf({ ROLLOVER_CONCURRENCY: '2.9' }).concurrency).toBe(2)
   })
 })

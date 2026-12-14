@@ -88,12 +88,52 @@ class Gone extends Error {}
 /** The cluster's API could not be asked whether the compute is still wanted (a 5xx, a refusal to answer too fast, no network): nothing is known, and it is never taken for a stop. A put-off where one is asked for, and nothing at all in the watch of a call under way. */
 class Unreadable extends PutOff {}
 
+/** A rollover under way that is not `except`'s: the machines it holds, when its status says it began, and whether a run of this layer is behind it. */
+interface Other { nodes: Set<string>; began?: number; run: boolean }
+/** When this layer's runs began: a run that never settles is seen (`warnStuck`). */
+const runsBegan = new Map<string, number>()
+/** The rollovers under way other than `except`'s, by `namespace/name`: every Database's status (read by every layer) and what this layer is running (which counts before any status shows it). One walk for what holds a machine and what counts toward the platform's limit. */
+function othersUnderWay(objects: any[], except?: string): Map<string, Other> {
+  const out = new Map<string, Other>()
+  const of = (k: string): Other => { let e = out.get(k); if (!e) { e = { nodes: new Set(), run: false }; out.set(k, e) } return e }
+  for (const o of objects) {
+    const r: RolloverStatus | undefined = o.status?.rollover
+    if (o.metadata.name === except || !rolloverActive(r)) continue
+    const e = of(keyOf(o.metadata.namespace, String(o.metadata.name))), began = Date.parse(String(r?.startedAt ?? ''))
+    for (const n of r!.nodes ?? []) e.nodes.add(String(n))
+    if (Number.isFinite(began)) e.began = began
+  }
+  for (const [k, nodes] of holding) if (!except || !k.endsWith(`/${except}`)) { const e = of(k); e.run = true; for (const n of nodes) e.nodes.add(n) }
+  for (const k of rolloversRunning.keys()) if (!except || !k.endsWith(`/${except}`)) of(k).run = true
+  return out
+}
+
 /** The machines other rollovers hold: every Database's status (read by every layer) and what this layer is running. */
 export function busyNodes(objects: any[], except?: string): Set<string> {
-  const out = new Set<string>()
-  for (const o of objects) { if (o.metadata.name !== except && rolloverActive(o.status?.rollover)) for (const n of o.status.rollover.nodes ?? []) out.add(String(n)) }
-  for (const [k, nodes] of holding) if (!except || !k.endsWith(`/${except}`)) for (const n of nodes) out.add(n)
-  return out
+  return new Set([...othersUnderWay(objects, except).values()].flatMap((e) => [...e.nodes]))
+}
+
+/**
+ * How many rollovers other than `except`'s are under way on the platform: every Database's status says one is (read by every layer), and this layer's own runs count at once, before any status shows them (the loop
+ * starts a rollover and goes on to the next database in the same pass, with the list it read before). One rollover is one, whether its status, its run or both say so. A status that says under way for longer than a rollover can take
+ * (`UNDER_WAY_MAX_MS`) and that no run of this layer is behind is a record left by a layer that is gone: it holds no one else back (one run that is behind it counts as long as it runs).
+ */
+export const UNDER_WAY_MAX_MS = 3_600_000
+export function rolloversUnderWay(objects: any[], except?: string, now = io.now()): number {
+  return [...othersUnderWay(objects, except).values()].filter((e) => e.run || e.began === undefined || now - e.began <= UNDER_WAY_MAX_MS).length
+}
+/** The rollovers already told as stuck: told once each, until they end. */
+const stuckRunsTold = new Set<string>()
+/**
+ * Says, once, in the log and in the `rollover_stuck_total` counter, a run of this layer that has gone on longer than a rollover can take (it counts toward the platform's limit as long as it runs, so a run that never settles would hold
+ * every automatic rollover back, unseen), and a status that says under way that no run is behind (which holds no one back past that age). Called once a pass.
+ */
+export function warnStuck(objects: any[], now = io.now()): void {
+  const stuck = new Map<string, string>()
+  for (const [k, began] of runsBegan) if (now - began > UNDER_WAY_MAX_MS) stuck.set(k, `its rollover has run for ${Math.round((now - began) / 60_000)} min, longer than one takes: it holds back every other automatic rollover on the platform until it ends (computes.rollover.concurrency)`)
+  for (const [k, e] of othersUnderWay(objects)) if (!e.run && e.began !== undefined && now - e.began > UNDER_WAY_MAX_MS) stuck.set(k, `its status has said a rollover is under way for ${Math.round((now - e.began) / 60_000)} min and no run of this layer is behind it: it is no longer counted toward computes.rollover.concurrency`)
+  for (const k of stuckRunsTold) if (!stuck.has(k)) stuckRunsTold.delete(k)
+  for (const [k, why] of stuck) if (!stuckRunsTold.has(k)) { stuckRunsTold.add(k); bump('rollover_stuck_total'); console.log(`rollover ${k}: ${why}`) }
 }
 
 /**
@@ -137,7 +177,7 @@ export function verdictFor(o: any, pod: any, objects: any[], now = io.now(), mor
     // a database whose need passed its step's top: the platform's switch (a drill database is stepped whatever it says)
     stepGrowth: ROLLOVER.stepUp || isDrill(o) ? growthWhy(o, pod, more.placeable) : null,
     stale: stamp.image ? staleReason(pod, stamp) : null,
-    busyNodes: busyNodes(objects, String(o.metadata.name)), node: pod?.spec?.nodeName,
+    busyNodes: busyNodes(objects, String(o.metadata.name)), underWay: rolloversUnderWay(objects, String(o.metadata.name), now), node: pod?.spec?.nodeName,
     optOut: o.spec?.rollover?.automatic === false, platformStop: more.stop ?? null,
     drain: drainReason(more.nodes?.get(String(pod?.spec?.nodeName)), pod?.spec?.tolerations), drainRemoval: drainIsRemoval(more.nodes?.get(String(pod?.spec?.nodeName)), pod?.spec?.tolerations), resizeStuck: resizeStuckReason(pod),
   })
@@ -199,6 +239,7 @@ export async function reconcileRollovers(): Promise<void> {
   const nodes = await machines()
   const budgets = await listBudgets()
   const stop = platformStop(objects, ROLLOVER.resumeAfter, io.now())?.message ?? null
+  warnStuck(objects)
   for (const o of objects) {
     const name = String(o.metadata.name), key = keyOf(o.metadata.namespace, name)
     const r: RolloverStatus | undefined = o.status?.rollover
@@ -282,7 +323,7 @@ async function watchDrain(o: any, r: RolloverStatus | undefined, pod: any, drain
 /** The Database objects whose `RolloverStopped` was raised and not yet shown in their status: the loop reads a list a moment old, so a second look before the status shows the stop must not tell it again. */
 const stopTold = new Set<string>()
 const listPods = async () => ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
-function start(key: string, p: Promise<void>) { rolloversRunning.set(key, p); void p.finally(() => rolloversRunning.delete(key)) }
+function start(key: string, p: Promise<void>) { rolloversRunning.set(key, p); runsBegan.set(key, io.now()); void p.finally(() => { rolloversRunning.delete(key); runsBegan.delete(key) }) }
 /** Says in the status that a rollover waits (and why), once per change of reason. */
 export async function noteWaiting(o: any, v: Extract<RolloverVerdict, { kind: 'wait' | 'stopped' }>): Promise<void> {
   const r: RolloverStatus = o.status?.rollover ?? {}
