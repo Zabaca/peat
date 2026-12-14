@@ -44,8 +44,13 @@ export const LFC_PATH = /^\/([0-9a-f]{32})\/([0-9a-f]{32})\/(peat-[a-z][a-z0-9-]
 export const endpointOf = (name: string): string => `peat-${name}`.slice(0, 40)
 export const nameOfEndpoint = (endpoint: string): string => endpoint.slice('peat-'.length)
 
-/** The Secret that kept a database's list before the store did: read, copied and deleted by the migration (src/control/lfc.ts) and by nothing else. */
+/**
+ * The Secret that kept a database's list before the store did. Only src/control/lfc.ts touches it, and it does so to: give a database its list from it until it is moved (the call's GET), remove it after a save has
+ * superseded it, move it (the migration), and remove it with its database. Nothing writes one.
+ */
 export const lfcSecretName = (name: string): string => `lfc-${name}`
+/** The database a Secret of that name kept a list for, or null for a name that is not one of these. */
+export const databaseOfSecret = (secret: string): string | null => (secret.startsWith(lfcSecretName('')) && secret.length > lfcSecretName('').length ? secret.slice(lfcSecretName('').length) : null)
 /** The label the old Secrets carry, which the migration finds them by. */
 export const LFC_SECRET_LABEL = 'peat-lfc-state'
 
@@ -56,21 +61,27 @@ export const LFC_SECRET_LABEL = 'peat-lfc-state'
  */
 export const LFC_FOLDER = 'cache-state'
 export const lfcObjectKey = (prefix: string, name: string): string => `${prefix}/${LFC_FOLDER}/${name}`
+/** A saved list and the timeline it was taken on. */
+export interface SavedList { timeline: string; state: Uint8Array }
+/** A timeline id is 32 hex characters; the object begins with it and a newline. */
+const TIMELINE_CHARS = 32
+const HEADER_BYTES = TIMELINE_CHARS + 1
+export const isTimelineId = (s: string): boolean => new RegExp(`^[0-9a-f]{${TIMELINE_CHARS}}$`).test(s)
 /**
  * The object's bytes: the timeline the list was taken on (32 hex characters and a newline), then compute_ctl's list as it sent it. The list belongs to a timeline (a reset or a restore in place
  * moves the database to another), and a list of another is never given back; the timeline is kept in the object itself so that one object holds one list and one write replaces it whole.
  */
 export const frameList = (timeline: string, state: Uint8Array): Uint8Array => {
-  const out = new Uint8Array(33 + state.length)
+  const out = new Uint8Array(HEADER_BYTES + state.length)
   out.set(new TextEncoder().encode(`${timeline}\n`), 0)
-  out.set(state, 33)
+  out.set(state, HEADER_BYTES)
   return out
 }
 /** The timeline and the list of an object's bytes, or null for bytes that are not an object this layer wrote. */
-export const unframeList = (bytes: Uint8Array): { timeline: string; state: Uint8Array } | null => {
-  if (bytes.length <= 33 || bytes[32] !== 10) return null
-  const timeline = new TextDecoder().decode(bytes.subarray(0, 32))
-  return /^[0-9a-f]{32}$/.test(timeline) ? { timeline, state: bytes.subarray(33) } : null
+export const unframeList = (bytes: Uint8Array): SavedList | null => {
+  if (bytes.length <= HEADER_BYTES || bytes[TIMELINE_CHARS] !== 10) return null
+  const timeline = new TextDecoder().decode(bytes.subarray(0, TIMELINE_CHARS))
+  return isTimelineId(timeline) ? { timeline, state: bytes.subarray(HEADER_BYTES) } : null
 }
 export const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && Buffer.compare(a, b) === 0
 

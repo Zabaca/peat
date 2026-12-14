@@ -17,16 +17,29 @@ async function within<T>(what: string, call: () => Promise<T>): Promise<T> {
   try { return await Promise.race([call(), late]) } finally { clearTimeout(timer) }
 }
 /**
- * One object of the store by key, whole: a test replaces it with a store in memory. `get` answers null for an object that is not there and throws for a store that did not answer (the two are told
- * apart: "nothing saved yet" is a 404 to compute_ctl, a store that is down is not), and `put` has returned only once the store has the object.
+ * One object of the store by key, whole: a test replaces it with a store in memory. `get` answers null for an object that is not there (Bun reports it as `NoSuchKey`) and throws for a store that did not
+ * answer (the two are told apart: "nothing saved yet" is a 404 to compute_ctl, a store that is down is not), and `put` has returned only once the store has the object.
+ *
+ * `putIfAbsent` writes only when no object has the key, and answers false when one does (the store's 412). Bun's S3 client has no option for the condition, so the call is made on a URL the client signs
+ * (`presign`, which signs the host alone) with the header `If-None-Match: *` sent beside it. A store that does not know the header writes unconditionally, as `put` does; one that refuses the call throws.
+ * Whether the store holds the condition is the store's: AWS S3 has since August 2024; no store was tried (the tests run a server that holds it).
  */
 export const objectStore = {
   async get(key: string): Promise<Uint8Array | null> {
     try { return await within(`read ${key}`, async () => s3().file(key).bytes()) } catch (e: any) {
-      if (e?.code === 'NoSuchKey' || e?.status === 404) return null
+      if (e?.code === 'NoSuchKey') return null
       throw e
     }
   },
   async put(key: string, bytes: Uint8Array): Promise<void> { await within(`write ${key}`, async () => s3().file(key).write(bytes)) },
+  async putIfAbsent(key: string, bytes: Uint8Array): Promise<boolean> {
+    return within(`write ${key}`, async () => {
+      const url = s3().file(key).presign({ method: 'PUT', expiresIn: 60 })
+      const r = await fetch(url, { method: 'PUT', headers: { 'if-none-match': '*' }, body: Buffer.from(bytes) })
+      if (r.status === 412) return false
+      if (!r.ok) throw new Error(`write ${key}: the store answered ${r.status} ${(await r.text()).slice(0, 160)}`)
+      return true
+    })
+  },
   async delete(key: string): Promise<void> { await within(`delete ${key}`, async () => s3().file(key).delete()) },
 }

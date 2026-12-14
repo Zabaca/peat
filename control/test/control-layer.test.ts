@@ -107,7 +107,7 @@ const realFetch = globalThis.fetch
 beforeAll(async () => {
   // the module is read once for what it exports, then every importer after this gets its `kube` over the fake API server
   const real = await import('../src/control/cluster')
-  mock.module('../src/control/cluster', () => ({ ...real, kube: (m: string, path: string, body?: unknown, ct?: string) => api.request(m, path, body, ct), kubeletSummary: (address: string) => kubelet(address) }))
+  mock.module('../src/control/cluster', () => ({ ...real, kube: (m: string, path: string, body?: unknown, ct?: string) => api.request(m, path, body, ct), kubeMetadata: (path: string) => api.request('GET', path), kubeletSummary: (address: string) => kubelet(address) }))
   watch = await import('../src/control/watch')
   leader = await import('../src/control/leader')
   cns = (await import('../src/control/config')).CNS
@@ -4782,9 +4782,10 @@ describe('the cache\'s hot set across a sleep', () => {
 
   // The object store, in memory, as the lists use it (objectStoreOf). A test makes it not answer (`down`), refuse writes (`failWrites`), say it wrote and keep nothing (`dropWrites`), or give back
   // bytes that are not the ones it was given (`corruptReads`); `log` is the order its calls came in, `onGet` runs as a read begins (to put something else in between).
-  const store = { objects: new Map<string, Uint8Array>(), puts: 0, log: [] as string[], down: false, failWrites: false, dropWrites: false, corruptReads: false, onGet: undefined as undefined | ((key: string) => void) }
+  const store = { objects: new Map<string, Uint8Array>(), puts: 0, log: [] as string[], down: false, failWrites: false, dropWrites: false, corruptReads: false, onGet: undefined as undefined | ((key: string) => void), beforeConditional: undefined as undefined | ((key: string) => void) }
   beforeEach(() => {
-    Object.assign(store, { puts: 0, log: [], down: false, failWrites: false, dropWrites: false, corruptReads: false, onGet: undefined })
+    Object.assign(store, { puts: 0, log: [], down: false, failWrites: false, dropWrites: false, corruptReads: false, onGet: undefined, beforeConditional: undefined })
+    lfc.lfcMigration.secretsLeft = true
     store.objects.clear()
     Object.assign(objectStoreOf, {
       async get(key: string) {
@@ -4798,6 +4799,15 @@ describe('the cache\'s hot set across a sleep', () => {
         if (store.down || store.failWrites) throw new Error('the store refused the write')
         store.puts++
         if (!store.dropWrites) store.objects.set(key, bytes.slice())
+      },
+      // a write that holds only when no object has the key, as the store's If-None-Match does; `beforeConditional` runs just before the check (a save landing between a look and the write)
+      async putIfAbsent(key: string, bytes: Uint8Array) {
+        store.log.push(`putIfAbsent ${key}`); store.beforeConditional?.(key)
+        if (store.down || store.failWrites) throw new Error('the store refused the write')
+        if (store.objects.has(key)) return false
+        store.puts++
+        if (!store.dropWrites) store.objects.set(key, bytes.slice())
+        return true
       },
       async delete(key: string) {
         store.log.push(`delete ${key}`)
@@ -4985,7 +4995,7 @@ describe('the cache\'s hot set across a sleep', () => {
       expect(store.objects.get(keyOf('orders'))).toEqual(frame())
       expect(secretOf('orders')).toBeUndefined()
       // the order: the write, the read back, then the delete (the store was read after it was written, and before the Secret went)
-      expect(store.log).toEqual([`get ${keyOf('orders')}`, `put ${keyOf('orders')}`, `get ${keyOf('orders')}`])
+      expect(store.log).toEqual([`get ${keyOf("orders")}`, `putIfAbsent ${keyOf("orders")}`, `get ${keyOf("orders")}`])
       expect(secretDeletes()).toHaveLength(1)
       expect(await listOf(await call('GET', path()))).toEqual(list)
       // moving what is not there is nothing
@@ -5054,6 +5064,58 @@ describe('the cache\'s hot set across a sleep', () => {
       expect(store.puts).toBe(0)
       lfcDatabase('orders', tenant, 'c'.repeat(32))
       expect((await call('GET', path('orders', tenant, 'c'.repeat(32)))).status).toBe(404)
+    })
+    test('a list a compute saves between the look at the store and the write is never written over: the conditional write is refused, and the Secret stays', async () => {
+      oldSecret('orders', timeline, list)
+      const newer = frame(bytes(60, 8))
+      // the compute's save lands after the migration saw no object and before it writes
+      store.beforeConditional = (key) => { store.objects.set(key, newer) }
+      expect(await quiet(() => lfc.migrateLfcSecret('orders'))).toBe('superseded')
+      expect(store.objects.get(keyOf('orders'))).toEqual(newer)
+      expect(secretDeletes()).toEqual([])
+      expect(secretOf('orders')).toBeDefined()
+      // the migration only ever writes with the condition: no plain write of the store was made
+      expect(store.log.filter((l) => l.startsWith('put '))).toEqual([])
+      // and a later save of the database supersedes the Secret and removes it
+      store.beforeConditional = undefined
+      expect((await call('PUT', path(), bytes(10, 2))).status).toBe(200)
+      expect(secretOf('orders')).toBeUndefined()
+    })
+    test('a Secret the API server cannot give is a 502, not "nothing saved": only a 404 says there is none', async () => {
+      api.forced.set(`GET /api/v1/namespaces/${cns}/secrets/lfc-orders`, { status: 500, json: { message: 'etcd is away' } })
+      expect((await quiet(() => call('GET', path()))).status).toBe(502)
+      api.forced.clear()
+      expect((await call('GET', path())).status).toBe(404)
+      // with an object in the store there is no need of the Secret, whatever the API server says
+      store.objects.set(keyOf('orders'), frame())
+      api.forced.set(`GET /api/v1/namespaces/${cns}/secrets/lfc-orders`, { status: 500, json: {} })
+      expect(await listOf(await call('GET', path()))).toEqual(list)
+    })
+    test('a store that cannot be read gives the list from the Secret when there is one, so a warm database does not go cold; with none, a 502', async () => {
+      oldSecret('orders', timeline, list)
+      store.down = true
+      expect(await listOf(await quiet(() => call('GET', path())))).toEqual(list)
+      // a Secret of another timeline is not given back: the store is what could not be read, so it is a 502
+      lfcDatabase('orders', tenant, 'c'.repeat(32))
+      expect((await quiet(() => call('GET', path('orders', tenant, 'c'.repeat(32))))).status).toBe(502)
+      lfcDatabase('orders', tenant, timeline)
+      // no Secret: nothing to give
+      await api.request('DELETE', `/api/v1/namespaces/${cns}/secrets/lfc-orders`)
+      expect((await quiet(() => call('GET', path()))).status).toBe(502)
+      store.down = false
+      expect((await call('GET', path())).status).toBe(404)
+    })
+    test('once a listing has found no Secret, a call does not ask the API server for one: an unreadable store is then a 502, and a save asks for none', async () => {
+      lfc.lfcMigration.secretsLeft = false
+      oldSecret('orders', timeline, list) // one the last listing did not see (made since): not looked for
+      const asked = () => api.calls.filter((c) => c === `GET /api/v1/namespaces/${cns}/secrets/lfc-orders`).length
+      expect((await call('GET', path())).status).toBe(404)
+      store.down = true
+      expect((await quiet(() => call('GET', path()))).status).toBe(502)
+      store.down = false
+      expect((await call('PUT', path(), bytes(10, 2))).status).toBe(200)
+      expect(asked()).toBe(0)
+      expect(secretOf('orders')).toBeDefined()
     })
     test('a list saved by a database whose Secret is still there removes the Secret once the store gives back what was written, and not before', async () => {
       oldSecret('orders', timeline, list)
@@ -5156,6 +5218,42 @@ describe('the cache\'s hot set across a sleep', () => {
         clock += 3_601_000
         await quiet(() => lfc.migrateLfcSecrets())
         expect(api.calls.filter((c) => c.endsWith('/secrets/lfc-orders')).length).toBeGreaterThan(reads)
+      })
+      test('every pod\'s listing tells the calls whether a Secret may be left; only the acting pod moves them', async () => {
+        withDatabases(['ledger'])
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(lfc.lfcMigration.secretsLeft).toBe(false)
+        oldSecret('ledger', timeline, list)
+        const lease = api.get('coordination.k8s.io/v1', 'leases', platformNs, 'peat-control-leader')
+        api.put({ ...lease, spec: { ...lease.spec, holderIdentity: 'another-pod' } })
+        await quiet(() => leaderTickOf())
+        await lfc.migrateLfcSecrets()
+        expect(lfc.lfcMigration.secretsLeft).toBe(true)
+        expect(secretOf('ledger')).toBeDefined()
+        const again = api.get('coordination.k8s.io/v1', 'leases', platformNs, 'peat-control-leader')
+        api.put({ ...again, spec: { ...again.spec, holderIdentity: leaderMe() } })
+        await quiet(() => leaderTickOf())
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(secretOf('ledger')).toBeUndefined()
+        await lfc.migrateLfcSecrets()
+        expect(lfc.lfcMigration.secretsLeft).toBe(false)
+      })
+      test('a failure of the API server and one of the store are counted apart', async () => {
+        const { counters } = await import('../src/control/watch')
+        const was = { kube: counters['lfc_state_kube_errors_total'] ?? 0, store: counters['lfc_state_store_errors_total'] ?? 0 }
+        withDatabases(['audit'])
+        oldSecret('audit', timeline, list)
+        api.forced.set(`GET /api/v1/namespaces/${cns}/secrets/lfc-audit`, { status: 500, json: {} })
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(counters['lfc_state_kube_errors_total'] ?? 0).toBe(was.kube + 1)
+        expect(counters['lfc_state_store_errors_total'] ?? 0).toBe(was.store)
+        api.forced.clear()
+        clock += 301_000
+        store.down = true
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(counters['lfc_state_kube_errors_total'] ?? 0).toBe(was.kube + 1)
+        expect(counters['lfc_state_store_errors_total'] ?? 0).toBe(was.store + 1)
+        expect(secretOf('audit')).toBeDefined()
       })
       test('with the cache lists off, nothing is moved', async () => {
         withDatabases(['orders'])
