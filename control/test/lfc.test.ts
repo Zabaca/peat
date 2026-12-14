@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { DEFAULT_LFC_SETTINGS, endpointOf, frameList, isTenantToken, LFC_FOLDER, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES, lfcConfLine, lfcObjectKey, lfcSettingsOf, lfcSpecLines, nameOfEndpoint, prewarmVerdict, sameBytes, tokenClaims, unframeList } from '../src/lfc'
+import { DEFAULT_LFC_SETTINGS, databaseOfSecret, endpointOf, frameList, isTimelineId, isTenantToken, LFC_FOLDER, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES, lfcConfLine, lfcObjectKey, lfcSecretName, lfcSettingsOf, lfcSpecLines, nameOfEndpoint, prewarmVerdict, sameBytes, tokenClaims, unframeList } from '../src/lfc'
 
 // The cache's hot set across a sleep (src/lfc.ts): what is decided without the cluster. The control layer's own parts of it are tested in control-layer.test.ts, which loads the program once for all its tests.
 
@@ -39,6 +39,11 @@ describe('the settings, the spec lines and the path', () => {
     // a list whose own bytes hold a newline is read back whole: the timeline is the fixed first 32 bytes
     expect(unframeList(frameList(tl, Uint8Array.from([10, 10, 10])))?.state).toEqual(Uint8Array.from([10, 10, 10]))
     for (const bad of [new Uint8Array(0), new Uint8Array(33).fill(97), Buffer.from(`${'g'.repeat(32)}\nxyz`), Buffer.from(`${tl}xxxyz`), Buffer.from(`${tl}\n`)]) expect(unframeList(bad), String(bad.length)).toBeNull()
+    expect(isTimelineId(tl)).toBe(true)
+    for (const bad of ['', 'b'.repeat(31), 'b'.repeat(33), 'B'.repeat(32), `${'b'.repeat(31)}\n`]) expect(isTimelineId(bad), bad).toBe(false)
+    // the Secret an earlier release kept is named by the database, and the database is read back from the name
+    expect(databaseOfSecret(lfcSecretName('orders'))).toBe('orders')
+    for (const other of ['lfc-', 'compute-orders', 'orders', 'xlfc-orders']) expect(databaseOfSecret(other), other).toBeNull()
     expect(sameBytes(framed, frameList(tl, list))).toBe(true)
     expect(sameBytes(framed, frameList('c'.repeat(32), list))).toBe(false)
     expect(sameBytes(framed, framed.subarray(0, framed.length - 1))).toBe(false)

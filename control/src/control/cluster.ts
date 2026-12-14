@@ -7,7 +7,7 @@ import { isTenantToken, tokenClaims } from '../lfc'
 // ---- Kubernetes, as the pod sees it
 export const API = `https://${process.env['KUBERNETES_SERVICE_HOST'] ?? 'kubernetes.default.svc'}:${process.env['KUBERNETES_SERVICE_PORT'] ?? '443'}`
 export const SA = '/var/run/secrets/kubernetes.io/serviceaccount'
-export const kube = async (method: string, path: string, body?: unknown, contentType = 'application/json', accept?: string): Promise<{ status: number; json: any }> => {
+const send = async (method: string, path: string, body: unknown, contentType: string, accept?: string): Promise<{ status: number; json: any }> => {
   const token = readFileSync(`${SA}/token`, 'utf8').trim()
   const ca = readFileSync(`${SA}/ca.crt`, 'utf8')
   const r = await fetch(`${API}${path}`, {
@@ -21,6 +21,9 @@ export const kube = async (method: string, path: string, body?: unknown, content
   // an API group the cluster does not have (cert-manager's, when none is installed) answers 404 in plain text
   return { status: r.status, json: text ? safeJson(text) : {} }
 }
+export const kube = (method: string, path: string, body?: unknown, contentType = 'application/json'): Promise<{ status: number; json: any }> => send(method, path, body, contentType)
+/** A list of objects as the API server's metadata listing gives it: every item's name, labels and versions, and none of its data (a list of Secrets with their data could be hundreds of MiB). */
+export const kubeMetadata = (path: string): Promise<{ status: number; json: any }> => send('GET', path, undefined, 'application/json', 'application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1')
 /**
  * What a machine's kubelet says its pods hold: `GET /stats/summary` on the kubelet's own port. The kubelet's certificate is its own,
  * signed by no authority this pod knows, so it is not checked, and whoever answers at that address sees the token sent. So the token
