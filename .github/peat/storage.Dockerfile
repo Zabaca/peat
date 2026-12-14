@@ -1,5 +1,6 @@
 # Peat's storage image: the four storage programs (storage broker, storage controller,
-# safekeeper, pageserver) and the storage controller's copy tool (storcon_records), built
+# safekeeper, pageserver), the storage controller's copy tool (storcon_records) and Neon's
+# storage scrubber (storage_scrubber, which checks a bucket's metadata), built
 # with the default features (no test-only HTTP API), and
 # the part of Postgres 18 and of Postgres 19 the pageserver runs itself (initdb for new
 # timelines, postgres for WAL redo, with their libraries and data files) at /usr/local/v18
@@ -22,7 +23,7 @@ RUN n=0; until apt-get update; do n=$((n+1)); [ "$n" -lt 6 ] || exit 1; sleep 30
  && rm -rf /var/lib/apt/lists/* \
  && userdel --remove ubuntu \
  && useradd --uid 1000 --home-dir /data --create-home peat
-COPY bin/storage_broker bin/storage_controller bin/storcon_records bin/safekeeper bin/pageserver /usr/local/bin/
+COPY bin/storage_broker bin/storage_controller bin/storcon_records bin/storage_scrubber bin/safekeeper bin/pageserver /usr/local/bin/
 COPY pg/v18/bin/initdb pg/v18/bin/postgres /usr/local/v18/bin/
 COPY pg/v18/lib /usr/local/v18/lib
 COPY pg/v18/share /usr/local/v18/share

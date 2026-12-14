@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # CI: check Peat's three images before they are saved for publishing: every program starts
-# (--help), Postgres is 18.7 in the storage image's v18 and in the 18 compute image and 19.0
-# in its v19 and in the 19 compute image, the storage image's initdb makes a cluster the way
+# (--help; the storage image's scrubber also has scan-metadata), Postgres is 18.7 in the
+# storage image's v18 and in the 18 compute image and 19.0 in its v19 and in the 19 compute
+# image, the storage image's initdb makes a cluster the way
 # the pageserver runs it for each version (as its own user, its library path set, locale
 # C.UTF-8, the builtin provider), each compute image carries Neon's extension, and no image
 # carries its test extension neon_test_utils. Prints each image's size.
@@ -9,10 +10,15 @@
 set -euo pipefail
 storage=$1; compute=$2; compute19=$3
 run() { docker run --rm --network none "$@"; }
-for bin in storage_broker storage_controller storcon_records safekeeper pageserver; do
+for bin in storage_broker storage_controller storcon_records storage_scrubber safekeeper pageserver; do
   run --entrypoint "/usr/local/bin/$bin" "$storage" --help > /dev/null
   echo "storage: $bin starts"
 done
+# The scrubber's scan-metadata, which checks a bucket's metadata, is in the image (the output
+# is captured first: grep -q closing the pipe early would fail docker under pipefail).
+scan_help=$(run --entrypoint /usr/local/bin/storage_scrubber "$storage" scan-metadata --help)
+grep -q -- '--node-kind' <<< "$scan_help"
+echo "storage: storage_scrubber has scan-metadata"
 # Postgres 18 and 19 are the only versions in the storage image, so it creates 18 and 19
 # timelines only.
 run --entrypoint /bin/sh "$storage" -c 'for v in /usr/local/v*; do [ "$v" = /usr/local/v18 ] || [ "$v" = /usr/local/v19 ] || { echo "unexpected $v"; exit 1; }; done; echo "storage: Postgres 18 and 19 only"'
