@@ -20,7 +20,7 @@ database reads those pages back from the storage in the background once it is ru
 arrive while it does. A prewarm that is still reading after two minutes is stopped (the pages it has read stay).
 
 - Only a database with a cache has one; a first wake, or a wake after a reset or a restore in place (the list belongs to the timeline it was taken on), has no list and starts cold.
-- A list is kept in one small Secret of the database's in the compute namespace and goes with the database when it is deleted.
+- A list is kept in one small Secret of the database's in the compute namespace and goes with the database when it is deleted. A list the same as the one kept is not written again, so a database that holds still does not rewrite the Secret at every save.
 - The warm rollover carries the old compute's cache to the new one as before, all of it; this is for the sleep.
 - A prewarm that was cancelled at its time limit, or that failed (the control layer could not be reached as the compute woke), leaves the compute's timer saves off for that awake period (compute_ctl saves on its timer only after a prewarm that finished or found nothing). The save as the database is put to sleep still runs, unless the prewarm is still reading at that moment; it keeps the pages the cache holds then. Only a compute that ends without a normal stop (its machine lost, killed) keeps the list from before.
 - The save at sleep is bounded as a whole to 5 seconds from the start of the stop, so a slow cluster API or compute never holds a sleep.
