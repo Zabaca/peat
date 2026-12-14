@@ -49,7 +49,7 @@ test('a compute is started with the local cache at its database\'s own most, on 
   // the file's volume and its mount are there exactly when the lines are, and the scratch directory keeps its own limit
   expect(compute).toContain("...(cacheMb > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : [])")
   expect(compute).toContain("...(cacheMb > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(cacheMb)}Mi` } }] : [])")
-  expect(compute).toContain("{ name: 'pgdata', emptyDir: { sizeLimit: PGDATA_LIMIT } }")
+  expect(compute).toContain("{ name: 'pgdata', emptyDir: { sizeLimit: `${dataVolumeMi(PGDATA_LIMIT)}Mi` } }")
   expect(src('config.ts')).toContain("cacheRuleOf(quantityBytes(process.env['COMPUTE_CACHE']), quantityBytes(process.env['COMPUTE_CACHE_MAX']))")
   // a start hands the Deployment the current template whole, so a database made before a setting changed gets the volume its new spec names
   const database = src('database.ts')
@@ -60,16 +60,31 @@ test('a compute is started with the local cache at its database\'s own most, on 
   expect(database).toContain("const size = await sizeFor(d, { maxStep: opts.maxStep })\n  if (dep.status === 200")
   expect(database).toContain("template: computePodTemplate(d, size, opts.moveTarget) },")
   expect(database).toContain("const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'")
-  expect(database).toContain("[{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, size, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
+  // and only while the Deployment is still at zero replicas: a slow start that finds another's compute up leaves its template alone
+  expect(database).toContain("[{ op: 'test', path: '/spec/replicas', value: 0 }, { op: 'replace', path: '/spec/template', value: computePodTemplate(d, size, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }]")
   // the step each new template was made in is written to the Database's status, never to its spec
   expect(database).toContain('await recordStep(d, size)')
 })
 
-test('the cache volume is the cache and a little over: a tenth, at least 64 MiB', async () => {
+test('the cache volume is a tripwire at twice the cache, not a bound the cache meets: at the old tenth over, a 1 GiB compute was evicted by the kubelet twice under a 2.8 and a 3.8 GB load', async () => {
   const { cacheVolumeMi } = await import('../src/usage')
-  expect(cacheVolumeMi(1024)).toBe(1127)
-  expect(cacheVolumeMi(256)).toBe(320)
-  expect(cacheVolumeMi(8192)).toBe(9012)
+  expect(cacheVolumeMi(1024)).toBe(2048)
+  expect(cacheVolumeMi(256)).toBe(512)
+  expect(cacheVolumeMi(8192)).toBe(16384)
+  // never below what the old rule gave (the 1127 MiB the kubelet's eviction event named for 1024)
+  for (const mb of [64, 256, 1024, 8192, 65536]) expect(cacheVolumeMi(mb)).toBeGreaterThanOrEqual(mb + Math.max(64, Math.ceil(mb / 10)))
+})
+
+test('the data volume holds the temporary files the Platform sets room for and the write-ahead log besides; the disk a compute asks for is its cache at its start and the log\'s share', async () => {
+  const { dataVolumeMi, diskRequestMi, WAL_ROOM_MI } = await import('../src/usage')
+  // the default 2 GiB of scratch was the whole volume, and the log shared it: a load of a few GB evicted the compute for it once
+  expect(WAL_ROOM_MI).toBe(2048)
+  expect(dataVolumeMi('2Gi')).toBe(4096)
+  expect(dataVolumeMi('512Mi')).toBe(2560)
+  expect(dataVolumeMi('1G')).toBe(954 + 2048) // a decimal quantity, rounded up to a whole MiB
+  expect(dataVolumeMi(undefined)).toBe(4096)
+  expect(diskRequestMi(1024)).toBe(2048)
+  expect(diskRequestMi(0)).toBe(1024)
 })
 
 test('the cache, its bound, the scratch and a compute\'s memory take a quantity of bytes and nothing else', async () => {
