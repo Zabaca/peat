@@ -390,6 +390,7 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
     { name: 'SPREAD', value: s.spread },
     { name: 'CERT_ISSUER', value: issuer ? `${issuer.kind}/${issuer.name}` : '' },
+    { name: 'POOLER_ENABLED', value: String(s.gateways.pooler.enabled) },
     { name: 'DB_DOMAIN', value: s.gateways.domain ?? '' },
     // the WAL trim's key (it may list and delete in the safekeepers' bucket), once an hour, every timeline
     ...storeEnv(r.store.walTrim),

@@ -36,7 +36,7 @@ export const READY_ASLEEP = 'ready: it sleeps until a client connects'
 
 export interface DbObject {
   metadata: { name: string; namespace: string; creationTimestamp?: string; deletionTimestamp?: string; finalizers?: string[]; annotations?: Record<string, string> }
-  spec?: { pgVersion?: number; parent?: string; at?: string; replicaOf?: string; closed?: boolean; requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: { id: string; source: string; at: string } } }
+  spec?: { pgVersion?: number; parent?: string; at?: string; replicaOf?: string; closed?: boolean; pooled?: boolean; requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: { id: string; source: string; at: string } } }
   status?: { tenant?: string; timeline?: string; pgVersion?: number; phase?: string; message?: string; awake?: boolean; answered?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: string }; repoint?: RepointStatus; move?: MoveStatus }
 }
 

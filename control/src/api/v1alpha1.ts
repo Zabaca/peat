@@ -138,7 +138,7 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
     }, { default: { type: 'ClusterIP' } }),
     memory: memory('a gateway', '64Mi', '512Mi'),
     pooler: obj("The pooled address: beside its own name, each database has a second, `<database>-pooled`, at the same front door. A client of it ends its encryption at the front door and goes through one PgBouncer in transaction mode (one in each gateway), shared by every database, so that thousands of clients share a database's connections and a warm rollover holds their transactions for the length of its switch (one to two seconds) instead of cutting them. No state survives between transactions on it (session settings, temporary tables, session locks, notifications, cursors kept across transactions): an app that needs that uses the direct name. It reaches the database `app`. A platform whose certificates come from an issuer (`certificates.issuer`) has no pooled address.", {
-      enabled: bool('True (the default): the gateways run the pooler and serve the pooled names. False: they do not (the pooled names answer as no database).', { default: true }),
+      enabled: bool('True (the default): the gateways run the pooler and serve the pooled names, and the control layer makes a pooled name for each database and, in each awake database, a `peat_pool` schema, a lookup function and a `peat_pool_<database>` role (checked about once a minute as the database\'s own login). False: the gateways run no pooler, the pooled names answer as no database, and the control layer makes no pooler Secret and no pooled Service, writes nothing into any database and logs in to none for it; the pooled Services and what an earlier run wrote into databases are left for you to drop (guide/upgrading.md).', { default: true }),
       poolSize: int('The most connections the pooler keeps open to one database. Keep it below the database\'s connection limit (100 in its first memory step) with room for the clients of its direct name.', { minimum: 1, maximum: 1000, default: 20 }),
       maxClients: int('The most client connections one gateway\'s pooler takes, over every database. Each costs the gateway about 35 KB, so 10,000 of them need about 350 MB: raise `gateways.memory` with this. A gateway whose memory limit holds fewer takes fewer (it says so in its log), not more than it can hold.', { minimum: 100, maximum: 100000, default: 10000 }),
       handshakeSeconds: int('How long a client of a pooled name has, from its connecting, to finish its TLS handshake and send its startup message, in seconds: 15 by default. A client that has not by then is cut, so that connections that start and stop cannot fill `maxClients`. Raise it for clients on slow or lossy networks (a phone that loses a packet at a 600 ms round trip needs several seconds).', { minimum: 1, maximum: 120, default: 15 }),
@@ -267,6 +267,7 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
     max: str('The most it may use.', { pattern: QUANTITY }),
   }, { required: ['min', 'max'] }),
   closed: bool('True: every connection is refused and it stays asleep until this is false again.', { default: false }),
+  pooled: bool('False: this database has no pooled address (`<database>-pooled`): the platform makes no pooled name for it, writes nothing into it for the pooler, and its login names no pooled address. Default true (it has one where the platform offers it: gateways.pooler.enabled). Setting it false removes the pooled name at once and leaves what was written into the database before (the `peat_pool` schema and the `peat_pool_<database>` role: guide/upgrading.md says how to drop them).'),
   keepOldFor: duration('After a move to a newer Postgres version, how long the old copy is kept, stopped, as the way back. A duration (30d).', { default: '30d' }),
   moveVerify: str("How a real move checks its copy before it switches: counts (the default: the same databases, roles, settings and objects, and every table's row count) or full (every row compared as well, as a rehearsal always does).", { enum: ['counts', 'full'] }),
   rollover: obj("How the platform replaces its running compute (guide/rollover.md). Within a day of an upgrade the platform rolls every awake database's compute onto the new release by itself, and a rollover cuts the sessions that are open at the switch; a database that must not be touched this way opts out here and is replaced at its next sleep or in `upgrades.restartHours` as before (a person may still ask for a rollover with requests.rollover).", {
@@ -416,6 +417,7 @@ export interface DatabaseSpec {
   idleAfter?: string
   memory?: Partial<Memory>
   closed: boolean
+  pooled?: boolean
   keepOldFor: string
   moveVerify?: 'counts' | 'full'
   rollover?: { automatic?: boolean }

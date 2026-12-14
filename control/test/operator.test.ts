@@ -627,6 +627,17 @@ describe('what a client of a database needs, in its own namespace', () => {
     for (const n of ['legacy-pooled', 'legacy', 'pgbouncer']) expect(k.get('v1', 'secrets', 'shop', `${n}-login`).data.pooledUrl).toBeUndefined()
     expect(decode(k.get('v1', 'secrets', 'shop', 'orders-login'), 'pooledHost')).toBe('orders-pooled.db.example.com')
   })
+  test('a database that opted out of the pooled address (spec.pooled false) has its direct address in its login and no pooled one; the others keep theirs', async () => {
+    const mk = (name: string, spec: Record<string, unknown>) => k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, port: 15001 } } })
+    k.put(platform({ gateways: { domain: 'db.example.com' } }))
+    await reconcile(k)
+    for (const n of ['keeper', 'other']) k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${n}-login`, namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    mk('keeper', { pooled: false }); mk('other', {})
+    await reconcile(k)
+    expect(decode(k.get('v1', 'secrets', 'shop', 'keeper-login'), 'host')).toBe('keeper.db.example.com')
+    expect(k.get('v1', 'secrets', 'shop', 'keeper-login').data.pooledUrl).toBeUndefined()
+    expect(decode(k.get('v1', 'secrets', 'shop', 'other-login'), 'pooledHost')).toBe('other-pooled.db.example.com')
+  })
   test('a database the control layer made and left Creating until its login is published is Ready once the login is there, and not before; a close that came meanwhile is not written over', async () => {
     k.put(platform({ gateways: { domain: 'db.example.com' } }))
     await reconcile(k)
