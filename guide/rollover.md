@@ -103,8 +103,12 @@ old compute is not touched.
 - **Its compute is older than the platform:** a new compute image, or new settings that a start fixes (the steps, the cache rules).
   By default it is rolled as soon as the platform first sees it stale (`computes.rollover.staleAfter` is `0s`), so a day of old and
   new releases side by side after an upgrade does not happen. It is still one at a time across the platform, waits for a moment with no long
-  transaction, and waits for a machine no other rollover is using. To wait, set `computes.rollover.staleAfter` (`24h` waits a day after
-  the platform first saw it, which is what it was before), or set `upgrades.restartHours` and it is rolled only inside them. If you set
+  transaction, and waits for a machine no other rollover is using. On a large platform that adds up: one at a time, each waiting
+  up to `computes.rollover.wait` for a moment with no long transaction and put off for `computes.rollover.putOff` when there is none, a
+  rollover of every database can take hours, so the platform is not on the new release all at once. To wait, set `computes.rollover.staleAfter` (`24h` waits a day after
+  the platform first saw it, which is what it was before), or set `upgrades.restartHours` and it is rolled only inside them.
+  **A Platform made before this default holds `staleAfter: 24h`**: the API server stored the old default in it, and a stored value cannot be
+  told from a wait you chose, so it is kept and the Platform's status says it. Set `staleAfter: 0s` (or remove the field) to roll at once. If you set
   `upgrades.quietHours` (there are none unless you do), it never switches inside them: one that is preparing when they begin is put off and its
   standby is removed (it is not kept running for hours), and it is tried again after they end. A compute made by a release before the
   rollover is rolled the same way. An upgrade does not replace a running compute itself; the platform does, as soon as it sees it stale.
@@ -116,7 +120,7 @@ person's own rollover does not hold your resize's.
 several databases pass the top of their step by their use) start one after another, not all in one pass: such a rollover begins only while fewer than
 `computes.rollover.concurrency` (1) rollovers of any kind are under way on the platform, and the others say in `status.rollover` that they
 wait for another rollover to end and start as soon as it has ended. Waiting this way is not a put-off: it counts
-against nothing, and it does not move the time a put-off, a stale compute's day or the hour between two automatic rollovers is counted
+against nothing, and it does not move the time a put-off, a stale compute's wait (`staleAfter`) or the hour between two automatic rollovers is counted
 from. A person's request, a drain and your own resize (a larger size, or one its machine cannot hold) are never held by it.
 
 ## Drains

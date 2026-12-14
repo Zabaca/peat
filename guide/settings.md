@@ -164,12 +164,12 @@ One Peat platform: its storage, its control layer, its gateways and how its data
 - **`databases`** (group): How databases are kept.
   - **`deleteHold`** (text): How long a deleted database's data stays in the store before it is removed: a duration (7d, 36h), or never. Default: `7d`.
 - **`upgrades`** (group): How an upgrade moves.
-  - **`quietHours`** (list of groups): Windows in which no upgrade step and no drill starts. An upgrade under way pauses at the next step and goes on when they end.
+  - **`quietHours`** (list of groups): Windows in which no upgrade step and no drill starts, and no rollover of an awake database starts or switches by itself (a stale compute, a larger step). An upgrade under way pauses at the next step and goes on when they end. None by default.
     - **`start`** (text, required): HH:MM, 24-hour.
     - **`end`** (text, required): HH:MM, 24-hour.
     - **`timeZone`** (text): An IANA time zone; UTC when absent.
     - **`days`** (list of texts): The days the window starts on.
-  - **`restartHours`** (list of groups): Windows in which an awake database is restarted onto a new compute image; outside them a compute takes it at its next sleep. None: only at sleep.
+  - **`restartHours`** (list of groups): Windows in which an awake database is rolled onto a new compute image (a warm rollover); outside them a compute waits for them, or takes it at its next sleep. None (the default): a stale compute is rolled as soon as it is seen, or after computes.rollover.staleAfter when that is set; with computes.rollover.enabled false, only at sleep.
     - **`start`** (text, required): HH:MM, 24-hour.
     - **`end`** (text, required): HH:MM, 24-hour.
     - **`timeZone`** (text): An IANA time zone; UTC when absent.

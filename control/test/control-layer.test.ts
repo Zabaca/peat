@@ -1783,7 +1783,7 @@ describe('the warm rollover', () => {
 
   test('a drain with no machine that has room: the owner reads why in the status, it is tried again within a minute, and at the end of the drain wait the budget is lifted, an event says so, and the drain goes on', async () => {
     database()
-    await awake()
+    await awake((await import('../src/control/config')).COMPUTE_SETTINGS_STAMP)
     await machine('machine-1', { unschedulable: true })
     world.standbyPending = true
     await tick()
@@ -1872,7 +1872,7 @@ describe('the warm rollover', () => {
 
   test('a person\'s rollover under way keeps its budget with rollovers off for the platform: it ends, and the budget goes with the next pass', async () => {
     database()
-    await awake()
+    await awake((await import('../src/control/config')).COMPUTE_SETTINGS_STAMP)
     await machine('machine-1')
     await tick()
     expect(budgets()).toHaveLength(1)
@@ -1959,7 +1959,7 @@ describe('the warm rollover', () => {
 
   test('a budget is owned by the compute\'s Deployment, so that it goes with the compute (a namespace taken away, a database deleted)', async () => {
     database()
-    await awake()
+    await awake((await import('../src/control/config')).COMPUTE_SETTINGS_STAMP)
     await machine('machine-1')
     await tick()
     expect(budgets()[0].metadata.ownerReferences).toEqual([expect.objectContaining({ kind: 'Deployment', name: 'compute-orders' })])
@@ -1977,7 +1977,7 @@ describe('the warm rollover', () => {
 
   test('a budget of a database that is gone goes with it', async () => {
     database()
-    await awake()
+    await awake((await import('../src/control/config')).COMPUTE_SETTINGS_STAMP)
     await machine('machine-1')
     await tick()
     expect(budgets()).toHaveLength(1)

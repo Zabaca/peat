@@ -208,8 +208,8 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
     deleteHold: str("How long a deleted database's data stays in the store before it is removed: a duration (7d, 36h), or never.", { pattern: '^(never|[0-9]+(s|m|h|d))$', default: '7d' }),
   }, { default: {} }),
   upgrades: obj('How an upgrade moves.', {
-    quietHours: windows('Windows in which no upgrade step and no drill starts. An upgrade under way pauses at the next step and goes on when they end.'),
-    restartHours: windows('Windows in which an awake database is restarted onto a new compute image; outside them a compute takes it at its next sleep. None: only at sleep.'),
+    quietHours: windows('Windows in which no upgrade step and no drill starts, and no rollover of an awake database starts or switches by itself (a stale compute, a larger step). An upgrade under way pauses at the next step and goes on when they end. None by default.'),
+    restartHours: windows('Windows in which an awake database is rolled onto a new compute image (a warm rollover); outside them a compute waits for them, or takes it at its next sleep. None (the default): a stale compute is rolled as soon as it is seen, or after computes.rollover.staleAfter when that is set; with computes.rollover.enabled false, only at sleep.'),
     checkTimeout: duration('How long each check between steps waits for the platform to settle before the upgrade halts there. A duration (10m).', { default: '10m' }),
   }, { default: {} }),
   keys: obj('The keys the platform signs with. None given: the operator makes them once and keeps them.', {

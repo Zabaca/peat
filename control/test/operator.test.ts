@@ -140,6 +140,33 @@ describe('a Platform made before the cache\'s ceiling was each database\'s own',
   })
 })
 
+describe('a Platform made before a stale compute was rolled as soon as it is seen', () => {
+  const ready = async (spec: Record<string, unknown>) => {
+    k.put(platform(spec))
+    await reconcile(k)
+    for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas, updatedReplicas: o.spec.replicas }
+    for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${i + 1}`, namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, template: { spec: { nodeSelector: { 'kubernetes.io/hostname': m } } } }, status: { readyReplicas: 1 } })
+    return reconcile(k)
+  }
+  test('a stored staleAfter of 24h (the old default, which cannot be told from a wait chosen) is kept and the status says what it is and what the default is now', async () => {
+    const r = await ready({ computes: { rollover: { staleAfter: '24h' } } })
+    expect(r.message).toContain('every piece is ready on release-2026-12-01')
+    expect(r.message).toContain('computes.rollover.staleAfter is 24h')
+    expect(r.message).toContain('0s (the default now) rolls it at once')
+    expect(env(k.get('apps/v1', 'deployments', 'peat', 'peat-control'))['ROLLOVER_STALE_AFTER']).toBe('24h')
+  })
+  test('24h written as 1440m is the same wait and is said the same', async () => {
+    expect((await ready({ computes: { rollover: { staleAfter: '1440m' } } })).message).toContain('computes.rollover.staleAfter is 1440m')
+  })
+  test('a Platform that names nothing says nothing of it', async () => {
+    expect((await ready({})).message).toBe('every piece is ready on release-2026-12-01')
+  })
+  test('with restart hours the wait is not read, so nothing is said', async () => {
+    const r = await ready({ computes: { rollover: { staleAfter: '24h' } }, upgrades: { restartHours: [{ start: '02:00', end: '04:00', timeZone: 'UTC' }] } })
+    expect(r.message).toBe('every piece is ready on release-2026-12-01')
+  })
+})
+
 describe('what the operator refuses or leaves alone', () => {
   test('an object of a piece\'s name that it did not make is left as it is and named in the status', async () => {
     k.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'storage-broker', namespace: 'peat' }, spec: { replicas: 1, template: { spec: { containers: [{ image: 'someone-else' }] } } } })

@@ -22,6 +22,7 @@ import { moveExecPods, moveExecRole } from '../move'
 import { LOGIN_WAIT, READY_ASLEEP } from '../databases'
 import { BUDGET_LABEL, platformStop, rolloverExecPods } from '../rollover'
 import { quantityBytes } from '../usage'
+import { durationMs } from '../api/schema'
 import { mayBePooled, poolerOffered, pooledName } from '../pooling'
 
 export const FIELD_MANAGER = OPERATOR
@@ -693,13 +694,18 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const apiNote = r.network.apiServerFrom === 'any' ? '; the pieces reach the API server at any address on 443 and 6443 (no EndpointSlice kubernetes in default to read, and no network.apiServer)' : ''
   // a Platform made before the cache's ceiling was each database's own holds a stored default in computes.cache: it is not read, and the status says so
   const cacheNote = spec.computes.cache !== undefined && quantityBytes(spec.computes.cache) !== 0 ? `; computes.cache (${spec.computes.cache}) is not read any more, only 0 (the cache off) is: a compute's cache is as large as its database's ceiling (the most of its range, or the top of its step for a fixed size), and computes.cacheMax is the bound an operator sets` : ''
+  // a Platform made before a stale compute was rolled at once holds a stored staleAfter of 24h (the old default): it is read as the wait it says, as a deliberate 24h cannot be told from it, and the status says what it is
+  const staleNote = !spec.upgrades.restartHours?.length && staleAfterIsOldDefault(spec.computes.rollover.staleAfter) ? `; computes.rollover.staleAfter is ${spec.computes.rollover.staleAfter}, which was the default before a stale compute was rolled as soon as it is seen: it waits that long as it says, and 0s (the default now) rolls it at once` : ''
   const heldNote = heldBack.length ? `; ${heldBack.join(', ')} ${heldBack.length > 1 ? 'keep their' : 'keeps its'} running settings until a step applies the change` : ''
-  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + heldNote + cacheNote + mapNote + apiNote + storeNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
+  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + heldNote + cacheNote + staleNote + mapNote + apiNote + storeNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
   // the release every piece runs, recorded once all are ready on it, whatever is refused: what the next upgrade starts from; never a
   // release no record names, nor images the pieces do not agree on (the images recorded under the release recorded)
   const record = !notReady.length && !status.release && (decision.kind === 'none' || startHeld) && !unstartable && running?.release !== UNRECORDED
   const recordedRelease = running?.release ?? spec.release
   return done(phase, message, { ...more, namespaces: spec.namespaces, ...(record ? { release: recordedRelease, images: { ...(running?.images ?? r.images), release: recordedRelease } } : {}) }, counts)
 }
+
+/** True for a wait of one day, which was `computes.rollover.staleAfter`'s default until a stale compute was rolled as soon as it was seen. */
+const staleAfterIsOldDefault = (d: string | undefined): boolean => { try { return d !== undefined && durationMs(d) === 86_400_000 } catch { return false } }
 
 export { GROUP }
