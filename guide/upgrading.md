@@ -47,7 +47,9 @@ until the next one replaces them). The release before is named because a compute
 Deployment had, which holds that release's image. Without it the API server refuses the clean-up (HTTP 422) and the Deployment keeps the
 rollover's template. Two releases back are not named, and no other image is: the rule is otherwise as strict as before (the compute
 namespace only, no host namespace, nothing privileged, no host port or volume, no account token). A change of settings is an upgrade
-of one release, so it replaces the record, and from then on only the release running is named.
+of one release and replaces the record, but it carries the release before forward (`status.upgrade.earlierCompute`), through any number of
+changes of settings, so the release before the last upgrade of release stays named; the next upgrade of release starts a record without
+it, and then the release before that one is the one named. Never more than one release back.
 
 ## What clients see
 

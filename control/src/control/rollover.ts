@@ -782,17 +782,22 @@ async function raiseEvent(o: any, reason: string, message: string): Promise<void
 }
 /**
  * The Deployment as it was before the rollover (kept in the Secret before it was patched). Whether it no longer holds the rollover's template: it was put back, or was never the rollover's (a wake made its own);
- * false when it still does and the copy of what it was is not there to put back (a Secret that lost the key): it is left as it is.
+ * false when it still does and the copy of what it was is not there to put back (a Secret that lost the key): it is left as it is. A read that is neither a 200 nor a 404 (a 500, a 429: the API server
+ * failing for a moment) says nothing of the Deployment, so it throws, and nothing that follows (the pods, the copy's keys) is done: only a 404 says the Deployment is gone, and a Deployment that is gone has no template to put back.
  */
 async function putDeploymentBack(c: { name: string; id: string }, sec: { status: number; json: any }): Promise<boolean> {
+  // the copy is read the same way: a Secret that is gone has no copy (404), one that could not be read may have it
+  if (sec.status !== 200 && sec.status !== 404) throw new Error(`read the compute's Secret: HTTP ${sec.status}`)
   const raw = sec.status === 200 ? sec.json.data?.[beforeKey(c.id)] : undefined
   const dep = await kube('GET', depPath(c.name))
-  if (dep.status !== 200) return true
+  if (dep.status === 404) return true
+  if (dep.status !== 200) throw new Error(`read compute-${c.name}: HTTP ${dep.status}`)
   // the template only while it is still the rollover's (a compute started meanwhile, by a wake, has its own template, which is left); the strategy is the compute's own either way
   const mine = dep.json.spec?.template?.metadata?.labels?.[ROLL_LABEL] === c.id
   if (!raw) return !mine
   const before = JSON.parse(Buffer.from(raw, 'base64').toString())
-  await patchDeployment(c.name, [...(mine ? [{ op: 'replace', path: '/spec/template', value: before.template }] : []), { op: 'replace', path: '/spec/strategy', value: before.strategy }])
+  // the template is replaced only if it is still the rollover's when the patch is made (a `test` of its label, which the API server judges with the replace): a wake that made its own since the read is not overwritten
+  await patchDeployment(c.name, [...(mine ? [{ op: 'test', path: `/spec/template/metadata/labels/${ROLL_LABEL.replace(/~/g, '~0').replace(/\//g, '~1')}`, value: c.id }, { op: 'replace', path: '/spec/template', value: before.template }] : []), { op: 'replace', path: '/spec/strategy', value: before.strategy }])
   return true
 }
 /**
@@ -842,9 +847,12 @@ async function clearLeftover(o: any): Promise<boolean> {
   } catch (e) {
     if (e instanceof NotLeading) return false
     const message = `an earlier rollover left its template in the compute's Deployment and it could not be put back (${String((e as any)?.message ?? e).replace(/\s+/g, ' ').slice(0, 220)}): no rollover of it starts until it is; peat stop clears it, and the compute then starts again from its own template`
-    console.log(`rollover ${key}: ${message}`)
     const r: RolloverStatus | undefined = o.status?.rollover
-    if (r?.message !== message) await patchStatus(o, { phase: r?.phase === 'failed' || r?.phase === 'stopped' ? r.phase : 'waiting', message }).catch(() => undefined)
+    // told when it changes: the loop meets it every few seconds until a person clears it
+    if (r?.message !== message) {
+      console.log(`rollover ${key}: ${message}`)
+      await patchStatus(o, { phase: r?.phase === 'failed' || r?.phase === 'stopped' ? r.phase : 'waiting', message }).catch(() => undefined)
+    }
     return false
   }
 }
@@ -862,7 +870,8 @@ async function cleanup(c: Ctx): Promise<void> {
     // every pod of the database is ended (the old, and the standby that may have been promoted) and a compute is started at once, as every replacement of a compute starts one: its start settles the log with the
     // safekeepers at a higher term, which fences any writer that is left (the old compute, a promoted standby) for good. Nothing waits for the pods to be gone: a wake meanwhile starts the same compute.
     await stopCompute(name, false, false)
-    await putDeploymentBack(c, sec)
+    // (the start below makes the Deployment's template again, so a copy that could not be read or put back is no reason to leave the database with no compute)
+    await putDeploymentBack(c, sec).catch((x) => console.log(`rollover ${c.ns}/${name}: the Deployment was not put back before the new compute: ${x}`))
     await keys()
     const d = await getDb(name)
     leading(`rollover ${c.ns}/${name}: the new compute`)

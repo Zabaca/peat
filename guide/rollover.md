@@ -243,7 +243,8 @@ serves nothing: the old compute is still the database's compute. The control lay
 before a rollover: on its next pass (every few seconds) it puts the Deployment back as it was (from the copy kept in the compute's Secret),
 removes the pod and the copy's keys, and only then may a rollover of the database start. Nothing is cut: the old compute is not touched. It
 says so in its log (`the pods of the rollover ... were never Ready`) and counts it (`peat_control_rollover_leftovers_cleared_total`). If the
-Deployment cannot be put back, no rollover of that database starts (a rollover keeps the Deployment's template as the one to put back, and it
+Deployment cannot be put back, or the API server fails for a moment while it is read (anything but "found" or "gone"), nothing is removed
+and the copy's keys stay, and the next pass tries again. If it still cannot, no rollover of that database starts (a rollover keeps the Deployment's template as the one to put back, and it
 must be the compute's own), and `status.rollover.message` says why; `peat stop <db>` clears it, since the next start makes the Deployment's
 template again. A pod that is Ready is never taken for one of these.
 

@@ -41,6 +41,11 @@ export interface UpgradeState {
   refill?: number
   /** Why the way back was taken without the earlier release being set (new target images while the upgrade was under way). */
   reason?: string
+  /**
+   * Only on a change of settings (one release at both ends): the compute images of the release before the last upgrade that changed release, carried forward from that upgrade's record through every
+   * change of settings after it, so that the policy goes on naming it (`computeImagesOf`). Never more than one release back: the next upgrade of release starts a record without it.
+   */
+  earlierCompute?: string[]
 }
 
 /** A release no record names: a platform installed another way, whose pieces carry no release of ours. Never an upgrade's end. */
@@ -80,13 +85,24 @@ export const identicalImages = (a: Images, b: Images) => a.storage === b.storage
 const applied = (p: Phase | undefined) => p !== undefined && p !== 'precheck' && p !== 'draining'
 /** Whether a piece's changed pod template may be applied now: only in its own step, once the step is past its check (and its drain). */
 export const stepApplies = (u: UpgradeState | undefined, step: string) => Boolean(u && !u.complete && u.step === step && applied(u.phase))
+const computeOf = (i: Images | undefined): string[] => [i?.compute?.[18], i?.compute?.[19]].filter((x): x is string => typeof x === 'string' && x !== '')
 /**
  * The compute images at both ends of an upgrade, the one under way or the last that finished (`status.upgrade` keeps its ends after it is complete, until the next upgrade replaces it): the release the compute
  * Deployments were last on and the one they are on now. The control layer's account is let make a Deployment of these (`guards`), so that the clean-up of a rollover an upgrade came in the middle of can put the template
- * it had before back. A change of settings has one release at both ends and replaces the upgrade's record, so once one follows, only the release now running is in the list.
+ * it had before back. A change of settings has one release at both ends and replaces the upgrade's record, but carries the release before in `earlierCompute` (`earlierOf`), so that one release back stays named
+ * through any number of them, and two releases back never is.
  */
-export const computeImagesOf = (u: Pick<UpgradeState, 'fromImages' | 'toImages'> | undefined): string[] =>
-  u ? [u.fromImages, u.toImages].flatMap((i) => [i?.compute?.[18], i?.compute?.[19]]).filter((x): x is string => typeof x === 'string' && x !== '') : []
+export const computeImagesOf = (u: Pick<UpgradeState, 'fromImages' | 'toImages' | 'earlierCompute'> | undefined): string[] =>
+  u ? [...computeOf(u.fromImages), ...computeOf(u.toImages), ...(u.earlierCompute ?? [])] : []
+/**
+ * What a change of settings that starts after `prev` (the last upgrade's record, finished, or none) carries as the release before: the compute images of the end of `prev` that is not the release now running, or, when `prev`
+ * was itself a change of settings, what it carried. Nothing when there was no upgrade (a platform never upgraded has no release before).
+ */
+export function earlierOf(prev: UpgradeState | undefined): string[] | undefined {
+  if (!prev) return undefined
+  const list = settingsOf(prev) ? prev.earlierCompute ?? [] : computeOf(prev.direction === 'forward' ? prev.fromImages : prev.toImages)
+  return list.length ? list : undefined
+}
 
 /** A change of settings, not of release: one release and the very same images at both ends. */
 export const settingsOf = (u: Pick<UpgradeState, 'from' | 'to' | 'fromImages' | 'toImages'>) => u.from === u.to && identicalImages(u.fromImages, u.toImages)
@@ -132,7 +148,8 @@ export function decide(o: {
     if (o.running.release === o.release && sameImages(o.running.images, o.images)) {
       // the release kept and a piece's settings changed: those pieces only, in order
       if (!changed.length) return { kind: 'none' }
-      u = { from: o.running.release, to: o.running.release, fromImages: o.running.images, toImages: o.running.images, direction: 'forward', steps: changed, moved: [], startedAt: now }
+      const earlierCompute = earlierOf(o.state)
+      u = { from: o.running.release, to: o.running.release, fromImages: o.running.images, toImages: o.running.images, direction: 'forward', steps: changed, moved: [], startedAt: now, ...(earlierCompute ? { earlierCompute } : {}) }
     }
     // a changed release, or the same release name with other images (an install that pins them); never from a release no record names
     else u = { from: o.running.release, to: o.release, fromImages: o.running.images, toImages: o.images, direction: 'forward', steps: o.steps, moved: [], startedAt: now }

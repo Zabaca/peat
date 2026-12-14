@@ -2850,6 +2850,82 @@ describe('the warm rollover', () => {
       expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeDefined()
       expect(podsNow().some((p) => p.metadata.name === surge)).toBe(true)
     })
+
+    for (const code of [500, 429]) {
+      test(`the API server failing for a moment (HTTP ${code} reading the Deployment) is no sign it is gone: nothing is removed and the copy's keys stay, and the next pass, when it answers, puts the Deployment back`, async () => {
+        database()
+        await awake()
+        const surge = await leftBehind()
+        policyFixed()
+        const keys = secretKeys().filter((k) => k !== 'config.json')
+        expect(keys.length).toBe(2)
+        const cleared = watch.counters['rollover_leftovers_cleared_total'] ?? 0
+        api.forced.set(`GET /apis/apps/v1/namespaces/${cns}/deployments/compute-orders`, { status: code, json: {} })
+        await tick()
+        expect(status().message).toContain(`HTTP ${code}`)
+        expect(status().message).toContain('no rollover of it starts until it is')
+        // the template was not restored, so the pod of it is still there to be taken back, and the copy that restores it is still kept
+        expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeDefined()
+        expect(podsNow().some((p) => p.metadata.name === surge)).toBe(true)
+        expect(secretKeys().filter((k) => k !== 'config.json')).toEqual(keys)
+        expect(watch.counters['rollover_leftovers_cleared_total'] ?? 0).toBe(cleared)
+        // the API server answers again: the Deployment is put back as it was, and the pod and the keys go
+        api.forced.delete(`GET /apis/apps/v1/namespaces/${cns}/deployments/compute-orders`)
+        await tick()
+        expect(deployment().spec.template).toEqual(template)
+        expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
+        expect(podsNow().some((p) => p.metadata.name === surge)).toBe(false)
+      })
+    }
+
+    test('a Deployment that is gone (404) has no template to put back: the pods of the rollover and its keys are removed', async () => {
+      database()
+      await awake()
+      const surge = await leftBehind()
+      policyFixed()
+      api.forced.set(`GET /apis/apps/v1/namespaces/${cns}/deployments/compute-orders`, { status: 404, json: {} })
+      await tick()
+      expect(status().message ?? '').not.toContain('could not be put back')
+      expect(podsNow().some((p) => p.metadata.name === surge)).toBe(false)
+      expect(secretKeys().filter((k) => k !== 'config.json')).toEqual([])
+    })
+
+    test('a compute started since the Deployment was read (a wake made its own template) is not overwritten: the patch is made only while the template is still the rollover\'s, and nothing is removed', async () => {
+      database()
+      await awake()
+      const surge = await leftBehind()
+      policyFixed()
+      const request = api.request.bind(api)
+      let woke = false
+      api.request = (m: string, path: string, body?: unknown, ct?: string) => {
+        // between the read and the patch, a wake makes its own template (no rollover's label)
+        if (m === 'PATCH' && ct === 'application/json-patch+json' && path.endsWith('/deployments/compute-orders') && !woke) {
+          woke = true
+          const dep = deployment()
+          delete dep.spec.template.metadata.labels['peat.zabaca.com/roll']
+          dep.spec.template.metadata.labels['woke'] = 'yes'
+          api.put(dep)
+        }
+        return request(m, path, body, ct) as any
+      }
+      await tick()
+      expect(woke).toBe(true)
+      expect(deployment().spec.template.metadata.labels['woke']).toBe('yes')
+      expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeUndefined()
+      expect(podsNow().some((p) => p.metadata.name === surge)).toBe(true)
+      expect(secretKeys().filter((k) => k !== 'config.json').length).toBe(2)
+    })
+
+    test('the same refusal met pass after pass is told once in the log, and again when its message changes', async () => {
+      database()
+      await awake()
+      await leftBehind()
+      const lines: string[] = []
+      const log = console.log
+      console.log = (...a: unknown[]) => { lines.push(a.join(' ')) }
+      try { for (let i = 0; i < 3; i++) { await roll.reconcileRollovers(); await Promise.all([...roll.rolloversRunning.values()]); (await import('../src/control/db-records')).forgetDbs() } } finally { console.log = log }
+      expect(lines.filter((l) => l.includes('could not be put back')).length).toBe(1)
+    })
   })
 
   test('what fails after the status says done is told and not undone: the promoted compute that serves is never taken down, and the old template is not put back', async () => {

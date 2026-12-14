@@ -54,7 +54,7 @@ const kindOf = (key: string) => RENDERED_KINDS.find((x) => x.kind === key.split(
 export interface PassResult { platform?: string; phase: string; message: string; applied: number; pruned: number; refused: string[] }
 
 /** The upgrade's optional fields: in a merge patch a field left out is kept, so a cleared one is written as null (which removes it). */
-const UPGRADE_CLEARABLE = ['step', 'phase', 'since', 'halted', 'lastCheck', 'retried', 'complete', 'refill', 'reason'] as const
+const UPGRADE_CLEARABLE = ['step', 'phase', 'since', 'halted', 'lastCheck', 'retried', 'complete', 'refill', 'reason', 'earlierCompute'] as const
 /** Writes the status, unless it would change nothing (a pass every few seconds over a settled platform writes nothing); null removes a field. */
 async function writeStatus(k: Kube, p: Platform, status: Record<string, unknown>): Promise<void> {
   const u = status['upgrade'] as Record<string, unknown> | undefined
