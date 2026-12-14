@@ -17,21 +17,47 @@ import { X509Certificate } from 'node:crypto'
 // store; the object store's request timeout is 20 minutes (a 16 MiB segment at 1 to 3 MB/s is a minute, a stalled request must not hold a
 // worker for Neon's default of two).
 
+/** What a request to the object store is given, as the `timeout` of a `remote_storage` setting, and in seconds. */
+export const REMOTE_TIMEOUT = '20m'
+export const REMOTE_TIMEOUT_SECONDS = 1200
+/** How many writes each pageserver and each safekeeper has in flight at once unless the Platform says otherwise (`objectStore.uploads.concurrency`). */
+export const DEFAULT_UPLOAD_CONCURRENCY = 4
+/** The largest layer a pageserver is expected to write: the size compaction aims at for an image layer (`compaction_target_size`, 128 MiB). The newest layers can reach 256 MiB when the memory limit is raised. */
+export const LAYER_BYTES = 128 * 1024 * 1024
+
+/** The limits on the uploads of one pageserver or one safekeeper (`objectStore.uploads`). */
+export interface UploadLimits { concurrency: number; maxMbit?: number }
+
+/**
+ * Why a pair of limits would have a layer ended by the request's timeout and sent again from its first byte, or null when it would not. The
+ * uploads of a piece share its `maxMbit`, so the last of `concurrency` layers sent together takes `concurrency` times a layer's size over
+ * the rate; past the timeout it is ended and starts again, which is the loop the limits exist to prevent.
+ */
+export function uploadLimitsProblem(u: UploadLimits): string | null {
+  if (!u.maxMbit) return null
+  const bytesPerSecond = u.maxMbit * 125_000
+  const seconds = Math.ceil((u.concurrency * LAYER_BYTES) / bytesPerSecond)
+  if (seconds <= REMOTE_TIMEOUT_SECONDS) return null
+  const mbit = Math.ceil((u.concurrency * LAYER_BYTES) / (REMOTE_TIMEOUT_SECONDS * 125_000))
+  const concurrency = Math.max(1, Math.floor((REMOTE_TIMEOUT_SECONDS * bytesPerSecond) / LAYER_BYTES))
+  return `${u.concurrency} uploads at once sharing ${u.maxMbit} Mbit a second: a layer of 128 MiB would take about ${seconds} s to send, and a request is given ${REMOTE_TIMEOUT_SECONDS} s, so it would be ended and sent again from its first byte, as the limits are meant to prevent. Raise maxMbit to ${mbit} or more, or lower concurrency to ${concurrency} or less`
+}
+
 /**
  * The limits on what a pageserver or a safekeeper sends to the store, as the keys of its `remote_storage` setting (Peat's
  * libs/remote_storage reads them; the platform's `objectStore.uploads` sets them): at most `concurrency` requests that write at once
  * (reads are held to Neon's own limit), and, when `maxMbit` is given, that many megabits a second in all. A leading comma: they follow the
  * other keys.
  */
-export const uploadLimits = (u: { concurrency: number; maxMbit?: number }): string =>
+export const uploadLimits = (u: UploadLimits): string =>
   `, write_concurrency_limit=${u.concurrency}${u.maxMbit ? `, upload_bytes_per_second=${u.maxMbit * 125_000}` : ''}`
 
 /**
  * A safekeeper's command with the upload limits the Platform says now (`uploads`): only the end of its `--remote-storage` changes, so one made
  * before the limits existed, or under others, is given them without being made again. The command itself when it has no such end.
  */
-export const withUploadLimits = (script: string, u: { concurrency: number; maxMbit?: number }): string =>
-  script.replace(/(timeout='20m')[^}"]*(\}")/, (_m, a: string, b: string) => `${a}${uploadLimits(u)}${b}`)
+export const withUploadLimits = (script: string, u: UploadLimits): string =>
+  script.replace(/(--remote-storage "\{[^}"]*?)(?:, write_concurrency_limit=\d+)?(?:, upload_bytes_per_second=\d+)?(\}")/, (_m, a: string, b: string) => `${a}${uploadLimits(u)}${b}`)
 
 /** What a safekeeper pod asks for and may use: the platform's three at the start and every replacement the control layer makes. */
 export const SAFEKEEPER_RESOURCES = { requests: { cpu: '100m', memory: '128Mi' }, limits: { memory: '512Mi' } }
@@ -79,7 +105,7 @@ export interface SafekeeperOptions {
   /** The control layer's URL, for the empty-disk guard. */
   controlUrl: string
   /** The object store: its endpoint, bucket, region and the folder of the bucket the safekeepers write under. */
-  remote: { endpoint: string; bucket: string; region: string; prefix: string; uploads: { concurrency: number; maxMbit?: number } }
+  remote: { endpoint: string; bucket: string; region: string; prefix: string; uploads: UploadLimits }
   /** The Secret that holds the store's key for the safekeepers (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` entries), the Secret of Neon's public key and the one of the safekeepers' own token. */
   secrets: { store: string; auth: string; tokens: string }
   /** The nodeSelector and tolerations every platform pod carries (`placement` in names.ts). The pin to the machine is added to the selector here. */
@@ -135,7 +161,7 @@ exec /usr/local/bin/safekeeper -D $d --id "$id" \\
   --pg-auth-public-key-path /auth/auth_public_key.pem --pg-tenant-only-auth-public-key-path /auth/auth_public_key.pem --http-auth-public-key-path /auth/auth_public_key.pem \\
   --auth-token-path /tok/safekeeper_peer.jwt \\
   --enable-offload --delete-offloaded-wal --wal-backup-parallel-jobs ${o.walBackupParallelJobs} \\
-  --remote-storage "{endpoint='${o.remote.endpoint}', bucket_name='${o.remote.bucket}', bucket_region='${o.remote.region}', prefix_in_bucket='${o.remote.prefix}', timeout='20m'${uploadLimits(o.remote.uploads)}}"
+  --remote-storage "{endpoint='${o.remote.endpoint}', bucket_name='${o.remote.bucket}', bucket_region='${o.remote.region}', prefix_in_bucket='${o.remote.prefix}', timeout='${REMOTE_TIMEOUT}'${uploadLimits(o.remote.uploads)}}"
 `
 }
 

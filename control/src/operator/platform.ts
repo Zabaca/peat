@@ -3,6 +3,7 @@
 import { check, withDefaults } from '../api/schema'
 import { platformSpec, type Platform, type PlatformSpec, type Store } from '../api/v1alpha1'
 import { DEFAULT_NAMES, type Names, type Taint } from '../names'
+import { uploadLimitsProblem, type UploadLimits } from '../storage-spec'
 
 /** A release and its images: what each piece is stamped with and runs. */
 export interface Images { release: string; storage: string; control: string; compute: { 18: string; 19: string } }
@@ -63,7 +64,7 @@ export interface Resolved {
   spec: PlatformSpec
   names: Names
   images: Images
-  store: { endpoint: string; region: string; egressExcept: string[]; uploads: { concurrency: number; maxMbit?: number }; pageservers: StoreRef; safekeepers: StoreRef; records: StoreRef; walTrim: string }
+  store: { endpoint: string; region: string; egressExcept: string[]; uploads: UploadLimits; pageservers: StoreRef; safekeepers: StoreRef; records: StoreRef; walTrim: string }
   /**
    * How the pieces reach the cluster itself: the API server's addresses and ports (the Platform's network.apiServer, else the cluster's own
    * endpoint for it; none known: any address on 443 and 6443), and the labelled machines' addresses, for the kubelet port (none known: any).
@@ -89,6 +90,8 @@ export function specOf(p: Platform): { spec: PlatformSpec } | { errors: string[]
   const missing: string[] = []
   for (const piece of ['pageservers', 'safekeepers', 'records'] as const) if (!store[piece] && !(store.bucket && store.credentialsSecret)) missing.push(piece)
   if (missing.length) errors.push(`objectStore: no bucket and credentialsSecret for ${missing.join(', ')} (give the one bucket and its Secret, or one for each piece)`)
+  const uploadsProblem = uploadLimitsProblem(store.uploads)
+  if (uploadsProblem) errors.push(`objectStore.uploads: ${uploadsProblem}`)
   if (spec.controller.records === 'postgres' && !spec.controller.postgres) errors.push('controller.postgres: is required when records is postgres')
   if (spec.controller.machine && spec.controller.outside) errors.push('controller: name the controller\'s machine in machine or in outside, not both')
   // adoption is not in this release: its fields are refused, never ignored (a cluster that judges the kind's rules refuses them first)

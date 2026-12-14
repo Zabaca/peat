@@ -66,9 +66,8 @@ bucket (a router's, the store's, Peat's own twenty minutes) and every one of the
 sent is lost each time.
 
 Peat therefore keeps each pageserver and each safekeeper to **four uploads at once** (`objectStore.uploads.concurrency`, the
-default), so that each finishes in a minute or so and its data stays in the bucket, and a piece with more waiting takes them in turn.
-Reads from the bucket are not held to that. Four at once still fill the link, though: to leave room for what else uses it, give
-each piece a rate:
+default), so that each finishes and its data stays in the bucket, and a piece with more waiting takes them in turn. Reads from the
+bucket are not held to that. Four at once still fill the link, though: to leave room for what else uses it, give each piece a rate:
 
 ```yaml
 spec:
@@ -80,14 +79,23 @@ spec:
 
 `maxMbit` is for each piece on its own: a pageserver and the one safekeeper that is sending a database's log send at the same time, so
 give each about a third of what the link can spare (a link of 35 Mbit with a third left for other use: `maxMbit: 8`). With no
-`maxMbit` an upload sends as fast as the link lets it. A lower `concurrency` suits a link of a few Mbit (one at a time, if a
-single layer, about 50 MiB, takes more than a few minutes at the piece's rate); a platform in a data centre can raise it.
+`maxMbit` an upload sends as fast as the link lets it. A platform in a data centre can raise `concurrency`.
+
+**The two must fit together.** The uploads of a piece share its `maxMbit`, and a request is given 20 minutes (1200 seconds). A layer
+is up to 128 MiB (an image layer; the newest layers reach 256 MiB when a pageserver's memory limit is raised), so the last of
+`concurrency` layers sent together takes about `concurrency` x 128 MiB / `maxMbit` (in MiB a second, 1 Mbit being 0.119 MiB). When
+that is more than 1200 seconds the layer is ended and sent again from its first byte, which is the loop this setting is for, so Peat
+refuses the Platform and says what would do: `concurrency: 4` with `maxMbit: 3` would take about 1432 seconds, and `maxMbit: 4` (or
+`concurrency: 3`) fits. Layers of 256 MiB take twice as long, so on a raised memory limit leave a margin: take `concurrency` to
+half of what the rule allows, or `maxMbit` to twice. A link of a few Mbit wants `concurrency: 1`.
 
 Changing it restarts each pageserver and each safekeeper, one at a time and checked in between, as any change of their settings does (`peat status` shows the steps).
 
 A database deleted while its uploads were failing used to stay stuck ("Tenant is being modified concurrently") until its
 pageserver was restarted: the pageserver waited for the uploads that were under way to finish, which could take as long as their
-timeout. It now ends them, and the deletion goes ahead at once.
+timeout. A detach or a delete (the pageserver's hard shutdown of a timeline) now ends them, and the deletion goes ahead at once. A
+restart of a pageserver, and its other ways of shutting a timeline down (freeze and flush, reload), still let the queued uploads
+finish before they stop, as in Neon: on a link that cannot keep up those wait as long as the uploads take.
 
 ## A pageserver is killed for memory
 

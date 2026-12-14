@@ -17,7 +17,9 @@ use aws_config::BehaviorVersion;
 use aws_config::default_provider::credentials::DefaultCredentialsChain;
 use aws_config::retry::{RetryConfigBuilder, RetryMode};
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::{AsyncSleep, IdentityCache, Region, SharedAsyncSleep};
+use aws_sdk_s3::config::{
+    AsyncSleep, Credentials, IdentityCache, ProvideCredentials, Region, SharedAsyncSleep,
+};
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
@@ -73,14 +75,7 @@ struct GetObjectRequest {
 impl S3Bucket {
     /// Creates the S3 storage, errors if incorrect AWS S3 configuration provided.
     pub async fn new(remote_storage_config: &S3Config, timeout: Duration) -> anyhow::Result<Self> {
-        tracing::debug!(
-            "Creating s3 remote storage for S3 bucket {}",
-            remote_storage_config.bucket_name
-        );
-
         let region = Region::new(remote_storage_config.bucket_region.clone());
-        let region_opt = Some(region.clone());
-
         // https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html
         // https://docs.rs/aws-config/latest/aws_config/default_provider/credentials/struct.DefaultCredentialsChain.html
         // Incomplete list of auth methods used by this:
@@ -93,6 +88,39 @@ impl S3Bucket {
             .region(region)
             .build()
             .await;
+        Self::with_credentials(remote_storage_config, timeout, credentials_provider).await
+    }
+
+    /// Like [`Self::new`], signing with the given key instead of looking for one in the
+    /// environment: for a store on this machine that takes any key (a test's stand-in), where
+    /// setting the environment's variables would race with the other threads of the process.
+    pub async fn new_with_static_key(
+        remote_storage_config: &S3Config,
+        timeout: Duration,
+        access_key_id: &str,
+        secret_access_key: &str,
+    ) -> anyhow::Result<Self> {
+        let credentials = Credentials::new(
+            access_key_id,
+            secret_access_key,
+            None,
+            None,
+            "remote_storage static key",
+        );
+        Self::with_credentials(remote_storage_config, timeout, credentials).await
+    }
+
+    async fn with_credentials(
+        remote_storage_config: &S3Config,
+        timeout: Duration,
+        credentials_provider: impl ProvideCredentials + 'static,
+    ) -> anyhow::Result<Self> {
+        tracing::debug!(
+            "Creating s3 remote storage for S3 bucket {}",
+            remote_storage_config.bucket_name
+        );
+
+        let region_opt = Some(Region::new(remote_storage_config.bucket_region.clone()));
 
         // AWS SDK requires us to specify how the RetryConfig should sleep when it wants to back off
         let sleep_impl: Arc<dyn AsyncSleep> = Arc::new(TokioSleep::new());
@@ -164,14 +192,7 @@ impl S3Bucket {
             prefix_in_bucket,
             concurrency_limiter: ConcurrencyLimiter::with_write_limit(
                 remote_storage_config.concurrency_limit.get(),
-                remote_storage_config.write_concurrency_limit.map_or(
-                    remote_storage_config.concurrency_limit.get(),
-                    |limit| {
-                        limit
-                            .get()
-                            .min(remote_storage_config.concurrency_limit.get())
-                    },
-                ),
+                remote_storage_config.write_concurrency_limit(),
             ),
             upload_rate: remote_storage_config
                 .upload_bytes_per_second
@@ -1213,17 +1234,11 @@ mod tests {
         (endpoint, taken)
     }
 
-    #[allow(unsafe_code)] // the environment the credentials are read from, in a test
     async fn bucket_at(
         endpoint: String,
         write_concurrency_limit: Option<usize>,
         upload_bytes_per_second: Option<u64>,
     ) -> S3Bucket {
-        // the credentials the client signs with: any, for a store on this machine
-        unsafe {
-            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-        }
         let config = S3Config {
             bucket_name: "bucket".to_owned(),
             bucket_region: "us-east-1".to_owned(),
@@ -1235,7 +1250,8 @@ mod tests {
             max_keys_per_list_response: None,
             upload_storage_class: None,
         };
-        S3Bucket::new(&config, Duration::from_secs(60))
+        // any key will do for a store on this machine
+        S3Bucket::new_with_static_key(&config, Duration::from_secs(60), "test", "test")
             .await
             .expect("remote storage init")
     }

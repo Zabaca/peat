@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): the safekeepers: owned, replaced and seeded by this layer.
-import { closeDecision, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, seedGroup, seedIds, type SkRecord, type TimelineRead } from '../storage-spec'
+import { closeDecision, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, seedGroup, seedIds, type SkRecord, type TimelineRead } from '../storage-spec'
 import { GROUP } from '../names'
 import { CONTROL_URL, KEEPER, KEEPER_LABEL, KEEPER_MACHINES, KEEPER_PLACEMENT, NS, PLACEMENT, S3_PREFIX, SK_RESOURCES, SK_SECRETS, SK_SUFFIX, SK_VOLUME, SK_VOLUME_CREATE, SK_ZONE_LABEL, SPREAD } from './config'
 import { kube, ok, scoped, storcon } from './cluster'
@@ -37,7 +37,7 @@ const RELEASE = process.env['RELEASE'] ?? ''
 export const skStatefulSet = (id: number, node: string) => {
   const o = safekeeperStatefulSet({
     id, node, namespace: NS, image: STORAGE_IMAGE, controlUrl: CONTROL_URL,
-    remote: { endpoint: process.env['S3_ENDPOINT'] ?? '', bucket: process.env['S3_BUCKET'] ?? '', region: process.env['S3_REGION'] ?? 'auto', prefix: S3_PREFIX, uploads: { concurrency: Number(process.env['SK_UPLOAD_CONCURRENCY'] || '4'), maxMbit: Number(process.env['SK_UPLOAD_MAX_MBIT']) || undefined } },
+    remote: { endpoint: process.env['S3_ENDPOINT'] ?? '', bucket: process.env['S3_BUCKET'] ?? '', region: process.env['S3_REGION'] ?? 'auto', prefix: S3_PREFIX, uploads: { concurrency: Number(process.env['SK_UPLOAD_CONCURRENCY'] || DEFAULT_UPLOAD_CONCURRENCY), maxMbit: Number(process.env['SK_UPLOAD_MAX_MBIT']) || undefined } },
     secrets: SK_SECRETS,
     placement: placementFor(node, { keeperMachines: KEEPER_MACHINES, platform: PLACEMENT, keeper: KEEPER_PLACEMENT }), volumeRoot: SK_VOLUME, volumeCreate: SK_VOLUME_CREATE, walBackupParallelJobs: Number(process.env['SK_WAL_BACKUP_JOBS'] ?? '2'),
     resources: SK_RESOURCES,
