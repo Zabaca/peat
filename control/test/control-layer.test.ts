@@ -85,6 +85,10 @@ describe('the safekeeper placement rule, as the operator renders it and as the c
     expect(withUploadLimits(script(''), { concurrency: 4, maxMbit: 8 })).toBe(script(', write_concurrency_limit=4, upload_bytes_per_second=1000000'))
     expect(withUploadLimits(script(', write_concurrency_limit=2, upload_bytes_per_second=5'), { concurrency: 4 })).toBe(script(', write_concurrency_limit=4'))
     expect(withUploadLimits('sleep 1', { concurrency: 4 })).toBe('sleep 1')
+    // it does not depend on the timeout written before the limits
+    const flag = (rest: string) => `exec safekeeper --remote-storage "{endpoint='http://s', timeout='5m'${rest}}"\n`
+    expect(withUploadLimits(flag(''), { concurrency: 4 })).toBe(flag(', write_concurrency_limit=4'))
+    expect(withUploadLimits(flag(', write_concurrency_limit=9, upload_bytes_per_second=7'), { concurrency: 4, maxMbit: 1 })).toBe(flag(', write_concurrency_limit=4, upload_bytes_per_second=125000'))
   })
 })
 

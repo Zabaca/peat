@@ -15,7 +15,7 @@
 // would otherwise take the pieces with it). Each object carries the operator's own two labels and nothing of the Platform's.
 import { durationMs } from '../api/schema'
 import { GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
-import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, uploadLimits, type Placement } from '../storage-spec'
+import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, REMOTE_TIMEOUT, uploadLimits, type Placement } from '../storage-spec'
 import { quantityBytes } from '../usage'
 import { poolerOffered } from '../pooling'
 import { MOVE_SCRIPT, moveExecRole, MOVE_SCRIPT_CONFIG_MAP, MOVE_SCRIPT_PATH, MOVE_TARGET_LABEL } from '../move'
@@ -86,7 +86,7 @@ function policy(r: Resolved, namespace: string, app: string, ingress: { from: un
 }
 const secretEnv = (name: string, secret: string, key: string) => ({ name, valueFrom: { secretKeyRef: { name: secret, key } } })
 const storeEnv = (secret: string) => [secretEnv('AWS_ACCESS_KEY_ID', secret, 'AWS_ACCESS_KEY_ID'), secretEnv('AWS_SECRET_ACCESS_KEY', secret, 'AWS_SECRET_ACCESS_KEY')]
-const remoteStorage = (r: Resolved, s: { bucket: string; prefix: string }, uploads = '') => `{ endpoint='${r.store.endpoint}', bucket_name='${s.bucket}', bucket_region='${r.store.region}', prefix_in_bucket='${s.prefix}', timeout='20m'${uploads} }`
+const remoteStorage = (r: Resolved, s: { bucket: string; prefix: string }, uploads = '') => `{ endpoint='${r.store.endpoint}', bucket_name='${s.bucket}', bucket_region='${r.store.region}', prefix_in_bucket='${s.prefix}', timeout='${REMOTE_TIMEOUT}'${uploads} }`
 /** A pod on the platform's machines: the label selected, the taint tolerated, no service account token unless it calls the API, no service links. */
 function platformPod(names: Names, extra: Record<string, any> = {}, apiAccess = false) {
   const p = placement(names)
