@@ -4804,6 +4804,41 @@ describe('the lease of the acting control layer, with a machine preferred', () =
       expect(leader.isLeader).toBe(false)
       expect(lease().spec.holderIdentity).toBe('')
     })
+    test('a renew in flight when the pod is told to stop does not make it the acting one again: it returns after the release, and the pod is not acting and the lease stays given up', async () => {
+      await quiet(() => leader.leaderTick(0))
+      expect(leader.isLeader).toBe(true)
+      // the next renew is made on the API server at once, but its answer is held (a slow link back): the release overtakes it
+      const real = api.request.bind(api)
+      let free!: () => void
+      const gate = new Promise<void>((res) => { free = res })
+      let held = false
+      api.request = async (m: string, path: string, body?: unknown, ct?: string) => { const r = await real(m, path, body, ct); if (m === 'PUT' && !held) { held = true; await gate } return r }
+      now += 2000
+      const renewing = quiet(() => leader.leaderTick(0))
+      await new Promise((res) => setTimeout(res, 20))
+      expect(held).toBe(true)
+      expect(lease().spec.holderIdentity).toBe(leader.ME)
+      // the release is slow too: its own calls are answered after a pause
+      const released = quiet(() => leader.releaseLease())
+      await new Promise((res) => setTimeout(res, 20))
+      free()
+      expect(await released).toBe(true)
+      await renewing
+      expect(leader.isLeader).toBe(false)
+      expect(leader.leaseHeld()).toBe(false)
+      expect(lease().spec.holderIdentity).toBe('')
+      api.request = real
+    })
+    test('a tick that takes the lease after the release (it began before the pod was told to stop) gives it up again, and no write of a pod that is stopping takes a lease', async () => {
+      expect(await quiet(() => take(leader.ME, 0))).toBe(true)
+      leader.election.stopping = true
+      holdAt('')
+      expect(await quiet(() => take(leader.ME, 0))).toBe(false)
+      expect(lease().spec.holderIdentity).toBe('')
+      // another holder's lease is not this pod's concern
+      expect(await quiet(() => take('on-cp', 0))).toBe(true)
+      leader.election.stopping = false
+    })
     test('the other pod takes an empty lease at its first look when it is the preferred one, and the pod of another machine after the wait, neither after the ten seconds', async () => {
       holdAt('')
       // the preferred pod: at once
@@ -4830,7 +4865,7 @@ describe('the lease of the acting control layer, with a machine preferred', () =
       await quiet(() => leader.leaderTick(0))
       const term: Record<string, () => void> = {}
       let exited: number | undefined
-      leader.releaseOnTerm({ once: (sig, f) => { term[sig] = f } }, (c) => { exited = c })
+      leader.releaseOnTerm({ stop() {}, pendingRequests: 0 }, { proc: { once: (sig, f) => { term[sig] = f } }, exit: (c) => { exited = c } })
       term['SIGTERM']!()
       for (let i = 0; i < 50 && exited === undefined; i++) await new Promise((res) => setTimeout(res, 10))
       expect(exited).toBe(0)
@@ -4843,16 +4878,50 @@ describe('the lease of the acting control layer, with a machine preferred', () =
       const real = api.request.bind(api)
       api.request = () => new Promise(() => {})
       let exited: number | undefined
-      leader.releaseOnTerm({ once: (_s, f) => f() }, (c) => { exited = c }, 50)
+      leader.releaseOnTerm({ stop() {}, pendingRequests: 0 }, { proc: { once: (_s, f) => f() }, exit: (c) => { exited = c }, graceMs: 50 })
       for (let i = 0; i < 50 && exited === undefined; i++) await new Promise((res) => setTimeout(res, 10))
       api.request = real
       expect(exited).toBe(0)
       expect(lease().spec.holderIdentity).toBe(leader.ME)
     })
+    test('a call being served when the pod is told to stop is finished before the process exits (a wake cut half way is not tried again by a gateway), and no new call is taken', async () => {
+      await quiet(() => leader.leaderTick(0))
+      let release!: () => void
+      const slow = new Promise<void>((res) => { release = res })
+      const server = Bun.serve({ port: 0, async fetch() { await slow; return new Response('woken') } })
+      try {
+        const inFlight = realFetch(`http://localhost:${server.port}/db/x/start`)
+        await new Promise((res) => setTimeout(res, 50))
+        expect(server.pendingRequests).toBe(1)
+        const term: Record<string, () => void> = {}
+        let exited: number | undefined
+        leader.releaseOnTerm(server, { proc: { once: (sig, f) => { term[sig] = f } }, exit: (c) => { exited = c }, drainMs: 5000 })
+        term['SIGTERM']!()
+        await new Promise((res) => setTimeout(res, 300))
+        // the lease is given up, the call is still held, the process is still there, and a new call is refused
+        expect(lease().spec.holderIdentity).toBe('')
+        expect(exited).toBeUndefined()
+        await expect(realFetch(`http://localhost:${server.port}/healthz`)).rejects.toThrow()
+        release()
+        expect(await (await inFlight).text()).toBe('woken')
+        for (let i = 0; i < 50 && exited === undefined; i++) await new Promise((res) => setTimeout(res, 20))
+        expect(exited).toBe(0)
+      } finally { release(); server.stop(true) }
+    })
+    test('a call that never finishes holds the exit for the time given and no longer', async () => {
+      let exited: number | undefined
+      const t0 = performance.now()
+      leader.releaseOnTerm({ stop() {}, pendingRequests: 1 }, { proc: { once: (_s, f) => f() }, exit: (c) => { exited = c }, graceMs: 20, drainMs: 300 })
+      await new Promise((res) => setTimeout(res, 150))
+      expect(exited).toBeUndefined()
+      for (let i = 0; i < 50 && exited === undefined; i++) await new Promise((res) => setTimeout(res, 20))
+      expect(exited).toBe(0)
+      expect(performance.now() - t0).toBeGreaterThanOrEqual(290)
+    })
     test('the program wires it: control.ts asks for it once, after the election starts', () => {
       const src = controlSource()
-      expect(src.match(/releaseOnTerm\(\)/g)).toHaveLength(1)
-      expect(src.indexOf("loop('leader election'")).toBeLessThan(src.indexOf('releaseOnTerm()'))
+      expect(src.match(/releaseOnTerm\(server\)/g)).toHaveLength(1)
+      expect(src.indexOf("loop('leader election'")).toBeLessThan(src.indexOf('releaseOnTerm(server)'))
     })
   })
   test('the default is the election as it was: no wait, the lease is made at the first look', async () => {

@@ -497,6 +497,8 @@ if [ -n "${CONTROL_OUTSIDE:-}" ]; then
   done
   gap=$(awk -v now="$(date +%s.%N)" -v then="$t0" 'BEGIN { printf "%.1f", now - then }')
   echo "  $a took the lease and the label ${gap} s after the acting pod was deleted"
+  # under the ten seconds of the lease: a lease that was run out (not given up as the pod stopped) cannot be taken sooner
+  awk -v g="$gap" 'BEGIN { exit !(g < 10) }' || fail "the other control layer pod took ${gap} s to act after the acting pod was deleted: the lease was run out, not given up (it lasts 10 s)"
   k -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}' | grep -qx "$a" || fail "the lease is held by $(k -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}'), not by $a"
   # the Deployment makes the pod again, on the machine that was left; it is not acting, and the Service still has the one endpoint
   t1=$(date +%s); until [ "$(control_pods | awk 'NF == 2' | wc -l | tr -d ' ')" = 2 ] && [ "$(k -n peat get pods -l app=peat-control -o jsonpath='{range .items[?(@.status.containerStatuses[0].ready==true)]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' | awk 'NF == 1' | wc -l | tr -d ' ')" = 2 ]; do

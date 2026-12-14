@@ -89,6 +89,7 @@ export async function acquireLease(ns: string, name: string, holder: string, dur
     if (released ? since < waitS * 1000 : since <= (durS + waitS) * 1000) return false
   }
   const next = { ...l, spec: { ...l.spec, holderIdentity: holder, leaseDurationSeconds: durS, renewTime: micro(), ...(mine ? {} : { acquireTime: micro(), leaseTransitions: (l.spec.leaseTransitions ?? 0) + 1 }) } }
+  if (election.stopping && holder === ME) return false // told to stop meanwhile: this pod takes no lease again
   const r = await kube('PUT', `${path}/${name}`, next) // carries the resourceVersion read above: refused if anyone wrote since
   if (r.status >= 300) return false
   leaseSeen.set(key, { rv: r.json.metadata.resourceVersion, at: Date.now() })
@@ -111,9 +112,23 @@ export async function releaseLease(ns = NS, name = 'peat-control-leader', holder
   console.log(`leader: ${holder} released the lease on its way out`)
   return true
 }
-/** On SIGTERM the pod gives the lease up (within `graceMs`, the API server being slow or gone) and exits: `exit` and `proc` are the process's own but for a test. */
-export function releaseOnTerm(proc: { once(sig: 'SIGTERM', f: () => void): unknown } = process, exit: (code: number) => void = (c) => process.exit(c), graceMs = 5000): void {
-  proc.once('SIGTERM', () => { void Promise.race([releaseLease().catch(() => false), new Promise((res) => setTimeout(res, graceMs))]).then(() => exit(0)) })
+/**
+ * On SIGTERM the pod gives the lease up (within `graceMs`, the API server being slow or gone), then takes no new call and lets the calls it is
+ * serving finish (within `drainMs`, under the pod's 30 s of grace) before it exits: a wake cut half way is not tried again by a gateway (the
+ * caller is closed and the wake counted as timed out), so the exit waits for it. `proc`, `exit` and the times are the process's own but for a test.
+ */
+export function releaseOnTerm(server: { stop(): unknown; readonly pendingRequests: number }, o: { proc?: { once(sig: 'SIGTERM', f: () => void): unknown }; exit?: (code: number) => void; graceMs?: number; drainMs?: number } = {}): void {
+  const { proc = process, exit = (c: number) => process.exit(c), graceMs = 5000, drainMs = 20_000 } = o
+  proc.once('SIGTERM', () => {
+    void (async () => {
+      await Promise.race([releaseLease().catch(() => false), new Promise((res) => setTimeout(res, graceMs))])
+      // no new call (the Service has already dropped this pod), the ones in hand finish
+      try { server.stop() } catch { /* already stopped */ }
+      const until = performance.now() + drainMs
+      while (server.pendingRequests > 0 && performance.now() < until) await new Promise((res) => setTimeout(res, 50))
+      exit(0)
+    })()
+  })
 }
 /**
  * The election's own state. `ticked`: it has ticked once since the program began (before that this pod does not know whether the lease is its
@@ -126,6 +141,12 @@ export async function leaderTick(waitS = LEASE_WAIT_S) {
   const began = Date.now()
   const got = await acquireLease(NS, 'peat-control-leader', ME, LEASE_S, waitS).catch(() => false)
   election.ticked = true
+  // told to stop while this tick was in flight: the lease was given up (or is being) and a renew that returns now must not make the pod the acting one again; a lease this tick took after the release is given up once more
+  if (election.stopping) {
+    isLeader = false
+    if (got) await releaseLease().catch(() => false)
+    return
+  }
   // a renew that took longer than the deadline (a slow API server) leaves the lease this pod's but does not make it the acting one: the next tick, if quick, does
   isLeader = got && Date.now() - began <= RENEW_DEADLINE_MS
   if (isLeader) renewedAt = began

@@ -91,7 +91,7 @@ const reservedName = (name: unknown, req: Request) => typeof name === 'string' &
 const RESERVED_MESSAGE = { error: 'database names that start with drill are reserved for the platform drills' }
 
 const hookLog: any[] = []
-Bun.serve({
+const server = Bun.serve({
   port: 8080,
   idleTimeout: 120,
   async fetch(req, server) {
@@ -435,7 +435,7 @@ Bun.serve({
 console.log('peat control layer listening on 8080')
 void loop('leader election', 2000, leaderTick)
 // told to stop (a drain, a rollout, a delete), the acting pod gives the lease up: the other takes it at its next tick and not when the ten seconds have run out
-releaseOnTerm()
+releaseOnTerm(server)
 // the renew deadline is read by a timer of its own: the election's tick may be waiting on an API call (up to 15 s) while the lease is about to be taken by the other pod
 setInterval(() => { leaseHeld() }, 1000)
 // with the control layer on named machines only the acting pod is sent calls: it carries the label the Service selects by

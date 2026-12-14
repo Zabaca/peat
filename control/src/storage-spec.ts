@@ -660,7 +660,7 @@ export interface ProbedWitness extends Probed { down: boolean }
  * lets the declaration through: over the platform's machines alone (as it was before witnesses), or over all the machines probed, the
  * witnesses too. So a witness can only help: with two platform machines and two witnesses that answer, one lost machine is declared
  * (it is one of four, where it is half of two); a witness that is down never stops a declaration the platform's machines alone allow
- * (three platform machines, one lost, the keeper machine off). A witness is never declared dead and so never tainted. **A pod that is not on a platform machine** (`offPlatform`: the control layer on machines of its own, `control.outside`)
+ * (three platform machines, one lost, the keeper machine off). **A failed round counts toward a declaration only in a round where one is allowed**: in a round where half or more fail together the failure counts start again, so when a total cut heals unevenly the machine that is still failing is declared after its own `deadAfter` rounds from then, not at once on the rounds counted during the cut. A witness is never declared dead and so never tainted. **A pod that is not on a platform machine** (`offPlatform`: the control layer on machines of its own, `control.outside`)
  * counts the witnesses only while at least one platform machine answers it. A witness answers such a pod when the witness is on the pod's own
  * side of a cut, which is exactly when every platform machine would fail from where the pod stands; so with no platform machine answering, the
  * rule is read over the platform's machines alone and a total cut declares none. With one answering the pod is not cut off, and the witnesses
@@ -682,7 +682,9 @@ export function judgeProbes<P extends ProbedPlatform, W extends ProbedWitness>(p
   })
   const declared: P[] = [], recovered: P[] = []
   platform.forEach((s, i) => {
-    if (answers.platform[i]) { s.fails = 0; s.oks++ } else { s.oks = 0; s.fails++ }
+    // a failure counts toward a declaration only in a round in which one is allowed: in a round that is not (the machines failing together are half or more) the count starts again, so
+    // that a cut that heals unevenly does not declare the machine that is still failing at once, on a count made while every machine failed
+    if (answers.platform[i]) { s.fails = 0; s.oks++ } else { s.oks = 0; s.fails = allowed ? s.fails + 1 : 0 }
     if (!s.dead && s.fails >= deadAfter && allowed) { s.dead = true; declared.push(s) }
     else if (s.dead && s.oks >= deadAfter) { s.dead = false; recovered.push(s) }
   })

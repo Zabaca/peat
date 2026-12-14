@@ -1290,6 +1290,47 @@ describe("when the control layer declares a platform machine dead", () => {
       expect(run(m, w, [true, false, true], witnessAnswers, 3, true).declared).toEqual([m[1]!])
     }
   })
+  describe('a total cut that heals unevenly: a failure counts toward a declaration only in a round where a declaration is allowed', () => {
+    /** Rounds one after another: `[platform answers, witness answers]` for each; what was declared in each. */
+    const rounds = (m: ReturnType<typeof machine>[], w: ReturnType<typeof witness>[], seq: [boolean[], boolean[]][], offPlatform: boolean) =>
+      seq.map(([p, wa]) => judgeProbes(m, w, { platform: p, witnesses: wa }, 3, offPlatform).declared)
+    const cutFor = (n: number, k: number, wa: boolean[]): [boolean[], boolean[]][] => Array.from({ length: k }, () => [Array(n).fill(false), wa])
+    test('two platform machines, off the platform: both fail for 5 rounds with the witnesses answering, then A answers: B is not declared at once, but after three rounds of its own failing', () => {
+      const m = [machine(), machine()], w = [witness(), witness(), witness()], wa = [true, true, true]
+      expect(rounds(m, w, cutFor(2, 5, wa), true).flat()).toEqual([])
+      const after = rounds(m, w, [[[true, false], wa], [[true, false], wa], [[true, false], wa]], true)
+      expect(after.map((d) => d.length)).toEqual([0, 0, 1])
+      expect(after[2]).toEqual([m[1]!])
+      expect(m[0]!.dead).toBe(false)
+    })
+    test('the same shape for a pod on the platform (witnesses counted whatever answers): the machine that answered is not declared, the other after three rounds', () => {
+      const m = [machine(), machine()], w = [witness(), witness()], wa = [true, true]
+      // on the platform the witnesses are counted in every round, so a round with both failing and two witnesses answering is allowed by the witnesses (2 of 4 is half): none declared
+      expect(rounds(m, w, cutFor(2, 5, wa), false).flat()).toEqual([])
+      const after = rounds(m, w, [[[true, false], wa], [[true, false], wa], [[true, false], wa]], false)
+      expect(after.map((d) => d.length)).toEqual([0, 0, 1])
+      expect(m.map((x) => x.dead)).toEqual([false, true])
+    })
+    test('three machines: all fail for 5 rounds, then A answers and B and C go on failing: neither is declared before its own three rounds after the heal', () => {
+      for (const off of [false, true]) {
+        const m = [machine(), machine(), machine()], w = [witness(), witness(), witness()], wa = [true, true, true]
+        expect(rounds(m, w, cutFor(3, 5, wa), off).flat()).toEqual([])
+        const after = rounds(m, w, [[[true, false, false], wa], [[true, false, false], wa], [[true, false, false], wa]], off)
+        expect(after.map((d) => d.length)).toEqual([0, 0, 2])
+        expect(m.map((x) => x.dead)).toEqual([false, true, true])
+      }
+    })
+    test('a real loss is not delayed: one of three failing in rounds where a declaration is allowed is declared after three rounds, as before', () => {
+      const m = [machine(), machine(), machine()], w = [witness()]
+      expect(rounds(m, w, Array.from({ length: 3 }, () => [[true, false, true], [true]] as [boolean[], boolean[]]), true).map((d) => d.length)).toEqual([0, 0, 1])
+    })
+    test('a round that does not allow a declaration, between failing rounds, starts the count again: two failed, one cut round, then two failed is not three in a row', () => {
+      const m = [machine(), machine(), machine()], w: ReturnType<typeof witness>[] = []
+      const fail = (n: number) => Array.from({ length: n }, () => [[true, false, true], []] as [boolean[], boolean[]])
+      expect(rounds(m, w, [...fail(2), [[false, false, false], []], ...fail(2)], false).flat()).toEqual([])
+      expect(rounds(m, w, fail(1), false).flat()).toEqual([m[1]!])
+    })
+  })
   test("with no witness at all, a platform of two machines off the platform still declares none for one lost (half of two), and three declare the one", () => {
     const two = [machine(), machine()]
     expect(run(two, [], [true, false], [], 3, true).declared).toEqual([])

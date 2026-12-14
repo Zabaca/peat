@@ -110,6 +110,8 @@ up when it is told to stop. The rest here is only for a Platform that sets it.
     replacement starts on the preferred machine, the gap is about 2 to 4 seconds. When the pod that takes over is not the preferred
     one (the preferred machine is drained, so no replacement starts there) it waits five seconds more first, a preference of that
     moment alone, and the gap is about 7 to 10 seconds.
+  - **What a stopping pod is serving finishes:** told to stop, the pod gives the lease up, takes no new call, and lets the calls it is
+    serving (a wake, say, which a gateway does not try again) finish, for up to 20 of the 30 seconds it is given, before it exits.
   - **The acting pod is lost** (its machine or its link goes, the container is killed, the node loses power): nothing is given up, so
     the other pod takes the lease only when it has not changed for ten seconds: about 11 to 14 seconds when the preferred pod takes
     over, and 16 to 19 when the other does. The lost pod itself stops acting at seven seconds (below). A container that restarts in the
@@ -148,7 +150,9 @@ up when it is told to stop. The rest here is only for a Platform that sets it.
   rule is the same as for any pod: a platform of two machines with one lost, and the keeper's and the controller's machines
   answering, declares the lost one (one of four), and without those machines it declares none (one of two is half). The keeper's and the
   controller's machines are still probed, and `PeatWitnessDown` tells when one stops answering. The control layer never declares one
-  of the machines named dead and never taints it.
+  of the machines named dead and never taints it. A failed probe counts toward a declaration only in a round in which a declaration is
+  allowed (for every pod, on or off the platform): when a total cut heals unevenly, the machine that is still failing is declared after
+  its own three failed rounds from then, not at once on the rounds counted while every machine failed.
 - **Changing it** is a change of settings (where a piece may run): the control layer takes it in its own step, one pod at a time, and
   a pod on a machine no longer named is made again on one that is. While a pod waits for its machine `peat status` reads the control
   layer as 1 of 2 ready, and an upgrade, whose checks want every piece ready, waits for it.
