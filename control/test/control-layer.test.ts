@@ -1197,12 +1197,13 @@ describe('the warm rollover', () => {
   }
   let platformNs = ''
   /** The compute as a wake leaves it, and the pod its Deployment made: Ready, on machine-1. */
-  const awake = async () => {
+  /** The compute as the kubelet runs it; its settings stamp is an old one unless a test gives the platform's (the default is a stale compute, which the platform now rolls at once). */
+  const awake = async (stamp = 'stale-stamp') => {
     const { getDb } = await import('../src/control/db-records')
     const { startCompute } = await import('../src/control/database')
     await quietly(async () => startCompute((await getDb('orders'))!))
     const tpl = deployment().spec.template
-    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-old', namespace: cns, labels: tpl.metadata.labels, annotations: { ...tpl.metadata.annotations, [rollover.SETTINGS_ANNOTATION]: 'stale-stamp' }, uid: 'uid-old', creationTimestamp: new Date(Date.now() - 3_600_000).toISOString() }, spec: { ...tpl.spec, nodeName: 'machine-1' }, status: { phase: 'Running', podIP: OLD_IP, conditions: [{ type: 'Ready', status: 'True' }] } })
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-orders-old', namespace: cns, labels: tpl.metadata.labels, annotations: { ...tpl.metadata.annotations, [rollover.SETTINGS_ANNOTATION]: stamp }, uid: 'uid-old', creationTimestamp: new Date(Date.now() - 3_600_000).toISOString() }, spec: { ...tpl.spec, nodeName: 'machine-1' }, status: { phase: 'Running', podIP: OLD_IP, conditions: [{ type: 'Ready', status: 'True' }] } })
   }
   /** The kubelet and the Deployment controller, one step: the standby's pod appears once the template names a rollover, and is Ready once promoted. */
   const worldStep = () => {
@@ -1893,7 +1894,7 @@ describe('the warm rollover', () => {
 
   test('a compute that loses its Ready for a moment keeps its budget; one not Ready for as long as the reconciler waits before it calls it stuck loses it', async () => {
     database()
-    await awake()
+    await awake((await import('../src/control/config')).COMPUTE_SETTINGS_STAMP)
     await machine('machine-1')
     await tick()
     expect(budgets()).toHaveLength(1)
@@ -1911,7 +1912,7 @@ describe('the warm rollover', () => {
 
   test('a drain with rollovers switched off for the platform makes no budget: nothing would roll the compute, and a drain would wait for nothing', async () => {
     database()
-    await awake()
+    await awake((await import('../src/control/config')).COMPUTE_SETTINGS_STAMP)
     await machine('machine-1')
     await tick()
     expect(budgets()).toHaveLength(1)
@@ -1927,7 +1928,7 @@ describe('the warm rollover', () => {
 
   test('a compute the rollover does not handle has no budget either, and one made while it was handled is taken back: a replica, a database being moved, a closed one, one with a reset or a restore pending, a compute that is not Ready', async () => {
     database()
-    await awake()
+    await awake((await import('../src/control/config')).COMPUTE_SETTINGS_STAMP)
     await machine('machine-1')
     await tick()
     expect(budgets()).toHaveLength(1)
@@ -2693,7 +2694,7 @@ describe('the warm rollover', () => {
     expect(status().failures).toBeUndefined()
     expect(Date.parse(status().putOffUntil) - clock).toBeLessThanOrEqual(900_000)
     expect(Date.parse(status().putOffUntil) - clock).toBeGreaterThan(800_000)
-    // a release rollover that is put off is tried again after the put-off, not a day after it was first seen stale again
+    // a release rollover that is put off is tried again after the put-off, not `staleAfter` after it was first seen stale again
     expect(status().staleSince).toBeDefined()
     expect(deployment().spec.template.metadata.labels['peat.zabaca.com/roll']).toBeUndefined()
     expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
@@ -3093,7 +3094,7 @@ describe('the warm rollover', () => {
       expect(dbObj().status.rollover, JSON.stringify(memory)).toBeUndefined()
       expect(podsNow().map((p) => p.metadata.name)).toEqual(['compute-orders-old'])
     }
-    // one that is also stale (its settings were not recorded) is the release path's: it waits for the restart hours, and is not a step
+    // one that is also stale (its settings were not recorded) is the release path's, and is not a step: it is rolled at once, as the default `staleAfter` of 0s says
     api = new FakeKube()
     ;(await import('../src/control/db-records')).forgetDbs()
     database({ memory: { limit: '4Gi' } })
@@ -3101,9 +3102,7 @@ describe('the warm rollover', () => {
     const made = podsNow().find((p) => p.metadata.name === 'compute-orders-old')!
     const { [STEP_ANNOTATION]: _m, [rollover.SETTINGS_ANNOTATION]: _s, ...rest } = made.metadata.annotations ?? {}
     api.put({ ...made, metadata: { ...made.metadata, annotations: rest } })
-    const v = await verdict()
-    expect(v.kind).toBe('wait')
-    expect(String((v as any).message)).toContain('stale')
+    expect(await verdict()).toMatchObject({ kind: 'start', trigger: 'release' })
   })
 
   test('a larger size no machine can place is not the owner\'s step: the compute started in the step that fits is in it, and no rollover starts for the step above, not once and not again', async () => {

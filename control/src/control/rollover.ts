@@ -393,7 +393,7 @@ export async function rollOver(o: any, pod: any, v: Extract<RolloverVerdict, { k
   try {
     leading(`rollover ${key}`)
     await patchDbStatus(ns, name, {
-      // staleSince stays: a release rollover that is put off is tried again after the put-off, not a day after it was first seen again
+      // staleSince stays: a release rollover that is put off is tried again after the put-off, not `staleAfter` after it was first seen again
       rollover: { id, kind: v.trigger, why: v.why, phase: 'preparing', oldPod, standbyPod: null, pods: [oldPod], nodes: [node], message: 'making the standby', startedAt: isoNow(), switchedAt: null, terminateAskedAt: null, putOffUntil: null, failures: fails || null, failuresSince: since ?? null, growth: v.growth ? true : null, carriesHeld: ctx.carriesHeld ? true : null },
       ...(v.trigger === 'command' ? { answered: { rollover: o.spec.requests.rollover } } : {}),
     })
