@@ -303,7 +303,7 @@ jobs:
       # After the pack above, since this overwrites target/release's copies of these programs.
       - name: Build the images' programs (default features)
         if: github.event_name != 'pull_request'
-        run: mold -run cargo build --locked --release --bin storage_broker --bin storage_controller --bin storcon_records --bin safekeeper --bin pageserver --bin compute_ctl
+        run: mold -run cargo build --locked --release --bin storage_broker --bin storage_controller --bin storcon_records --bin storage_scrubber --bin safekeeper --bin pageserver --bin compute_ctl
 
       # What the compiler's cache did for this run, and its save: from a push to main only,
       # and only when this run's sources had no cache of their own yet.
