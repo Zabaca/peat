@@ -74,7 +74,7 @@ export async function reconcileDatabases() {
     }
     // a reset or a restore in place runs in the background too (its door's settle, a rollover it waits for); `settleRepoint` ends one a newer request met under way
     if (act.do === 'reset' || act.do === 'restore' || act.do === 'settleRepoint') {
-      const request = act.do === 'reset' ? { kind: 'reset' as const, request: act.request, source: act.source } : act.do === 'restore' ? { kind: 'restore' as const, request: act.request, source: act.source, at: act.at } : null
+      const request = act.do === 'reset' ? { kind: 'reset' as const, request: act.request, source: act.source } : act.do === 'restore' ? { kind: 'restore' as const, request: act.request, source: act.source, at: act.at, ...(act.preserveAs ? { preserveAs: act.preserveAs } : {}) } : null
       const run = runRepoint(ns, name, request).catch((e) => console.log(`repoint ${key}: ${e}`)).finally(() => repointsRunning.delete(key))
       repointsRunning.set(key, run)
       continue

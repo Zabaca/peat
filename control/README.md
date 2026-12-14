@@ -114,7 +114,8 @@ branches to be deleted first, and the name can be used again at once. The contro
 `spec.requests.reset` resets a child to its parent's current head, while `spec.requests.restore` restores an existing database from
 its own history to a timestamp or LSN. Both use a durable replacement-timeline mark, leave the old timeline active until the new one
 exists, and preserve the Database name, route, port and login. Descendants,
-replicas (for restore) and root databases (for reset) are refused. The first in-place restore version is self-history-only.
+replicas (for restore) and root databases (for reset) are refused. An in-place restore takes the database's own history, or a copy one of
+its own restores kept (below); any other source is refused.
 How it goes is `src/control/repoint-run.ts` (`runRepoint`), decided in `src/databases.ts`:
 
 - **The door is shut only for the switch.** While the replacement is made the phase is unchanged and the database serves; the phase
@@ -155,6 +156,18 @@ How it goes is `src/control/repoint-run.ts` (`runRepoint`), decided in `src/data
 - **The timeline left behind.** A reset's is held for `databases.deleteHold`. A restore's is the new timeline's ancestor: on a root it
   is not held (it goes with the database; held, it and the deleted root's data would each wait for the other), and a mark
   `restored-<new timeline>` (label `peat-recovered`, the shape of a recovery's) lets a later restore find a moment before it.
+- **A restore can keep what it replaces** (`requests.restore.preserveAs`). The name is checked in `databaseAction` before anything
+  changes (`preserveAsRefusal`: not the database's own, a valid new name, free across namespaces and records), and read into the mark
+  once. At the step the timeline would be held, `keepAsBranch` makes it a Database of that name instead, as a move makes its old copy
+  (`makeCopyObject`'s shape): the object first with `COPYING` and `PRESERVED` (`peat.zabaca.com/preserved-by: <database>`, `spec.parent`
+  the database), then its record on the replaced timeline (the root's login, a port claim of its own, asleep), then the mark taken
+  off. Every step is safe to repeat; a failure after the switch is tried again like any other. A name taken since is `NameTaken`: the
+  timeline is held as a reset's is and the status says so, never an operation that keeps the database shut. The copy has no delete
+  time: the platform never deletes it. It is not a descendant for the database's next reset or restore (`isBackupOf`), but it is for its
+  deletion, which waits for it. **The way back** is a restore whose `source` is such a copy: `databaseAction` allows it (and then `at`
+  is optional: none branches from the copy's head), the rest is `runRepoint` as for a reset from a parent (`createBranchTimeline` on the
+  source). No restore mark (`restored-<new timeline>`) is written for a branch at a head, as no position is known, so a moment before
+  it on the history the database had before is looked up on the copy.
 - A database deleted meanwhile takes its unfinished operation with it (`dropRepoint`), and a status written again from the record
   counts a restore request as answered by its id.
 
@@ -546,7 +559,7 @@ with its SHA256SUMS, to each `release-*` tag), working through the user's own Ku
 permissions decide who may do what; a token, a client certificate or an exec credential plugin, and a KUBECONFIG of several files, as
 kubectl reads them), each change read back until the control layer has answered it:
 `peat list`, `peat show <db>`, `peat make <db> [--pg 18|19]`, `peat branch <from> <db>`, `peat restore <from> <db> --at <time>`,
-`peat restore <db> --in-place --at <time> --yes`, `peat reset <db> --parent --yes` (both discard data from the owner's view and ask
+`peat restore <db> --in-place --at <time> [--keep-as <name>] --yes` (and `--from <copy> [--at <time>]`, the way back to a copy `--keep-as` kept), `peat reset <db> --parent --yes` (the in-place ones discard data from the owner's view and ask
 for `--yes` as a delete does, saying what is kept),
 `peat replica <of> <db>`, `peat stop <db>`, `peat resize <db> --memory <size> [--request <size>]` (or `--min <size> --max <size>`, its size left to its use), `peat rollover <db>` (the warm rollover, above), `peat close <db>`, `peat open <db>`, `peat delete <db> --yes`, `peat url <db>`,
 `peat ca [<db>]`, and for the platform `peat status` and `peat retry [<platform>]`. A database is looked up in the kubeconfig context's

@@ -108,6 +108,13 @@ describe('Database', () => {
     expect(check(databaseSpec, { pgVersion: 17 })).toEqual(['pgVersion: is one of 18, 19'])
     expect(check(databaseSpec, { parent: 'Orders' })).toHaveLength(1)
   })
+  test('a restore in place names its id and source; its moment is required only by the control layer (the way back from a kept copy has none), and the name it keeps what it replaces under is a database name', () => {
+    const restore = (r: Record<string, unknown>) => check(databaseSpec, { requests: { restore: r } })
+    expect(restore({ id: 'r1', source: 'orders', at: '2026-12-01T09:30:00Z', preserveAs: 'orders-before' })).toEqual([])
+    expect(restore({ id: 'r2', source: 'orders-before' })).toEqual([])
+    expect(restore({ id: 'r1', at: '16/B374D848' })).toEqual(['requests.restore.source: is required'])
+    expect(restore({ id: 'r1', source: 'orders', preserveAs: 'Orders Before' })).toHaveLength(1)
+  })
 })
 
 describe('the CustomResourceDefinitions', () => {

@@ -7,6 +7,9 @@
 //      with the new timeline. A failure before the record is written opens the door again on the old timeline.
 //   3. after the record names the new timeline the operation only ever goes forward: the timeline it left is kept by the platform's hold (or stays as the new one's history), its compute is
 //      started again if it was awake and looked at (it must be told to serve the new timeline), and the request is answered.
+//      A restore that was asked to keep what it replaces (`preserveAs`) makes the timeline it left a database of its own at this step, in place of the hold: asleep, under the name asked for, from the
+//      same storage (the way a move keeps its old copy). The name is checked free before anything changes; one taken since (a person's Database made meanwhile) is said in the status and the timeline
+//      is held as a reset's is, so a taken name never leaves the database shut. A later restore of the database whose source is that copy is the way back (the copy is not deleted by this).
 // A mark (`repoint-<name>`, a ConfigMap of the platform namespace) holds the replacement's id and how far the operation got, so a restarted control layer goes on with the same timeline, never a second.
 // The mark is its request's own. Anything else that meets it (a newer request, a status written again from the record, a request with none under way) never goes on with it as its own: it ends it
 // by what the database's record names. On the old timeline nothing of the database has changed, however far the mark says it got, and it is given up (its unused timeline removed); on the new
@@ -15,15 +18,16 @@
 // anything, and the switch writes it once more just before the record, so only one of them goes on. A record write already on its way when the other reads the mark is fenced by the versions of
 // the two records: the switch reads them before it writes the mark and writes the record only on them, and a give-up writes both forward after it holds the mark and before it reads them
 // or removes anything (`fenceDb`). The old one's write is then refused (`Fenced`), or was made before the give-up looked, and the give-up sees it.
-import { type Db, dbObjectPath, Fenced, hold, readFence, readRecords, writeRecord } from '../records'
-import { deleteAfter, repointPending } from '../databases'
+import { claimPort, type Db, DB_API, dbObjectPath, Fenced, hold, readFence, readRecords, writeRecord } from '../records'
+import { COPYING, deleteAfter, FINALIZER, PRESERVED, repointPending } from '../databases'
+import { GROUP } from '../names'
 import { rolloverActive } from '../rollover'
-import { NS } from './config'
+import { NS, PORT_BASE } from './config'
 import { hex32, kube, ok, storcon } from './cluster'
-import { createBranchTimeline, DELETE_HOLD, Refused, StillCreating, StorageBusy } from './calls'
+import { createBranchTimeline, DELETE_HOLD, Refused, StillCreating, StorageBusy, usedPorts } from './calls'
 import { depPath, storedTimeline } from './compute'
-import { fenceDb, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
-import { startCompute, stopCompute } from './database'
+import { dbObjects, fenceDb, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
+import { applyNames, startCompute, stopCompute } from './database'
 import { leading, NotLeading } from './leader'
 
 /** The operations this pod runs, as the moves and the stops are kept: one at a time for a database, and the database loop leaves it alone meanwhile. */
@@ -31,13 +35,15 @@ export const repointsRunning = new Map<string, Promise<void>>()
 
 export type RepointRequest =
   | { kind: 'reset'; request: string; source: string }
-  | { kind: 'restore'; request: string; source: string; at: string }
+  | { kind: 'restore'; request: string; source: string; at: string; preserveAs?: string }
 
 type Mark = {
   kind: 'reset' | 'restore'
   request: string
   source: string
   at: string
+  /** A restore's `preserveAs`: the name the timeline it leaves is kept under, as a database. Read from the request once, here, so the spec changing meanwhile changes nothing. */
+  preserveAs?: string
   oldTimeline: string
   newTimeline: string
   oldRecord: string
@@ -79,9 +85,9 @@ class Waiting extends Error {}
 
 const path = (name: string) => `/api/v1/namespaces/${NS}/configmaps/repoint-${name}`
 const shutPhase = (kind: Mark['kind']) => kind === 'reset' ? 'Resetting' : 'Restoring'
-const doing = (mark: Mark) => mark.kind === 'reset' ? `resetting from ${mark.source}` : `restoring to ${mark.at}`
-/** What the status says of the operation, whole: a field the last operation wrote and this one has not (its point, its position) is cleared, not kept (the status is merged). */
-const about = (mark: Mark) => ({ kind: mark.kind, request: mark.request, source: mark.source, at: mark.at || null, fromTimeline: mark.oldTimeline, toTimeline: mark.newTimeline, lsn: mark.lsn || null })
+const doing = (mark: Mark) => mark.kind === 'reset' ? `resetting from ${mark.source}` : mark.at ? `restoring to ${mark.at}` : `restoring from ${mark.source} as it stands`
+/** What the status says of the operation, whole: a field the last operation wrote and this one has not (its point, its position, the copy it kept) is cleared, not kept (the status is merged). */
+const about = (mark: Mark) => ({ kind: mark.kind, request: mark.request, source: mark.source, at: mark.at || null, fromTimeline: mark.oldTimeline, toTimeline: mark.newTimeline, lsn: mark.lsn || null, preservedAs: null as string | null })
 const doorOf = (object: any) => object.spec?.closed === true ? 'Closed' : 'Ready'
 /**
  * `awake` as the compute's Deployment has it now (one replica). The switch's stop does not write the database asleep (see `repointIo.stop`), so a switch that ends after its stop, failed or given up,
@@ -106,6 +112,7 @@ async function readMark(name: string): Promise<Mark | null> {
 async function beginMark(name: string, old: Db, request: RepointRequest, awake: boolean): Promise<Mark> {
   const wanted: Mark = {
     kind: request.kind, request: request.request, source: request.source, at: request.kind === 'restore' ? request.at : '',
+    ...(request.kind === 'restore' && request.preserveAs ? { preserveAs: request.preserveAs } : {}),
     oldTimeline: old.timeline, newTimeline: hex32(), oldRecord: JSON.stringify(old), awake: String(awake), phase: 'preparing', startedAt: new Date().toISOString(),
   }
   const made = await kube('POST', `/api/v1/namespaces/${NS}/configmaps`, { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `repoint-${name}`, namespace: NS }, data: { ...wanted } })
@@ -150,6 +157,27 @@ const ended = (mark: Mark, object: any): boolean =>
 
 /** Whether the timeline a restore leaves is the new one's own history, on a root: nothing to hold (see where it is read). */
 const isHistory = (mark: Mark, old: Db): boolean => mark.kind === 'restore' && old.root && (mark.ancestor ?? mark.oldTimeline) === mark.oldTimeline
+/** The name a restore was to keep what it replaces under is held by a Database that is not that copy (made since the request was read). */
+class NameTaken extends Error {}
+/**
+ * The timeline a restore left, kept as a database of its own under `copy` (`preserveAs`): asleep, with the root's login, its own address and port, on the replaced timeline as it stands. Made as a
+ * move's old copy is, and as safe to repeat: the object first, marked as being copied so the loop leaves it alone, then its record, then the mark taken off. Without a delete time of its own: the
+ * platform never deletes it, a person does (its data is then held for the platform's hold, as any database's).
+ */
+async function keepAsBranch(ns: string, name: string, old: Db, copy: string): Promise<void> {
+  forgetDbs()
+  const named = (await dbObjects()).filter((o) => o.metadata?.name === copy)
+  if (named.some((o) => !(o.metadata.namespace === ns && o.metadata.annotations?.[PRESERVED] === name))) throw new NameTaken(`${copy} is held by another database`)
+  const record = (await readRecords(RECORDS)).get(copy)?.db
+  if (record && record.timeline !== old.timeline) throw new NameTaken(`${copy} is the name of another database's record`)
+  const made = await kube('POST', `${DB_API}/namespaces/${ns}/databases`, { apiVersion: `${GROUP}/v1alpha1`, kind: 'Database', metadata: { name: copy, namespace: ns, finalizers: [FINALIZER], annotations: { [COPYING]: 'true', [PRESERVED]: name } }, spec: { pgVersion: old.pg, parent: name } })
+  if (made.status !== 409) ok(made, `keep what ${name} replaced as ${copy}`)
+  const kept: Db = { name: copy, namespace: ns, tenant: old.tenant, timeline: old.timeline, parent: old.root ? old.name : old.parent, from: name, root: false, mode: 'primary', port: await claimPort(RECORDS, copy, old.timeline, PORT_BASE, await usedPorts()), created: old.created, pg: old.pg, closed: false }
+  await saveDb(kept, { phase: 'Ready', awake: false, message: `what ${name} held before it was restored, asleep: it has no compute until a client connects; restore ${name} from it to go back, or delete it when it is not wanted` })
+  ok(await kube('PATCH', dbObjectPath(ns, copy), { metadata: { annotations: { [COPYING]: null } } }, 'application/merge-patch+json'), `release ${copy}`)
+  await applyNames(copy)
+}
+
 /** The replacement timeline of an operation that never switched is removed: no record ever named it. Left alone when any record does (a leak is mended later; a database's timeline is not). */
 async function dropReplacement(mark: Mark): Promise<void> {
   const old = JSON.parse(mark.oldRecord) as Db
@@ -283,7 +311,7 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
       if (source.tenant !== old.tenant) throw new Refused(`${mark.source} no longer shares its storage with ${name}: make a new branch of it instead (peat branch ${mark.source} <name>)`)
       // a branch is of its parent's version: a reset from a parent that moved to another Postgres version takes that version with the parent's data. One whose own spec names a version is not changed behind it
       const asked = Number(object.spec?.pgVersion)
-      if (source.pg !== old.pg && asked && asked !== source.pg) throw new Refused(`${name}'s spec names Postgres ${asked} and its parent ${mark.source} is on ${source.pg}: a reset takes the parent's version, so set its pgVersion to ${source.pg} (or remove it) and ask again`)
+      if (source.pg !== old.pg && asked && asked !== source.pg) throw new Refused(`${name}'s spec names Postgres ${asked} and ${mark.kind === 'reset' ? 'its parent' : 'the copy'} ${mark.source} is on ${source.pg}: ${mark.kind === 'reset' ? "a reset takes the parent's version" : "a restore takes its source's version"}, so set its pgVersion to ${source.pg} (or remove it) and ask again`)
       leading(`repoint ${key}: the replacement`)
       // the storage controller's own refusal is asked again with a growing wait, a few times: then the operation ends refused, with the reason (and its replacement removed), for a person to ask again
       const point = await createBranchTimeline(source, mark.newTimeline, mark.at || undefined).catch((e) => { throw e instanceof StorageBusy && e.exhausted ? new Refused(`${e.message}; ask again once its shards are settled`) : e })
@@ -325,19 +353,30 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
     const history = isHistory(mark, old)
     if (mark.phase === 'switched') {
       if (mark.kind === 'restore' && mark.lsn) await rememberRestore(name, old, mark)
-      if (!history) await hold(RECORDS, { ...old, root: false }, deleteAfter(DELETE_HOLD))
+      // the timeline it left is kept as the database it was asked to be kept as; with no such request, or a name taken since, it is held (unless it is the new one's own history)
+      const copy = mark.preserveAs ? await keepAsBranch(ns, name, old, mark.preserveAs).then(() => true, (e) => {
+        if (!(e instanceof NameTaken)) throw e
+        console.log(`repoint ${key}: the copy of what the restore replaced is not made: ${e.message}`)
+        return false
+      }) : false
+      if (!copy && !history) await hold(RECORDS, { ...old, root: false }, deleteAfter(DELETE_HOLD))
       await advance(name, mark, { phase: 'retained' })
     }
     await startOnNew(next, mark.awake === 'true' && object.spec?.closed !== true, mark)
 
     const deployment = await kube('GET', depPath(name)).catch(() => null)
     const awakeNow = deployment?.status === 200 && deployment.json.spec?.replicas === 1
-    const kept = history ? 'the timeline it left stays as its history' : "the timeline it left is kept for the platform's delete hold"
+    // what became of the timeline it left, read from what exists (a pass that ends the operation after a restart did not make the copy itself)
+    forgetDbs()
+    const copied = mark.preserveAs ? await getDb(mark.preserveAs) : null
+    const preserved = copied && copied.timeline === old.timeline ? copied.name : null
+    const kept = preserved ? `what it replaced is kept as the database ${preserved}, asleep: restore ${name} from it to go back`
+      : `${mark.preserveAs ? `${mark.preserveAs} was taken before the switch ended, so no copy was made; ` : ''}${history ? 'the timeline it left stays as its history' : "the timeline it left is kept for the platform's delete hold"}`
     await saveDb(next, {
       phase: doorOf(object), awake: awakeNow,
-      message: mark.kind === 'reset' ? `reset from ${mark.source}'s head; ${kept}` : `restored to ${mark.at}; ${kept}`,
+      message: mark.kind === 'reset' ? `reset from ${mark.source}'s head; ${kept}` : `restored to ${mark.at || `${mark.source} as it stands`}; ${kept}`,
       answered: { [mark.kind]: mark.request },
-      repoint: { ...about(mark), state: 'done', message: 'the existing database is now on the replacement timeline' },
+      repoint: { ...about(mark), preservedAs: preserved, state: 'done', message: 'the existing database is now on the replacement timeline' },
     })
     published = true
     console.log(`repoint ${key}: ${mark.kind} ${mark.request} done: timeline ${mark.oldTimeline} -> ${mark.newTimeline}${next.pg !== old.pg ? `, Postgres ${old.pg} -> ${next.pg}` : ''}`)
