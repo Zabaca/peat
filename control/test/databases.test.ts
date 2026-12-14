@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { COPYING, DEFAULT_SHARED_BUFFERS, DRILL, DRILL_SHARED_BUFFERS, FINALIZER, databaseAction, deleteAfter, purgeDue, repointPending, requestId, sharedBuffersOf, type DbObject } from '../src/databases'
+import { COPYING, DEFAULT_SHARED_BUFFERS, DRILL, DRILL_SHARED_BUFFERS, FINALIZER, PRESERVED, databaseAction, deleteAfter, purgeDue, repointPending, requestId, sharedBuffersOf, type DbObject } from '../src/databases'
 
 // What the control layer does about one Database object: made as its spec says, closed, opened, stopped, deleted (a root after its branches).
 
@@ -140,6 +140,47 @@ describe('kept as its spec says', () => {
     expect(act(before)).toEqual({ do: 'refuseRequest', kind: 'restore', request: 'r1', why: "2026-12-01T11:00:00Z is before orders moved to Postgres 19 (2026-12-01T12:00:00Z): that history is its old copy orders-pg18's, which can be restored into a new database" })
     const since = db('orders', { made: true, spec: { requests: { restore: { id: 'r1', source: 'orders', at: '2026-12-01T13:00:00Z' } } }, status: { move } })
     expect(act(since)).toEqual({ do: 'restore', request: 'r1', source: 'orders', at: '2026-12-01T13:00:00Z' })
+  })
+  test('a restore that keeps what it replaces (preserveAs) is refused, before anything changes, for a name that cannot be a new database\'s: its own, malformed, a drill\'s, taken by a Database in any namespace or by a record', () => {
+    const restore = (preserveAs: string) => db('orders', { made: true, spec: { requests: { restore: { id: 'r1', source: 'orders', at: '16/B374D848', preserveAs } } } })
+    expect(act(restore('orders-old'))).toEqual({ do: 'restore', request: 'r1', source: 'orders', at: '16/B374D848', preserveAs: 'orders-old' })
+    const refused = (o: DbObject, all: DbObject[] = [o], records?: Map<string, { namespace: string }>) => databaseAction(o, all, { replacementOpen: null, records })
+    expect(refused(restore('orders'))).toMatchObject({ do: 'refuseRequest', kind: 'restore', request: 'r1', why: expect.stringContaining("the database's own name") })
+    expect(refused(restore('Orders-Old'))).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('cannot be a database\'s name') })
+    expect(refused(restore('orders-pooled'))).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('cannot be a database\'s name') })
+    expect(refused(restore('drill-old'))).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('cannot be a database\'s name') })
+    const target = restore('orders-old')
+    expect(refused(target, [target, db('orders-old', { ns: 'other' })])).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('already a database\'s name') })
+    expect(refused(target, [target], new Map([['orders-old', { namespace: 'other' }]]))).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('already a database\'s name') })
+    // a restore that names none is as before
+    expect(act(db('orders', { made: true, spec: { requests: { restore: { id: 'r1', source: 'orders', at: '16/B374D848' } } } }))).toEqual({ do: 'restore', request: 'r1', source: 'orders', at: '16/B374D848' })
+  })
+  test('the copies a database\'s own restores kept are not descendants: they do not stop its next reset or restore, and are the only other source it restores from (the way back)', () => {
+    const kept = (more: Partial<DbObject['metadata']> = {}) => db('orders-old', { made: true, spec: { parent: 'orders' }, metadata: { name: 'orders-old', namespace: 'shop', annotations: { [PRESERVED]: 'orders' }, ...more } })
+    const again = (source: string, at?: string) => db('orders', { made: true, spec: { requests: { restore: { id: 'r2', source, ...(at ? { at } : {}) } } } })
+    // another restore to its own history, with a copy kept by the one before
+    expect(act(again('orders', '16/1'), [again('orders', '16/1'), kept()])).toMatchObject({ do: 'restore', request: 'r2', source: 'orders', at: '16/1' })
+    // a database made from it (a branch) still is one
+    const branch = db('orders-dev', { made: true, spec: { parent: 'orders' } })
+    expect(act(again('orders', '16/1'), [again('orders', '16/1'), kept(), branch])).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('orders-dev') })
+    // a copy that is not the kept one (a branch that has the same name shape) is not a descendant-exempt source: only the annotated one is
+    const plain = db('orders-old', { made: true, spec: { parent: 'orders' } })
+    expect(act(again('orders-old'), [again('orders-old'), plain])).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('is neither') })
+    // the way back: the kept copy as it stands (no moment), or at a moment of its history
+    expect(act(again('orders-old'), [again('orders-old'), kept()])).toEqual({ do: 'restore', request: 'r2', source: 'orders-old', at: '' })
+    expect(act(again('orders-old', '2026-12-01T09:30:00Z'), [again('orders-old', '2026-12-01T09:30:00Z'), kept()])).toMatchObject({ do: 'restore', source: 'orders-old', at: '2026-12-01T09:30:00Z' })
+    // a copy of another database's restore is not this one's way back, and a copy being deleted or not made is none
+    expect(act(again('orders-old'), [again('orders-old'), kept({ annotations: { [PRESERVED]: 'shop-db' } })])).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('is neither') })
+    expect(act(again('orders-old'), [again('orders-old'), kept({ deletionTimestamp: '2026-12-02T00:00:00Z' })])).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('is neither') })
+    // its own history needs a moment
+    expect(act(again('orders'), [again('orders'), kept()])).toMatchObject({ do: 'refuseRequest', why: expect.stringContaining('needs a moment') })
+    // deleting the database still waits for its kept copies to be deleted first, as for anything made from it
+    const gone = db('orders', { made: true, metadata: { name: 'orders', namespace: 'shop', finalizers: [FINALIZER], deletionTimestamp: '2026-12-02T00:00:00Z' } })
+    expect(act(gone, [gone, kept()])).toMatchObject({ do: 'wait', why: expect.stringContaining('orders-old') })
+    // a child's reset is not stopped by the copy its own restore kept either
+    const child = db('orders-dev', { made: true, spec: { parent: 'orders', requests: { reset: 'r1' } } })
+    const childCopy = db('orders-dev-old', { made: true, spec: { parent: 'orders-dev' }, metadata: { name: 'orders-dev-old', namespace: 'shop', annotations: { [PRESERVED]: 'orders-dev' } } })
+    expect(act(child, [db('orders', { made: true }), child, childCopy])).toEqual({ do: 'reset', request: 'r1', source: 'orders' })
   })
   test('a branch or a replica is not made of a database while it is being reset or restored in place', () => {
     const parent = db('orders', { made: true, status: { repoint: { kind: 'restore', request: 'r1', state: 'preparing' } } })

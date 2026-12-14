@@ -15,6 +15,12 @@ export const COPYING = `${GROUP}/copying`
  * another copy in the database's status, never leaves the first one kept for good.
  */
 export const DELETE_AFTER = `${GROUP}/delete-after`
+/**
+ * On a Database a restore in place kept (`requests.restore.preserveAs`): the name of the database whose restore made it. It is the state that restore replaced, as a database of its own, asleep, and is
+ * never deleted by the platform: a person deletes it (its data is then held as any deleted database's). It is not a descendant that stops the database's next reset or restore, and it is the one source
+ * another database's restore in place takes (the way back).
+ */
+export const PRESERVED = `${GROUP}/preserved-by`
 /** On a drill's Database: the control layer gives it a name beginning `drill`, and deletes its data at once (no hold). */
 export const DRILL = `${GROUP}/drill`
 /** On a drill's Database: the buffer its compute starts with (`1024MB`, 128MB too), for the drill that measures what a larger buffer buys. A database that is not a drill's is never given one (`sharedBuffersOf`). */
@@ -36,7 +42,7 @@ export const READY_ASLEEP = 'ready: it sleeps until a client connects'
 
 export interface DbObject {
   metadata: { name: string; namespace: string; creationTimestamp?: string; deletionTimestamp?: string; finalizers?: string[]; annotations?: Record<string, string> }
-  spec?: { pgVersion?: number; parent?: string; at?: string; replicaOf?: string; closed?: boolean; pooled?: boolean; requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: { id: string; source: string; at: string } } }
+  spec?: { pgVersion?: number; parent?: string; at?: string; replicaOf?: string; closed?: boolean; pooled?: boolean; requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: { id: string; source: string; at?: string; preserveAs?: string } } }
   status?: { tenant?: string; timeline?: string; pgVersion?: number; phase?: string; message?: string; awake?: boolean; answered?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: string }; repoint?: RepointStatus; move?: MoveStatus }
 }
 
@@ -54,7 +60,7 @@ export type Action =
   | { do: 'move' }
   | { do: 'moveBack'; request: string }
   | { do: 'reset'; request: string; source: string }
-  | { do: 'restore'; request: string; source: string; at: string }
+  | { do: 'restore'; request: string; source: string; at: string; preserveAs?: string }
   | { do: 'refuseRequest'; request: string; kind: 'reset' | 'restore'; why: string }
   | { do: 'settleRepoint' }
   | { do: 'delete'; holdData: boolean }
@@ -67,6 +73,20 @@ export type Action =
 
 const made = (o: DbObject) => Boolean(o.status?.tenant)
 const older = (a: DbObject, b: DbObject) => String(a.metadata.creationTimestamp ?? '') < String(b.metadata.creationTimestamp ?? '') || (a.metadata.creationTimestamp === b.metadata.creationTimestamp && a.metadata.namespace < b.metadata.namespace)
+
+/** A database a restore in place of `of` kept (see PRESERVED). */
+export const isBackupOf = (o: DbObject, of: string) => o.metadata.annotations?.[PRESERVED] === of && o.spec?.parent === of
+
+/**
+ * Why a name cannot be the one a restore keeps what it replaces under (`preserveAs`), or null: it is a database's name as a new database takes it, not the database's own, not a drill's, and no Database
+ * in any namespace and no record has it (names are unique across the platform). Asked before anything changes, so a restore that could not keep its copy never begins.
+ */
+export function preserveAsRefusal(o: DbObject, others: DbObject[], preserveAs: string, records?: Map<string, { namespace: string }>): string | null {
+  if (preserveAs === o.metadata.name) return `preserveAs ${preserveAs} is the database's own name: name the copy of what the restore replaces something else`
+  if (!NEW_DB_NAME.test(preserveAs) || preserveAs.startsWith('drill')) return `preserveAs ${JSON.stringify(preserveAs)} cannot be a database's name: 1 to 31 lowercase letters, digits or hyphens, starting with a letter, not ending in -pooled, not pgbouncer and not beginning drill`
+  if (others.some((x) => x.metadata.name === preserveAs) || records?.has(preserveAs)) return `preserveAs ${preserveAs} is already a database's name (names are unique across the platform): name the copy something else`
+  return null
+}
 
 /** A drill's database: the platform's drills alone make one (the annotation and a name beginning `drill`, which a person's call is refused). */
 export const isDrill = (o: DbObject) => o.metadata.annotations?.[DRILL] === 'true' && o.metadata.name.startsWith('drill')
@@ -139,14 +159,15 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
   const pending = repointPending(o.status?.repoint)
   if (pending) {
     if (pending.kind === 'reset' && reset && reset === pending.request && o.spec?.parent && reset !== o.status?.answered?.reset) return { do: 'reset', request: reset, source: o.spec.parent }
-    if (pending.kind === 'restore' && restore && restore.id === pending.request && restore.id !== o.status?.answered?.restore) return { do: 'restore', request: restore.id, source: restore.source, at: restore.at }
+    if (pending.kind === 'restore' && restore && restore.id === pending.request && restore.id !== o.status?.answered?.restore) return { do: 'restore', request: restore.id, source: restore.source, at: restore.at ?? '', ...(restore.preserveAs ? { preserveAs: restore.preserveAs } : {}) }
     return { do: 'settleRepoint' }
   }
   // a move under way runs to its end first (it shuts and opens the door itself)
   const mv = moveAction(o, PG_VERSIONS)
   if (mv.do === 'resume') return { do: 'move' }
   if (reset && restore && reset !== o.status?.answered?.reset && restore.id !== o.status?.answered?.restore) return { do: 'refuseRequest', request: reset, kind: 'reset', why: 'a reset and a restore cannot be requested at once' }
-  const descendants = others.filter((x) => (x.spec?.parent === name || x.spec?.replicaOf === name) && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp)
+  // the copies its own restores kept are what it was, not what was made from it: they do not stop its next reset or restore
+  const descendants = others.filter((x) => (x.spec?.parent === name || x.spec?.replicaOf === name) && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp && !isBackupOf(x, name))
   if (reset && reset !== o.status?.answered?.reset) {
     if (!o.spec?.parent) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name} has no parent; only a child database can be reset` }
     if (descendants.length) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name} has descendants (${descendants.map((x) => x.metadata.name).join(', ')}): delete them before the reset` }
@@ -158,16 +179,26 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
     return { do: 'reset', request: reset, source: o.spec.parent }
   }
   if (restore && restore.id !== o.status?.answered?.restore) {
-    if (restore.source !== name) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: 'in-place restore currently supports only the database\'s own history' }
+    const refuse = (why: string): Action => ({ do: 'refuseRequest', request: restore.id, kind: 'restore', why })
+    // its own history, or a copy one of its own restores kept (the way back from that restore: it is restored to as it stands, or to a moment of its history)
+    const own = restore.source === name
+    if (!own && !others.some((x) => x.metadata.name === restore.source && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp && made(x) && isBackupOf(x, name))) {
+      return refuse(`in-place restore takes the database's own history or a copy that one of its own restores kept (preserveAs), and ${restore.source} is neither`)
+    }
+    if (own && !restore.at) return refuse(`restoring ${name} to its own history needs a moment (at: a time or a log position)`)
+    if (restore.preserveAs) {
+      const why = preserveAsRefusal(o, others, restore.preserveAs, ctx.records)
+      if (why) return refuse(why)
+    }
     if (o.spec?.replicaOf) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${name} is a replica; restore its primary instead` }
     if (descendants.length) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${name} has descendants (${descendants.map((x) => x.metadata.name).join(', ')}): delete them before the restore` }
     if (mv.do !== 'none') return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: 'a Postgres version move is in progress; try the restore after it finishes' }
     // a moment before the database moved to a newer version is in its old copy's history, not its own (as for a restore into a new database, above)
     const moved = o.status?.move
-    if (moved?.state === 'done' && !moved.rehearsal && moved.switchedAt && !/^[0-9A-F]+\/[0-9A-F]+$/i.test(restore.at) && Date.parse(restore.at) < Date.parse(moved.switchedAt)) {
+    if (own && restore.at && moved?.state === 'done' && !moved.rehearsal && moved.switchedAt && !/^[0-9A-F]+\/[0-9A-F]+$/i.test(restore.at) && Date.parse(restore.at) < Date.parse(moved.switchedAt)) {
       return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${restore.at} is before ${name} moved to Postgres ${moved.to} (${moved.switchedAt}): that history is its old copy ${moved.oldDatabase ?? ''}'s, which can be restored into a new database` }
     }
-    return { do: 'restore', request: restore.id, source: restore.source, at: restore.at }
+    return { do: 'restore', request: restore.id, source: restore.source, at: restore.at ?? '', ...(restore.preserveAs ? { preserveAs: restore.preserveAs } : {}) }
   }
   if (o.spec?.closed && (o.status?.phase !== 'Closed' || o.status?.awake)) return { do: 'close' }
   if (!o.spec?.closed && o.status?.phase === 'Closed') return { do: 'open' }

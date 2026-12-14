@@ -131,6 +131,47 @@ describe('keeping them', () => {
     // the copy into a new database discards nothing and asks for nothing
     expect(await peat('restore', 'orders', 'orders-old', '--at', '2026-12-01T09:30:00Z', '--no-wait')).toBe(0)
   })
+  test('a restore in place can keep what it replaces (--keep-as) and a later one goes back to the copy (--from): both are asked as one request, and the line says what is kept and how to go back', async () => {
+    made('orders', 'shop')
+    const o = () => k.get(DB, 'databases', 'shop', 'orders')
+    // the request id is the clock's, the same each time: the earlier answer is taken away first, so the command waits for this one
+    const answer = (state: string, more: Record<string, unknown> = {}) => { o().status.answered = {}; setTimeout(() => { o().status.answered = { restore: o().spec.requests.restore.id }; o().status.repoint = { kind: 'restore', state, ...more } }, 20) }
+    // without --yes: what is kept, and the way to keep the writes
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/b374d848', '--keep-as', 'orders-before')).toBe(1)
+    expect(lines.join('\n')).toContain('kept as a new database, orders-before, asleep (peat restore orders --in-place --from orders-before --yes brings it back')
+    lines = []
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/b374d848')).toBe(1)
+    expect(lines.join('\n')).toContain('add --keep-as <name> to keep them as a database that a later restore --from <name> brings back')
+    expect(o().spec.requests).toBeUndefined()
+    // asked with a name: the request carries it, and the answer says where it is
+    lines = []
+    answer('done', { preservedAs: 'orders-before' })
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/b374d848', '--keep-as', 'orders-before', '--yes')).toBe(0)
+    expect(o().spec.requests.restore).toEqual({ id: '2026-12-01T12:00:00.000Z', source: 'orders', at: '16/B374D848', preserveAs: 'orders-before' })
+    expect(lines.join('\n')).toContain('restored to 16/B374D848; what it replaced is kept as orders-before (peat restore orders --in-place --from orders-before --yes goes back)')
+    // a name that was taken before the switch ended: the restore was made and no copy was
+    lines = []
+    answer('done')
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/b374d848', '--keep-as', 'orders-before', '--yes')).toBe(0)
+    expect(lines.join('\n')).toContain('no copy was made, orders-before was taken before the switch ended')
+    // the way back: the copy as it stands, with no moment, or at a moment of its history
+    lines = []
+    answer('done')
+    expect(await peat('restore', 'orders', '--in-place', '--from', 'orders-before', '--yes')).toBe(0)
+    expect(o().spec.requests.restore).toEqual({ id: '2026-12-01T12:00:00.000Z', source: 'orders-before' })
+    expect(lines.join('\n')).toContain('restored to orders-before as it stands')
+    answer('done')
+    expect(await peat('restore', 'orders', '--in-place', '--from', 'orders-before', '--at', '2026-12-01T09:30:00Z', '--yes')).toBe(0)
+    expect(o().spec.requests.restore).toEqual({ id: '2026-12-01T12:00:00.000Z', source: 'orders-before', at: '2026-12-01T09:30:00.000Z' })
+    // a name that cannot be a database's, the database's own, and a copy asked for a restore into a new database are refused before anything is asked
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/1', '--keep-as', 'Bad Name', '--yes')).toBe(1)
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/1', '--keep-as', 'orders', '--yes')).toBe(1)
+    expect(await peat('restore', 'orders', 'orders-old', '--at', '16/1', '--keep-as', 'orders-before')).toBe(1)
+    expect(lines.join('\n')).toContain('--from and --keep-as are for peat restore <db> --in-place')
+    expect(k.get(DB, 'databases', 'shop', 'orders-old')).toBeUndefined()
+    // the way back without a moment needs --from: a restore of its own history still needs one
+    expect(await peat('restore', 'orders', '--in-place', '--yes')).toBe(1)
+  })
   test('close and open change the spec and wait for the phase', async () => {
     made('orders')
     setTimeout(() => { k.get(DB, 'databases', 'shop', 'orders').status.phase = 'Closed' }, 20)

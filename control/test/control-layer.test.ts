@@ -3453,6 +3453,130 @@ describe('a reset to the parent and a restore in place', () => {
     expect(held()).toEqual([`orders@${first.timeline}`])
   })
 
+  test('a restore in place that keeps what it replaces: the timeline it left is a database of its own under the name asked for (asleep, its own address and port, the root\'s login); the restored database is as without it, and nothing is held', async () => {
+    put('orders', {}, { timeline: parentTl, record: { mode: 'primary', root: true, parent: '', from: '', port: 15020 } })
+    world.lsnOf.set(parentTl, { kind: 'present', lsn: '0/5000000' })
+    ask('orders', { restore: { id: 'r1', source: 'orders', at: '2026-12-01T09:30:00.000Z', preserveAs: 'orders-before' } })
+    await pass()
+    const s = obj('orders').status
+    expect(s).toMatchObject({ phase: 'Ready', answered: { restore: 'r1' }, record: { root: true, port: 15020 }, repoint: { kind: 'restore', state: 'done', lsn: '0/5000000', fromTimeline: parentTl, preservedAs: 'orders-before' } })
+    expect(s.timeline).not.toBe(parentTl)
+    expect(s.message).toContain('what it replaced is kept as the database orders-before')
+    const kept = obj('orders-before')
+    // the object is a branch's, marked as the copy of orders' restore, released from the mark that kept the loop away while its record was written
+    expect(kept.spec).toEqual({ pgVersion: 19, parent: 'orders' })
+    expect(kept.metadata.annotations).toEqual({ 'peat.zabaca.com/preserved-by': 'orders' })
+    expect(kept.metadata.finalizers).toEqual(['peat.zabaca.com/storage'])
+    // exactly the state it replaced: the timeline orders had, in its tenant, asleep
+    expect(kept.status).toMatchObject({ tenant, timeline: parentTl, pgVersion: 19, phase: 'Ready', awake: false, record: { mode: 'primary', root: false, parent: 'orders', from: 'orders' } })
+    // a route of its own, not orders'
+    expect(kept.status.record.port).toBeNumber()
+    expect(kept.status.record.port).not.toBe(15020)
+    expect(cm('db-orders-before').data).toMatchObject({ tenant, timeline: parentTl, parent: 'orders', from: 'orders', root: 'false', mode: 'primary', namespace: 'shop', port: String(kept.status.record.port) })
+    expect(api.get('v1', 'services', (await import('../src/control/config')).DB_NS, 'orders-before')).toBeDefined()
+    // no hold: the timeline is named by a database, and it is the new one's ancestor
+    expect(held()).toEqual([])
+    expect(world.created).toEqual([{ new_timeline_id: s.timeline, ancestor_timeline_id: parentTl, ancestor_start_lsn: '0/5000000', pg_version: 19 }])
+    // a pass later nothing changes: not made again, not asked again
+    await pass()
+    expect(world.created).toHaveLength(1)
+    expect(obj('orders-before').status.timeline).toBe(parentTl)
+    expect(cm('repoint-orders')).toBeUndefined()
+  })
+
+  test('the way back: a restore of the database whose source is the copy it kept puts the name on a new timeline made from the copy as it stands; the copy stays, and what the way back replaces is held, or kept in its turn', async () => {
+    put('orders', {}, { timeline: parentTl, record: { mode: 'primary', root: true, parent: '', from: '', port: 15020 } })
+    world.lsnOf.set(parentTl, { kind: 'present', lsn: '0/5000000' })
+    ask('orders', { restore: { id: 'r1', source: 'orders', at: '2026-12-01T09:30:00.000Z', preserveAs: 'orders-before' } })
+    await pass()
+    const restored = obj('orders').status
+    // without a name to keep what it replaces, the way back holds it (as a second restore does): the writes since the restore are not lost the moment it is asked
+    ask('orders', { restore: { id: 'r2', source: 'orders-before' } })
+    await pass()
+    const back = obj('orders').status
+    expect(back).toMatchObject({ phase: 'Ready', answered: { restore: 'r2' }, record: { root: true, port: 15020 }, repoint: { kind: 'restore', state: 'done', source: 'orders-before', fromTimeline: restored.timeline } })
+    expect(back.repoint.at).toBeUndefined()
+    expect(back.repoint.preservedAs).toBeUndefined()
+    // a branch of the copy's head: no moment asked for, so none is sent
+    expect(world.created[1]).toEqual({ new_timeline_id: back.timeline, ancestor_timeline_id: parentTl, pg_version: 19 })
+    expect(back.timeline).not.toBe(restored.timeline)
+    expect(held()).toEqual([`orders@${restored.timeline}`])
+    expect(obj('orders-before').status).toMatchObject({ timeline: parentTl, phase: 'Ready' })
+    // asked to keep what it replaces, the way back keeps it as a database in its turn (the way back from the way back)
+    ask('orders', { restore: { id: 'r3', source: 'orders-before', preserveAs: 'orders-after' } })
+    await pass()
+    const third = obj('orders').status
+    expect(third).toMatchObject({ answered: { restore: 'r3' }, repoint: { state: 'done', preservedAs: 'orders-after', fromTimeline: back.timeline } })
+    expect(obj('orders-after').status).toMatchObject({ timeline: back.timeline, record: { parent: 'orders', from: 'orders' } })
+    expect(held()).toEqual([`orders@${restored.timeline}`])
+    expect(obj('orders-before').status.timeline).toBe(parentTl)
+  })
+
+  test('a restore of a database with a parent keeps what it replaced the same way: not held, named by the copy, the copy of a branch using the root\'s login', async () => {
+    family()
+    world.lsnOf.set(childTl, { kind: 'present', lsn: '0/7000000' })
+    ask('orders-dev', { restore: { id: 'r1', source: 'orders-dev', at: '2026-12-01T09:30:00.000Z', preserveAs: 'orders-dev-before' } })
+    await pass()
+    expect(obj('orders-dev').status).toMatchObject({ answered: { restore: 'r1' }, repoint: { state: 'done', preservedAs: 'orders-dev-before', fromTimeline: childTl } })
+    expect(obj('orders-dev-before').status).toMatchObject({ tenant, timeline: childTl, record: { root: false, parent: 'orders', from: 'orders-dev' } })
+    expect(obj('orders-dev-before').spec).toEqual({ pgVersion: 19, parent: 'orders-dev' })
+    expect(held()).toEqual([])
+    // the same restore without a name holds what it replaced, as a reset does
+    family()
+    ask('orders-dev', { restore: { id: 'r2', source: 'orders-dev', at: '2026-12-01T09:30:00.000Z' } })
+    await pass()
+    expect(held()).toEqual([`orders-dev@${childTl}`])
+  })
+
+  test('a name taken after the request was read (a person\'s Database made meanwhile): no copy is made and nothing of that Database is touched; the timeline is held, the status says so, and the database is not left shut', async () => {
+    family()
+    world.lsnOf.set(childTl, { kind: 'present', lsn: '0/7000000' })
+    const stop = repoint.repointIo.stop
+    repoint.repointIo.stop = async (name: string) => { await stop(name); put('orders-dev-before', {}, { timeline: 'f'.repeat(32), record: { mode: 'primary', root: true, parent: '', from: '', port: 15099 } }) }
+    ask('orders-dev', { restore: { id: 'r1', source: 'orders-dev', at: '2026-12-01T09:30:00.000Z', preserveAs: 'orders-dev-before' } })
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', answered: { restore: 'r1' }, repoint: { state: 'done' } })
+    expect(s.repoint.preservedAs).toBeUndefined()
+    expect(s.message).toContain('orders-dev-before was taken before the switch ended, so no copy was made')
+    expect(held()).toEqual([`orders-dev@${childTl}`])
+    expect(obj('orders-dev-before').status.timeline).toBe('f'.repeat(32))
+    expect(obj('orders-dev-before').metadata.annotations).toBeUndefined()
+  })
+
+  test('a copy that could not be made after the switch is tried again with the same timeline and made once: the database stays on the new timeline, shut, until it is', async () => {
+    family()
+    world.lsnOf.set(childTl, { kind: 'present', lsn: '0/7000000' })
+    api.forcedOnce.set(`POST ${(await import('../src/records')).DB_API}/namespaces/shop/databases`, { status: 500, json: { message: 'the API server is away' } })
+    ask('orders-dev', { restore: { id: 'r1', source: 'orders-dev', at: '2026-12-01T09:30:00.000Z', preserveAs: 'orders-dev-before' } })
+    await pass()
+    const failed = obj('orders-dev').status
+    expect(failed).toMatchObject({ phase: 'Restoring', repoint: { state: 'recoverable-failure' } })
+    expect(failed.timeline).not.toBe(childTl)
+    expect(held()).toEqual([])
+    expect(obj('orders-dev-before')).toBeUndefined()
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', timeline: failed.timeline, answered: { restore: 'r1' }, repoint: { state: 'done', preservedAs: 'orders-dev-before' } })
+    expect(obj('orders-dev-before').status.timeline).toBe(childTl)
+    expect(world.created).toHaveLength(1)
+    expect(held()).toEqual([])
+    expect(api.all('databases').filter((o) => o.metadata.name === 'orders-dev-before')).toHaveLength(1)
+  })
+
+  test('a restore that cannot keep its copy is refused before anything changes: the name is taken, so the database is never shut and no timeline is made', async () => {
+    put('orders', {}, { timeline: parentTl, record: { mode: 'primary', root: true, parent: '', from: '', port: 15020 } })
+    put('orders-before', {}, { timeline: 'f'.repeat(32), record: { mode: 'primary', root: true, parent: '', from: '', port: 15099 } })
+    world.lsnOf.set(parentTl, { kind: 'present', lsn: '0/5000000' })
+    ask('orders', { restore: { id: 'r1', source: 'orders', at: '2026-12-01T09:30:00.000Z', preserveAs: 'orders-before' } })
+    await pass()
+    expect(obj('orders').status).toMatchObject({ phase: 'Ready', timeline: parentTl, answered: { restore: 'r1' }, repoint: { state: 'refused' } })
+    expect(obj('orders').status.message).toContain("preserveAs orders-before is already a database's name")
+    expect(world.created).toEqual([])
+    expect(world.stops).toEqual([])
+    expect(obj('orders-before').status.timeline).toBe('f'.repeat(32))
+  })
+
   test('a moment the history does not hold: the restore is refused, nothing is switched and the database was never shut', async () => {
     put('orders', {}, { timeline: parentTl, record: { mode: 'primary', root: true, parent: '', from: '', port: 15020 } })
     world.lsnOf.set(parentTl, { kind: 'future' })

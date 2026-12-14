@@ -285,11 +285,12 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
     moveBack: str('Go back to the version the last move came from, while its old copy is kept: refused when the database was written since the move (a new value asks again).'),
     rollover: str('Replace its running compute now by a warm one (a new value asks again; peat rollover <name> sets it), at any hour. It waits for a free machine and for a moment with no long transaction; one that ends well clears the failures and the stop counted against the database (one that is only put off clears nothing). A database with unlogged tables that hold rows is not rolled unless the value ends in " unlogged" (peat rollover <name> --unlogged): their rows are in no log, and come up empty.'),
     reset: str('Reset a child to its parent\'s current head, retaining the database name, address, port and login.'),
-    restore: obj('Restore this database from a point in its own history, retaining its connection identity.', {
+    restore: obj('Restore this database in place from a point in its own history, or from a copy one of its own restores kept, retaining its connection identity.', {
       id: str('The operation id.'),
-      source: str('The source database. The first version supports self-restore only.', { pattern: DATABASE_NAME }),
-      at: str('The RFC 3339 timestamp or LSN (X/Y) to restore to.'),
-    }, { required: ['id', 'source', 'at'] }),
+      source: str('The source database: this database itself, or a copy that one of its own restores kept with preserveAs (the way back from that restore). Any other is refused.', { pattern: DATABASE_NAME }),
+      at: str('The RFC 3339 timestamp or LSN (X/Y) to restore to. Required when the source is this database; with a kept copy as the source, none restores to the copy as it stands.'),
+      preserveAs: str('A new database name: what the restore replaces is kept under it, as a database of its own with no compute until a client connects, so the restore can be undone (a later restore of this database with that name as its source brings it back). The name must be free, or the request is refused before anything changes. The copy is never deleted by the platform: delete it when it is not wanted (its data is then held for databases.deleteHold). None: what was written after the restore point stays in storage but is reached by no time or log position.', { pattern: DATABASE_NAME }),
+    }, { required: ['id', 'source'] }),
   }),
 }, rules(
   ['!has(self.at) || has(self.parent)', 'at is the moment of a parent: name the parent'],
@@ -360,6 +361,7 @@ export const databaseStatus: Schema = obj('The database as it is.', {
     fromTimeline: str('The timeline replaced.'),
     toTimeline: str('The replacement timeline.'),
     lsn: str('The resolved restore LSN, when a point was resolved.'),
+    preservedAs: str('The database that keeps what a restore replaced (its preserveAs), once it is made; none when no copy was asked for or the name was taken before the switch ended (the message says, and the timeline is held as a reset\'s is).'),
     message: str('What happened.'),
   }),
   move: obj('The move to a newer Postgres version under way, or the last one (or the last rehearsal).', {
@@ -426,7 +428,7 @@ export interface DatabaseSpec {
   keepOldFor: string
   moveVerify?: 'counts' | 'full'
   rollover?: { automatic?: boolean }
-  requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; rollover?: string; reset?: string; restore?: { id: string; source: string; at: string } }
+  requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; rollover?: string; reset?: string; restore?: { id: string; source: string; at?: string; preserveAs?: string } }
 }
 export interface ObjectMeta { name: string; namespace?: string; uid?: string; generation?: number; resourceVersion?: string; labels?: Record<string, string>; annotations?: Record<string, string>; finalizers?: string[]; deletionTimestamp?: string; creationTimestamp?: string }
 export interface Platform { apiVersion: typeof API_VERSION; kind: 'Platform'; metadata: ObjectMeta; spec: PlatformSpec; status?: Record<string, unknown> }
