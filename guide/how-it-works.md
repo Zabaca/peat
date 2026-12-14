@@ -49,9 +49,10 @@ machine of its own, so the third goes on a machine outside the platform's (`spec
 may not share a pageserver's machine, goes on another machine outside it (`spec.controller.outside`, the node of a control plane, say).
 Nothing else of the platform is ever placed on either: they carry no machine label, and a pod is placed on them by the machine's name
 alone. The same two machines are witnesses when the control layer decides a platform machine is dead: it probes them with the platform's
-machines and does not declare anything dead when half or more of all of them fail at once, so with two machines and two witnesses it
-still declares one of the two dead within seconds (a witness that is itself unreachable only holds that back, never causes it), and it
-never declares a witness dead or taints it. The cost against three machines of the platform's own is what lives outside: the controller
+machines and does not declare anything dead when half or more of the machines fail at once. It reads that rule twice and either reading
+lets a declaration through: over the platform's machines alone (as with no witness), or over all of them. So with two machines and two
+witnesses it still declares one of the two dead within seconds, and a witness that is down never stops a declaration that three machines
+of the platform's own would make; it can only help. It never declares a witness dead or taints it. The cost against three machines of the platform's own is what lives outside: the controller
 and the keeper there are the platform's to keep running, the loss of one platform machine puts that outside keeper on the write path
 (a commit then waits on it), and a keeper on a machine gone for half an hour is not replaced when no other platform machine is free of a
 member, so the platform runs on the two that are left until the machine returns.

@@ -217,7 +217,7 @@ export function replacementPool(platform: MachineRecord[], lostNode: string, kee
 }
 /**
  * The group a seeding makes (after a total loss, or at the platform's first start): the configured members, one per platform machine, except that when a keeper machine is ready its member replaces the LAST configured one
- * (the configured order puts the controller's machine last: two members on the platform's machines where the pageservers are, one on the keeper machine). With no keeper machine ready, or none configured, the group is the configured one.
+ * (the configured order puts the third slot last: where the platform has two machines of its own, or the third is gone, the slot is one the keeper machine takes, so the group is two members on the platform's machines and one on the keeper machine). With no keeper machine ready, or none configured, the group is the configured one.
  */
 export function seedGroup(configured: { id: number; node: string }[], keeperMachines: readonly string[], keeperReady: readonly string[]): { id: number; node: string }[] {
   const keeper = keeperMachines.find((m) => keeperReady.includes(m))
@@ -594,26 +594,37 @@ export function certNeedsReload(o: { notBeforeMs: number; startedAtMs: number; n
 /** What a round of probes keeps of one machine: the answers in a row, and for a platform machine whether it is declared dead. */
 export interface Probed { fails: number; oks: number }
 export interface ProbedPlatform extends Probed { dead: boolean }
+/** A witness also keeps whether it is down (`DEAD_AFTER` failed rounds in a row), for the log and the metric: it is never declared dead. */
+export interface ProbedWitness extends Probed { down: boolean }
 /**
  * One round of the kubelet probes. `answers` are each machine's answer of this round, the platform's and the witnesses' (the machines
  * outside the platform's that the control layer also probes: a keeper's outside machine, the controller's), in the order of the lists.
- * A platform machine is declared dead after `deadAfter` failed rounds in a row, unless half or more of ALL the machines probed fail at
- * once ("everything is down" is more likely this program's own network than every machine): a witness counts in that rule, so a platform
- * of two machines with two witnesses can still declare one of the two dead, and a witness that fails can only stop a declaration, never cause
- * one. A witness is never declared dead and so never tainted. The states are updated in place; the machines newly declared dead and the
- * ones that answer again are returned, for the log and the taint.
+ * A platform machine is declared dead after `deadAfter` failed rounds in a row, unless half or more of the machines fail at once
+ * ("everything is down" is more likely this program's own network than every machine). That rule is read twice and either reading
+ * lets the declaration through: over the platform's machines alone (as it was before witnesses), or over all the machines probed, the
+ * witnesses too. So a witness can only help: with two platform machines and two witnesses that answer, one lost machine is declared
+ * (it is one of four, where it is half of two); a witness that is down never stops a declaration the platform's machines alone allow
+ * (three platform machines, one lost, the keeper machine off). A witness is never declared dead and so never tainted. The states are updated in
+ * place; the machines newly declared dead and the ones that answer again, and the witnesses newly down and answering again, are
+ * returned, for the log and the taint.
  */
-export function judgeProbes<P extends ProbedPlatform>(platform: P[], witnesses: Probed[], answers: { platform: boolean[]; witnesses: boolean[] }, deadAfter: number): { declared: P[]; recovered: P[] } {
-  const failing = answers.platform.filter((a) => !a).length + answers.witnesses.filter((a) => !a).length
-  const all = platform.length + witnesses.length
-  witnesses.forEach((w, i) => { if (answers.witnesses[i]) { w.fails = 0; w.oks++ } else { w.oks = 0; w.fails++ } })
+export function judgeProbes<P extends ProbedPlatform, W extends ProbedWitness>(platform: P[], witnesses: W[], answers: { platform: boolean[]; witnesses: boolean[] }, deadAfter: number): { declared: P[]; recovered: P[]; witnessesDown: W[]; witnessesUp: W[] } {
+  const failingPlatform = answers.platform.filter((a) => !a).length
+  const failingAll = failingPlatform + answers.witnesses.filter((a) => !a).length
+  const allowed = failingPlatform * 2 < platform.length || failingAll * 2 < platform.length + witnesses.length
+  const witnessesDown: W[] = [], witnessesUp: W[] = []
+  witnesses.forEach((w, i) => {
+    if (answers.witnesses[i]) { w.fails = 0; w.oks++ } else { w.oks = 0; w.fails++ }
+    if (!w.down && w.fails >= deadAfter) { w.down = true; witnessesDown.push(w) }
+    else if (w.down && w.oks >= deadAfter) { w.down = false; witnessesUp.push(w) }
+  })
   const declared: P[] = [], recovered: P[] = []
   platform.forEach((s, i) => {
     if (answers.platform[i]) { s.fails = 0; s.oks++ } else { s.oks = 0; s.fails++ }
-    if (!s.dead && s.fails >= deadAfter && failing * 2 < all) { s.dead = true; declared.push(s) }
+    if (!s.dead && s.fails >= deadAfter && allowed) { s.dead = true; declared.push(s) }
     else if (s.dead && s.oks >= deadAfter) { s.dead = false; recovered.push(s) }
   })
-  return { declared, recovered }
+  return { declared, recovered, witnessesDown, witnessesUp }
 }
 
 // ---- the control layer's memory (2026-11-21: every control pod grew about 10 MiB an hour until the follower was OOM-killed at 256 MiB)
