@@ -13,6 +13,7 @@ import { makeMissing, newCa, newLeaf } from '../src/operator/keys'
 import { computeImagesOf } from '../src/operator/upgrade'
 import { CACHE_FOLLOWS_MARK, quantityBytes } from '../src/usage'
 import { FakeKube } from './fake-kube'
+import { controlSource } from './control-source'
 import { judgeProbes, leaseWaitS } from '../src/storage-spec'
 import { CARRY_ALL_CHUNKS, frameList, LFC_FOLDER, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES, lfcObjectKey, unframeList } from '../src/lfc'
 
@@ -4661,36 +4662,39 @@ describe('the control layer on named machines: what each pod reads from its envi
     if (!('spec' in c)) throw new Error(c.errors.join('; '))
     return resolve(p as any, c.spec, { pageservers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }], safekeepers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }, { id: 3, node: 'outside-1' }], controller: 'control-plane-1' })
   })()
-  const podOn = (node: string | undefined, env: Record<string, string> = {}, rendered = controlEnv(on)): { witnesses: string[]; count: boolean; wait: number } => {
+  const podOn = (node: string | undefined, env: Record<string, string> = {}, rendered = controlEnv(on)): { witnesses: string[]; off: boolean; wait: number } => {
     const vars = Object.fromEntries(rendered.filter((e) => e.value !== undefined).map((e) => [e.name, e.value!]))
-    const script = "const c = await import('./src/control/config'); const l = await import('./src/control/leader'); console.log(JSON.stringify({ witnesses: c.WITNESS_MACHINES, count: c.COUNT_WITNESSES, wait: l.LEASE_WAIT_S }))"
+    const script = "const c = await import('./src/control/config'); const l = await import('./src/control/leader'); console.log(JSON.stringify({ witnesses: c.WITNESS_MACHINES, off: c.OFF_PLATFORM, wait: l.LEASE_WAIT_S }))"
     const out = Bun.spawnSync([process.execPath, '-e', script], { cwd: join(import.meta.dir, '..'), env: { ...vars, KEY_DIR: dir, ...(node ? { NODE_NAME: node } : {}), ...env }, stdout: 'pipe', stderr: 'pipe' })
     if (out.exitCode !== 0) throw new Error(out.stderr.toString())
     return JSON.parse(out.stdout.toString())
   }
-  test('the machines named are no witnesses, and a pod on one reads the "everything is down" rule over the platform\'s machines alone: the machines it probes are on its own side of a cut as it is', () => {
+  test('the machines named are no witnesses, and a pod on one is off the platform: it counts the witnesses only while a platform machine answers it, as the machines it probes are on its own side of a cut as it is', () => {
     // the keeper's machine and the controller's are still probed (and told when they stop answering), except the machine the pod is on, which always answers its own probe
     expect(podOn('control-plane-1').witnesses).toEqual(['outside-1'])
     expect(podOn('vm-1').witnesses).toEqual(['outside-1', 'control-plane-1'])
     // neither names the other control machine: it would answer exactly when this pod is cut from the platform
-    for (const node of ['control-plane-1', 'vm-1']) { expect(podOn(node).witnesses).not.toContain('vm-1'); expect(podOn(node).count).toBe(false) }
+    for (const node of ['control-plane-1', 'vm-1']) { expect(podOn(node).witnesses).not.toContain('vm-1'); expect(podOn(node).off).toBe(true) }
     // a control layer on the platform's machines (no machine named): the witnesses are counted, as before
-    expect(podOn('machine-1', {}, controlEnv(r)).count).toBe(true)
+    expect(podOn('machine-1', {}, controlEnv(r)).off).toBe(false)
     expect(podOn('machine-1', {}, controlEnv(r)).witnesses).toEqual(['outside-1', 'control-plane-1'])
   })
-  test('the cut: a pod of the control layer that reaches its own side of the network and no platform machine declares none dead, with every witness answering', () => {
+  test('the cut, and the loss, as a pod on a control machine reads them: with every platform machine failing and every witness answering nothing is declared; with one platform machine of two lost, the lost one is', () => {
     // the program as a pod on vm-1 reads it (the keeper's and the controller's machines answer: they are on its side), against the machines it probes as the platform's
     const pod = podOn('vm-1')
-    const m = [{ fails: 0, oks: 0, dead: false }, { fails: 0, oks: 0, dead: false }]
-    const w = [...pod.witnesses, 'a-third-witness'].map(() => ({ fails: 0, oks: 0, down: false }))
-    const declared: unknown[] = []
-    for (let i = 0; i < 6; i++) declared.push(...judgeProbes(m, w, { platform: [false, false], witnesses: w.map(() => true) }, 3, pod.count).declared)
-    expect(declared).toEqual([])
+    const state = () => ({ m: [{ fails: 0, oks: 0, dead: false }, { fails: 0, oks: 0, dead: false }], w: [...pod.witnesses, 'a-third-witness'].map(() => ({ fails: 0, oks: 0, down: false })) })
+    const rounds = (s: ReturnType<typeof state>, platformAnswers: boolean[], offPlatform: boolean) => {
+      const declared: unknown[] = []
+      for (let i = 0; i < 6; i++) declared.push(...judgeProbes(s.m, s.w, { platform: platformAnswers, witnesses: s.w.map(() => true) }, 3, offPlatform).declared)
+      return declared
+    }
+    // the total cut
+    expect(rounds(state(), [false, false], pod.off)).toEqual([])
     // the same cut read as a pod on the platform's machines does (witnesses counted) is what would have declared both
-    const m2 = [{ fails: 0, oks: 0, dead: false }, { fails: 0, oks: 0, dead: false }]
-    const w2 = w.map(() => ({ fails: 0, oks: 0, down: false }))
-    for (let i = 0; i < 6; i++) declared.push(...judgeProbes(m2, w2, { platform: [false, false], witnesses: w2.map(() => true) }, 3, true).declared)
-    expect(declared).toHaveLength(2)
+    expect(rounds(state(), [false, false], false)).toHaveLength(2)
+    // a lost machine, the other answering: declared (the platform of two machines, the keepers and the controller outside)
+    const lost = state()
+    expect(rounds(lost, [true, false], pod.off)).toEqual([lost.m[1]])
   })
   test('the first machine named is preferred to act: its pod waits for nothing and the other waits the few seconds more; with none named nobody waits', () => {
     expect(podOn('control-plane-1').wait).toBe(0)
@@ -4777,6 +4781,79 @@ describe('the lease of the acting control layer, with a machine preferred', () =
       expect(leader.isLeader).toBe(true)
       expect(lease().spec.holderIdentity).toBe(leader.ME)
     } finally { console.log = log }
+  })
+  describe('a lease given up (the acting pod told to stop)', () => {
+    const quiet = async <T>(f: () => Promise<T>): Promise<T> => { const log = console.log; console.log = () => {}; try { return await f() } finally { console.log = log } }
+    afterEach(() => { leader.election.stopping = false })
+    test('the holder empties the lease and stops acting; it is released only by the pod that holds it', async () => {
+      await quiet(() => leader.leaderTick(0))
+      expect(leader.isLeader).toBe(true)
+      expect(await quiet(() => leader.releaseLease(NSP, 'peat-control-leader', 'someone-else'))).toBe(false)
+      expect(lease().spec.holderIdentity).toBe(leader.ME)
+      leader.election.stopping = false
+      expect(await quiet(() => leader.releaseLease(NSP, 'peat-control-leader', leader.ME))).toBe(true)
+      expect(lease().spec.holderIdentity).toBe('')
+      expect(leader.isLeader).toBe(false)
+      expect(leader.leaseHeld()).toBe(false)
+    })
+    test('a pod that is going does not take the lease back at its next tick', async () => {
+      await quiet(() => leader.leaderTick(0))
+      await quiet(() => leader.releaseLease())
+      now += 2000
+      await quiet(() => leader.leaderTick(0))
+      expect(leader.isLeader).toBe(false)
+      expect(lease().spec.holderIdentity).toBe('')
+    })
+    test('the other pod takes an empty lease at its first look when it is the preferred one, and the pod of another machine after the wait, neither after the ten seconds', async () => {
+      holdAt('')
+      // the preferred pod: at once
+      expect(await take('on-cp', 0)).toBe(true)
+      expect(lease().spec.holderIdentity).toBe('on-cp')
+      // the other pod, in a process of its own: not at the first look, not at 4.9 s, at 5 s (and 5 s is half of the ten a held lease takes, plus the wait)
+      holdAt(''); leader.leaseSeen.clear()
+      expect(await take('on-vm', 5)).toBe(false)
+      now += 4900
+      expect(await take('on-vm', 5)).toBe(false)
+      now += 100
+      expect(await take('on-vm', 5)).toBe(true)
+      expect(lease().spec.holderIdentity).toBe('on-vm')
+    })
+    test('a lease with a holder that has not renewed is still waited out for the ten seconds: only an empty one is taken at once', async () => {
+      holdAt('gone')
+      expect(await take('on-cp', 0)).toBe(false)
+      now += 5000
+      expect(await take('on-cp', 0)).toBe(false)
+      now += 5100
+      expect(await take('on-cp', 0)).toBe(true)
+    })
+    test('the end to end: the acting pod is told to stop and gives the lease up inside the time it has, the process exits, and the other pod acts at its next tick', async () => {
+      await quiet(() => leader.leaderTick(0))
+      const term: Record<string, () => void> = {}
+      let exited: number | undefined
+      leader.releaseOnTerm({ once: (sig, f) => { term[sig] = f } }, (c) => { exited = c })
+      term['SIGTERM']!()
+      for (let i = 0; i < 50 && exited === undefined; i++) await new Promise((res) => setTimeout(res, 10))
+      expect(exited).toBe(0)
+      expect(lease().spec.holderIdentity).toBe('')
+      now += 2000
+      expect(await take('on-cp', 0)).toBe(true)
+    })
+    test('an API server that does not answer does not keep the pod: it exits when the time it gives is over, the lease as it was', async () => {
+      await quiet(() => leader.leaderTick(0))
+      const real = api.request.bind(api)
+      api.request = () => new Promise(() => {})
+      let exited: number | undefined
+      leader.releaseOnTerm({ once: (_s, f) => f() }, (c) => { exited = c }, 50)
+      for (let i = 0; i < 50 && exited === undefined; i++) await new Promise((res) => setTimeout(res, 10))
+      api.request = real
+      expect(exited).toBe(0)
+      expect(lease().spec.holderIdentity).toBe(leader.ME)
+    })
+    test('the program wires it: control.ts asks for it once, after the election starts', () => {
+      const src = controlSource()
+      expect(src.match(/releaseOnTerm\(\)/g)).toHaveLength(1)
+      expect(src.indexOf("loop('leader election'")).toBeLessThan(src.indexOf('releaseOnTerm()'))
+    })
   })
   test('the default is the election as it was: no wait, the lease is made at the first look', async () => {
     const log = console.log; console.log = () => {}
@@ -4905,6 +4982,42 @@ describe('the acting control layer: the renew deadline and the label the Service
       await tick()
       expect(await label()).toEqual([`${leader.ME} unlabelled`])
       expect(labelOf(leader.ME)).toBeUndefined()
+    })
+    test('a pod whose container restarted in the acting pod keeps its label until its first renew has returned: nothing is taken off before the election has ticked', async () => {
+      pod(leader.ME, true); pod('control-other')
+      holdAt(leader.ME)
+      now += leader.RENEW_DEADLINE_MS + 1; leader.leaseHeld(); leader.election.ticked = false
+      expect(leader.isLeader).toBe(false)
+      expect(await label()).toEqual([])
+      expect(labelOf(leader.ME)).toBe('true')
+      // the first renew returns, the lease is still its own: the label stays
+      await tick()
+      expect(leader.isLeader).toBe(true)
+      expect(await label()).toEqual([])
+      expect(labelOf(leader.ME)).toBe('true')
+    })
+    test('a restarted pod whose lease went to the other meanwhile loses its label when its first tick says so', async () => {
+      pod(leader.ME, true); pod('control-other', true)
+      holdAt('control-other')
+      // (this program's memory is a fresh container's: not acting, and its election has not ticked)
+      await tick(); leader.election.ticked = false
+      expect(leader.isLeader).toBe(false)
+      expect(await label()).toEqual([])
+      await tick()
+      expect(await label()).toEqual([`${leader.ME} unlabelled`])
+      expect(labelOf('control-other')).toBe('true')
+    })
+    test('the acting pod that loses the lease between two patches does not patch another pod after it: the lease is looked at again before each', async () => {
+      pod(leader.ME); pod('stale-a', true); pod('stale-b', true)
+      await tick()
+      const real = api.request.bind(api)
+      // the first patch is slow: by the time it returns the last renew is older than the deadline
+      api.request = async (m: string, path: string, body?: unknown, ct?: string) => { const r = await real(m, path, body, ct); if (m === 'PATCH') now += leader.RENEW_DEADLINE_MS + 1; return r }
+      const did = await label()
+      api.request = real
+      expect(did).toEqual([`${leader.ME} labelled`])
+      expect(labelOf('stale-a')).toBe('true')
+      expect(labelOf('stale-b')).toBe('true')
     })
     test('the renew deadline takes the label off too: an acting pod that cannot renew has no label a second later, with no tick returning', async () => {
       pod(leader.ME); pod('control-other')

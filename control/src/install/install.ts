@@ -14,6 +14,8 @@
 // in the database's own namespace) and every other right only in the platform's four namespaces (bound there by this file, `--namespaces`
 // when the Platform names its own); exec only in the compute namespace, to grant it; and on admission policies only those it makes, by
 // name. The guards it installs hold the control layer, the platform's piece with node rights.
+// Re-applied with each release: a Platform that uses a right a release added (control.outside: patch on pods in the platform namespace) needs the
+// install file of that release applied first, or the API server refuses the control layer's Role.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { crds } from '../api/crds'
@@ -42,6 +44,7 @@ export const OPERATOR_POLICIES = [NODE_POLICY, STATEFULSET_POLICY, SERVICE_POLIC
 export const SECRETS_ROLE = 'peat-operator-secrets'
 export const EXEC_ROLE = 'peat-operator-exec'
 export const STATS_TOKEN_ROLE = 'peat-operator-stats-token'
+export const POD_PATCH_ROLE = 'peat-operator-pod-patch'
 
 /** The address ranges the operator may reach the API server at: any, on its usual ports, unless the install names them (--api-server). */
 export const ANY_API_SERVER = ['0.0.0.0/0']
@@ -68,7 +71,7 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
         // Secrets anywhere: read, made and patched only (each database's login, published in its own namespace and removed with it by its
         // owner reference); every other right on Secrets is a Role's in the platform's own namespaces (below)
         { apiGroups: [''], resources: ['secrets'], verbs: ['get', 'create', 'patch'] },
-        // pods: read, and deleted (an upgrade restarts a pageserver by deleting its pod); the operator makes none. patch on nodes: the control layer's grant, held so it can be given
+        // pods: read, and deleted (an upgrade restarts a pageserver by deleting its pod); the operator makes none and patches none (patch is held in the platform namespace alone, below). patch on nodes: the control layer's grant, held so it can be given
         { apiGroups: [''], resources: ['pods'], verbs: ['get', 'list', 'watch', 'delete'] },
         { apiGroups: [''], resources: ['nodes'], verbs: ['get', 'list', 'watch', 'patch'] },
         // a node's stats, as its kubelet gives them: held so that it can be given to the account peat-stats (what the control layer shows a kubelet)
@@ -99,6 +102,11 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
     // a kubelet that token, never its own); no other account's token, in no other namespace
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(STATS_TOKEN_ROLE), rules: [{ apiGroups: [''], resources: ['serviceaccounts/token'], resourceNames: [STATS_ACCOUNT], verbs: ['create'] }] },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'RoleBinding', metadata: meta(STATS_TOKEN_ROLE, ns.platform), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: STATS_TOKEN_ROLE }, subjects: [subject] },
+    // patch on pods, in the platform namespace only: held so that the control layer can be given it there (control.outside: the acting pod labels
+    // itself, which the Service of the control layer selects by). The operator patches no pod: its own pod rule (above) has no patch, as the API
+    // server refuses a grant of a right the granter does not hold, and this is the narrowest place to hold it.
+    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(POD_PATCH_ROLE), rules: [{ apiGroups: [''], resources: ['pods'], verbs: ['patch'] }] },
+    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'RoleBinding', metadata: meta(POD_PATCH_ROLE, ns.platform), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: POD_PATCH_ROLE }, subjects: [subject] },
     // exec, in the compute namespace only: held so that a move's grant to the control layer can be given; the operator runs none (below).
     // And the resize of a pod there, held for the same reason: the control layer changes a running compute's memory, the operator none.
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(EXEC_ROLE), rules: [{ apiGroups: [''], resources: ['pods/exec'], verbs: ['create', 'get'] }, { apiGroups: [''], resources: ['pods/resize'], verbs: ['patch'] }] },

@@ -82,17 +82,50 @@ export async function acquireLease(ns: string, name: string, holder: string, dur
   const seen = leaseSeen.get(key)
   if (!seen || seen.rv !== rv) leaseSeen.set(key, { rv, at: Date.now() })
   const mine = l.spec.holderIdentity === holder
-  if (!mine && Date.now() - leaseSeen.get(key)!.at <= (durS + waitS) * 1000) return false
+  // a lease its holder gave up (an empty holder: `releaseLease`) is taken at once, after the preference's wait alone; any other not mine, when it has not changed for `durS` besides
+  const released = !l.spec.holderIdentity
+  if (!mine) {
+    const since = Date.now() - leaseSeen.get(key)!.at
+    if (released ? since < waitS * 1000 : since <= (durS + waitS) * 1000) return false
+  }
   const next = { ...l, spec: { ...l.spec, holderIdentity: holder, leaseDurationSeconds: durS, renewTime: micro(), ...(mine ? {} : { acquireTime: micro(), leaseTransitions: (l.spec.leaseTransitions ?? 0) + 1 }) } }
   const r = await kube('PUT', `${path}/${name}`, next) // carries the resourceVersion read above: refused if anyone wrote since
   if (r.status >= 300) return false
   leaseSeen.set(key, { rv: r.json.metadata.resourceVersion, at: Date.now() })
   return true
 }
+/**
+ * Gives the Lease up when this pod is told to stop (SIGTERM: a drain, a rollout, a delete): the holder is emptied, so the other pod takes it at
+ * its next tick (after the preference's wait, for a pod that is not on the preferred machine) and does not wait the lease's ten seconds out. Only
+ * the pod that holds it releases it, on the version it read (the API refuses the write if anyone wrote since); this pod stops acting first.
+ * Returns whether a lease was released.
+ */
+export async function releaseLease(ns = NS, name = 'peat-control-leader', holder = ME): Promise<boolean> {
+  isLeader = false
+  election.stopping = true
+  const path = `/apis/coordination.k8s.io/v1/namespaces/${ns}/leases/${name}`
+  const got = await kube('GET', path)
+  if (got.status >= 300 || got.json?.spec?.holderIdentity !== holder) return false
+  const r = await kube('PUT', path, { ...got.json, spec: { ...got.json.spec, holderIdentity: '', renewTime: micro() } })
+  if (r.status >= 300) return false
+  console.log(`leader: ${holder} released the lease on its way out`)
+  return true
+}
+/** On SIGTERM the pod gives the lease up (within `graceMs`, the API server being slow or gone) and exits: `exit` and `proc` are the process's own but for a test. */
+export function releaseOnTerm(proc: { once(sig: 'SIGTERM', f: () => void): unknown } = process, exit: (code: number) => void = (c) => process.exit(c), graceMs = 5000): void {
+  proc.once('SIGTERM', () => { void Promise.race([releaseLease().catch(() => false), new Promise((res) => setTimeout(res, graceMs))]).then(() => exit(0)) })
+}
+/**
+ * The election's own state. `ticked`: it has ticked once since the program began (before that this pod does not know whether the lease is its
+ * own). `stopping`: this pod is told to stop, so it takes no lease again (the one it just gave up is empty, and would be its own to take).
+ */
+export const election = { ticked: false, stopping: false }
 export async function leaderTick(waitS = LEASE_WAIT_S) {
+  if (election.stopping) return
   const was = isLeader
   const began = Date.now()
   const got = await acquireLease(NS, 'peat-control-leader', ME, LEASE_S, waitS).catch(() => false)
+  election.ticked = true
   // a renew that took longer than the deadline (a slow API server) leaves the lease this pod's but does not make it the acting one: the next tick, if quick, does
   isLeader = got && Date.now() - began <= RENEW_DEADLINE_MS
   if (isLeader) renewedAt = began
@@ -147,8 +180,12 @@ export async function actingLabelTick(enabled = CONTROL_MACHINES.length > 0): Pr
   for (const p of pods) {
     const name = p.metadata.name as string
     if (p.metadata?.labels?.[ACTING_LABEL] !== 'true' || (name === ME && acting)) continue
-    // another pod's label is taken off by the acting pod only; a pod that is not acting takes off its own
+    // another pod's label is taken off by the acting pod only; a pod that is not acting takes off its own, but not before its election
+    // has ticked once: a container that restarted in the acting pod has not renewed yet, and its label is the Service's only endpoint
     if (name !== ME && !acting) continue
+    if (name === ME && !election.ticked) continue
+    // the lease may have gone while the pods were read or the last one was patched: another pod's label is not touched without it
+    if (name !== ME && !leaseHeld()) break
     ok(await set(name, false), `take the acting label off ${name}`)
     if (name === ME) actingLabelled = false
     did.push(`${name} unlabelled`)

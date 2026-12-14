@@ -17,6 +17,11 @@
 # throwaway authority, and the Platform names it (certificates.issuer, with keys.caSecret holding the authority's certificate alone).
 # The run ends after the first database's direct and pooled addresses have each been used with sslmode=verify-full against that
 # authority: the pooled name's certificate is the issuer's, and the pooler checks the compute against the issuer's certificate.
+# CONTROL_OUTSIDE=1 is the leg for a control layer on machines outside the platform's (control.outside): the cluster has three nodes, the platform's
+# machine is one worker and the control layer's two pods are on the control-plane node (which carries its taint, tolerated by the Platform) and the
+# other worker. The run ends after the first database has been used and the acting control layer pod has been deleted: the Role the operator writes
+# for the control layer (patch on pods, which the install file must give the operator) is accepted by the API server, one pod carries the acting
+# label and is the Service's only endpoint, and the other takes the lease and the label within the time the guide says.
 set -euo pipefail
 storage=${1:?storage image}; compute18=${2:?compute 18 image}; compute19=${3:?compute 19 image}; control=${4:?control image}
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd)
@@ -59,18 +64,36 @@ trap finish EXIT
 fail() { echo "INSTALL TEST FAILED: $*" >&2; exit 1; }
 
 echo "== a throwaway cluster"
-"$kind" create cluster --name "$cluster" --image "$node_image" --wait 180s
+if [ -n "${CONTROL_OUTSIDE:-}" ]; then
+  # a control-plane node (tainted, as in any cluster with workers) and two workers: the platform on one worker, the control layer on the other and the control-plane node
+  cat > "$work/kind.yaml" <<'KIND_YAML'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
+KIND_YAML
+  "$kind" create cluster --name "$cluster" --image "$node_image" --config "$work/kind.yaml" --wait 180s
+else
+  "$kind" create cluster --name "$cluster" --image "$node_image" --wait 180s
+fi
 "$kind" load docker-image "$control" --name "$cluster"
 # images already in the local Docker (a CI run's own), loaded rather than pulled
 for image in ${LOAD_IMAGES:-}; do "$kind" load docker-image "$image" --name "$cluster"; done
 node="$cluster-control-plane"
+# with CONTROL_OUTSIDE the platform's one machine is a worker; the control layer's machines are the control-plane node (preferred to act) and the other worker
+pull_on=("$node"); control_machines=()
+if [ -n "${CONTROL_OUTSIDE:-}" ]; then node="$cluster-worker"; pull_on=("$cluster-worker" "$cluster-worker2"); control_machines=("$cluster-control-plane" "$cluster-worker2"); fi
 # The store's image comes from Docker Hub, the one image here no run of ours built. Its pull by
 # the kubelet stalled a release's run once, so it is pulled into the node first, each try cut
 # off at two minutes and tried five times; the pod then finds it by its digest.
-for try in 1 2 3 4 5; do
-  timeout 120 docker exec "$node" ctr --namespace k8s.io images pull "$minio_image" >/dev/null && break
-  [ "$try" = 5 ] && fail "the store's image could not be pulled in five tries"
-  echo "pull of the store's image failed or stalled (try $try); again"; sleep 5
+for pull_node in "${pull_on[@]}"; do
+  for try in 1 2 3 4 5; do
+    timeout 120 docker exec "$pull_node" ctr --namespace k8s.io images pull "$minio_image" >/dev/null && break
+    [ "$try" = 5 ] && fail "the store's image could not be pulled in five tries"
+    echo "pull of the store's image failed or stalled (try $try); again"; sleep 5
+  done
 done
 k label node "$node" peat.zabaca.com/machine=true --overwrite
 
@@ -192,7 +215,7 @@ spec:
   safekeepers: { storage: { hostPath: { path: /var/lib/peat/safekeeper, create: true } } }
   controller: $(if [ "$records" = postgres ]; then echo '{ records: postgres, postgres: { urlSecret: records-db } }'; else echo '{ records: kubernetes }'; fi)
   gateways: { count: 1 }
-  control: { replicas: 1 }
+  control: $(if [ -n "${CONTROL_OUTSIDE:-}" ]; then echo "{ replicas: 2, outside: { machines: [ ${control_machines[0]}, ${control_machines[1]} ], tolerations: [ { key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule } ] } }"; else echo '{ replicas: 1 }'; fi)
   computes: { idleAfter: 1m }
   databases: { deleteHold: 1h }$(if [ -n "${ISSUER:-}" ]; then printf '\n  certificates: { issuer: { name: ca-issuer, kind: ClusterIssuer } }\n  keys: { caSecret: issuer-ca }'; fi)
 EOF
@@ -329,6 +352,10 @@ expect_can yes get secrets -n shop
 expect_can no delete secrets -n shop
 expect_can yes delete secrets -n peat
 expect_can yes list secrets -n peat-compute
+# patch on pods: held in the platform namespace alone, for the one grant that needs it (the control layer's, with control.outside)
+expect_can yes patch pods -n peat
+expect_can no patch pods -n peat-compute
+expect_can no patch pods -n kube-system
 expect_can no create pods/x --subresource=exec -n kube-system
 expect_can yes create pods/x --subresource=exec -n peat-compute
 expect_can yes delete validatingadmissionpolicies/peat-control-keeps-to-peat-nodes
@@ -439,6 +466,49 @@ pooled_sql "insert into pooled_t values ('through the pooler')"
 [ "$(pooled_sql 'select payload from pooled_t')" = 'through the pooler' ] || fail 'the row written through the pooled address was not read back through it'
 [ "$(sql 'select payload from pooled_t')" = 'through the pooler' ] || fail 'the row written through the pooled address was not seen through the direct one'
 echo "  the pooled address: a connection made, a row written and read back through it, and seen on the direct address"
+if [ -n "${CONTROL_OUTSIDE:-}" ]; then
+  echo "== the control layer on machines outside the platform's: one pod on each, one acting and the Service's only endpoint, and a handover"
+  control_pods() { k -n peat get pods -l app=peat-control -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.nodeName}{" "}{.metadata.deletionTimestamp}{"\n"}{end}'; }
+  acting() { k -n peat get pods -l app=peat-control,peat.zabaca.com/acting=true -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'; }
+  endpoints() { k -n peat get endpointslice -l kubernetes.io/service-name=peat-control -o jsonpath='{range .items[*].endpoints[?(@.conditions.ready==true)]}{.targetRef.name}{"\n"}{end}'; }
+  on=$(control_pods | awk 'NF == 2 { print $2 }' | sort | tr '\n' ' ')
+  want=$(printf '%s\n' "${control_machines[@]}" | sort | tr '\n' ' ')
+  [ "$on" = "$want" ] || fail "the control layer's pods are on '$on', not one on each of '$want'"
+  # the Role the operator wrote for the control layer was accepted (the install file gives the operator patch on pods): the control layer may label its own pod
+  [ "$(k auth can-i patch pods -n peat --as=system:serviceaccount:peat:peat-control)" = yes ] || fail 'the control layer may not patch pods in its namespace'
+  [ "$(k auth can-i patch pods -n peat-compute --as=system:serviceaccount:peat:peat-control)" = no ] || fail 'the control layer may patch pods in the compute namespace'
+  one_acting() { # one_acting <seconds>: exactly one pod carries the label, and it is the Service's one endpoint
+    local t0 a; t0=$(date +%s)
+    until a=$(acting) && [ -n "$a" ] && [ "$(wc -l <<< "$a" | tr -d ' ')" = 1 ] && [ "$(endpoints)" = "$a" ]; do
+      [ "$(since "$t0")" -lt "$1" ] || fail "not exactly one control layer pod is the acting one and the Service's endpoint (acting: $(acting | tr '\n' ' '); endpoints: $(endpoints | tr '\n' ' '))"
+      sleep 1
+    done
+    echo "$a"
+  }
+  first_acting=$(one_acting 60)
+  echo "  two pods, on $on; $first_acting is the acting one and the Service's only endpoint"
+  # a handover as a drain makes it: the acting pod is deleted (SIGTERM: it gives the lease up) and the other pod takes the lease and the label
+  t0=$(date +%s.%N)
+  k -n peat delete pod "$first_acting" --wait=false >/dev/null
+  t1=$(date +%s)
+  until a=$(acting | grep -vx "$first_acting" | head -1) && [ -n "$a" ] && [ "$(endpoints | grep -vx "$first_acting" | head -1)" = "$a" ]; do
+    [ "$(since "$t1")" -lt 60 ] || fail "the other control layer pod did not become the acting one in 60 s after $first_acting was deleted (acting: $(acting | tr '\n' ' '); endpoints: $(endpoints | tr '\n' ' '))"
+    sleep 0.5
+  done
+  gap=$(awk -v now="$(date +%s.%N)" -v then="$t0" 'BEGIN { printf "%.1f", now - then }')
+  echo "  $a took the lease and the label ${gap} s after the acting pod was deleted"
+  k -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}' | grep -qx "$a" || fail "the lease is held by $(k -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}'), not by $a"
+  # the Deployment makes the pod again, on the machine that was left; it is not acting, and the Service still has the one endpoint
+  t1=$(date +%s); until [ "$(control_pods | awk 'NF == 2' | wc -l | tr -d ' ')" = 2 ] && [ "$(k -n peat get pods -l app=peat-control -o jsonpath='{range .items[?(@.status.containerStatuses[0].ready==true)]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' | awk 'NF == 1' | wc -l | tr -d ' ')" = 2 ]; do
+    [ "$(since "$t1")" -lt 180 ] || fail 'the control layer did not have two ready pods again in 180 s'; sleep 2
+  done
+  [ "$(one_acting 30)" = "$a" ] || fail 'the acting pod changed when the replacement came up'
+  # the control layer still answers through its Service, and the database is still there
+  retunnel control 18080
+  curl -fsS localhost:18080/dbs | grep -q first || fail 'the control layer does not list the first database through its Service after the handover'
+  echo "  the pod is made again on its machine; $a is still the one acting; the control layer answers through the Service; the run ends here"
+  exit 0
+fi
 if [ -n "${ISSUER:-}" ]; then
   # the issuer's platform: the pooled name's certificate is one the issuer made (not the platform's own authority's), and peat-ca is the issuer's certificate
   [ "$(k -n peat-compute get certificate pooled-tls-first -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ] || fail "the issuer did not make the pooled name's certificate"

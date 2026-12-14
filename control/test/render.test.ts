@@ -678,7 +678,11 @@ describe("the control layer on named machines outside the platform's", () => {
   test('the pods are placed on the named machines by node name and by no label, at most one on each, with the tolerations given beside the one that makes a pod leave a lost machine', () => {
     const pod = podOf(control(onAll))
     expect(pod.nodeSelector).toBeUndefined()
-    expect(required(pod)).toEqual([{ matchFields: [{ key: 'metadata.name', operator: 'In', values: ['cp-1', 'vm-1'] }] }])
+    expect(required(pod)).toEqual([{ matchFields: [{ key: 'metadata.name', operator: 'In', values: ['cp-1'] }] }, { matchFields: [{ key: 'metadata.name', operator: 'In', values: ['vm-1'] }] }])
+    // the API server's own rule for a field selector: `In` takes exactly one value (a real cluster refused a term with two: the unit model did not know)
+    const exprs = [...required(pod).flatMap((t: any) => t.matchFields), ...pod.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution.flatMap((p: any) => p.preference.matchFields)]
+    expect(exprs.length).toBe(3)
+    for (const e of exprs) expect(e.values).toHaveLength(1)
     expect(pod.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution).toEqual([{ labelSelector: { matchLabels: { app: 'peat-control' } }, topologyKey: 'kubernetes.io/hostname' }])
     expect(pod.tolerations).toContainEqual(cpToleration)
     expect(pod.tolerations.filter((t: any) => t.tolerationSeconds === 5).map((t: any) => t.key).sort()).toEqual(['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'])
@@ -726,6 +730,8 @@ describe("the control layer on named machines outside the platform's", () => {
   const feasible = (pod: any, node: TestNode) => {
     for (const [k, v] of Object.entries((pod.nodeSelector ?? {}) as Record<string, string>)) if (node.labels[k] !== v) return false
     const terms = required(pod)
+    // the API server refuses a field selector of `In` with other than one value, so the pod would never be made: the model refuses it too
+    for (const f of [...(terms ?? []).flatMap((t: any) => t.matchFields ?? []), ...(pod.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution ?? []).flatMap((p: any) => p.preference.matchFields ?? [])]) if (f.operator === 'In' && f.values.length !== 1) throw new Error(`the API server refuses a matchFields In with ${f.values.length} values`)
     if (terms && !terms.some((t: any) => (t.matchFields ?? []).every((f: any) => f.key === 'metadata.name' && f.operator === 'In' && f.values.includes(node.name)))) return false
     return node.taints.every((t) => t.effect === 'PreferNoSchedule' || tolerated(pod.tolerations ?? [], t))
   }

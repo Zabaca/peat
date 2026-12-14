@@ -119,7 +119,7 @@ function controllerPod(r: Resolved, extra: Record<string, any>, apiAccess = fals
 }
 /**
  * The pod of the control layer. By default a platform pod, and with spread `machines` no two on one machine. With `control.outside`, pods on
- * the machines it names and no others, by node name (`matchFields` on `metadata.name`: a node's hostname label may be another thing), at
+ * the machines it names and no others, by node name (`matchFields` on `metadata.name`, one term for each machine: a node's hostname label may be another thing), at
  * most one on each (the anti-affinity is kept whatever the spread: the count was checked against the names), the first machine preferred
  * by the scheduler too (it matters when more machines are named than pods run), with the tolerations the Platform gives besides the
  * one that makes a pod leave a lost machine. The machines carry no platform label and no other piece is placed on them by name.
@@ -127,13 +127,14 @@ function controllerPod(r: Resolved, extra: Record<string, any>, apiAccess = fals
 function controlPod(r: Resolved, labels: Record<string, string>, extra: Record<string, any>) {
   const outside = r.spec.control.outside
   if (!outside) return platformPod(r.names, { ...extra, ...twoMachines(r.spec.spread, labels), tolerations: LEAVE_A_DEAD_MACHINE }, true)
-  const named = (machines: string[]) => [{ key: 'metadata.name', operator: 'In', values: machines }]
+  // one term for each machine: a field selector of `In` takes exactly one value (the API server refuses more), and the terms are alternatives
+  const named = (machine: string) => ({ matchFields: [{ key: 'metadata.name', operator: 'In', values: [machine] }] })
   return {
     automountServiceAccountToken: true, enableServiceLinks: false, ...extra,
     affinity: {
       nodeAffinity: {
-        requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchFields: named(outside.machines) }] },
-        preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 100, preference: { matchFields: named([outside.machines[0]!]) } }],
+        requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: outside.machines.map(named) },
+        preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 100, preference: named(outside.machines[0]!) }],
       },
       ...apart(labels),
     },

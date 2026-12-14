@@ -26,7 +26,7 @@ import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startComput
 import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts, witnessStates } from './control/watch'
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
 import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
-import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, leaderTick, leaseHeld, leaseSeen, ME } from './control/leader'
+import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, leaderTick, leaseHeld, leaseSeen, ME, releaseOnTerm } from './control/leader'
 import { notDeleting, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
 import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
@@ -434,6 +434,8 @@ Bun.serve({
 })
 console.log('peat control layer listening on 8080')
 void loop('leader election', 2000, leaderTick)
+// told to stop (a drain, a rollout, a delete), the acting pod gives the lease up: the other takes it at its next tick and not when the ten seconds have run out
+releaseOnTerm()
 // the renew deadline is read by a timer of its own: the election's tick may be waiting on an API call (up to 15 s) while the lease is about to be taken by the other pod
 setInterval(() => { leaseHeld() }, 1000)
 // with the control layer on named machines only the acting pod is sent calls: it carries the label the Service selects by

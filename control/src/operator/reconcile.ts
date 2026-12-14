@@ -11,6 +11,7 @@ import { ok, pathOf, serverApply, serverApplyPreview, type Kube } from '../kube'
 import { NONCE_ANNOTATION, Owned } from './owned'
 import { issuerCaFindings, keyProblems, makeMissing, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
 import { issuerProblems, podReasons, secretProblems, storeProblems, type StoreProbe } from './prereqs'
+import { ACTING_LABEL } from '../names'
 import { choosePlacements, imagesOf, resolve, sameStore, specOf, storeIdentity, withRecordedStore, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved, type StoreIdentity } from './platform'
 import { haltedAt, stopPass, type StopState } from './stop'
 import { storageOf, type Storage } from './storage'
@@ -168,16 +169,18 @@ async function writeKeys(k: Kube, r: Resolved, kept: Record<string, string>): Pr
 
 /**
  * The pieces and whether each is ready, for the status: the Deployments and StatefulSets the operator made, and the safekeepers the control layer made.
- * `forStart` is the check that ends a whole-platform start (stop.ts): with `control.outside` the control layer is ready at one ready pod then, as
- * its machine that is lost leaves its pod waiting for it for as long as the machine is away, and a start that waited for both would leave the gateways
- * closed for as long. Everywhere else (the status, the upgrade's holds) every pod is wanted.
+ * `forStart` is the check that ends a whole-platform start (stop.ts): with `control.outside` the control layer is ready at one ready pod that carries
+ * the acting label then (the only pod the Service sends calls to, so the gateways, which open next, find an endpoint), as its machine that is lost
+ * leaves its pod waiting for it for as long as the machine is away, and a start that waited for both would leave the gateways closed for as long. A
+ * ready pod that is not (yet) the acting one does not end it: it is a second or two from the label, or the other pod's lease has still to go.
+ * Everywhere else (the status, the upgrade's holds) every pod is wanted.
  */
 async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = false): Promise<{ kind: string; namespace: string; name: string; release: string; ready: boolean; message?: string }[]> {
   const out: { kind: string; namespace: string; name: string; release: string; ready: boolean; message?: string }[] = []
   // the release a workload was rendered at, as stamped on it; one made before stamps by its image's tag
   const releaseOf = (o: any) => String(o?.metadata?.annotations?.[RELEASE_ANNOTATION] ?? String(o?.spec?.template?.spec?.containers?.[0]?.image ?? '').replace(/^.*[:@]/, ''))
   const judge = (o: any) => {
-    const want = forStart && r.spec.control.outside && o.metadata?.name === 'peat-control' ? Math.min(1, o.spec?.replicas ?? 1) : (o.spec?.replicas ?? 1)
+    const want = o.spec?.replicas ?? 1
     const ready = (o.status?.readyReplicas ?? 0) >= want && (o.status?.updatedReplicas ?? o.status?.currentReplicas ?? want) >= want
     return { ready, message: ready ? undefined : `${o.status?.readyReplicas ?? 0} of ${want} ready` }
   }
@@ -191,6 +194,13 @@ async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = fal
   for (const m of rendered.filter((x) => x.kind === 'Deployment' || x.kind === 'StatefulSet')) {
     const live = await k.request('GET', pathOf(m))
     if (live.status !== 200) { out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(m), ready: false, message: 'not made yet' }); continue }
+    if (forStart && r.spec.control.outside && m.kind === 'Deployment' && m.metadata.name === 'peat-control') {
+      const actors = await k.request('GET', `/api/v1/namespaces/${m.metadata.namespace}/pods?labelSelector=${sel({ app: 'peat-control', [ACTING_LABEL]: 'true' })}`)
+      const ready = actors.status === 200 && (actors.json.items as any[]).some((p) => !p.metadata?.deletionTimestamp && podReady(p))
+      const why = ready ? undefined : await podReasons(k, m.metadata.namespace!, live.json)
+      out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ready, message: ready ? undefined : `no ready pod carries the label ${ACTING_LABEL} yet (${live.json.status?.readyReplicas ?? 0} of ${live.json.spec?.replicas ?? 1} ready)${why ? `: ${why}` : ''}` })
+      continue
+    }
     out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ...(await judged(live.json, m.metadata.namespace!)) })
   }
   const sks = await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`)

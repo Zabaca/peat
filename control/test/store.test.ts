@@ -501,8 +501,21 @@ describe('a start', () => {
 
 describe('a start with a machine of the control layer lost (control.outside)', () => {
   const control = () => k.get('apps/v1', 'deployments', 'peat', 'peat-control')
-  /** The cluster as `pass` leaves it, except that the control layer's pod for the lost machine is Pending: `ready` of its pods are ready. */
-  const passWith = async (ready: number) => { const r = await pass(); control().status = { ...control().status, readyReplicas: Math.min(ready, control().spec.replicas ?? 1) }; return r }
+  /**
+   * The cluster as `pass` leaves it, except that the control layer's pod for the lost machine is Pending: `ready` of its pods are ready, and of
+   * those `acting` carry the label the acting pod puts on itself (the first ones; the sim's pods carry no condition of their own).
+   */
+  const passWith = async (ready: number, acting = ready) => {
+    const r = await pass()
+    control().status = { ...control().status, readyReplicas: Math.min(ready, control().spec.replicas ?? 1) }
+    k.all('pods').filter((p) => p.metadata.namespace === 'peat' && p.metadata.labels?.app === 'peat-control').forEach((p, i) => {
+      p.status = { conditions: [{ type: 'Ready', status: i < ready ? 'True' : 'False' }] }
+      const labels = { ...p.metadata.labels }
+      delete labels['peat.zabaca.com/acting']
+      p.metadata.labels = i < acting ? { ...labels, 'peat.zabaca.com/acting': 'true' } : labels
+    })
+    return r
+  }
   const OUTSIDE = { control: { outside: { machines: ['cp-1', 'vm-1'] } } }
   const stopThenStart = async () => {
     respec({ stopped: true, ...OUTSIDE })
@@ -524,11 +537,33 @@ describe('a start with a machine of the control layer lost (control.outside)', (
     expect(statusOf()).toMatchObject({ phase: 'Installing' })
     expect(statusOf().message).toContain('peat-control (1 of 2 ready)')
   })
+  test('a ready pod that does not carry the acting label does not end it: the gateways wait for the pod the Service sends calls to, and open when it is labelled', async () => {
+    await stopThenStart()
+    for (let i = 0; i < 12; i++) await passWith(1, 0)
+    expect(statusOf()).toMatchObject({ phase: 'Starting' })
+    expect(statusOf().message).toContain('peat-control (no ready pod carries the label peat.zabaca.com/acting yet (1 of 2 ready))')
+    expect(replicas('deployments', 'peat-gateway', 'peat-gateway')).toBe(0)
+    for (let i = 0; i < 6; i++) await passWith(1, 1)
+    expect(replicas('deployments', 'peat-gateway', 'peat-gateway')).toBe(2)
+  })
+  test('a labelled pod that is not ready, or that is going, does not end it either', async () => {
+    await stopThenStart()
+    for (let i = 0; i < 12; i++) await passWith(0, 1)
+    expect(statusOf()).toMatchObject({ phase: 'Starting' })
+    expect(replicas('deployments', 'peat-gateway', 'peat-gateway')).toBe(0)
+    for (let i = 0; i < 3; i++) await passWith(1, 1)
+    expect(replicas('deployments', 'peat-gateway', 'peat-gateway')).toBe(2)
+    // stopped and started again, the one labelled pod now going
+    respec({ stopped: true, ...OUTSIDE }); await until('Stopped')
+    respec({ stopped: false, ...OUTSIDE })
+    for (let i = 0; i < 12; i++) { await passWith(1, 1); for (const p of k.all('pods').filter((x) => x.metadata.labels?.app === 'peat-control' && x.metadata.labels['peat.zabaca.com/acting'])) p.metadata.deletionTimestamp = '2026-12-14T00:00:00Z' }
+    expect(replicas('deployments', 'peat-gateway', 'peat-gateway')).toBe(0)
+  })
   test('with no control layer pod ready the start still waits: the gateways stay closed', async () => {
     await stopThenStart()
     for (let i = 0; i < 12; i++) await passWith(0)
     expect(statusOf()).toMatchObject({ phase: 'Starting' })
-    expect(statusOf().message).toContain('peat-control (0 of 1 ready)')
+    expect(statusOf().message).toContain('peat-control (no ready pod carries the label peat.zabaca.com/acting yet (0 of 2 ready))')
     expect(replicas('deployments', 'peat-gateway', 'peat-gateway')).toBe(0)
     // and a pod that is ready releases it
     for (let i = 0; i < 6; i++) await passWith(1)

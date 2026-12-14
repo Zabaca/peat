@@ -1,7 +1,7 @@
 // Part of the control layer's program (src/control.ts says what the program is): what is watched: computes that are lost, certificates renewed, storage nodes warming up.
 import { certInfo, certNeedsReload, givePlacement, judgeProbes, soleDeploymentPod, replaceAtOnce, replaceInOrder, tcpUp } from '../storage-spec'
 import { type Db, knownDb, readRecords } from '../records'
-import { CNS, COUNT_WITNESSES, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE, WITNESS_MACHINES } from './config'
+import { CNS, OFF_PLATFORM, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE, WITNESS_MACHINES } from './config'
 import { kube, ok, pageserverHost, scoped, storcon } from './cluster'
 import { dbObjects, getDb, listDbs, recordObjects, RECORDS } from './db-records'
 import { computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, notReadyFor, podReady, podsOf, postStoredSpec, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
@@ -55,12 +55,12 @@ export async function probeNodes() {
   const all = [...nodeStates.values()]
   const outside = [...witnessStates.values()]
   const [platformAnswers, witnessAnswers] = await Promise.all([Promise.all(all.map((s) => tcpUp(s.ip, 10250, 1500))), Promise.all(outside.map((w) => tcpUp(w.ip, 10250, 1500)))])
-  // "everything is down" is more likely this program's own network than every machine: nothing is declared dead when half or more of the machines fail at once, read over the platform's alone or over all of them, the witnesses too (a witness can help a declaration, never stop one; a pod that is not on a platform machine reads the platform's alone: COUNT_WITNESSES)
-  const { declared, recovered, witnessesDown, witnessesUp } = judgeProbes(all, outside, { platform: platformAnswers, witnesses: witnessAnswers }, DEAD_AFTER, COUNT_WITNESSES)
+  // "everything is down" is more likely this program's own network than every machine: nothing is declared dead when half or more of the machines fail at once, read over the platform's alone or over all of them, the witnesses too (a witness can help a declaration, never stop one; a pod that is not on a platform machine counts them only while a platform machine answers it: OFF_PLATFORM)
+  const { declared, recovered, witnessesDown, witnessesUp } = judgeProbes(all, outside, { platform: platformAnswers, witnesses: witnessAnswers }, DEAD_AFTER, OFF_PLATFORM)
   for (const s of declared) { console.log(`reconcile: machine ${s.name} (${s.ip}) is dead: ${s.fails} probes of its kubelet failed`); bump('machines_declared_dead_total') }
   for (const s of recovered) console.log(`reconcile: machine ${s.name} answers again`)
   // a witness is told when it stops answering and when it answers again (never each probe): one that is down is a reading the control layer cannot take, and says nothing else
-  for (const w of witnessesDown) { console.log(`reconcile: witness ${w.name} (${w.ip}) does not answer: ${w.fails} probes of its kubelet failed; it is never declared dead, and it counts against a declaration only where the platform's machines alone would not allow it${COUNT_WITNESSES ? '' : ' (and this pod is not on a platform machine, so it counts for nothing)'}`); bump('witnesses_down_total') }
+  for (const w of witnessesDown) { console.log(`reconcile: witness ${w.name} (${w.ip}) does not answer: ${w.fails} probes of its kubelet failed; it is never declared dead, and it counts against a declaration only where the platform's machines alone would not allow it${OFF_PLATFORM ? ' (and this pod is not on a platform machine, so it counts only while a platform machine answers it)' : ''}`); bump('witnesses_down_total') }
   for (const w of witnessesUp) console.log(`reconcile: witness ${w.name} answers again`)
   for (const s of all) {
     // only the acting control layer changes a machine's taints (it also repairs one a former leader left behind)
