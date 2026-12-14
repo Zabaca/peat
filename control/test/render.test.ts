@@ -3,7 +3,7 @@ import type { Platform } from '../src/api/v1alpha1'
 import { controlUser, frontDoor } from '../src/names'
 import { AUTH_PRIVATE, makeMissing } from '../src/operator/keys'
 import { storageOf } from '../src/operator/storage'
-import { pageserverTuning } from '../src/storage-spec'
+import { pageserverTuning, uploadLimitsProblem } from '../src/storage-spec'
 import { choosePlacements, resolve, specOf, type Resolved } from '../src/operator/platform'
 import { COMPUTE_POLICY, CONTROL_ACCOUNT, EXEC_SHAPE_POLICY, NODE_POLICY, SECRETS, SERVICE_POLICY, STATEFULSET_POLICY, controlEnv, moveExecGrant, render, type Manifest } from '../src/operator/render'
 
@@ -483,6 +483,27 @@ describe('what the storage pieces send to the store (objectStore.uploads)', () =
   test('none below one is taken', () => {
     expect(() => resolved({ objectStore: { endpoint: 'https://s3.example.com', bucket: 'b', credentialsSecret: 's', uploads: { concurrency: 0 } } })).toThrow()
     expect(() => resolved({ objectStore: { endpoint: 'https://s3.example.com', bucket: 'b', credentialsSecret: 's', uploads: { concurrency: 4, maxMbit: 0 } } })).toThrow()
+  })
+})
+
+describe('a cap that cannot get a layer through before the request timeout (objectStore.uploads)', () => {
+  const withUploads = (uploads: Record<string, number>) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-a', objectStore: { endpoint: 'https://s3.example.com', bucket: 'b', credentialsSecret: 's', uploads } } }) as unknown as Platform
+  test('four uploads sharing 3 Mbit would take about 1432 s a layer, past the 1200 s a request is given: refused, with what would do', () => {
+    const refused = specOf(withUploads({ concurrency: 4, maxMbit: 3 }))
+    if (!('errors' in refused)) throw new Error('accepted')
+    expect(refused.errors).toHaveLength(1)
+    expect(refused.errors[0]).toContain('objectStore.uploads: 4 uploads at once sharing 3 Mbit a second')
+    expect(refused.errors[0]).toContain('about 1432 s')
+    expect(refused.errors[0]).toContain('Raise maxMbit to 4 or more, or lower concurrency to 3 or less')
+  })
+  test('what the message offers is itself accepted, and the edge is where the time reaches 1200 s', () => {
+    for (const uploads of [{ concurrency: 4, maxMbit: 4 }, { concurrency: 3, maxMbit: 3 }, { concurrency: 1, maxMbit: 1 }, { concurrency: 100, maxMbit: 90 }]) expect('spec' in specOf(withUploads(uploads)), JSON.stringify(uploads)).toBe(true)
+    expect(uploadLimitsProblem({ concurrency: 100, maxMbit: 89 })).toContain('Raise maxMbit to 90')
+    expect(uploadLimitsProblem({ concurrency: 4, maxMbit: 3 })).toContain('lower concurrency to 3')
+  })
+  test('no cap, no refusal, whatever the concurrency', () => {
+    expect(uploadLimitsProblem({ concurrency: 100 })).toBeNull()
+    expect('spec' in specOf(withUploads({ concurrency: 100 }))).toBe(true)
   })
 })
 

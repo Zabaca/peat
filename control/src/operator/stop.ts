@@ -100,6 +100,13 @@ async function endKeepers(k: Kube, ns: string): Promise<void> {
   for (const s of await keeperSets(k, ns)) if ((s.spec?.replicas ?? 1) !== 0) ok(await k.request('PATCH', `/apis/apps/v1/namespaces/${ns}/statefulsets/${s.metadata.name}`, { spec: { replicas: 0 } }, 'application/merge-patch+json'), `scale ${s.metadata.name} down`, [404])
 }
 
+/** The parts of a keeper's StatefulSet that a start sets, as the API server holds them: the defaults it fills in (a volume's `defaultMode`) are left out of the comparison. */
+const ours = (o: any): string => JSON.stringify({
+  replicas: o.spec?.replicas,
+  env: o.spec?.template?.spec?.containers?.[0]?.env, args: o.spec?.template?.spec?.containers?.[0]?.args, mounts: o.spec?.template?.spec?.containers?.[0]?.volumeMounts,
+  volumes: o.spec?.template?.spec?.volumes,
+}, (key, v) => (key === 'defaultMode' ? undefined : v))
+
 /**
  * Each safekeeper's StatefulSet given the settings the Platform says (the store's endpoint, bucket, folder and key, its authority and its cap on
  * requests) and one replica: a keeper is the control layer's StatefulSet, made once, and carries the store in its command, so a store that
@@ -134,7 +141,7 @@ export async function startKeepers(k: Kube, r: Resolved): Promise<void> {
     next.spec.template.spec.volumes = made.spec.template.spec.volumes.map((v: any) => (v.name === 'volume' ? (spec.volumes as any[]).find((x) => x.name === 'volume') : v))
     next.spec.replicas = 1
     // one that already has them (a start under way, a pass that ran twice) is not written again
-    if (JSON.stringify(next.spec) === JSON.stringify(live.spec)) continue
+    if (ours(next) === ours(live)) continue
     delete next.status
     ok(await k.request('PUT', `/apis/apps/v1/namespaces/${ns}/statefulsets/${live.metadata.name}`, next), `start ${live.metadata.name}`)
   }

@@ -62,12 +62,20 @@ impl RemoteStorageConfig {
     /// must come after the others (a timeline's index) would wait behind all of them.
     pub fn write_concurrency_limit(&self) -> usize {
         match &self.storage {
-            RemoteStorageKind::AwsS3(c) => c.write_concurrency_limit.map_or_else(
-                || c.concurrency_limit.into(),
-                |limit| limit.get().min(c.concurrency_limit.get()),
-            ),
+            RemoteStorageKind::AwsS3(c) => c.write_concurrency_limit(),
             _ => self.concurrency_limit(),
         }
+    }
+}
+
+impl S3Config {
+    /// The most requests that write that run at once: `write_concurrency_limit` when it is set,
+    /// and never more than `concurrency_limit`, which bounds the requests that read.
+    pub fn write_concurrency_limit(&self) -> usize {
+        self.write_concurrency_limit.map_or_else(
+            || self.concurrency_limit.get(),
+            |limit| limit.get().min(self.concurrency_limit.get()),
+        )
     }
 }
 

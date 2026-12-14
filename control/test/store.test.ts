@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { S3Client } from 'bun'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,12 +8,12 @@ import { check } from '../src/api/schema'
 import { STORE_FIELDS, platformSpec, platformStatus, type Platform } from '../src/api/v1alpha1'
 import { makeMissing, newCa, newLeaf } from '../src/operator/keys'
 import { choosePlacements, resolve, sameStore, specOf, storeIdentity, withRecordedStore, type Resolved } from '../src/operator/platform'
-import { bunStoreProbe, storeProblems, type StoreProbe } from '../src/operator/prereqs'
+import { bunStoreProbe, presignedRead, storeProblems, type StoreProbe } from '../src/operator/prereqs'
 import { reconcile } from '../src/operator/reconcile'
 import { PAGESERVER_GRACE_S, STORE_CA_BUNDLE, controlEnv, render, type Manifest } from '../src/operator/render'
 import { haltedAt } from '../src/operator/stop'
 import type { Storage } from '../src/operator/storage'
-import { safekeeperScript, safekeeperStatefulSet } from '../src/storage-spec'
+import { safekeeperScript, safekeeperStatefulSet, uploadLimits, withUploadLimits } from '../src/storage-spec'
 import { FakeKube, storeSecret } from './fake-kube'
 
 // A store of the platform's own: the authority a private store is trusted by (every piece that reaches the store), the cap on each piece's
@@ -136,6 +137,29 @@ describe('a cap on the requests each piece makes to the store', () => {
   })
 })
 
+describe('the request cap in a safekeeper\'s command beside the upload limits', () => {
+  const sk = (limits: { concurrency: number; maxMbit?: number; requests?: number }) => safekeeperScript({ id: 1, namespace: 'peat', controlUrl: 'http://c', walBackupParallelJobs: 2, remote: { endpoint: 'https://e', bucket: 'b', region: 'r', prefix: 'p', uploads: limits } })
+  const keysOf = (script: string) => /--remote-storage "\{([^}"]*)\}"/.exec(script)![1]!.split(',').map((kv) => kv.split('=')[0]!.trim())
+  test('applying the limits to a command that has them changes nothing, whatever the cap and the rate', () => {
+    for (const u of [{ concurrency: 4, requests: 16 }, { concurrency: 4, maxMbit: 8, requests: 16 }, { concurrency: 2, maxMbit: 8 }, { concurrency: 4 }]) {
+      const made = sk(u)
+      expect(withUploadLimits(made, u)).toBe(made)
+      expect(withUploadLimits(withUploadLimits(made, u), u)).toBe(made)
+    }
+  })
+  test('a command made before the cap, or under another, is given the one now, and each key is in the setting once', () => {
+    const old = sk({ concurrency: 4, maxMbit: 8, requests: 50 })
+    const now = withUploadLimits(old, { concurrency: 4, maxMbit: 8, requests: 16 })
+    expect(now).toBe(sk({ concurrency: 4, maxMbit: 8, requests: 16 }))
+    expect(keysOf(now)).toEqual(['endpoint', 'bucket_name', 'bucket_region', 'prefix_in_bucket', 'timeout', 'write_concurrency_limit', 'upload_bytes_per_second', 'concurrency_limit'])
+    expect(new Set(keysOf(now)).size).toBe(keysOf(now).length)
+    // the cap taken away, and one given to a command without it
+    expect(keysOf(withUploadLimits(old, { concurrency: 4 }))).not.toContain('concurrency_limit')
+    expect(keysOf(withUploadLimits(sk({ concurrency: 4 }), { concurrency: 4, requests: 16 }))).toContain('concurrency_limit')
+    expect(uploadLimits({ concurrency: 4, maxMbit: 8, requests: 16 })).toBe(', write_concurrency_limit=4, upload_bytes_per_second=1000000, concurrency_limit=16')
+  })
+})
+
 describe('the pieces a stop holds at nothing', () => {
   const stopped = { gateways: true, control: true, controller: true, pageservers: true }
   test('the order of a stop: the door, the control layer, the computes, the controller, the pageservers; a start holds back only the door', () => {
@@ -207,6 +231,7 @@ describe('the operator\'s own check of a store with an authority of its own', ()
   let server: ReturnType<typeof Bun.serve>
   let seen: string[] = []
   let answer: { status: number; code: string } = { status: 404, code: 'NoSuchKey' }
+  let seenQuery: Record<string, string>[] = []
   const proxies = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy']
   const kept: Record<string, string | undefined> = {}
   beforeAll(() => {
@@ -214,15 +239,18 @@ describe('the operator\'s own check of a store with an authority of its own', ()
     for (const p of proxies) { kept[p] = process.env[p]; delete process.env[p] }
     server = Bun.serve({
       port: 0, tls: { cert: leaf.certPem, key: leaf.keyPem },
-      fetch(req) { seen.push(`${req.method} ${new URL(req.url).pathname}`); return new Response(`<?xml version="1.0"?><Error><Code>${answer.code}</Code><Message>as asked</Message></Error>`, { status: answer.status, headers: { 'content-type': 'application/xml' } }) },
+      fetch(req) { seen.push(`${req.method} ${new URL(req.url).pathname}`); seenQuery.push(Object.fromEntries(new URL(req.url).searchParams)); if (answer.status === 200 && answer.code === 'x') return new Response('<ListBucketResult></ListBucketResult>', { status: 200 }); return new Response(`<?xml version="1.0"?><Error><Code>${answer.code}</Code><Message>as asked</Message></Error>`, { status: answer.status, headers: { 'content-type': 'application/xml' } }) },
     })
   })
   afterAll(() => { server.stop(true); rmSync(dir, { recursive: true, force: true }); for (const p of proxies) { if (kept[p] === undefined) delete process.env[p]; else process.env[p] = kept[p] } })
   const ask = (more: Partial<Parameters<StoreProbe>[0]> = {}) => bunStoreProbe({ endpoint: `https://localhost:${server.port}`, region: 'us-east-1', bucket: 'peat-pageserver', prefix: 'pageserver', id: 'AKID', secret: 'SECRET', ...more })
   test('a store whose certificate its authority signed is reached with the authority given, and not without it', async () => {
-    seen = []; answer = { status: 404, code: 'NoSuchKey' }
+    seen = []; seenQuery = []; answer = { status: 200, code: 'x' }
     expect(await ask({ ca: ca.certPem })).toEqual({ ok: true })
-    expect(seen).toEqual(['GET /peat-pageserver/pageserver/.peat-check'])
+    // a list of at most one key under the piece's folder, as it is without an authority: a key that may list and delete is enough
+    expect(seen).toEqual(['GET /peat-pageserver'])
+    expect(seenQuery[0]).toMatchObject({ 'list-type': '2', 'max-keys': '1', prefix: 'pageserver', 'X-Amz-SignedHeaders': 'host' })
+    answer = { status: 404, code: 'NoSuchKey' }
     const without = await ask()
     expect(without.ok).toBe(false)
     expect((without as any).refused).toBe(false)
@@ -254,6 +282,19 @@ describe('the operator\'s own check of a store with an authority of its own', ()
     expect(await run({ NODE_EXTRA_CA_CERTS: caFile })).toBe('listed')
     expect(await run({})).toContain('refused')
   }, 30_000)
+  test('the address signed here is the one Bun signs, for the same request and moment', () => {
+    const c = new S3Client({ accessKeyId: 'AKID', secretAccessKey: 'SECRET', endpoint: 'https://store.example:9000', region: 'us-east-1', bucket: 'peat-b' })
+    const theirs = new URL(c.presign('folder/a key.txt', { method: 'GET', expiresIn: 60 }))
+    const at = theirs.searchParams.get('X-Amz-Date')!
+    const when = new Date(`${at.slice(0, 4)}-${at.slice(4, 6)}-${at.slice(6, 8)}T${at.slice(9, 11)}:${at.slice(11, 13)}:${at.slice(13, 15)}Z`)
+    const mine = new URL(presignedRead({ endpoint: 'https://store.example:9000', region: 'us-east-1', id: 'AKID', secret: 'SECRET' }, '/peat-b/folder/a key.txt', {}, when))
+    expect(mine.pathname).toBe(theirs.pathname)
+    expect(mine.searchParams.get('X-Amz-Signature')).toBe(theirs.searchParams.get('X-Amz-Signature'))
+    // a list names its own query, which is signed with it
+    const listed = new URL(presignedRead({ endpoint: 'https://store.example:9000', region: 'us-east-1', id: 'AKID', secret: 'SECRET' }, '/peat-b', { 'list-type': '2', 'max-keys': '1', prefix: 'a b/c' }, when))
+    expect(listed.searchParams.get('prefix')).toBe('a b/c')
+    expect(listed.searchParams.get('X-Amz-Signature')).not.toBe(mine.searchParams.get('X-Amz-Signature'))
+  })
   test('a certificate that is not trusted says what to do about it, with or without an authority named', async () => {
     const r = resolved({ endpoint: 'https://store.example.com' })
     const creds = new Map([['peat-store', { id: 'a', secret: 'b' }]])
@@ -606,6 +647,22 @@ describe('a stop and a start that cross', () => {
     await until('Ready')
     expect(onStore()).toEqual({ controller: 'new', pageserver: 'new', control: 'new', keepers: ['new', 'new', 'new'] })
     expect(statusOf().store.endpoint).toBe(NEW.endpoint)
+  })
+  test('a keeper that already has the settings, with the defaults the API server fills in, is not written again by a start', async () => {
+    respec({ stopped: true }, NEW)
+    await until('Stopped')
+    respec({ stopped: false }, NEW)
+    const writes: string[] = []
+    const real = k.request.bind(k)
+    k.request = async (method: string, path: string, body?: unknown, contentType?: string) => { if (method === 'PUT' && path.includes('/statefulsets/safekeeper-')) writes.push(path); return real(method, path, body, contentType) }
+    await pass()
+    expect(writes).toHaveLength(3)
+    // the API server fills in a default the start did not set
+    for (const i of [1, 2, 3]) for (const v of keeper(i).spec.template.spec.volumes) if (v.secret || v.configMap) v.secret ? (v.secret.defaultMode = 420) : (v.configMap.defaultMode = 420)
+    unsettled = ['a shard is not attached yet']
+    writes.length = 0
+    await pass(); await pass()
+    expect(writes).toEqual([])
   })
   test('the start is written down before a keeper is touched: a pass that fails at the first keeper leaves the platform starting on the new store, not stopped', async () => {
     respec({ stopped: true }, NEW)

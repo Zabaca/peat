@@ -15,7 +15,7 @@
 // would otherwise take the pieces with it). Each object carries the operator's own two labels and nothing of the Platform's.
 import { durationMs } from '../api/schema'
 import { GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
-import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, uploadLimits, type Placement } from '../storage-spec'
+import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, REMOTE_TIMEOUT, uploadLimits, type Placement } from '../storage-spec'
 import { quantityBytes } from '../usage'
 import { poolerOffered } from '../pooling'
 import { MOVE_SCRIPT, moveExecRole, MOVE_SCRIPT_CONFIG_MAP, MOVE_SCRIPT_PATH, MOVE_TARGET_LABEL } from '../move'
@@ -86,7 +86,7 @@ function policy(r: Resolved, namespace: string, app: string, ingress: { from: un
 }
 const secretEnv = (name: string, secret: string, key: string) => ({ name, valueFrom: { secretKeyRef: { name: secret, key } } })
 const storeEnv = (secret: string) => [secretEnv('AWS_ACCESS_KEY_ID', secret, 'AWS_ACCESS_KEY_ID'), secretEnv('AWS_SECRET_ACCESS_KEY', secret, 'AWS_SECRET_ACCESS_KEY')]
-const remoteStorage = (r: Resolved, s: { bucket: string; prefix: string }, uploads = '') => `{ endpoint='${r.store.endpoint}', bucket_name='${s.bucket}', bucket_region='${r.store.region}', prefix_in_bucket='${s.prefix}', timeout='20m'${uploads} }`
+const remoteStorage = (r: Resolved, s: { bucket: string; prefix: string }, uploads = '') => `{ endpoint='${r.store.endpoint}', bucket_name='${s.bucket}', bucket_region='${r.store.region}', prefix_in_bucket='${s.prefix}', timeout='${REMOTE_TIMEOUT}'${uploads} }`
 /**
  * The store's own certificate authority (objectStore.ca): a ConfigMap of the platform namespace, mounted into every piece that reaches the store. The Rust
  * pieces read their trusted roots from the one file SSL_CERT_FILE names, and from it alone, so each makes a bundle of the image's public roots and the given

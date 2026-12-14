@@ -3,6 +3,7 @@
 // request to the store, on a first install only), the records' Postgres Secret, and cert-manager and the issuer when
 // certificates.issuer names one. And, for a piece that is not ready, why its pods are not: an image that cannot be pulled, a container
 // that cannot be made or keeps failing, a pod that cannot be placed.
+import { createHash, createHmac } from 'node:crypto'
 import { S3Client } from 'bun'
 import { ok, type Kube } from '../kube'
 import type { Resolved } from './platform'
@@ -69,18 +70,38 @@ export async function issuerProblems(k: Kube, r: Resolved): Promise<string[]> {
 export type StoreProbe = (p: { endpoint: string; region: string; bucket: string; prefix: string; id: string; secret: string; ca?: string }) => Promise<{ ok: true } | { ok: false; refused: boolean; error: string }>
 
 const PROBE_TIMEOUT_MS = 10_000
+const rfc3986 = (v: string) => encodeURIComponent(v).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+const hmac = (key: string | Buffer, data: string) => createHmac('sha256', key).update(data).digest()
+/**
+ * A signed address (AWS signature version 4, in the query) of a request that reads: the path (as the store is addressed, the bucket first) and its own
+ * query. Made here, and not by Bun's S3 client, for a list: the client's `presign` signs one key only.
+ */
+export function presignedRead(p: { endpoint: string; region: string; id: string; secret: string }, path: string, query: Record<string, string>, now: Date = new Date()): string {
+  const url = new URL(p.endpoint)
+  const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')
+  const day = stamp.slice(0, 8)
+  const scope = `${day}/${p.region}/s3/aws4_request`
+  const q: Record<string, string> = { ...query, 'X-Amz-Algorithm': 'AWS4-HMAC-SHA256', 'X-Amz-Credential': `${p.id}/${scope}`, 'X-Amz-Date': stamp, 'X-Amz-Expires': '60', 'X-Amz-SignedHeaders': 'host' }
+  const canonicalQuery = Object.keys(q).sort().map((k) => `${rfc3986(k)}=${rfc3986(q[k]!)}`).join('&')
+  const canonicalPath = path.split('/').map(rfc3986).join('/')
+  const canonical = `GET\n${canonicalPath}\n${canonicalQuery}\nhost:${url.host}\n\nhost\nUNSIGNED-PAYLOAD`
+  const toSign = `AWS4-HMAC-SHA256\n${stamp}\n${scope}\n${createHash('sha256').update(canonical).digest('hex')}`
+  const key = hmac(hmac(hmac(hmac(`AWS4${p.secret}`, day), p.region), 's3'), 'aws4_request')
+  return `${url.origin}${canonicalPath}?${canonicalQuery}&X-Amz-Signature=${hmac(key, toSign).toString('hex')}`
+}
+
 /** The store's own error text, the code and message it gave; never anything of the credentials. */
 export const bunStoreProbe: StoreProbe = async (p) => {
   const client = new S3Client({ accessKeyId: p.id, secretAccessKey: p.secret, endpoint: p.endpoint, region: p.region, bucket: p.bucket })
-  // a store with a private authority: Bun's S3 client takes its roots from the process alone (read at the start), so the request is a signed GET of
-  // a key that is not there, sent by fetch with the authority given: the bucket there and the key allowed answers NoSuchKey, and every other answer is the store's own error
+  // a store with a private authority: Bun's S3 client takes its roots from the process alone (read at the start), so the request is the same list,
+  // signed here and sent by fetch with the authority given: a list of at most one key, as without one (the WAL trim's key may list and delete, never read)
   if (p.ca) {
     try {
-      const url = client.presign(`${p.prefix ? `${p.prefix}/` : ''}.peat-check`, { method: 'GET', expiresIn: 60 })
+      const url = presignedRead(p, `/${p.bucket}`, { 'list-type': '2', 'max-keys': '1', prefix: p.prefix })
       const res = await fetch(url, { tls: { ca: p.ca }, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) } as RequestInit)
       const text = await res.text()
       const code = /<Code>([^<]*)<\/Code>/.exec(text)?.[1] ?? ''
-      if (res.ok || code === 'NoSuchKey') return { ok: true }
+      if (res.ok) return { ok: true }
       const refused = /NoSuchBucket|InvalidAccessKeyId|SignatureDoesNotMatch|AccessDenied|InvalidBucketName|AuthorizationHeaderMalformed|PermanentRedirect/i.test(code)
       const said = `${code || res.status}${/<Message>([^<]*)<\/Message>/.exec(text)?.[1] ? `: ${/<Message>([^<]*)<\/Message>/.exec(text)![1]}` : ''}`.replaceAll(p.secret, '<secret key>').replaceAll(p.id, '<key id>').slice(0, 300)
       return { ok: false, refused, error: said }
