@@ -4314,6 +4314,25 @@ describe('the cache\'s hot set across a sleep', () => {
       expect(secretOf('orders').metadata.labels).toEqual({ 'peat-lfc-state': 'true', compute: 'orders' })
       expect(dataOf('orders', 'timeline').toString()).toBe(timeline)
     })
+    test('the same list saved again is not written again; a changed one, or the same one on another timeline, is', async () => {
+      const list = Uint8Array.from({ length: 3000 }, (_, i) => i % 199)
+      expect((await call('PUT', path(), { body: list })).status).toBe(200)
+      const writes = () => api.calls.filter((c) => /^(POST|PUT) .*secrets/.test(c)).length
+      const first = secretOf('orders').metadata.resourceVersion
+      const before = writes()
+      expect((await call('PUT', path(), { body: list })).status).toBe(200)
+      expect(writes()).toBe(before)
+      expect(secretOf('orders').metadata.resourceVersion).toBe(first)
+      expect((await call('PUT', path(), { body: bytes(10, 3) })).status).toBe(200)
+      expect(writes()).toBeGreaterThan(before)
+      expect(new Uint8Array(await (await call('GET', path())).arrayBuffer())).toEqual(bytes(10, 3))
+      const changed = writes()
+      // the same bytes under another timeline are another list
+      lfcDatabase('orders', tenant, 'c'.repeat(32))
+      expect((await call('PUT', path('orders', tenant, 'c'.repeat(32)), { body: bytes(10, 3) })).status).toBe(200)
+      expect(writes()).toBeGreaterThan(changed)
+      expect(dataOf('orders', 'timeline').toString()).toBe('c'.repeat(32))
+    })
     test('a call with no token, a token for another tenant, or a token of another scope is refused and writes nothing', async () => {
       expect((await call('PUT', path(), { auth: null, body: bytes(10) })).status).toBe(401)
       expect((await call('PUT', path(), { auth: token('c'.repeat(32)), body: bytes(10) })).status).toBe(401)
