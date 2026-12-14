@@ -165,7 +165,8 @@ describe('what the control layer makes, and what its account must be granted', (
   // What the account needs, per namespace, read from the program's calls: the operator's Roles grant exactly this (judged with them).
   const NEEDS: Record<string, { group: string; resource: string; verbs: string[] }[]> = {
     NS: [
-      { group: '', resource: 'pods', verbs: ['get', 'list', 'delete'] },
+      // patch: only with control.outside, for the acting pod's label (the operator grants it then alone: render.test.ts)
+      { group: '', resource: 'pods', verbs: ['get', 'list', 'patch', 'delete'] },
       { group: '', resource: 'secrets', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: '', resource: 'configmaps', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'apps', resource: 'statefulsets', verbs: ['get', 'list', 'create', 'update', 'delete'] },
@@ -1206,9 +1207,9 @@ describe("when the control layer declares a platform machine dead", () => {
   const machine = () => ({ fails: 0, oks: 0, dead: false })
   const witness = () => ({ fails: 0, oks: 0, down: false })
   /** `rounds` of probes with the same answers (true: the kubelet answered); what was declared and recovered, over all of them. */
-  const run = (platform: ReturnType<typeof machine>[], witnesses: ReturnType<typeof witness>[], platformAnswers: boolean[], witnessAnswers: boolean[], rounds = 3) => {
+  const run = (platform: ReturnType<typeof machine>[], witnesses: ReturnType<typeof witness>[], platformAnswers: boolean[], witnessAnswers: boolean[], rounds = 3, offPlatform = false) => {
     const declared: ReturnType<typeof machine>[] = [], recovered: ReturnType<typeof machine>[] = []
-    for (let i = 0; i < rounds; i++) { const o = judgeProbes(platform, witnesses, { platform: platformAnswers, witnesses: witnessAnswers }, 3); declared.push(...o.declared); recovered.push(...o.recovered) }
+    for (let i = 0; i < rounds; i++) { const o = judgeProbes(platform, witnesses, { platform: platformAnswers, witnesses: witnessAnswers }, 3, offPlatform); declared.push(...o.declared); recovered.push(...o.recovered) }
     return { declared, recovered }
   }
   test('three platform machines, no witness: one failing is declared after three rounds, as it always was', () => {
@@ -1248,6 +1249,93 @@ describe("when the control layer declares a platform machine dead", () => {
       expect(run(m, w, p, wa).declared).toEqual([])
       expect(m.some((x) => x.dead)).toBe(false)
     }
+  })
+  test("a pod that is cut from every platform machine but not from its own side (the control layer on machines outside the platform's): counted as on a platform machine it would declare the whole platform dead; off the platform, with no platform machine answering, it declares nothing", () => {
+    // from where the pod stands every platform machine fails, and all three witnesses (the keeper's machines, the controller's) answer: they are on its side of the cut
+    const cut = (offPlatform: boolean) => { const m = [machine(), machine()], w = [witness(), witness(), witness()]; return { m, ...run(m, w, [false, false], [true, true, true], 6, offPlatform) } }
+    const counted = cut(false)
+    expect(counted.m.map((x) => x.dead)).toEqual([true, true])
+    expect(counted.declared).toHaveLength(2)
+    const off = cut(true)
+    expect(off.declared).toEqual([])
+    expect(off.m.map((x) => x.dead)).toEqual([false, false])
+    // the witnesses are still probed and kept: one that stops answering is told, as ever
+    const m = [machine(), machine()], w = [witness()]
+    const o = [1, 2, 3].map(() => judgeProbes(m, w, { platform: [true, true], witnesses: [false] }, 3, true))
+    expect(o.flatMap((x) => x.witnessesDown)).toEqual([w[0]!])
+  })
+  test("a platform of two machines, one lost, read by a pod off the platform: the witnesses count while the other platform machine answers, so the lost one is declared (and a total cut is not)", () => {
+    // our own shape: two platform machines, the keepers and the controller on machines outside, the control layer on machines of its own
+    for (const witnesses of [3, 2, 1]) {
+      const m = [machine(), machine()], w = Array.from({ length: witnesses }, witness)
+      const done = run(m, w, [true, false], w.map(() => true), 3, true)
+      expect(done.declared).toEqual([m[1]!])
+      expect(m.map((x) => x.dead)).toEqual([false, true])
+    }
+    // the same pod, the other platform machine lost: the first is declared
+    const m = [machine(), machine()], w = [witness(), witness()]
+    expect(run(m, w, [false, true], [true, true], 3, true).declared).toEqual([m[0]!])
+    // the total cut, with the same witnesses answering: nothing is declared, and the answer of one machine ends it (it declares the other)
+    const cut = [machine(), machine()], cw = [witness(), witness(), witness()]
+    expect(run(cut, cw, [false, false], [true, true, true], 9, true).declared).toEqual([])
+    expect(cut.some((x) => x.dead)).toBe(false)
+    expect(run(cut, cw, [true, false], [true, true, true], 3, true).declared).toEqual([cut[1]!])
+    // a witness that fails with the lost machine still holds the declaration back, as it does for a pod on the platform: two of four fail
+    const held = [machine(), machine()], hw = [witness(), witness()]
+    expect(run(held, hw, [true, false], [true, false], 3, true).declared).toEqual([])
+  })
+  test('read off the platform, a real loss is still declared: one of three failing, whatever the witnesses say', () => {
+    for (const witnessAnswers of [[true, true], [false, false], [true, false]]) {
+      const m = [machine(), machine(), machine()], w = [witness(), witness()]
+      expect(run(m, w, [true, false, true], witnessAnswers, 3, true).declared).toEqual([m[1]!])
+    }
+  })
+  describe('a total cut that heals unevenly: a failure counts toward a declaration only in a round where a declaration is allowed', () => {
+    /** Rounds one after another: `[platform answers, witness answers]` for each; what was declared in each. */
+    const rounds = (m: ReturnType<typeof machine>[], w: ReturnType<typeof witness>[], seq: [boolean[], boolean[]][], offPlatform: boolean) =>
+      seq.map(([p, wa]) => judgeProbes(m, w, { platform: p, witnesses: wa }, 3, offPlatform).declared)
+    const cutFor = (n: number, k: number, wa: boolean[]): [boolean[], boolean[]][] => Array.from({ length: k }, () => [Array(n).fill(false), wa])
+    test('two platform machines, off the platform: both fail for 5 rounds with the witnesses answering, then A answers: B is not declared at once, but after three rounds of its own failing', () => {
+      const m = [machine(), machine()], w = [witness(), witness(), witness()], wa = [true, true, true]
+      expect(rounds(m, w, cutFor(2, 5, wa), true).flat()).toEqual([])
+      const after = rounds(m, w, [[[true, false], wa], [[true, false], wa], [[true, false], wa]], true)
+      expect(after.map((d) => d.length)).toEqual([0, 0, 1])
+      expect(after[2]).toEqual([m[1]!])
+      expect(m[0]!.dead).toBe(false)
+    })
+    test('the same shape for a pod on the platform (witnesses counted whatever answers): the machine that answered is not declared, the other after three rounds', () => {
+      const m = [machine(), machine()], w = [witness(), witness()], wa = [true, true]
+      // on the platform the witnesses are counted in every round, so a round with both failing and two witnesses answering is allowed by the witnesses (2 of 4 is half): none declared
+      expect(rounds(m, w, cutFor(2, 5, wa), false).flat()).toEqual([])
+      const after = rounds(m, w, [[[true, false], wa], [[true, false], wa], [[true, false], wa]], false)
+      expect(after.map((d) => d.length)).toEqual([0, 0, 1])
+      expect(m.map((x) => x.dead)).toEqual([false, true])
+    })
+    test('three machines: all fail for 5 rounds, then A answers and B and C go on failing: neither is declared before its own three rounds after the heal', () => {
+      for (const off of [false, true]) {
+        const m = [machine(), machine(), machine()], w = [witness(), witness(), witness()], wa = [true, true, true]
+        expect(rounds(m, w, cutFor(3, 5, wa), off).flat()).toEqual([])
+        const after = rounds(m, w, [[[true, false, false], wa], [[true, false, false], wa], [[true, false, false], wa]], off)
+        expect(after.map((d) => d.length)).toEqual([0, 0, 2])
+        expect(m.map((x) => x.dead)).toEqual([false, true, true])
+      }
+    })
+    test('a real loss is not delayed: one of three failing in rounds where a declaration is allowed is declared after three rounds, as before', () => {
+      const m = [machine(), machine(), machine()], w = [witness()]
+      expect(rounds(m, w, Array.from({ length: 3 }, () => [[true, false, true], [true]] as [boolean[], boolean[]]), true).map((d) => d.length)).toEqual([0, 0, 1])
+    })
+    test('a round that does not allow a declaration, between failing rounds, starts the count again: two failed, one cut round, then two failed is not three in a row', () => {
+      const m = [machine(), machine(), machine()], w: ReturnType<typeof witness>[] = []
+      const fail = (n: number) => Array.from({ length: n }, () => [[true, false, true], []] as [boolean[], boolean[]])
+      expect(rounds(m, w, [...fail(2), [[false, false, false], []], ...fail(2)], false).flat()).toEqual([])
+      expect(rounds(m, w, fail(1), false).flat()).toEqual([m[1]!])
+    })
+  })
+  test("with no witness at all, a platform of two machines off the platform still declares none for one lost (half of two), and three declare the one", () => {
+    const two = [machine(), machine()]
+    expect(run(two, [], [true, false], [], 3, true).declared).toEqual([])
+    const three = [machine(), machine(), machine()]
+    expect(run(three, [], [true, false, true], [], 3, true).declared).toEqual([three[1]!])
   })
   test("a witness is told when it is down (after three failed rounds) and when it answers again, once each", () => {
     const m = [machine(), machine(), machine()], w = [witness()]

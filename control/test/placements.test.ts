@@ -92,3 +92,18 @@ describe('a kept placement whose machine has left the platform', () => {
     expect(p.safekeepers.map((x) => x.node)).toEqual(['m1', 'm2', 'm3'])
   })
 })
+
+describe('the control layer on named machines outside the platform\'s', () => {
+  test('they are no platform machines: the pageservers, the keepers and the controller are placed as without them, and no pinned piece is ever put on one', () => {
+    const base = placed(choose({ ...KEEPER, ...OUTSIDE }, ['m1', 'm2']))
+    const named = placed(choose({ ...KEEPER, ...OUTSIDE, control: { outside: { machines: ['cp', 'vm'] } } }, ['m1', 'm2']))
+    expect(named).toEqual(base)
+    // the controller's machine and the keeper's may be among them: they hold the pieces they hold, and the control layer besides
+    expect(placed(choose({ ...KEEPER, ...OUTSIDE, control: { outside: { machines: ['cp', 'mac'] } } }, ['m1', 'm2']))).toEqual(base)
+  })
+  test('one that carries the label is refused: it would be one of the platform\'s machines, which the control layer runs on by default', () => {
+    const r = errors(choose({ control: { outside: { machines: ['cp', 'm3'] } } }, ['m1', 'm2', 'm3'])).join(' ')
+    expect(r).toContain('control.outside.machines: m3 carries the label')
+    expect(r).not.toContain('cp carries')
+  })
+})

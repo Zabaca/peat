@@ -111,6 +111,7 @@ The same label applies as for the monitors. Each alert is something a person sho
 | `PeatMachineDead` | A machine is unreachable and treated as lost. |
 | `PeatWitnessDown` | A machine outside the platform's (the keeper's, the controller's) does not answer the control layer's probes. |
 | `PeatControlLayerNoLeader` | No control layer pod is acting, or more than one. |
+| `PeatControlLayerNoActingLabel` | With the control layer on machines of its own: not exactly one pod carries the label the Service selects by, so calls reach none or two. |
 | `PeatDatabasesNotAttached` | Databases that no pageserver serves. |
 | `PeatStorageControllerStuck` | A move of a database between pageservers has not finished. |
 | `PeatBucketErrors` | Over 5% of requests to the object store are failing. A request that timed out is not counted here: a slow link shows as the two alerts below. |

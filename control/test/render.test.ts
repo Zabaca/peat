@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import type { Platform } from '../src/api/v1alpha1'
+import { crds } from '../src/api/crds'
+import { platformSpec, type Platform } from '../src/api/v1alpha1'
 import { controlUser, frontDoor } from '../src/names'
 import { AUTH_PRIVATE, makeMissing } from '../src/operator/keys'
 import { storageOf } from '../src/operator/storage'
@@ -655,6 +656,157 @@ describe("the controller outside the platform's machines", () => {
     expect(podOf(named(all, 'Deployment', 'storage-controller')).nodeSelector).toEqual({ 'peat.zabaca.com/machine': 'true', 'kubernetes.io/hostname': nodeOf(named(all, 'Deployment', 'storage-controller')) })
     expect(Object.keys(podOf(named(all, 'Deployment', 'storage-controller')))).toEqual(['automountServiceAccountToken', 'enableServiceLinks', 'serviceAccountName', 'nodeSelector', 'containers', 'tolerations'])
     expect(Object.keys(podOf(named(all, 'Deployment', 'storage-broker')))).toEqual(['automountServiceAccountToken', 'enableServiceLinks', 'nodeSelector', 'containers', 'tolerations'])
+  })
+})
+
+describe("the control layer on named machines outside the platform's", () => {
+  const cpToleration = { key: 'node-role.example.com/control-plane', operator: 'Exists', effect: 'NoSchedule' }
+  const outside = { machines: ['cp-1', 'vm-1'], tolerations: [cpToleration] }
+  const on = resolved({ control: { outside } }, ['machine-1', 'machine-2', 'machine-3'])
+  const onAll = render(on, KEPT)
+  const control = (ms: Manifest[]) => named(ms, 'Deployment', 'peat-control')
+  const envOf = (rr: Resolved) => Object.fromEntries(controlEnv(rr).map((e) => [e.name, e]))
+  const required = (pod: any) => pod.affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution?.nodeSelectorTerms
+
+  test('by default the pods run as they did: the platform\'s label and taint, two on distinct machines, no machine named and nothing added to the environment', () => {
+    const pod = podOf(control(all))
+    expect(pod.nodeSelector).toEqual({ 'peat.zabaca.com/machine': 'true' })
+    expect(pod.affinity).toEqual({ podAntiAffinity: { requiredDuringSchedulingIgnoredDuringExecution: [{ labelSelector: { matchLabels: { app: 'peat-control' } }, topologyKey: 'kubernetes.io/hostname' }] } })
+    expect(control(all).spec.replicas).toBe(2)
+    for (const name of ['CONTROL_MACHINES', 'CONTROL_PREFERRED_MACHINE', 'NODE_NAME']) expect(envOf(r)[name]).toBeUndefined()
+  })
+  test('the pods are placed on the named machines by node name and by no label, at most one on each, with the tolerations given beside the one that makes a pod leave a lost machine', () => {
+    const pod = podOf(control(onAll))
+    expect(pod.nodeSelector).toBeUndefined()
+    expect(required(pod)).toEqual([{ matchFields: [{ key: 'metadata.name', operator: 'In', values: ['cp-1'] }] }, { matchFields: [{ key: 'metadata.name', operator: 'In', values: ['vm-1'] }] }])
+    // the API server's own rule for a field selector: `In` takes exactly one value (a real cluster refused a term with two: the unit model did not know)
+    const exprs = [...required(pod).flatMap((t: any) => t.matchFields), ...pod.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution.flatMap((p: any) => p.preference.matchFields)]
+    expect(exprs.length).toBe(3)
+    for (const e of exprs) expect(e.values).toHaveLength(1)
+    expect(pod.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution).toEqual([{ labelSelector: { matchLabels: { app: 'peat-control' } }, topologyKey: 'kubernetes.io/hostname' }])
+    expect(pod.tolerations).toContainEqual(cpToleration)
+    expect(pod.tolerations.filter((t: any) => t.tolerationSeconds === 5).map((t: any) => t.key).sort()).toEqual(['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'])
+    expect(pod.serviceAccountName).toBe('peat-control')
+    expect(pod.automountServiceAccountToken).toBe(true)
+    expect(control(onAll).spec.replicas).toBe(2)
+    // the machine that is first is also the scheduler's choice, where more machines are named than pods run
+    expect(pod.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution).toEqual([{ weight: 100, preference: { matchFields: [{ key: 'metadata.name', operator: 'In', values: ['cp-1'] }] } }])
+  })
+  test("with the platform's taint set, the pods do not tolerate it: a drain or a taint of the platform's machines is no business of theirs", () => {
+    const both = render(resolved({ control: { outside }, machines: { label: { key: 'peat.zabaca.com/machine', value: 'true' }, taint: { key: 'example.com/dedicated', value: 'peat', effect: 'NoSchedule' } } }), KEPT)
+    expect((podOf(control(both)).tolerations as any[]).some((t) => t.key === 'example.com/dedicated')).toBe(false)
+    expect((podOf(control(taintedAll)).tolerations as any[]).some((t) => t.key === 'example.com/dedicated')).toBe(true)
+  })
+  test('nothing else is placed on those machines: no other piece names them, and every other piece still selects the platform\'s label', () => {
+    const others = workloads(onAll).filter((m) => m.metadata.name !== 'peat-control' && m.metadata.name !== 'keeper-prep')
+    expect(others.length).toBeGreaterThanOrEqual(4)
+    for (const m of others) {
+      expect(JSON.stringify(podOf(m)), m.metadata.name).not.toMatch(/cp-1|vm-1/)
+      expect([m.metadata.name, podOf(m).nodeSelector?.['peat.zabaca.com/machine']]).toEqual([m.metadata.name, 'true'])
+    }
+  })
+  test('the control layer is told the machines, the first as the one preferred to act, and the machine each pod is on', () => {
+    const e = envOf(on)
+    expect(e['CONTROL_MACHINES']!.value).toBe('cp-1,vm-1')
+    expect(e['CONTROL_PREFERRED_MACHINE']!.value).toBe('cp-1')
+    expect(e['NODE_NAME']).toEqual({ name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } })
+    expect(control(onAll).spec.template.spec.containers[0].env.map((x: any) => x.name)).toContain('NODE_NAME')
+  })
+  test('only the acting pod is the Service\'s endpoint: with machines named the Service selects the acting label, which the Deployment\'s pods do not carry and the account may put on a pod; without them the Service selects every pod as before', () => {
+    expect(named(onAll, 'Service', 'peat-control').spec.selector).toEqual({ app: 'peat-control', 'peat.zabaca.com/acting': 'true' })
+    expect(control(onAll).spec.template.metadata.labels).toEqual({ app: 'peat-control', 'peat-ha': 'true' })
+    expect(control(onAll).spec.selector).toEqual({ matchLabels: { app: 'peat-control' } })
+    const pods = (ms: Manifest[]) => ms.find((m) => m.kind === 'Role' && m.metadata.name === CONTROL_ACCOUNT && m.metadata.namespace === 'peat')!.rules.find((x: any) => x.resources.includes('pods'))
+    expect(pods(onAll).verbs).toEqual(['get', 'list', 'patch', 'delete'])
+    expect(named(all, 'Service', 'peat-control').spec.selector).toEqual({ app: 'peat-control' })
+    expect(pods(all).verbs).toEqual(['get', 'list', 'delete'])
+    // the network rules, which name the pods by `app`, are the same for both
+    expect(JSON.stringify(named(onAll, 'NetworkPolicy', 'peat-control'))).toBe(JSON.stringify(named(all, 'NetworkPolicy', 'peat-control')))
+  })
+  // What the scheduler would do with the pod above: the nodes it may go on (the selector, the required node affinity, the taints that stop a pod
+  // that does not tolerate them), then the pods one after another on machines that hold none of the same label, the preferred machine first.
+  type TestNode = { name: string; labels: Record<string, string>; taints: { key: string; value?: string; effect: string }[] }
+  const tolerated = (tolerations: any[], taint: { key: string; value?: string; effect: string }) => tolerations.some((t) => (t.operator === 'Exists' ? (!t.key || t.key === taint.key) : t.key === taint.key && t.value === taint.value) && (!t.effect || t.effect === taint.effect))
+  const feasible = (pod: any, node: TestNode) => {
+    for (const [k, v] of Object.entries((pod.nodeSelector ?? {}) as Record<string, string>)) if (node.labels[k] !== v) return false
+    const terms = required(pod)
+    // the API server refuses a field selector of `In` with other than one value, so the pod would never be made: the model refuses it too
+    for (const f of [...(terms ?? []).flatMap((t: any) => t.matchFields ?? []), ...(pod.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution ?? []).flatMap((p: any) => p.preference.matchFields ?? [])]) if (f.operator === 'In' && f.values.length !== 1) throw new Error(`the API server refuses a matchFields In with ${f.values.length} values`)
+    if (terms && !terms.some((t: any) => (t.matchFields ?? []).every((f: any) => f.key === 'metadata.name' && f.operator === 'In' && f.values.includes(node.name)))) return false
+    return node.taints.every((t) => t.effect === 'PreferNoSchedule' || tolerated(pod.tolerations ?? [], t))
+  }
+  const schedule = (pod: any, nodes: TestNode[], replicas: number): string[] => {
+    const preferred: string[] = (pod.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution ?? []).flatMap((p: any) => p.preference.matchFields.flatMap((f: any) => f.values))
+    const apart = !!pod.affinity?.podAntiAffinity?.requiredDuringSchedulingIgnoredDuringExecution?.some((a: any) => a.topologyKey === 'kubernetes.io/hostname')
+    const placed: string[] = []
+    for (let i = 0; i < replicas; i++) {
+      const open = nodes.filter((n) => feasible(pod, n) && !(apart && placed.includes(n.name)))
+      if (!open.length) throw new Error(`pod ${i + 1} of ${replicas} has no machine: Pending`)
+      placed.push((open.find((n) => preferred.includes(n.name)) ?? open[0]!).name)
+    }
+    return placed
+  }
+  const cluster: TestNode[] = [
+    ...['machine-1', 'machine-2', 'machine-3'].map((name) => ({ name, labels: { 'peat.zabaca.com/machine': 'true' }, taints: [] })),
+    { name: 'cp-1', labels: {}, taints: [{ key: cpToleration.key, effect: 'NoSchedule' }] },
+    { name: 'vm-1', labels: {}, taints: [] },
+    { name: 'other-1', labels: {}, taints: [] },
+  ]
+  test('the replicas land on the named machines and on no other, one on each; the platform\'s own machines and an unrelated one are never used', () => {
+    expect(schedule(podOf(control(onAll)), cluster, 2).sort()).toEqual(['cp-1', 'vm-1'])
+    // the default lands on two of the platform's machines, as it did
+    const byDefault = schedule(podOf(control(all)), cluster, 2)
+    expect(new Set(byDefault).size).toBe(2)
+    for (const m of byDefault) expect(['machine-1', 'machine-2', 'machine-3']).toContain(m)
+  })
+  test('one pod on a machine: a third pod has no place (Pending), though the machines are free of everything else', () => {
+    expect(() => schedule(podOf(control(onAll)), cluster, 3)).toThrow('has no machine')
+    // and one pod alone goes on the preferred machine, the first named
+    expect(schedule(podOf(control(render(resolved({ control: { replicas: 1, outside: { machines: ['vm-1', 'cp-1'], tolerations: [cpToleration] } } }), KEPT))), cluster, 1)).toEqual(['vm-1'])
+  })
+  test('the scheduler\'s reading is not vacuous: without the toleration the control plane\'s machine is refused, and a pod that names no machine could land on the unrelated one', () => {
+    const bare = podOf(control(render(resolved({ control: { outside: { machines: ['cp-1', 'vm-1'] } } }), KEPT)))
+    expect(feasible(bare, cluster.find((n) => n.name === 'cp-1')!)).toBe(false)
+    expect(() => schedule(bare, cluster, 2)).toThrow('has no machine')
+    expect(feasible(podOf(control(onAll)), cluster.find((n) => n.name === 'other-1')!)).toBe(false)
+    expect(feasible({ tolerations: [] }, cluster.find((n) => n.name === 'other-1')!)).toBe(true)
+  })
+  test('with spread none the pods are still kept apart: one on each machine named', () => {
+    const one = resolved({ spread: 'none', pageservers: { count: 1 }, control: { replicas: 2, outside } }, ['machine-1'])
+    expect(schedule(podOf(control(render(one, KEPT))), cluster, 2).sort()).toEqual(['cp-1', 'vm-1'])
+  })
+})
+
+describe('the control layer\'s machines: what the Platform refuses', () => {
+  const platformWith = (control: Record<string, unknown>) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-2026-12-01', objectStore: { endpoint: 'https://s3.example.com', bucket: 'b', credentialsSecret: 's' }, control } }) as unknown as Platform
+  const refusal = (control: Record<string, unknown>) => { const c = specOf(platformWith(control)); return 'errors' in c ? c.errors.join(' | ') : null }
+  test('a platform that names none is as before, and one that names enough machines for its pods is accepted', () => {
+    expect(refusal({})).toBeNull()
+    expect(refusal({ replicas: 1 })).toBeNull()
+    expect(refusal({ outside: { machines: ['cp-1', 'vm-1'] } })).toBeNull()
+    expect(refusal({ replicas: 2, outside: { machines: ['cp-1', 'vm-1', 'vm-2'] } })).toBeNull()
+    expect(refusal({ replicas: 1, outside: { machines: ['cp-1'] } })).toBeNull()
+  })
+  test('more pods than machines is refused with what to do: the default two need two machines', () => {
+    expect(refusal({ outside: { machines: ['cp-1'] } })).toBe('control.replicas: 2 pods do not fit the 1 machine control.outside.machines names (a pod goes on one machine, at most one on each): name one more, or lower control.replicas to 1')
+    expect(refusal({ replicas: 4, outside: { machines: ['cp-1', 'vm-1'] } })).toContain('4 pods do not fit the 2 machines')
+    expect(refusal({ replicas: 4, outside: { machines: ['cp-1', 'vm-1'] } })).toContain('name 2 more')
+  })
+  test('a machine named twice is refused, as is an empty list and a machine that is not a name', () => {
+    expect(refusal({ replicas: 1, outside: { machines: ['cp-1', 'cp-1'] } })).toContain('control.outside.machines: cp-1 is named more than once')
+    expect(refusal({ outside: { machines: ['cp-1', 'cp-1', 'vm-1'] } })).toBe('control.outside.machines: cp-1 is named more than once')
+    expect(refusal({ replicas: 1, outside: { machines: [] } })).toContain('control.outside.machines: has at least 1 items')
+    expect(refusal({ outside: {} })).toContain('control.outside.machines: is required')
+    expect(refusal({ outside: { machines: ['cp-1', 7] } })).toContain('is a string')
+  })
+  test("the kind says the same to a cluster that judges its rules: a rule on the control object, and the machines' list bounded as the pods are", () => {
+    const control = platformSpec.properties!['control']!
+    expect(control['x-kubernetes-validations']).toEqual([{ rule: '!has(self.outside) || !has(self.replicas) || self.replicas <= size(self.outside.machines)', message: expect.stringContaining('control.replicas is more than the machines control.outside.machines names') }])
+    expect(control.properties!['outside']!.properties!['machines']).toMatchObject({ minItems: 1, maxItems: control.properties!['replicas']!.maximum })
+    // a machine named twice is the API server's to refuse too: the list is a set, in the CustomResourceDefinition the install applies
+    expect(control.properties!['outside']!.properties!['machines']!['x-kubernetes-list-type']).toBe('set')
+    const crd = (crds() as any[])[0].spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.control.properties.outside.properties.machines
+    expect(crd).toMatchObject({ 'x-kubernetes-list-type': 'set', items: { type: 'string' } })
   })
 })
 

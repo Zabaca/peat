@@ -666,6 +666,22 @@ describe('every drill, run against a fake world with the real guard', () => {
     await expect(DRILLS.find((d) => d.name === 'worker-comp')!.run(c, { want: 'with-gateway' })).rejects.toThrow(/Nothing was cut/)
     expect(g.actions.filter((a) => a.what.startsWith('cut '))).toEqual([])
   })
+  test('worker-ctl refuses before cutting when the acting control layer is on a machine outside the platform\'s (control.outside): a drill cuts a platform machine only; ctl-leader kills the acting pod instead and cuts nothing', async () => {
+    const outside = async () => ({ pod: 'peat-control-7', node: 'vm-1' })
+    const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    const c = Object.assign(new FakeCtx(g, 'worker-ctl', 1), { controlLeader: outside })
+    await expect(DRILLS.find((d) => d.name === 'worker-ctl')!.run(c, {})).rejects.toThrow(/vm-1, which is not one of the platform's machines.*nothing was cut.*ctl-leader/)
+    expect(g.actions).toEqual([])
+    expect(c.started).toEqual([])
+    const h = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    const d = Object.assign(new FakeCtx(h, 'ctl-leader', 1), { controlLeader: outside })
+    await DRILLS.find((x) => x.name === 'ctl-leader')!.run(d, {})
+    expect(h.actions.map((a) => a.what)).toEqual(['kill peat/peat-control-7'])
+    // and with the acting layer on a platform machine, as before, worker-ctl cuts that machine
+    const k = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    await DRILLS.find((x) => x.name === 'worker-ctl')!.run(new FakeCtx(k, 'worker-ctl', 1), {})
+    expect(k.actions.filter((a) => a.what.startsWith('cut ')).map((a) => a.what)).toEqual(['cut machine-2'])
+  })
   test('the drills that cut a machine put their SQL client, writer and reader on a machine they do not cut', async () => {
     for (const d of DRILLS.filter((d) => d.machineCut)) {
       const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })

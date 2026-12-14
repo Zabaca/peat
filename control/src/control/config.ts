@@ -33,7 +33,18 @@ export const KEEPER_MACHINES = (process.env['KEEPER_MACHINES'] ?? '').split(',')
 // is a witness: probed with the platform's machines and counted in the rule that nothing is declared dead when half or more fail at once, never
 // declared dead itself and never tainted. The control layer reads these nodes by name; they carry no platform label.
 export const CONTROLLER_OUTSIDE_MACHINE = process.env['CONTROLLER_OUTSIDE_MACHINE'] ?? ''
-export const WITNESS_MACHINES = [...new Set([...KEEPER_MACHINES, CONTROLLER_OUTSIDE_MACHINE].filter(Boolean))]
+// The control layer's own machines when the Platform names them (`control.outside`; CONTROL_MACHINES, node names, none otherwise), the one this
+// pod is on (NODE_NAME) and the one preferred to act (CONTROL_PREFERRED_MACHINE: the first named). Every pod is then on a machine that is not
+// the platform's, and none of those machines is a witness: each is on its pod's own side of a cut, so it would answer exactly when the pod is
+// cut from the platform. For the same reason such a pod (OFF_PLATFORM) counts the other witnesses, the keeper's and the controller's machines,
+// in the "everything is down" rule only while at least one platform machine answers it (judgeProbes): with none answering it reads the rule
+// over the platform's machines alone, as it cannot know which side of its own cut those witnesses are on (the controller's outside machine is
+// often the control plane's, which a pod there reaches whatever the platform's link does). They are probed and told when they stop answering either way.
+export const CONTROL_MACHINES = (process.env['CONTROL_MACHINES'] ?? '').split(',').filter(Boolean)
+export const CONTROL_PREFERRED_MACHINE = process.env['CONTROL_PREFERRED_MACHINE'] ?? ''
+export const OWN_MACHINE = process.env['NODE_NAME'] ?? ''
+export const OFF_PLATFORM = CONTROL_MACHINES.length > 0
+export const WITNESS_MACHINES = [...new Set([...KEEPER_MACHINES, CONTROLLER_OUTSIDE_MACHINE].filter((m) => m && m !== OWN_MACHINE))]
 // The Secrets the safekeepers read: the store's key, Neon's public key and the safekeepers' own token
 export const SK_SECRETS = { store: process.env['SAFEKEEPER_STORE_SECRET'] || 'peat-store-safekeeper', auth: process.env['AUTH_PUBLIC_SECRET'] || 'peat-auth-public', tokens: process.env['SAFEKEEPER_TOKENS_SECRET'] || 'peat-safekeeper-tokens' }
 // The directory on each machine that holds its safekeepers' data (one subdirectory per member), and whether it must exist already

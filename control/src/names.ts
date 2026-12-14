@@ -9,6 +9,8 @@
 
 /** The API group of Peat's object kinds (Platform, Database) and the prefix of its labels, annotations and taints. */
 export const GROUP = 'peat.zabaca.com'
+/** The label the acting control layer pod carries when the control layer runs on named machines (`control.outside`); the Service of the control layer selects by it. */
+export const ACTING_LABEL = `${GROUP}/acting`
 export const VERSION = 'v1alpha1'
 
 export interface Label { key: string; value: string }

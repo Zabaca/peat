@@ -3,7 +3,7 @@ import { X509Certificate } from 'node:crypto'
 import { ENTRIES, verifiedScope } from '../src/operator/keys'
 import { CONTROL_DOWN_MS, forgetLeaseSeen, liftBudgetsOfAbsentControl, PLACEMENTS_CONFIG_MAP, reconcile } from '../src/operator/reconcile'
 import { KEYS_SECRET, MANAGED_BY } from '../src/operator/render'
-import { EXEC_ROLE, OPERATOR_EXEC_POLICY, OPERATOR_POLICIES, SECRETS_ROLE, installManifests } from '../src/install/install'
+import { EXEC_ROLE, OPERATOR_EXEC_POLICY, OPERATOR_POLICIES, POD_PATCH_ROLE, SECRETS_ROLE, installManifests } from '../src/install/install'
 import { RELEASE_IMAGES_ENV, imagesOf, parseReleaseImages, specOf, type ReleaseImages } from '../src/operator/platform'
 import { FakeKube, storeSecret } from './fake-kube'
 import type { StoreProbe } from '../src/operator/prereqs'
@@ -815,23 +815,36 @@ describe('the install file', () => {
     k.noSecretsIn.delete('shop-db')
     expect((await reconcile(k)).phase).toBe('Installing')
   })
-  test('the operator holds every right it grants the control layer (the API server refuses to grant one it does not hold)', async () => {
+  // Every Role and ClusterRole the operator renders for a Platform, whatever the Platform asks for, is held by the operator in the namespace of the Role
+  // (a ClusterRole, everywhere): the API server refuses a Role write that grants what the writer does not hold (it has no `escalate`). A setting that adds
+  // a right to the control layer's Role (control.outside: patch on pods) is a variant here, so that the install file cannot lack it again.
+  const SHAPES: [string, Record<string, unknown>][] = [
+    ['the default', {}],
+    ['the control layer on machines outside the platform\'s (control.outside)', { control: { outside: { machines: ['cp-1', 'vm-1'] } } }],
+  ]
+  for (const [shape, spec] of SHAPES) test(`the operator holds every right it grants the pieces' accounts (the API server refuses to grant one it does not hold): ${shape}`, async () => {
     const m = installManifests('img') as any[]
     const clusterRole = (name: string) => m.find((x) => x.kind === 'ClusterRole' && x.metadata.name === name)
-    // what it holds everywhere (its ClusterRole, bound cluster-wide), and what it holds in a namespace besides (ClusterRoles bound there)
+    // what it holds everywhere (its ClusterRole, bound cluster-wide), and what it holds in a namespace besides (ClusterRoles bound there, and Roles of its own there)
     const everywhere = m.find((x) => x.kind === 'ClusterRole' && x.metadata.name === 'peat-operator').rules as any[]
-    const inNamespace = (ns: string) => m.filter((x) => x.kind === 'RoleBinding' && x.metadata.namespace === ns).flatMap((b) => clusterRole(b.roleRef.name).rules as any[])
+    const inNamespace = (ns: string) => m.filter((x) => x.kind === 'RoleBinding' && x.metadata.namespace === ns).flatMap((b) => (b.roleRef.kind === 'Role' ? m.find((x) => x.kind === 'Role' && x.metadata.namespace === ns && x.metadata.name === b.roleRef.name) : clusterRole(b.roleRef.name)).rules as any[])
     const unnamed = (r: any) => !r.resourceNames
     // a right on named objects only is held by one on every object, or by one that names at least the same objects
     const holds = (rules: any[], group: string, resource: string, verb: string, names?: string[]) => rules.filter((r: any) => unnamed(r) || (names !== undefined && names.every((n) => r.resourceNames.includes(n)))).some((r: any) => r.apiGroups.includes(group) && (r.resources.includes(resource) || r.resources.includes('*')) && (r.verbs.includes(verb) || r.verbs.includes('*')))
-    k.put(platform())
-    await reconcile(k)
+    for (const [n, ip] of [['cp-1', '198.51.100.40'], ['vm-1', '198.51.100.50']]) k.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: n, labels: { 'kubernetes.io/hostname': n } }, status: { addresses: [{ type: 'InternalIP', address: ip }], conditions: [{ type: 'Ready', status: 'True' }] } })
+    k.put(platform(spec))
+    const pass = await reconcile(k)
+    expect(pass.phase).not.toBe('Failed')
     const missing: string[] = []
+    const checked: string[] = []
     // a Role's rules are held in its namespace; a ClusterRole's, everywhere
     for (const x of [...k.all('roles'), ...k.all('clusterroles')].filter((y) => !String(y.metadata.name).startsWith('peat-operator'))) {
       const rules = x.kind === 'Role' ? [...everywhere, ...inNamespace(x.metadata.namespace)] : everywhere
+      checked.push(`${x.kind} ${x.metadata.namespace ?? ''}/${x.metadata.name}`)
       for (const r of (x.rules ?? []) as any[]) for (const g of r.apiGroups) for (const res of r.resources) for (const v of r.verbs) if (!holds(rules, g, res, v, r.resourceNames)) missing.push(`${x.kind} ${x.metadata.namespace ?? ''}/${x.metadata.name}: ${g}/${res} ${v}`)
     }
+    // the test looked at the control layer's Role (a check that read none would pass whatever the install holds)
+    expect(checked).toContain('Role peat/peat-control')
     expect(missing).toEqual([])
   })
   test('the kinds, the operator\'s namespace, its account and its Deployment of the image given', () => {
@@ -856,10 +869,14 @@ describe('the install file', () => {
     // every right on Secrets in the platform's four namespaces, exec in the compute namespace only, by RoleBindings; the namespaces made first
     expect(m.filter((x) => x.kind === 'RoleBinding' && x.roleRef.name === SECRETS_ROLE).map((x) => x.metadata.namespace).sort()).toEqual(['peat', 'peat-compute', 'peat-db', 'peat-gateway'])
     expect(m.filter((x) => x.kind === 'RoleBinding' && x.roleRef.name === EXEC_ROLE).map((x) => x.metadata.namespace)).toEqual(['peat-compute'])
+    // patch on pods only in the platform namespace (the control layer's grant with control.outside), and not in the operator's ClusterRole
+    expect(m.filter((x) => x.kind === 'RoleBinding' && x.roleRef.name === POD_PATCH_ROLE).map((x) => x.metadata.namespace)).toEqual(['peat'])
+    expect(m.find((x) => x.kind === 'ClusterRole' && x.metadata.name === POD_PATCH_ROLE).rules).toEqual([{ apiGroups: [''], resources: ['pods'], verbs: ['patch'] }])
     for (const n of ['peat', 'peat-compute', 'peat-db', 'peat-gateway']) expect(m.some((x) => x.kind === 'Namespace' && x.metadata.name === n)).toBe(true)
     // a Platform that names its own namespaces: the install names them too
     const own = installManifests('img', { platform: 'db', computes: 'db-run', gateways: 'db-in', databases: 'db-names' }) as any[]
     expect(own.filter((x) => x.kind === 'RoleBinding' && x.roleRef.name === EXEC_ROLE).map((x) => x.metadata.namespace)).toEqual(['db-run'])
+    expect(own.filter((x) => x.kind === 'RoleBinding' && x.roleRef.name === POD_PATCH_ROLE).map((x) => x.metadata.namespace)).toEqual(['db'])
     // the exec it holds to grant is refused it by an admission rule of its own, whatever its RBAC
     const noExec = m.find((x) => x.kind === 'ValidatingAdmissionPolicy' && x.metadata.name === OPERATOR_EXEC_POLICY)
     expect(noExec.spec.matchConstraints.resourceRules[0]).toMatchObject({ operations: ['CONNECT'], resources: ['pods/exec', 'pods/attach'] })
@@ -1266,5 +1283,75 @@ describe('a platform of two machines, with a controller and a keeper outside the
     const r = await reconcile(k)
     expect(r.phase).toBe('Failed')
     expect(r.message).toContain('machine-3 does not carry the label')
+  })
+})
+
+describe('the control layer on machines outside the platform\'s', () => {
+  const cpToleration = { key: 'node-role.example.com/control-plane', operator: 'Exists', effect: 'NoSchedule' }
+  const outsideNode = (name: string, ip: string, labelled = false) => ({ apiVersion: 'v1', kind: 'Node', metadata: { name, labels: { 'kubernetes.io/hostname': name, ...(labelled ? LABEL : {}) } }, status: { addresses: [{ type: 'InternalIP', address: ip }], conditions: [{ type: 'Ready', status: 'True' }] } })
+  const shape = (control: Record<string, unknown> = {}) => platform({ control: { outside: { machines: ['cp-1', 'vm-1'], tolerations: [cpToleration] }, ...control } })
+  const controlDeployment = () => k.get('apps/v1', 'deployments', 'peat', 'peat-control')
+  beforeEach(() => {
+    k.put(outsideNode('cp-1', '198.51.100.40'))
+    k.put(outsideNode('vm-1', '198.51.100.50'))
+  })
+
+  test('the control layer is made on those machines alone, the storage on the platform\'s; its kubelet rule and its environment carry them', async () => {
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).not.toBe('Failed')
+    const pod = controlDeployment().spec.template.spec
+    expect(pod.nodeSelector).toBeUndefined()
+    expect(pod.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms).toEqual([{ matchFields: [{ key: 'metadata.name', operator: 'In', values: ['cp-1'] }] }, { matchFields: [{ key: 'metadata.name', operator: 'In', values: ['vm-1'] }] }])
+    expect(pod.tolerations).toContainEqual(cpToleration)
+    expect(controlDeployment().spec.replicas).toBe(2)
+    expect(env(controlDeployment())).toMatchObject({ CONTROL_MACHINES: 'cp-1,vm-1', CONTROL_PREFERRED_MACHINE: 'cp-1' })
+    expect(pod.containers[0].env.find((e: any) => e.name === 'NODE_NAME').valueFrom).toEqual({ fieldRef: { fieldPath: 'spec.nodeName' } })
+    // nothing else is on them, and the storage is on the labelled machines as before
+    const onThem = [...k.all('deployments'), ...k.all('statefulsets'), ...k.all('jobs')].filter((o) => /cp-1|vm-1/.test(JSON.stringify(o.spec.template.spec))).map((o) => o.metadata.name)
+    expect(onThem).toEqual(['peat-control'])
+    // they are not probed (a witness on a pod's own side of a cut would answer when the pod is cut from the platform), so the kubelet rule does not name them
+    const kubelet = k.get('networking.k8s.io/v1', 'networkpolicies', 'peat', 'peat-control').spec.egress.filter((e: any) => e.ports?.some((x: any) => x.port === 10250))[0].to.map((x: any) => x.ipBlock.cidr)
+    expect(kubelet).not.toContain('198.51.100.40/32')
+    expect(kubelet).not.toContain('198.51.100.50/32')
+    // only the acting pod is the Service's endpoint: the Service selects the label that pod puts on itself, which the Deployment's pods do not carry, and the account may patch pods for it
+    expect(k.get('v1', 'services', 'peat', 'peat-control').spec.selector).toEqual({ app: 'peat-control', 'peat.zabaca.com/acting': 'true' })
+    expect(controlDeployment().spec.template.metadata.labels['peat.zabaca.com/acting']).toBeUndefined()
+    expect(k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat', 'peat-control').rules.find((x: any) => x.resources.includes('pods')).verbs).toContain('patch')
+  })
+  test('a platform that names none keeps the control layer on the platform\'s machines, as before', async () => {
+    k.put(platform())
+    await reconcile(k)
+    expect(controlDeployment().spec.template.spec.nodeSelector).toEqual({ 'peat.zabaca.com/machine': 'true' })
+    expect(controlDeployment().spec.template.spec.affinity.nodeAffinity).toBeUndefined()
+    expect(env(controlDeployment())['CONTROL_MACHINES']).toBeUndefined()
+    // and the Service selects every pod, and the account has no right to patch a pod
+    expect(k.get('v1', 'services', 'peat', 'peat-control').spec.selector).toEqual({ app: 'peat-control' })
+    expect(k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat', 'peat-control').rules.find((x: any) => x.resources.includes('pods')).verbs).not.toContain('patch')
+  })
+  test('a control machine that does not exist is said in the status and the pass goes on: its pod waits and the other acts, and the rest of the platform is kept as declared (a controller machine that does not exist still fails the pass)', async () => {
+    k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('|vm-1'))!)
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Installing')
+    expect(r.message).toContain('control.outside.machines: no machine named vm-1')
+    expect(r.message).not.toContain('no machine named cp-1')
+    // the platform is made as for any other, the control layer's Deployment with the pods placed on the machines named (one of which is not there)
+    expect(controlDeployment().spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms).toEqual([{ matchFields: [{ key: 'metadata.name', operator: 'In', values: ['cp-1'] }] }, { matchFields: [{ key: 'metadata.name', operator: 'In', values: ['vm-1'] }] }])
+    expect(k.all('deployments').map((o: any) => o.metadata.name)).toContain('storage-controller')
+  })
+  test('a machine that carries the platform label is refused', async () => {
+    k.put(outsideNode('vm-1', '198.51.100.50', true))
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('control.outside.machines: vm-1 carries the label')
+    expect(k.all('deployments')).toEqual([])
+  })
+  test('more pods than machines is refused, with the count and what to do', async () => {
+    k.put(shape({ replicas: 3 }))
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('control.replicas: 3 pods do not fit the 2 machines')
   })
 })

@@ -17,7 +17,7 @@ import { callerVerdict, decommissionDecision, type MemberAt, memoryGauges, moveD
 import { copyRecords, type Db, DB_API, dbObjectPath, HELD_SELECTOR, purgeHeld } from './records'
 import { DB_NAME, DRILL, NEW_DB_NAME } from './databases'
 import { GROUP } from './names'
-import { CNS, DB_NS, GW_NS, KEEPER_MACHINES, NS, SK_MAX_ID, SK_SUFFIX } from './control/config'
+import { CNS, CONTROL_MACHINES, DB_NS, GW_NS, KEEPER_MACHINES, NS, SK_MAX_ID, SK_SUFFIX } from './control/config'
 import { hookTokenOk, kube, ok, scoped, storcon } from './control/cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './control/db-records'
 import { depPath, livePod, PROBE_EVERY_MS } from './control/compute'
@@ -26,7 +26,7 @@ import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startComput
 import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts, witnessStates } from './control/watch'
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
 import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
-import { acquireLease, gatewayPeers, isLeader, leaderTick, leaseSeen, ME } from './control/leader'
+import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, leaderTick, leaseHeld, leaseSeen, ME, releaseOnTerm } from './control/leader'
 import { notDeleting, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
 import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
@@ -91,7 +91,7 @@ const reservedName = (name: unknown, req: Request) => typeof name === 'string' &
 const RESERVED_MESSAGE = { error: 'database names that start with drill are reserved for the platform drills' }
 
 const hookLog: any[] = []
-Bun.serve({
+const server = Bun.serve({
   port: 8080,
   idleTimeout: 120,
   async fetch(req, server) {
@@ -335,6 +335,7 @@ Bun.serve({
       if (req.method === 'GET' && path === '/metrics') {
         const lines = Object.entries(counters).map(([k, v]) => `peat_control_${k} ${v}`)
         lines.push(`peat_control_is_leader ${isLeader ? 1 : 0}`)
+        if (CONTROL_MACHINES.length > 0) lines.push(`peat_control_acting_label ${actingLabelled ? 1 : 0}`)
         for (const [k, v] of Object.entries(memoryGauges(process.memoryUsage()))) lines.push(`peat_control_${k} ${v}`)
         for (const [k, v] of Object.entries(gauges)) lines.push(`peat_control_${k} ${v}`)
         if (skJob) lines.push(`peat_control_sk_migrations_done ${skJob.done}`, `peat_control_sk_migrations_total ${skJob.total}`, `peat_control_sk_migrations_failed ${skJob.failed}`)
@@ -433,6 +434,12 @@ Bun.serve({
 })
 console.log('peat control layer listening on 8080')
 void loop('leader election', 2000, leaderTick)
+// told to stop (a drain, a rollout, a delete), the acting pod gives the lease up: the other takes it at its next tick and not when the ten seconds have run out
+releaseOnTerm(server)
+// the renew deadline is read by a timer of its own: the election's tick may be waiting on an API call (up to 15 s) while the lease is about to be taken by the other pod
+setInterval(() => { leaseHeld() }, 1000)
+// with the control layer on named machines only the acting pod is sent calls: it carries the label the Service selects by
+if (CONTROL_MACHINES.length > 0) void loop('acting label', 1000, async () => { await actingLabelTick() })
 void loop('safekeepers', 5000, skWatch)
 void loop('seed the safekeepers', 5000, seedSafekeepers)
 if (WAL_TRIM_EVERY_S > 0) void loop('wal trim', WAL_TRIM_EVERY_S * 1000, walTrimCycle)

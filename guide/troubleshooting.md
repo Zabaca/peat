@@ -130,6 +130,23 @@ deleted from the cluster for good takes its placement with it: the next pass of 
 to the outside keeper machine, and no keeper starts, stops or moves because of it), and a pageserver's machine that has left is still
 refused, as its data was there.
 
+With the control layer on machines of its own (`spec.control.outside`, [how it works](how-it-works.md#the-control-layer-on-machines-of-its-own)),
+the loss of one of those machines leaves its pod waiting for it and the other pod acting: `peat status` reads the control layer as 1 of
+2 ready. Nothing is made elsewhere, as the platform's machines are not named for it; when the machine returns, its pod is made again.
+A machine named that the cluster does not have says so in the status, and the rest of the platform goes on. If the machine or the link
+of the acting pod is lost, that pod stops acting after seven seconds, and the other takes the lease when it has not changed for ten
+seconds (the lease is not given up when a pod is lost, only when it is told to stop), and goes on acting after the first returns,
+until it is deleted. Calls reach the control layer only through the pod that carries the label `peat.zabaca.com/acting`
+(`kubectl get pods -n peat -l peat.zabaca.com/acting=true`): exactly one pod should have it, and the pod that holds the lease is the one
+(`peat_control_acting_label`). A handover leaves the control layer without an endpoint for a few seconds, about 2 to 4 when the acting pod
+was told to stop (a drain, a delete) and the preferred pod takes over, 7 to 10 when the other pod does, and 11 to 19 when the acting pod
+was lost; a call made in those seconds is refused and the next one reaches the new pod. If none has the label and the lease has a
+holder for longer, the holder's pod cannot patch itself (look for `acting label` in its log) and nothing reaches the control layer
+until it can; a Role refused when the Platform was applied (`forbidden: user ... is attempting to grant RBAC permissions not
+currently held`, patch on pods) says the install file of this release has not been applied. After a stop and a start with a machine away
+the gateways open when a ready pod carries the label, and the status reads `Installing` while the other machine is away; with none
+ready they stay closed until one is.
+
 ## Watching it over time
 
 A dashboard and alerts are in [Monitoring](monitoring.md).

@@ -95,6 +95,13 @@ Draining a machine (`kubectl drain`) does not cut an awake database either: each
 to another machine, and the drain goes on once it has (after `computes.rollover.drainWait`, 10 minutes, it goes on anyway). The budget
 needs the permission the new install file carries, so apply it first, as step 1 says; see [Drains](rollover.md#drains).
 
+A Platform that places the control layer on machines of its own (`control.outside`, [how it works](how-it-works.md#the-control-layer-on-machines-of-its-own))
+needs the install file of this release applied before it is set: the control layer's account then patches pods in the platform's
+namespace, and the operator may grant only what it holds, so with an older install file the API server refuses the control layer's
+Role and the Platform is `Failed` until the file is applied. Two changes of that release reach every platform with no setting: a
+control layer pod that has not renewed the lease for seven of its ten seconds stops acting, and the acting pod gives the lease up
+when it is told to stop, so a drain or a rollout hands it over in seconds instead of waiting the lease out.
+
 The memory steps ([Resizing](resizing.md#memory-steps)) and the cache's new ceiling reach a database the same way: at its next start, or by
 the warm rollover of an awake one. A Platform made before them may still hold a `computes.cache` of `1Gi` (the old default, which
 the operator stored): it is no longer read, except `0`, which turns the cache off. A compute's cache may now be as large as its
