@@ -14,7 +14,7 @@ import { issuerProblems, podReasons, secretProblems, storeProblems, type StorePr
 import { choosePlacements, imagesOf, resolve, specOf, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved } from './platform'
 import { storageOf, type Storage } from './storage'
 import { UNRECORDED, decide, identicalImages, imagesFor, pageserverOf, sameImages, settingsOf, stepApplies, stepsOf, type UpgradeState } from './upgrade'
-import { piecesOf, podReady, runStep, safekeeperMisplaced, safekeeperPlacementOps } from './upgrade-run'
+import { piecesOf, podReady, runStep, safekeeperOps, safekeeperOutdated } from './upgrade-run'
 import { differences } from './differences'
 import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
 import { moveExecPods, moveExecRole } from '../move'
@@ -510,9 +510,9 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     // piece for a pass ends and starts again on the next
     if (pod.status !== 200 && pod.status !== 404) continue
     const unplaced = pod.status === 404 || !pod.json.spec?.nodeName
-    if (safekeeperMisplaced(r, x)) {
+    if (safekeeperOutdated(r, x)) {
       if (!unplaced && !(firstInstall && !podReady(pod.json))) { if (status.firstReadyAt) skToPlace.push(x); continue }
-      ok(await k.request('PATCH', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets/${x.metadata.name}`, safekeeperPlacementOps(r, x), 'application/json-patch+json'), `place ${x.metadata.name}`)
+      ok(await k.request('PATCH', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets/${x.metadata.name}`, safekeeperOps(r, x), 'application/json-patch+json'), `place ${x.metadata.name}`)
     }
     // A StatefulSet does not make again a pod of its old template that never became ready, so such a pod is deleted, decided from the pod
     // on every pass and not from the patch (a pass that failed or stopped between the two would leave it for good). Only a pod with no

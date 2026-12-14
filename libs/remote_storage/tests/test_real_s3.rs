@@ -394,6 +394,8 @@ async fn create_s3_client(
             prefix_in_bucket: Some(format!("test_{millis}_{random:08x}/")),
             endpoint: None,
             concurrency_limit: NonZeroUsize::new(100).unwrap(),
+            write_concurrency_limit: None,
+            upload_bytes_per_second: None,
             max_keys_per_list_response,
             upload_storage_class: None,
         }),

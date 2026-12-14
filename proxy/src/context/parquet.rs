@@ -501,6 +501,8 @@ mod tests {
                         DEFAULT_REMOTE_STORAGE_S3_CONCURRENCY_LIMIT
                     )
                     .unwrap(),
+                    write_concurrency_limit: None,
+                    upload_bytes_per_second: None,
                     max_keys_per_list_response: DEFAULT_MAX_KEYS_PER_LIST_RESPONSE,
                     upload_storage_class: None,
                 }),

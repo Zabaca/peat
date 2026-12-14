@@ -424,7 +424,7 @@ impl RemoteTimelineClient {
             .conf
             .remote_storage_config
             .as_ref()
-            .map_or(0, |r| r.concurrency_limit());
+            .map_or(0, |r| r.write_concurrency_limit());
         let mut upload_queue = self.upload_queue.lock().unwrap();
         upload_queue.initialize_with_current_remote_index_part(index_part, inprogress_limit)?;
         self.update_remote_physical_size_gauge(Some(index_part));
@@ -452,7 +452,7 @@ impl RemoteTimelineClient {
             .conf
             .remote_storage_config
             .as_ref()
-            .map_or(0, |r| r.concurrency_limit());
+            .map_or(0, |r| r.write_concurrency_limit());
         let mut upload_queue = self.upload_queue.lock().unwrap();
         let initialized_queue =
             upload_queue.initialize_empty_remote(local_metadata, inprogress_limit)?;
@@ -477,7 +477,7 @@ impl RemoteTimelineClient {
             .conf
             .remote_storage_config
             .as_ref()
-            .map_or(0, |r| r.concurrency_limit());
+            .map_or(0, |r| r.write_concurrency_limit());
 
         let mut upload_queue = self.upload_queue.lock().unwrap();
         upload_queue.initialize_with_current_remote_index_part(index_part, inprogress_limit)?;
@@ -2103,13 +2103,14 @@ impl RemoteTimelineClient {
         loop {
             // If we're requested to shut down, close up shop and exit.
             //
-            // Note: We only check for the shutdown requests between retries, so
-            // if a shutdown request arrives while we're busy uploading, in the
-            // upload::upload:*() call below, we will wait not exit until it has
-            // finished. We probably could cancel the upload by simply dropping
-            // the Future, but we're not 100% sure if the remote storage library
-            // is cancellation safe, so we don't dare to do that. Hopefully, the
-            // upload finishes or times out soon enough.
+            // The shutdown request also ends an upload that is under way (the remote storage
+            // calls below are given `cancel`: an S3 request is dropped mid-way, which leaves
+            // nothing behind, since an object appears only when its upload completes). A task
+            // that waited for the upload to finish held up whoever shut the timeline down (a
+            // detach, a tenant's deletion) for as long as the request could last: on a link
+            // slower than the data written to it, up to the request's whole timeout (twenty
+            // minutes in a Peat platform), during which the tenant refused every other change
+            // ("Tenant is being modified concurrently").
             if cancel.is_cancelled() {
                 info!("upload task cancelled by shutdown request");
                 self.stop();
@@ -2222,7 +2223,7 @@ impl RemoteTimelineClient {
                         local_path,
                         &remote_path,
                         layer_metadata.file_size,
-                        &self.cancel,
+                        &cancel,
                     )
                     .measure_remote_op(
                         Some(TaskKind::RemoteUploadTask),
@@ -2239,7 +2240,7 @@ impl RemoteTimelineClient {
                         &self.timeline_id,
                         self.generation,
                         uploaded,
-                        &self.cancel,
+                        &cancel,
                     )
                     .measure_remote_op(
                         Some(TaskKind::RemoteUploadTask),
@@ -2869,6 +2870,15 @@ mod tests {
 
         /// Construct a RemoteTimelineClient in an arbitrary generation
         fn build_client(&self, generation: Generation) -> Arc<RemoteTimelineClient> {
+            self.build_client_for(generation, self.harness.remote_storage.clone())
+        }
+
+        /// Construct a RemoteTimelineClient that uses the given storage
+        fn build_client_for(
+            &self,
+            generation: Generation,
+            storage_impl: GenericRemoteStorage,
+        ) -> Arc<RemoteTimelineClient> {
             let location_conf = AttachedLocationConfig {
                 generation,
                 attach_mode: AttachmentMode::Single,
@@ -2879,7 +2889,7 @@ mod tests {
                 tenant_shard_id: self.harness.tenant_shard_id,
                 timeline_id: TIMELINE_ID,
                 generation,
-                storage_impl: self.harness.remote_storage.clone(),
+                storage_impl,
                 deletion_queue_client: self.harness.deletion_queue.new_client(),
                 upload_queue: Mutex::new(UploadQueue::Uninitialized),
                 metrics: Arc::new(RemoteTimelineClientMetrics::new(
@@ -2901,6 +2911,102 @@ mod tests {
                 timeline_id = %TIMELINE_ID
             )
         }
+    }
+
+    /// An S3 store that takes the connection and the request and never answers: to an upload, a
+    /// link too slow for what is sent over it. Returns the store and a count of the connections
+    /// it has taken.
+    async fn store_that_never_answers()
+    -> (GenericRemoteStorage, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = taken.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                held.push(socket);
+            }
+        });
+        // the credentials the client signs with (a test runs in a process of its own)
+        unsafe {
+            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
+        }
+        let config = remote_storage::S3Config {
+            bucket_name: "bucket".to_string(),
+            bucket_region: "us-east-1".to_string(),
+            prefix_in_bucket: None,
+            endpoint: Some(endpoint),
+            concurrency_limit: 10.try_into().unwrap(),
+            write_concurrency_limit: None,
+            upload_bytes_per_second: None,
+            max_keys_per_list_response: None,
+            upload_storage_class: None,
+        };
+        // a request is given a minute, as a slow link may need: far longer than the test waits
+        let bucket = remote_storage::S3Bucket::new(&config, Duration::from_secs(60))
+            .await
+            .unwrap();
+        (GenericRemoteStorage::AwsS3(Arc::new(bucket)), taken)
+    }
+
+    /// A timeline's shutdown (a detach, a tenant's deletion) ends an upload that is under way
+    /// rather than waiting for it to finish or time out: on a link slower than the data written
+    /// to it that is as long as the request timeout (twenty minutes in a Peat platform), and
+    /// until then the tenant refuses every other change ("Tenant is being modified concurrently").
+    #[tokio::test]
+    async fn shutdown_ends_an_upload_that_is_under_way() {
+        let test_setup = TestSetup::new("shutdown_ends_an_upload").await.unwrap();
+        let span = test_setup.span();
+        let _guard = span.enter();
+        let harness = &test_setup.harness;
+
+        let (store, taken) = store_that_never_answers().await;
+        let client = test_setup.build_client_for(harness.generation, store);
+        client
+            .init_upload_queue_for_empty_remote(&dummy_metadata(Lsn(0x10)), None, None)
+            .unwrap();
+
+        let name: LayerName = "000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__00000000016B59D8-00000000016B5A51".parse().unwrap();
+        let contents = dummy_contents("foo");
+        let local_path = local_layer_path(
+            harness.conf,
+            &test_setup.timeline.tenant_shard_id,
+            &test_setup.timeline.timeline_id,
+            &name,
+            &harness.generation,
+        );
+        std::fs::write(&local_path, &contents).unwrap();
+        let layer = Layer::for_resident(
+            harness.conf,
+            &test_setup.timeline,
+            local_path,
+            name,
+            LayerFileMetadata::new(contents.len() as u64, harness.generation, harness.shard),
+        );
+        client.schedule_layer_file_upload(layer).unwrap();
+
+        // the request is with the store, which does not answer
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while taken.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the upload reached the store");
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            task_mgr::shutdown_tasks(
+                Some(TaskKind::RemoteUploadTask),
+                Some(harness.tenant_shard_id),
+                Some(TIMELINE_ID),
+            ),
+        )
+        .await
+        .expect("the shutdown did not wait for the upload to finish or time out");
     }
 
     // Test scheduling

@@ -13,9 +13,25 @@ import { X509Certificate } from 'node:crypto'
 // safekeepers (a replacement beside one that is there) therefore share a machine's one volume, each in a directory of its own.
 //
 // Settings: the safekeepers' partial-backup timeout and eviction residence are Neon's defaults (15 minutes each); offload with local
-// deletion is on; upload concurrency is set low (`--wal-backup-parallel-jobs`) so that the databases keep their share of a slow link to the
+// deletion is on; upload concurrency is set low (`--wal-backup-parallel-jobs`, and `objectStore.uploads` for all the requests that write) so that the databases keep their share of a slow link to the
 // store; the object store's request timeout is 20 minutes (a 16 MiB segment at 1 to 3 MB/s is a minute, a stalled request must not hold a
 // worker for Neon's default of two).
+
+/**
+ * The limits on what a pageserver or a safekeeper sends to the store, as the keys of its `remote_storage` setting (Peat's
+ * libs/remote_storage reads them; the platform's `objectStore.uploads` sets them): at most `concurrency` requests that write at once
+ * (reads are held to Neon's own limit), and, when `maxMbit` is given, that many megabits a second in all. A leading comma: they follow the
+ * other keys.
+ */
+export const uploadLimits = (u: { concurrency: number; maxMbit?: number }): string =>
+  `, write_concurrency_limit=${u.concurrency}${u.maxMbit ? `, upload_bytes_per_second=${u.maxMbit * 125_000}` : ''}`
+
+/**
+ * A safekeeper's command with the upload limits the Platform says now (`uploads`): only the end of its `--remote-storage` changes, so one made
+ * before the limits existed, or under others, is given them without being made again. The command itself when it has no such end.
+ */
+export const withUploadLimits = (script: string, u: { concurrency: number; maxMbit?: number }): string =>
+  script.replace(/(timeout='20m')[^}"]*(\}")/, (_m, a: string, b: string) => `${a}${uploadLimits(u)}${b}`)
 
 /** What a safekeeper pod asks for and may use: the platform's three at the start and every replacement the control layer makes. */
 export const SAFEKEEPER_RESOURCES = { requests: { cpu: '100m', memory: '128Mi' }, limits: { memory: '512Mi' } }
@@ -63,7 +79,7 @@ export interface SafekeeperOptions {
   /** The control layer's URL, for the empty-disk guard. */
   controlUrl: string
   /** The object store: its endpoint, bucket, region and the folder of the bucket the safekeepers write under. */
-  remote: { endpoint: string; bucket: string; region: string; prefix: string }
+  remote: { endpoint: string; bucket: string; region: string; prefix: string; uploads: { concurrency: number; maxMbit?: number } }
   /** The Secret that holds the store's key for the safekeepers (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` entries), the Secret of Neon's public key and the one of the safekeepers' own token. */
   secrets: { store: string; auth: string; tokens: string }
   /** The nodeSelector and tolerations every platform pod carries (`placement` in names.ts). The pin to the machine is added to the selector here. */
@@ -119,7 +135,7 @@ exec /usr/local/bin/safekeeper -D $d --id "$id" \\
   --pg-auth-public-key-path /auth/auth_public_key.pem --pg-tenant-only-auth-public-key-path /auth/auth_public_key.pem --http-auth-public-key-path /auth/auth_public_key.pem \\
   --auth-token-path /tok/safekeeper_peer.jwt \\
   --enable-offload --delete-offloaded-wal --wal-backup-parallel-jobs ${o.walBackupParallelJobs} \\
-  --remote-storage "{endpoint='${o.remote.endpoint}', bucket_name='${o.remote.bucket}', bucket_region='${o.remote.region}', prefix_in_bucket='${o.remote.prefix}', timeout='20m'}"
+  --remote-storage "{endpoint='${o.remote.endpoint}', bucket_name='${o.remote.bucket}', bucket_region='${o.remote.region}', prefix_in_bucket='${o.remote.prefix}', timeout='20m'${uploadLimits(o.remote.uploads)}}"
 `
 }
 
