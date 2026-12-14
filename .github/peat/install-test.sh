@@ -1165,7 +1165,9 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
   k get platform peat -o jsonpath='{range .status.pieces[*]}  {.kind} {.name} {.release}{"\n"}{end}'
   # a database woken after the upgrade runs the new compute image (the control layer and the gateways rolled: their tunnels start again)
   retunnel control 18080; retunnel front 15432
-  curl -fsS -X POST localhost:18080/db/upg/stop >/dev/null || fail 'upg was not stopped'
+  # a stale compute is rolled as soon as the platform sees it (computes.rollover.staleAfter is 0s), so upg's compute may be under its rollover onto the new image now,
+  # and a stop asked meanwhile is refused (409) until the rollover ends: it is asked again
+  t0=$(date +%s); until curl -fsS -X POST localhost:18080/db/upg/stop >/dev/null 2>&1; do [ "$(since "$t0")" -lt 300 ] || fail 'upg was not stopped'; sleep 3; done
   t0=$(date +%s); while k -n peat-compute get pods -l compute=upg -o name 2>/dev/null | grep -q .; do [ "$(since "$t0")" -lt 120 ] || fail 'upg did not go to sleep'; sleep 2; done
   # the first start on the new compute image may pull it first
   t0=$(date +%s); until upg 'select 1' >/dev/null 2>&1; do [ "$(since "$t0")" -lt 240 ] || fail 'upg did not wake after the upgrade'; sleep 3; done
