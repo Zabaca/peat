@@ -174,7 +174,7 @@ describe('the kinds', () => {
     expect(rule).toHaveLength(1)
     for (const f of STORE_FIELDS) expect(rule[0]!.rule).toContain(`self.spec.objectStore.${f} == oldSelf.spec.objectStore.${f}`)
     // a platform that was never Ready is left free (a first install fixes its settings), and a stopped one may change them
-    expect(rule[0]!.rule.startsWith('!has(oldSelf.status) || !has(oldSelf.status.firstReadyAt) || (has(self.spec.stopped) && self.spec.stopped) || ')).toBe(true)
+    expect(rule[0]!.rule.startsWith('!has(oldSelf.status) || !has(oldSelf.status.firstReadyAt) || (has(self.spec.stopped) && self.spec.stopped) || (has(oldSelf.status.stop) && oldSelf.status.stop.phase == \'stopped\') || ')).toBe(true)
     expect(rule[0]!.message).toContain('only while the platform is stopped')
     expect((crds() as any[])[1].spec.versions[0].schema.openAPIV3Schema['x-kubernetes-validations']).toBeUndefined()
   })
@@ -254,6 +254,17 @@ describe('the operator\'s own check of a store with an authority of its own', ()
     expect(await run({ NODE_EXTRA_CA_CERTS: caFile })).toBe('listed')
     expect(await run({})).toContain('refused')
   }, 30_000)
+  test('a certificate that is not trusted says what to do about it, with or without an authority named', async () => {
+    const r = resolved({ endpoint: 'https://store.example.com' })
+    const creds = new Map([['peat-store', { id: 'a', secret: 'b' }]])
+    const untrusted: StoreProbe = async () => ({ ok: false, refused: false, error: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE: an unexpected error has occurred' })
+    const a = await storeProblems(r, creds, untrusted)
+    expect(a.unanswered[0]).toContain('put the authority\'s certificate in a ConfigMap in peat and name it in objectStore.ca')
+    expect(a.unanswered[0]).not.toContain('is not the authority of this certificate')
+    expect((await storeProblems(r, creds, untrusted, 'PEM')).unanswered[0]).toContain('(the one named is not the authority of this certificate)')
+    const slow: StoreProbe = async () => ({ ok: false, refused: false, error: 'Timeout: no answer in 10 s' })
+    expect((await storeProblems(r, creds, slow)).unanswered[0]).not.toContain('objectStore.ca')
+  })
   test('on a first install the check goes with the authority the ConfigMap holds', async () => {
     const r = resolved(CA)
     const got: unknown[] = []

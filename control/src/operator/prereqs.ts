@@ -119,7 +119,8 @@ export async function storeProblems(r: Resolved, creds: Map<string, { id: string
     if (a.ok) continue
     const said = `the store at ${r.store.endpoint} answered for the bucket ${ref.bucket} (with the Secret ${r.names.namespace}/${ref.credentialsSecret}): ${a.error}`
     if (a.refused) problems.push(`${said}: make the bucket, or set objectStore's bucket, endpoint or Secret to the store's`)
-    else unanswered.push(said)
+    // a certificate the platform does not trust is the one error here that the Platform itself can put right
+    else unanswered.push(/UNABLE_TO_VERIFY|SELF.SIGNED|CERT_|DEPTH_ZERO|certificate/i.test(a.error) ? `${said}: the store's certificate is not signed by an authority this platform trusts; put the authority's certificate in a ConfigMap in ${r.names.namespace} and name it in objectStore.ca${ca ? ' (the one named is not the authority of this certificate)' : ''}` : said)
   }
   return { problems, unanswered }
 }

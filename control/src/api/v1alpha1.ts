@@ -461,7 +461,7 @@ export const STORE_FIELDS = ['endpoint', 'region', 'bucket', 'credentialsSecret'
 const sameStore = (f: string) => `(has(self.spec.objectStore.${f}) == has(oldSelf.spec.objectStore.${f}) && (!has(self.spec.objectStore.${f}) || self.spec.objectStore.${f} == oldSelf.spec.objectStore.${f}))`
 /** Rules over the whole object (they see the status too), as `rules` writes them. */
 const platformRules = rules(
-  [`!has(oldSelf.status) || !has(oldSelf.status.firstReadyAt) || (has(self.spec.stopped) && self.spec.stopped) || (${STORE_FIELDS.map(sameStore).join(' && ')})`, "the store (objectStore's endpoint, region, buckets, Secrets or ca) changes only while the platform is stopped: set spec.stopped to true first, wait for the status Stopped, change the store, then set stopped back to false (guide: Moving the store)"],
+  [`!has(oldSelf.status) || !has(oldSelf.status.firstReadyAt) || (has(self.spec.stopped) && self.spec.stopped) || (has(oldSelf.status.stop) && oldSelf.status.stop.phase == 'stopped') || (${STORE_FIELDS.map(sameStore).join(' && ')})`, "the store (objectStore's endpoint, region, buckets, Secrets or ca) changes only while the platform is stopped: set spec.stopped to true first, wait for the status Stopped, change the store, then set stopped back to false (guide: Moving the store); a platform that reads Stopped may be changed whatever spec.stopped says"],
 )
 
 /** The kinds, as the CustomResourceDefinitions name them. */

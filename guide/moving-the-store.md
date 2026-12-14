@@ -28,7 +28,8 @@ last the safekeepers, whose disks keep their data. `kubectl get platform peat -o
 Nothing is deleted. The disks, the Platform's objects and the databases' own objects stay; a Database reads asleep. If an upgrade or a
 change of settings is under way, the stop waits for it and says so.
 
-A stop takes as long as the pageservers need to upload what they hold; with a small backlog, under a minute.
+A stop of a small platform takes about two minutes, most of it the pieces' own shutdown (a pageserver has up to five minutes to upload what
+it holds, so a platform with a large backlog takes longer).
 
 ## 2. Copy the store
 
@@ -83,7 +84,8 @@ kubectl patch platform peat --type merge -p '{"spec":{"stopped":false}}'
 
 Before anything starts, the operator asks the new store for each piece's bucket with that piece's key. If one answers with an error
 (a bucket that is not there, a key that is refused, a certificate that is not trusted), the platform stays `Stopped` and the status says
-what the store said. Fix it and the start goes on by itself.
+what the store said. Put it right in the Platform (the store may still be changed while the status reads `Stopped`, whatever `stopped`
+says) and the start goes on by itself.
 
 Then every piece starts at once, on the new store: the safekeepers are made again with its settings (they carry them in their
 command), the storage controller and the pageservers read it from their configuration. The platform reads `Starting`. The gateways open
