@@ -40,6 +40,32 @@ that goes over its limit.
 It raises the number of connections a database takes only at its next start: that is set when the database starts, from its memory
 step (below).
 
+## What a compute needs from its machine's disk
+
+A database's data is in the storage, not on its compute's machine, so a compute's disk need does not grow with the size of the
+database; it follows the compute's memory and what its queries spill. A compute has two volumes of its own and asks its machine for
+a share of them:
+
+| | Limit | What is in it |
+|---|---|---|
+| Cache volume | twice the cache's largest size (its database's most memory, or less with `computes.cacheMax`) | the cache's file, which Postgres keeps within the cache's size; the limit is a tripwire |
+| Data volume | `computes.scratch` (2Gi) for temporary files, plus 2Gi for the write-ahead log | sorts, index builds and spilled hashes; the log until a checkpoint |
+| Asked for (`ephemeral-storage`) | the cache at the size the compute starts with, plus 1Gi | what the scheduler counts, so a machine is not given more computes than its disk holds; there is no limit on the pod's disk |
+
+A 1 GiB compute asks its machine for 2 GiB and may use up to 2 GiB for its cache and 4 GiB in its data volume at once; one that may
+use 8 GiB and starts at 1 GiB asks for 2 GiB and may use 16 GiB and 4 GiB. The kubelet ends a compute (cuts its connections, loses
+its cache) when a volume passes its limit: the event on the pod says which. With the limits of `release-2026-12-13` (a cache volume
+a tenth over the cache, 1127 MiB for 1 GiB, and a data volume of 2 GiB) a 1 GiB compute was ended that way by a 2.8 GB and a 3.8 GB
+load, twice for its cache volume and once for its data volume. What fills the data volume is the log as well as temporary files: a
+primary key on 25 million rows (a table of 3 GB) left 0.5 GB of temporary files when measured, so a table's temporary files are a
+sixth of its size or so, and `computes.scratch` is the setting to raise for tables much larger. A compute made by an older release
+keeps its old volumes until it starts again; computes are rolled onto the new ones as any compute made from other settings is.
+
+To read what a compute really uses, ask the machine's kubelet for its pod's volumes (`kubectl get --raw
+"/api/v1/nodes/<machine>/proxy/stats/summary"`, the pod's `volume` entries: `usedBytes` of `cache` and `pgdata`) during a load.
+The cache volume's used bytes can be above the cache's size (the kubelet counts the blocks the file system gave the file); the
+tripwire is set for that, and the reading is what says whether twice is enough.
+
 ## Memory steps
 
 Some of what Postgres is told at start depends on how much memory the database may have: its buffer (`shared_buffers`) and its number

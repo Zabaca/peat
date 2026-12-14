@@ -172,9 +172,18 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
     // a wake from sleep: the compute takes the platform's current pod template, its image for its version (an upgrade changes the image; an awake compute keeps its own until it
     // sleeps, or the restart hours) and with it its volumes and sizes, so that the spec just written (the local cache's file on the `cache` volume) is read by a pod that has what it
     // names. No pod of it runs at zero replicas, so a changed template replaces nothing. A move's target keeps what marks it (its label, the script's mount).
+    // The Deployment was read at the top of this start, and a slow start (a reset, a restore or a recovery running meanwhile, or another wake) may find it at one replica by now: the patch is made
+    // only while it is still at zero (`test`), else a template that differs (its step's mark is of this start's time) would replace the pod another start made, and the new pod would read the spec this
+    // start wrote, which may name a timeline the database has left.
     const moveTarget = opts.moveTarget ?? dep.json.spec?.template?.metadata?.labels?.[MOVE_TARGET_LABEL] === 'target'
-    ok(await kube('PATCH', depPath(d.name), [{ op: 'replace', path: '/spec/template', value: computePodTemplate(d, size, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json'), `scale compute-${d.name} up`)
-    await recordStep(d, size)
+    const woken = await kube('PATCH', depPath(d.name), [{ op: 'test', path: '/spec/replicas', value: 0 }, { op: 'replace', path: '/spec/template', value: computePodTemplate(d, size, moveTarget) }, { op: 'replace', path: '/spec/replicas', value: 1 }], 'application/json-patch+json')
+    if (woken.status < 300) await recordStep(d, size)
+    else {
+      // refused: the compute is another start's if the Deployment is not at zero now (any other refusal is an error, as it was)
+      const now = await kube('GET', depPath(d.name))
+      if (now.status !== 200 || now.json.spec?.replicas === 0) ok(woken, `scale compute-${d.name} up`)
+      console.log(`start ${d.name}: another start made the compute first (the Deployment is at ${now.json.spec?.replicas} replicas): its pod template and step are left as they are`)
+    }
   }
   else if (dep.status === 200) {
     // at one replica with no live pod (a pod being replaced): as before, only the image is brought current, and where it may run (a changed machine label or taint: the pod

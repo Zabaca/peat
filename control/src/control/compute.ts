@@ -8,7 +8,7 @@ import { CACHE_RULE, CNS, COMPUTE_IMAGES, CONTROL_URL, LFC_STATE, COMPUTE_SETTIN
 import { apply, kube, observedNode, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
-import { CACHE_FOLLOWS_MARK, cacheFollowStep, cacheInUseMb, cacheVolumeMi, type Memory, quantityBytes, watcherScript, withConfMb } from '../usage'
+import { CACHE_FOLLOWS_MARK, cacheFollowStep, cacheInUseMb, cacheVolumeMi, dataVolumeMi, diskRequestMi, type Memory, quantityBytes, watcherScript, withConfMb } from '../usage'
 import { planStart, type StartPlan, STEP_ANNOTATION } from '../steps'
 import { isStandbyPod, ROLL_LABEL, SETTINGS_ANNOTATION } from '../rollover'
 import { endpointOf, lfcConfLine, lfcSpecLines } from '../lfc'
@@ -41,7 +41,7 @@ const PS_RESPONSE_DISCONNECT_MS = process.env['PS_RESPONSE_DISCONNECT_MS']
 const PS_CONN_OPTS = process.env['PS_CONN_OPTS'] ?? ''
 export const psConnstr = (host: string) => `postgresql://no_user@${host}:6400${PS_CONN_OPTS}`
 
-/** Where the local cache's file is, on a volume of its own: its size is the cache's and a little over, so the cache can never take the scratch directory's room nor the scratch the cache's. */
+/** Where the local cache's file is, on a volume of its own (twice the cache, cacheVolumeMi), so the cache can never take the scratch directory's room nor the scratch the cache's. */
 export const CACHE_DIR = '/var/cache/peat'
 
 /** What a compute is started with that depends on the database: its memory limit (the cache's size in use follows it), its buffer and connection limit (the step's), and the largest its cache may be (0: no cache). */
@@ -452,7 +452,8 @@ export const computePodTemplate = (d: Db, plan: Pick<StartPlan, 'memory' | 'auto
         args: ['--pgdata=/var/db/postgres/compute', '--connstr=postgresql://cloud_admin@localhost:5432/postgres', ...(roll ? [] : ['--config=/config/config.json']), '--pgbin=/usr/local/bin/postgres', `--compute-id=${d.name}`, '--dev'],
         env: [{ name: 'OTEL_SDK_DISABLED', value: 'true' }, { name: 'COMPUTE_NAME', value: d.name }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } }, ...(roll ? [{ name: 'ROLL', value: roll }] : [])],
         ports: [{ containerPort: 5432 }, { containerPort: 3080 }],
-        resources: { requests: { cpu: '250m', memory: memory.request }, limits: { memory: memory.limit } },
+        // the disk it asks of its machine (diskRequestMi): the cache at the size it starts with and the log's share; a request only, the volumes below carry the limits
+        resources: { requests: { cpu: '250m', memory: memory.request, 'ephemeral-storage': `${diskRequestMi(cacheMb > 0 ? cacheInUseMb(quantityBytes(memory.limit) ?? 0, cacheMb) : 0)}Mi` }, limits: { memory: memory.limit } },
         // Ready means the login works: compute_ctl starts Postgres first and creates the spec's role and database a little later (longer under load), and a pod that is only listening answers a client with
         // "password authentication failed" (found 2026-11-17, making databases in batches of ten); so the probe asks Postgres whether the role and database exist (an exec probe judges only the exit code, so the answer is piped to grep: the first version of it passed on an empty answer). A tcp probe on 5432 was the first version.
         readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d, !!roll)] }, periodSeconds: 1, timeoutSeconds: 3 },
@@ -461,7 +462,8 @@ export const computePodTemplate = (d: Db, plan: Pick<StartPlan, 'memory' | 'auto
       volumes: [
         { name: 'config', secret: { secretName: `compute-${d.name}` } },
         ...(cacheMb > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(cacheMb)}Mi` } }] : []),
-        { name: 'pgdata', emptyDir: { sizeLimit: PGDATA_LIMIT } }, // a tenant's temporary files must not fill the machine's 30 GiB system disk (the pod is evicted at the limit)
+        // a tenant's temporary files must not fill the machine's 30 GiB system disk (the pod is evicted at the limit); the limit is the room for them (`computes.scratch`) and for the write-ahead log, which lives here too (dataVolumeMi)
+        { name: 'pgdata', emptyDir: { sizeLimit: `${dataVolumeMi(PGDATA_LIMIT)}Mi` } },
         { name: 'tls', secret: { secretName: tlsSecret(d.name), defaultMode: 0o440 } },
         { name: 'hba', configMap: { name: 'peat-pg-hba' } },
         ...(moveTarget ? [{ name: 'move', configMap: { name: MOVE_SCRIPT_CONFIG_MAP } }] : []),

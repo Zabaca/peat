@@ -865,6 +865,44 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     expect(api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', 'small').spec).toEqual({ autoscale: { min: '256Mi', max: '8Gi' } })
   })
 
+  test('a compute\'s disk, as its pod template states it: the cache volume twice the cache, the data volume the scratch and the log\'s room, and a request for the disk (never a limit) of the cache at its start and the log\'s share', async () => {
+    database('plain', {}, undefined)
+    database('fixed', {}, { limit: '768Mi' })
+    database('small', {}, undefined, { spec: { autoscale: { min: '256Mi', max: '8Gi' } } })
+    database('big', {}, undefined, { spec: { autoscale: { min: '4Gi', max: '16Gi' } } })
+    for (const n of ['plain', 'fixed', 'small', 'big']) await start(n)
+    const disk = (n: string) => {
+      const s = podSpec(n).spec
+      return { cache: s.volumes.find((v: any) => v.name === 'cache').emptyDir, pgdata: s.volumes.find((v: any) => v.name === 'pgdata').emptyDir, resources: s.containers[0].resources }
+    }
+    // the platform's own 1 GiB compute (the one the release-day loads evicted): cache 1024 MiB on 2048, 2 GiB of scratch and 2 GiB of log on 4096; it asks 1024 + 1024
+    expect(disk('plain')).toEqual({ cache: { sizeLimit: '2048Mi' }, pgdata: { sizeLimit: '4096Mi' }, resources: { requests: { cpu: '250m', memory: '512Mi', 'ephemeral-storage': '2048Mi' }, limits: { memory: '1Gi' } } })
+    // the cache at its start is the memory it starts with: 768 + 1024
+    expect(disk('fixed').resources.requests['ephemeral-storage']).toBe('1792Mi')
+    expect(disk('fixed').cache.sizeLimit).toBe('2048Mi') // its ceiling is its step's top, 1 GiB
+    // an autoscaled one is started small and its cache may grow to its most: the volume is made for the most, the request is the start's
+    expect(disk('small').cache.sizeLimit).toBe('16384Mi')
+    expect(disk('small').resources.requests['ephemeral-storage']).toBe('1280Mi')
+    expect(disk('big').cache.sizeLimit).toBe('32768Mi')
+    expect(disk('big').resources.requests['ephemeral-storage']).toBe('5120Mi') // 4096 + 1024
+    // the scratch does not grow with the memory: it is the temporary files' room and the log's, whatever the size
+    for (const n of ['plain', 'fixed', 'small', 'big']) expect(disk(n).pgdata.sizeLimit, n).toBe('4096Mi')
+    // no limit on the pod's own disk: it would evict for the logs and the container's writes too
+    for (const n of ['plain', 'fixed', 'small', 'big']) expect(disk(n).resources.limits, n).toEqual({ memory: expect.any(String) })
+  })
+
+  test('a compute started with no cache has no cache volume and asks the log\'s share of disk alone', async () => {
+    database('plain', {}, undefined)
+    const { getDb } = await import('../src/control/db-records')
+    const { computePodTemplate } = await import('../src/control/compute')
+    const d = (await getDb('plain'))!
+    const template = computePodTemplate(d, { memory: { request: '512Mi', limit: '1Gi' }, autoscaled: false, cacheMb: 0, mark: { at: 'x', bottom: 0, top: 2 ** 30, requestFloor: 0 } as any })
+    const volumes: any[] = template.spec.volumes
+    expect(volumes.map((v) => v.name)).not.toContain('cache')
+    expect(volumes.find((v) => v.name === 'pgdata')?.emptyDir.sizeLimit).toBe('4096Mi')
+    expect((template.spec.containers[0]!.resources.requests as Record<string, string>)['ephemeral-storage']).toBe('1024Mi')
+  })
+
   test('an autoscaled database whose range is inside one step starts with that step\'s settings, at no less than its bottom', async () => {
     database('mid', {}, undefined, { spec: { autoscale: { min: '3Gi', max: '4Gi' } } })
     await start('mid')
@@ -885,7 +923,7 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     expect(stored('grown')).toContain('max_connections=800\n')
     expect(podSpec('grown').spec.containers[0].resources).toMatchObject({ requests: { memory: '2048Mi' }, limits: { memory: '4096Mi' } })
     expect(stored('grown')).toMatch(/neon\.max_file_cache_size=65536MB\nneon\.file_cache_size_limit=4096MB\n/)
-    expect(podSpec('grown').spec.volumes.find((v: any) => v.name === 'cache').emptyDir.sizeLimit).toBe('72090Mi')
+    expect(podSpec('grown').spec.volumes.find((v: any) => v.name === 'cache').emptyDir.sizeLimit).toBe('131072Mi')
     expect(stepMark('grown')).toMatchObject({ bottom: 4 * 2 ** 30, requestFloor: 2 * 2 ** 30 })
     // the last period's reading is read at this start and left in the status until the new compute is Ready
     expect(statusOf('grown').step.held).toBe('5120Mi') // kept: the size loop clears it once the compute is Ready, so a start that fails does not lose it
@@ -3857,6 +3895,69 @@ describe('a reset to the parent and a restore in place', () => {
     letGo()
     await wake
     expect(servedBy('orders-dev')).toBe(s.timeline)
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(1)
+    putBack()
+  })
+
+  /** What a wake that read the Deployment at zero replicas, and lands after another start made the compute, does to the Deployment's pod template: true when it replaced the template under that compute. Watches only what is asked after it is called. */
+  const watchTemplate = () => {
+    const real = api.request.bind(api)
+    const state = { replaced: false }
+    api.request = async (m: string, path: string, body?: unknown, ct?: string) => {
+      const at = () => JSON.stringify(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev')?.spec?.template)
+      const watching = m === 'PATCH' && path.endsWith('/deployments/compute-orders-dev') && JSON.stringify(body ?? '').includes('/spec/template')
+      const before = watching ? at() : ''
+      const answer = await real(m, path, body, ct)
+      if (watching && at() !== before) state.replaced = true
+      return answer
+    }
+    return state
+  }
+
+  test('a slow wake that read the Deployment asleep, landing after the reset started the compute on the new timeline: it does not replace the pod template under that compute (a pod made from it would read the spec the wake wrote, the old timeline), and its late write is found and the compute stopped', async () => {
+    family()
+    const putBack = computeWorld()
+    await pass()
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    await quietly(() => database.stopCompute('orders-dev', true))
+    // a client's wake read the Deployment at zero replicas and is held where it writes its spec; another wake then made the compute, and the reset found it awake
+    const { wake, letGo } = await heldWake('its spec write')
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    repoint.repointIo.start = realIo.start
+    repoint.repointIo.stop = realIo.stop
+    ask('orders-dev', { reset: 'r1' })
+    await pass()
+    const s = obj('orders-dev').status
+    expect(s).toMatchObject({ phase: 'Ready', awake: true, answered: { reset: 'r1' }, repoint: { state: 'done' } })
+    expect(servedBy('orders-dev')).toBe(s.timeline)
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(1)
+    const watched = watchTemplate()
+    letGo()
+    await expect(wake).rejects.toBeInstanceOf(database.StaleDb)
+    expect(watched.replaced).toBe(false)
+    // the wake's spec was the old timeline's: the compute is stopped and the next start writes the new one
+    expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(0)
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    expect(servedBy('orders-dev')).toBe(s.timeline)
+    putBack()
+  })
+
+  test('two wakes of one asleep database that both read the Deployment at zero: the later one leaves the first one\'s pod template and the step it recorded alone, and is answered as started', async () => {
+    family()
+    const putBack = computeWorld()
+    await pass()
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    await quietly(() => database.stopCompute('orders-dev', true))
+    const { wake, letGo } = await heldWake('its spec write')
+    await quietly(async () => database.startCompute((await records.getDb('orders-dev'))!))
+    const template = JSON.stringify(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.template)
+    const step = JSON.stringify(obj('orders-dev').status.step)
+    const watched = watchTemplate()
+    letGo()
+    expect(await wake).toBe('compute-orders-dev')
+    expect(watched.replaced).toBe(false)
+    expect(JSON.stringify(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.template)).toBe(template)
+    expect(JSON.stringify(obj('orders-dev').status.step)).toBe(step)
     expect(api.get('apps/v1', 'deployments', cns, 'compute-orders-dev').spec.replicas).toBe(1)
     putBack()
   })

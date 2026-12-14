@@ -33,8 +33,30 @@ export function usageLines(pods: any[]): string[] {
   ]
 }
 
-/** The size in MiB of the volume that holds a local cache of `mb` MiB: the cache and a little over (a tenth, at least 64 MiB), so the file's own bookkeeping never fills it. */
-export const cacheVolumeMi = (mb: number): number => mb + Math.max(64, Math.ceil(mb / 10))
+/**
+ * The limit in MiB of the volume that holds a local cache of `mb` MiB: twice the cache. Postgres keeps the file within the cache's size (file_cache.c makes a chunk only below its limit and reuses the holes it
+ * punches), so the limit is a tripwire for a file that runs away, not a bound a working cache meets. It was the cache and a tenth over, and the kubelet evicted a compute (the whole pod, with its sessions and its
+ * cache) for passing it, twice, under a 2.8 and a 3.8 GB load of a 1 GiB compute (release-day checks of release-2026-12-13). The file cannot have been larger than the cache, so the kubelet counted more than the
+ * file's size; the likeliest is blocks the node's file system gave the file ahead of its writes (the kubelet counts blocks). Not established without a real load: read the volume's used bytes as the guide's
+ * sizing page says. Twice the cache is above what a file system allocates ahead.
+ */
+export const cacheVolumeMi = (mb: number): number => 2 * mb
+
+/**
+ * The room, in MiB, for a compute's write-ahead log in its data directory, which the scratch volume holds besides temporary files: Postgres keeps the log there until a checkpoint, up to `max_wal_size` (1 GiB in
+ * the compute's settings, compute/manifest.yaml), and a write load can outrun a checkpoint, so the room is as much again. `computes.scratch` is the room for temporary files only. The same loads evicted a compute
+ * once for its whole 2 GiB of scratch; the temporary files of such a load are under 1 GiB (measured 2026-12-14 on Postgres 17.11 with `maintenance_work_mem` 64MB: 25,000,000 rows, a 3.2 GB table, left a temporary
+ * file of 350 MB in the `insert ... select from generate_series` and one of 501 MB in the primary key's sort), so what filled the rest was most likely the log (not observed).
+ */
+export const WAL_ROOM_MI = 2048
+/** The limit in MiB of a compute's data-directory volume: the room for temporary files (`computes.scratch`, a quantity; the default 2 GiB when it reads as none) and the room for the log. */
+export const dataVolumeMi = (scratch: unknown): number => Math.ceil((quantityBytes(scratch) ?? 2 * 2 ** 30) / 2 ** 20) + WAL_ROOM_MI
+/**
+ * What a compute asks of its machine's disk, in MiB (`ephemeral-storage`, a request and never a limit: the volumes' own limits are the bounds, and a limit on the pod would evict it for its logs and the container's
+ * own writes too): the cache at the size it starts with, which it fills in time, and the log's `max_wal_size`, which a write-heavy compute reaches. The scheduler counts it, so that a machine is not given more
+ * computes than its disk holds; temporary files and the rest of the log's room are bursts, not asked for. With no cache (`inUseMb` 0), the log's share alone.
+ */
+export const diskRequestMi = (inUseMb: number): number => Math.ceil(inUseMb) + 1024
 
 // ---- the local cache follows a compute's memory
 // A compute starts with the cache's largest size (`neon.max_file_cache_size`, read by Postgres only at start) at its database's ceiling (the most of its range, or a fixed size's step top; within the Platform's `computes.cacheMax`, steps.ts: `cacheCeilingMb`; it also sizes the cache's volume) and the size in use

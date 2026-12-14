@@ -433,7 +433,7 @@ describe('the program\'s settings for the pieces it makes', () => {
     expect(SAFEKEEPER_RESOURCES).toMatchObject({ requests: { memory: '128Mi' }, limits: { memory: '512Mi' } })
     expect(control).toContain('resources: SK_RESOURCES')
     expect(control).toContain("process.env['SAFEKEEPER_MEMORY_REQUEST'] || SAFEKEEPER_RESOURCES.requests.memory")
-    expect(control).toContain('emptyDir: { sizeLimit: PGDATA_LIMIT }')
+    expect(control).toContain("emptyDir: { sizeLimit: `${dataVolumeMi(PGDATA_LIMIT)}Mi` }")
     expect(safekeeperStatefulSet(baseOptions).spec.template.spec).toMatchObject({ automountServiceAccountToken: false, enableServiceLinks: false })
     expect(control).not.toContain('COMPUTE_SERVICES')
   })

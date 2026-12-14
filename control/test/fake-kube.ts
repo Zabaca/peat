@@ -134,6 +134,11 @@ export class FakeKube implements Kube {
         const parts = op.path.split('/').slice(1)
         let at: any = next
         for (const part of parts.slice(0, -1)) at = at[part]
+        // a `test` that does not hold refuses the whole patch (422), as the API server has it
+        if (op.op === 'test') {
+          if (JSON.stringify(at[parts.at(-1)!]) !== JSON.stringify(op.value)) return { status: 422, json: { message: `the server rejected our request due to an error in our request: testing value ${op.path} failed` } }
+          continue
+        }
         if (op.op !== 'replace' && op.op !== 'add') return { status: 422, json: { message: `${op.op} not handled` } }
         at[parts.at(-1)!] = op.value
       }
