@@ -12,7 +12,7 @@ import { safekeeperOutdated } from '../src/operator/upgrade-run'
 import { newCa, newLeaf } from '../src/operator/keys'
 import { CACHE_FOLLOWS_MARK, quantityBytes } from '../src/usage'
 import { FakeKube } from './fake-kube'
-import { CARRY_ALL_CHUNKS, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES } from '../src/lfc'
+import { CARRY_ALL_CHUNKS, frameList, LFC_FOLDER, LFC_PATH, LFC_PREWARM_CHUNKS, LFC_STATE_MAX_BYTES, lfcObjectKey, unframeList } from '../src/lfc'
 
 // The control layer's own modules, loaded as the program loads them: from the environment the operator hands its Deployment (`controlEnv`),
 // not from a copy of it. Its signing key is a made one in a folder of its own. The environment is set for the length of this file and put back.
@@ -4662,14 +4662,58 @@ describe('the cache\'s hot set across a sleep', () => {
   let records: typeof import('../src/control/db-records')
   const tenant = 'a'.repeat(32), timeline = 'b'.repeat(32)
   let lfcIoWas: Pick<typeof import('../src/control/lfc')['lfcIo'], 'now' | 'sleep' | 'ctl'>
+  let lfcStoreWas: typeof import('../src/control/store')['objectStore']
+  let leaderMod: typeof import('../src/control/leader')
+  let objectStoreOf: typeof import('../src/control/store')['objectStore']
+  let platformNs = ''
   beforeAll(async () => {
     lfc = await import('../src/control/lfc')
     compute = await import('../src/control/compute')
     cluster = await import('../src/control/cluster')
     records = await import('../src/control/db-records')
+    leaderMod = await import('../src/control/leader')
+    objectStoreOf = (await import('../src/control/store')).objectStore
+    platformNs = (await import('../src/control/config')).NS
     lfcIoWas = { now: lfc.lfcIo.now, sleep: lfc.lfcIo.sleep, ctl: lfc.lfcIo.ctl }
+    lfcStoreWas = { ...objectStoreOf }
   })
-  afterAll(() => { Object.assign(lfc.lfcIo, lfcIoWas) })
+  afterAll(() => { Object.assign(lfc.lfcIo, lfcIoWas); Object.assign(objectStoreOf, lfcStoreWas) })
+
+  // The object store, in memory, as the lists use it (objectStoreOf). A test makes it not answer (`down`), refuse writes (`failWrites`), say it wrote and keep nothing (`dropWrites`), or give back
+  // bytes that are not the ones it was given (`corruptReads`); `log` is the order its calls came in, `onGet` runs as a read begins (to put something else in between).
+  const store = { objects: new Map<string, Uint8Array>(), puts: 0, log: [] as string[], down: false, failWrites: false, dropWrites: false, corruptReads: false, onGet: undefined as undefined | ((key: string) => void) }
+  beforeEach(() => {
+    Object.assign(store, { puts: 0, log: [], down: false, failWrites: false, dropWrites: false, corruptReads: false, onGet: undefined })
+    store.objects.clear()
+    Object.assign(objectStoreOf, {
+      async get(key: string) {
+        store.log.push(`get ${key}`); store.onGet?.(key)
+        if (store.down) throw new Error('the store does not answer')
+        const v = store.objects.get(key)
+        return v ? (store.corruptReads ? v.slice(0, v.length - 1) : v.slice()) : null
+      },
+      async put(key: string, bytes: Uint8Array) {
+        store.log.push(`put ${key}`)
+        if (store.down || store.failWrites) throw new Error('the store refused the write')
+        store.puts++
+        if (!store.dropWrites) store.objects.set(key, bytes.slice())
+      },
+      async delete(key: string) {
+        store.log.push(`delete ${key}`)
+        if (store.down) throw new Error('the store does not answer')
+        store.objects.delete(key)
+      },
+    })
+  })
+  const keyOf = (name: string) => lfcObjectKey(process.env['S3_PREFIX']!, name)
+  const b64 = (v: Uint8Array | string) => Buffer.from(v).toString('base64')
+  /** A Secret as the release before the store made it: the labels and the three entries, nothing more. */
+  const oldSecret = (name: string, tl = timeline, state: Uint8Array = new Uint8Array(200).fill(5)) =>
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `lfc-${name}`, namespace: cns, labels: { 'peat-lfc-state': 'true', compute: name } }, data: { state: b64(state), timeline: b64(tl), at: b64('2026-12-01T00:00:00.000Z') } })
+  const bytes = (n: number, fill = 7) => new Uint8Array(n).fill(fill)
+  const listOf = async (res: Response) => new Uint8Array(await res.arrayBuffer())
+  const leaderTickOf = () => leaderMod.leaderTick()
+  const leaderMe = () => leaderMod.ME
   const quiet = async <T>(f: () => Promise<T>): Promise<T> => { const log = console.log; console.log = () => {}; try { return await f() } finally { console.log = log } }
   const lfcDatabase = (name = 'orders', t = tenant, tl = timeline) => (records.forgetDbs(), api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'peat-db' }, status: { tenant: t, timeline: tl, pgVersion: 19, createdAt: new Date(Date.now() - 3_600_000).toISOString(), record: { mode: 'primary', root: true, port: 15010 } } }))
   const secretOf = (name: string) => api.get('v1', 'secrets', cns, `lfc-${name}`)
@@ -4717,58 +4761,57 @@ describe('the cache\'s hot set across a sleep', () => {
     const token = (t = tenant) => `Bearer ${cluster.tenantToken(t)}`
     const call = (method: 'GET' | 'PUT', p: string, o: { auth?: string | null; body?: BodyInit | null; headers?: Record<string, string> } = {}) =>
       lfc.lfcStateCall(new Request(`http://peat-control${p}`, { method, headers: { ...(o.auth === null ? {} : { authorization: o.auth ?? token() }), ...(o.headers ?? {}) }, body: o.body ?? undefined }), p)
-    const bytes = (n: number, fill = 7) => new Uint8Array(n).fill(fill)
     beforeEach(() => { api = new FakeKube(); lfcDatabase() })
 
     test('nothing saved yet is a 404, which compute_ctl takes as the first start of a database', async () => {
       expect((await call('GET', path())).status).toBe(404)
     })
-    test('a list saved is the list given back, whole, and a second save replaces it', async () => {
+    test('a list saved is the list given back, whole, and a second save replaces it; it is one object in the store and nothing in the cluster\'s etcd', async () => {
       const first = Uint8Array.from({ length: 5000 }, (_, i) => i % 251)
       expect((await call('PUT', path(), { body: first })).status).toBe(200)
       const got = await call('GET', path())
       expect(got.status).toBe(200)
-      expect(new Uint8Array(await got.arrayBuffer())).toEqual(first)
+      expect(await listOf(got)).toEqual(first)
       const second = bytes(300, 9)
       expect((await call('PUT', path(), { body: second })).status).toBe(200)
-      expect(new Uint8Array(await (await call('GET', path())).arrayBuffer())).toEqual(second)
-      // kept in one Secret of the database's, under the compute namespace, labelled as the platform's own, with the timeline it was taken on
-      expect(secretOf('orders').metadata.labels).toEqual({ 'peat-lfc-state': 'true', compute: 'orders' })
-      expect(dataOf('orders', 'timeline').toString()).toBe(timeline)
+      expect(await listOf(await call('GET', path()))).toEqual(second)
+      // one object, under the folder of the safekeepers' prefix, named by the database alone, holding the timeline it was taken on and then the list
+      expect([...store.objects.keys()]).toEqual([keyOf('orders')])
+      expect(keyOf('orders')).toMatch(new RegExp(`^${process.env['S3_PREFIX']}/${LFC_FOLDER}/orders$`))
+      expect(unframeList(store.objects.get(keyOf('orders'))!)).toEqual({ timeline, state: second })
+      // and not one Secret, nor any other object, was made in the cluster for it
+      expect(api.calls.filter((c) => /^(POST|PUT|PATCH) /.test(c) && /secrets/.test(c))).toEqual([])
+      expect(secretOf('orders')).toBeUndefined()
     })
     test('the same list saved again is not written again; a changed one, or the same one on another timeline, is', async () => {
       const list = Uint8Array.from({ length: 3000 }, (_, i) => i % 199)
       expect((await call('PUT', path(), { body: list })).status).toBe(200)
-      const writes = () => api.calls.filter((c) => /^(POST|PUT) .*secrets/.test(c)).length
-      const first = secretOf('orders').metadata.resourceVersion
-      const before = writes()
+      const before = store.puts
       expect((await call('PUT', path(), { body: list })).status).toBe(200)
-      expect(writes()).toBe(before)
-      expect(secretOf('orders').metadata.resourceVersion).toBe(first)
+      expect(store.puts).toBe(before)
       expect((await call('PUT', path(), { body: bytes(10, 3) })).status).toBe(200)
-      expect(writes()).toBeGreaterThan(before)
-      expect(new Uint8Array(await (await call('GET', path())).arrayBuffer())).toEqual(bytes(10, 3))
-      const changed = writes()
+      expect(store.puts).toBe(before + 1)
+      expect(await listOf(await call('GET', path()))).toEqual(bytes(10, 3))
       // the same bytes under another timeline are another list
       lfcDatabase('orders', tenant, 'c'.repeat(32))
       expect((await call('PUT', path('orders', tenant, 'c'.repeat(32)), { body: bytes(10, 3) })).status).toBe(200)
-      expect(writes()).toBeGreaterThan(changed)
-      expect(dataOf('orders', 'timeline').toString()).toBe('c'.repeat(32))
+      expect(store.puts).toBe(before + 2)
+      expect(unframeList(store.objects.get(keyOf('orders'))!)?.timeline).toBe('c'.repeat(32))
     })
     test('a call with no token, a token for another tenant, or a token of another scope is refused and writes nothing', async () => {
       expect((await call('PUT', path(), { auth: null, body: bytes(10) })).status).toBe(401)
       expect((await call('PUT', path(), { auth: token('c'.repeat(32)), body: bytes(10) })).status).toBe(401)
       expect((await call('PUT', path(), { auth: cluster.scoped('admin').authorization!, body: bytes(10) })).status).toBe(401)
       expect((await call('GET', path(), { auth: null })).status).toBe(401)
-      expect(secretOf('orders')).toBeUndefined()
+      expect(store.objects.size).toBe(0)
+      expect(store.puts).toBe(0)
     })
     test('a path that is not the database\'s (another timeline, another tenant, a database that is not there) is a 404 and writes nothing', async () => {
       lfcDatabase('shop', 'd'.repeat(32), 'e'.repeat(32))
       for (const p of [path('orders', tenant, 'c'.repeat(32)), path('nobody'), path('shop')]) expect((await call('PUT', p, { body: bytes(10) })).status, p).toBe(404)
       // the token of one database's tenant, the path of another's: the token does not fit the path
       expect((await call('PUT', path('shop', 'd'.repeat(32), 'e'.repeat(32)), { auth: token(tenant), body: bytes(10) })).status).toBe(401)
-      expect(secretOf('orders')).toBeUndefined()
-      expect(secretOf('shop')).toBeUndefined()
+      expect(store.puts).toBe(0)
     })
     test('a list taken on a timeline the database has left is not given back', async () => {
       await call('PUT', path(), { body: bytes(100) })
@@ -4778,7 +4821,7 @@ describe('the cache\'s hot set across a sleep', () => {
       expect((await call('GET', path('orders', tenant, 'c'.repeat(32)))).status).toBe(404)
       // and the list of the new timeline replaces it
       expect((await call('PUT', path('orders', tenant, 'c'.repeat(32)), { body: bytes(50) })).status).toBe(200)
-      expect(dataOf('orders', 'timeline').toString()).toBe('c'.repeat(32))
+      expect(unframeList(store.objects.get(keyOf('orders'))!)?.timeline).toBe('c'.repeat(32))
     })
     test('a list over the bound is refused, by its declared length and by what actually arrives, and the one kept stays', async () => {
       await call('PUT', path(), { body: bytes(100, 1) })
@@ -4787,7 +4830,7 @@ describe('the cache\'s hot set across a sleep', () => {
       // no declared length: a stream that runs past the bound is cut at it
       const stream = new ReadableStream<Uint8Array>({ start(c) { for (let i = 0; i < 8; i++) c.enqueue(bytes(Math.ceil(big.length / 4))); c.close() } })
       expect((await call('PUT', path(), { body: stream })).status).toBe(413)
-      expect(dataOf('orders', 'state')).toEqual(Buffer.from(bytes(100, 1)))
+      expect(unframeList(store.objects.get(keyOf('orders'))!)?.state).toEqual(bytes(100, 1))
       // the bound itself is allowed
       expect((await call('PUT', path(), { body: bytes(LFC_STATE_MAX_BYTES) })).status).toBe(200)
     })
@@ -4795,13 +4838,234 @@ describe('the cache\'s hot set across a sleep', () => {
       expect((await call('PUT', path(), { body: bytes(0) })).status).toBe(400)
       expect((await lfc.lfcStateCall(new Request(`http://peat-control${path()}`, { method: 'DELETE', headers: { authorization: token() } }), path())).status).toBe(404)
     })
-    test('a deleted database\'s list goes with it', async () => {
+    test('a store that does not answer is a 502, never a 404 or a 200, and the list kept stays', async () => {
+      await call('PUT', path(), { body: bytes(100, 1) })
+      store.down = true
+      expect((await quiet(() => call('GET', path()))).status).toBe(502)
+      expect((await quiet(() => call('PUT', path(), { body: bytes(100, 2) }))).status).toBe(502)
+      store.down = false
+      expect(await listOf(await call('GET', path()))).toEqual(bytes(100, 1))
+      // a store that took no write (a refused key, a full bucket) is the same: the compute is told, and keeps its timer
+      store.failWrites = true
+      expect((await quiet(() => call('PUT', path(), { body: bytes(100, 2) }))).status).toBe(502)
+      store.failWrites = false
+      expect(await listOf(await call('GET', path()))).toEqual(bytes(100, 1))
+    })
+    test('a deleted database\'s list goes with it: its object, and its Secret if one is left', async () => {
       await call('PUT', path(), { body: bytes(10) })
-      expect(secretOf('orders')).toBeDefined()
+      oldSecret('orders')
+      expect(store.objects.size).toBe(1)
       await lfc.forgetLfcState('orders')
+      expect(store.objects.size).toBe(0)
       expect(secretOf('orders')).toBeUndefined()
-      // and forgetting what is not there is nothing
+      // and forgetting what is not there is nothing; a store that is down does not stop the rest of the deletion
       await lfc.forgetLfcState('orders')
+      oldSecret('orders'); store.down = true
+      await quiet(() => lfc.forgetLfcState('orders'))
+      expect(secretOf('orders')).toBeUndefined()
+    })
+  })
+
+  describe('the Secrets an earlier release kept are moved to the store', () => {
+    const path = (name = 'orders', t = tenant, tl = timeline) => `/${t}/${tl}/peat-${name}/lfc_state`
+    const token = (t = tenant) => `Bearer ${cluster.tenantToken(t)}`
+    const call = (method: 'GET' | 'PUT', p: string, body?: BodyInit) => lfc.lfcStateCall(new Request(`http://peat-control${p}`, { method, headers: { authorization: token() }, body }), p)
+    const list = Uint8Array.from({ length: 4000 }, (_, i) => (i * 7) % 251)
+    const secretDeletes = (name = 'orders') => api.calls.filter((c) => c === `DELETE /api/v1/namespaces/${cns}/secrets/lfc-${name}`)
+    const frame = (state = list, tl = timeline) => frameList(tl, state)
+    beforeEach(async () => {
+      api = new FakeKube(); lfcDatabase()
+      await quiet(() => leaderTickOf())
+    })
+
+    test('a Secret is moved: written to the store, read back, and only then deleted, and the database is served the same list from the store', async () => {
+      oldSecret('orders', timeline, list)
+      expect(await quiet(() => lfc.migrateLfcSecret('orders'))).toBe('moved')
+      expect(store.objects.get(keyOf('orders'))).toEqual(frame())
+      expect(secretOf('orders')).toBeUndefined()
+      // the order: the write, the read back, then the delete (the store was read after it was written, and before the Secret went)
+      expect(store.log).toEqual([`get ${keyOf('orders')}`, `put ${keyOf('orders')}`, `get ${keyOf('orders')}`])
+      expect(secretDeletes()).toHaveLength(1)
+      expect(await listOf(await call('GET', path()))).toEqual(list)
+      // moving what is not there is nothing
+      expect(await lfc.migrateLfcSecret('orders')).toBe('none')
+    })
+    test('the Secret is deleted only after the read-back matches: a store that took no write, one that gives back other bytes, a write that failed, a store that does not answer: the Secret stays, untouched', async () => {
+      const kept = () => { expect(secretDeletes()).toEqual([]); expect(dataOf('orders', 'state')).toEqual(Buffer.from(list)); expect(dataOf('orders', 'timeline').toString()).toBe(timeline) }
+      oldSecret('orders', timeline, list)
+      // the store says it wrote and has nothing
+      store.dropWrites = true
+      expect(await quiet(() => lfc.migrateLfcSecret('orders'))).toBe('not written')
+      kept()
+      store.dropWrites = false
+      // the store gives back a list that is not the one written (a cut one)
+      store.corruptReads = true
+      expect(await quiet(() => lfc.migrateLfcSecret('orders'))).toBe('kept')
+      kept()
+      store.corruptReads = false
+      store.objects.clear()
+      // the write fails
+      store.failWrites = true
+      await expect(quiet(() => lfc.migrateLfcSecret('orders'))).rejects.toThrow()
+      kept()
+      store.failWrites = false
+      // the store does not answer at all
+      store.down = true
+      await expect(quiet(() => lfc.migrateLfcSecret('orders'))).rejects.toThrow()
+      kept()
+      store.down = false
+      // and when it all works, the same Secret moves
+      expect(await quiet(() => lfc.migrateLfcSecret('orders'))).toBe('moved')
+      expect(secretOf('orders')).toBeUndefined()
+    })
+    test('a Secret is deleted only at the version that was read: one written again meanwhile stays', async () => {
+      oldSecret('orders', timeline, list)
+      // an earlier release's pod saves again while the store is being read back
+      let gets = 0
+      store.onGet = () => { if (++gets === 2) oldSecret('orders', timeline, bytes(50, 9)) }
+      expect(await quiet(() => lfc.migrateLfcSecret('orders'))).toBe('changed')
+      expect(dataOf('orders', 'state')).toEqual(Buffer.from(bytes(50, 9)))
+      store.onGet = undefined
+    })
+    test('an object already in the store is never written over: another list is a newer one and the Secret stays; the same list lets the Secret go with no write', async () => {
+      oldSecret('orders', timeline, list)
+      store.objects.set(keyOf('orders'), frame(bytes(77, 4)))
+      expect(await quiet(() => lfc.migrateLfcSecret('orders'))).toBe('kept')
+      expect(store.puts).toBe(0)
+      expect(store.objects.get(keyOf('orders'))).toEqual(frame(bytes(77, 4)))
+      expect(secretDeletes()).toEqual([])
+      store.objects.set(keyOf('orders'), frame())
+      expect(await quiet(() => lfc.migrateLfcSecret('orders'))).toBe('moved')
+      expect(store.puts).toBe(0)
+      expect(secretOf('orders')).toBeUndefined()
+    })
+    test('a Secret that is not a list of ours (no timeline, no list) is left as it is', async () => {
+      api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'lfc-orders', namespace: cns, labels: { 'peat-lfc-state': 'true', compute: 'orders' } }, data: { state: Buffer.from('xx').toString('base64') } })
+      expect(await quiet(() => lfc.migrateLfcSecret('orders'))).toBe('unreadable')
+      api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'lfc-orders', namespace: cns, labels: { 'peat-lfc-state': 'true', compute: 'orders' } }, data: { state: '', timeline: Buffer.from(timeline).toString('base64') } })
+      expect(await quiet(() => lfc.migrateLfcSecret('orders'))).toBe('unreadable')
+      expect(secretDeletes()).toEqual([])
+      expect(store.puts).toBe(0)
+    })
+    test('until it is moved, a database is served its list from the Secret (and only for the timeline the Secret holds)', async () => {
+      oldSecret('orders', timeline, list)
+      expect(await listOf(await call('GET', path()))).toEqual(list)
+      expect(store.puts).toBe(0)
+      lfcDatabase('orders', tenant, 'c'.repeat(32))
+      expect((await call('GET', path('orders', tenant, 'c'.repeat(32)))).status).toBe(404)
+    })
+    test('a list saved by a database whose Secret is still there removes the Secret once the store gives back what was written, and not before', async () => {
+      oldSecret('orders', timeline, list)
+      store.dropWrites = true
+      expect((await quiet(() => call('PUT', path(), bytes(10, 2)))).status).toBe(200)
+      expect(secretDeletes()).toEqual([])
+      expect(secretOf('orders')).toBeDefined()
+      store.dropWrites = false
+      expect((await call('PUT', path(), bytes(10, 2))).status).toBe(200)
+      expect(secretOf('orders')).toBeUndefined()
+      expect(unframeList(store.objects.get(keyOf('orders'))!)?.state).toEqual(bytes(10, 2))
+      // one written again by an earlier release's pod between the read and the delete is left for the migration
+      oldSecret('orders', timeline, list)
+      let gets = 0
+      store.onGet = () => { if (++gets === 2) oldSecret('orders', timeline, bytes(50, 9)) }
+      expect((await call('PUT', path(), bytes(10, 3))).status).toBe(200)
+      store.onGet = undefined
+      expect(dataOf('orders', 'state')).toEqual(Buffer.from(bytes(50, 9)))
+    })
+
+    describe('the pass of the acting control layer', () => {
+      const names = (n: number) => Array.from({ length: n }, (_, i) => `db${String(i).padStart(2, '0')}`)
+      beforeEach(() => { lfc.lfcIo.now = () => clock; clock = 5_000_000 })
+      let clock = 0
+      const withDatabases = (ns: string[]) => { for (const n of ns) lfcDatabase(n, tenant, timeline); records.forgetDbs() }
+      test('every Secret is moved, by name only: the listing asks for metadata, not for the lists', async () => {
+        const dbs = names(3)
+        withDatabases(dbs)
+        for (const n of dbs) oldSecret(n, timeline, list)
+        const asked: (string | undefined)[] = []
+        const request = api.request.bind(api)
+        api.request = async (m: string, p: string, ...rest: any[]) => { if (m === 'GET' && p.includes('/secrets?')) asked.push(p); return (request as any)(m, p, ...rest) }
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(asked).toHaveLength(1)
+        expect(asked[0]).toContain('labelSelector=peat-lfc-state%3Dtrue')
+        for (const n of dbs) { expect(secretOf(n)).toBeUndefined(); expect(store.objects.get(keyOf(n))).toEqual(frame()) }
+        api.request = request
+        // a second pass finds nothing and does nothing
+        const puts = store.puts
+        await lfc.migrateLfcSecrets()
+        expect(store.puts).toBe(puts)
+      })
+      test('a pass moves a bounded number, and the rest are moved by the next', async () => {
+        const dbs = names(25)
+        withDatabases(dbs)
+        for (const n of dbs) oldSecret(n, timeline, list)
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(dbs.filter((n) => !secretOf(n))).toHaveLength(20)
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(dbs.filter((n) => !secretOf(n))).toHaveLength(25)
+      })
+      test('a pod that is not the acting control layer moves nothing', async () => {
+        withDatabases(['orders'])
+        oldSecret('orders', timeline, list)
+        const lease = api.get('coordination.k8s.io/v1', 'leases', platformNs, 'peat-control-leader')
+        api.put({ ...lease, spec: { ...lease.spec, holderIdentity: 'another-pod' } })
+        await quiet(() => leaderTickOf())
+        await lfc.migrateLfcSecrets()
+        expect(secretOf('orders')).toBeDefined()
+        expect(store.puts).toBe(0)
+        const again = api.get('coordination.k8s.io/v1', 'leases', platformNs, 'peat-control-leader')
+        api.put({ ...again, spec: { ...again.spec, holderIdentity: leaderMe() } })
+        await quiet(() => leaderTickOf())
+      })
+      test('a Secret whose database is not there is left (its list is of no use and is not copied), and does not hold up the rest', async () => {
+        withDatabases(['orders'])
+        oldSecret('gone', timeline, list)
+        oldSecret('orders', timeline, list)
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(secretOf('gone')).toBeDefined()
+        expect(store.objects.has(keyOf('gone'))).toBe(false)
+        expect(secretOf('orders')).toBeUndefined()
+      })
+      test('a store that does not answer ends the pass at the first, leaves every Secret, and is tried again after a while', async () => {
+        const dbs = names(3)
+        withDatabases(dbs)
+        for (const n of dbs) oldSecret(n, timeline, list)
+        store.down = true
+        await quiet(() => lfc.migrateLfcSecrets())
+        for (const n of dbs) expect(secretOf(n), n).toBeDefined()
+        expect(secretDeletes('db00')).toEqual([])
+        // not at once: the one that failed waits, and the pass goes on to the next
+        store.down = false
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(secretOf('db00')).toBeDefined()
+        expect(secretOf('db01')).toBeUndefined()
+        clock += 301_000
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(secretOf('db00')).toBeUndefined()
+      })
+      test('a Secret that stays (the store holds a newer list) is not asked about again for an hour', async () => {
+        withDatabases(['orders'])
+        oldSecret('orders', timeline, list)
+        store.objects.set(keyOf('orders'), frame(bytes(5, 1)))
+        await quiet(() => lfc.migrateLfcSecrets())
+        const reads = api.calls.filter((c) => c.endsWith('/secrets/lfc-orders')).length
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(api.calls.filter((c) => c.endsWith('/secrets/lfc-orders')).length).toBe(reads)
+        expect(secretOf('orders')).toBeDefined()
+        clock += 3_601_000
+        await quiet(() => lfc.migrateLfcSecrets())
+        expect(api.calls.filter((c) => c.endsWith('/secrets/lfc-orders')).length).toBeGreaterThan(reads)
+      })
+      test('with the cache lists off, nothing is moved', async () => {
+        withDatabases(['orders'])
+        oldSecret('orders', timeline, list)
+        const config = await import('../src/control/config')
+        const was = config.LFC_STATE.enabled
+        ;(config.LFC_STATE as any).enabled = false
+        try { await lfc.migrateLfcSecrets() } finally { (config.LFC_STATE as any).enabled = was }
+        expect(secretOf('orders')).toBeDefined()
+        expect(store.puts).toBe(0)
+      })
     })
   })
 

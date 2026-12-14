@@ -7,12 +7,12 @@ import { isTenantToken, tokenClaims } from '../lfc'
 // ---- Kubernetes, as the pod sees it
 export const API = `https://${process.env['KUBERNETES_SERVICE_HOST'] ?? 'kubernetes.default.svc'}:${process.env['KUBERNETES_SERVICE_PORT'] ?? '443'}`
 export const SA = '/var/run/secrets/kubernetes.io/serviceaccount'
-export const kube = async (method: string, path: string, body?: unknown, contentType = 'application/json'): Promise<{ status: number; json: any }> => {
+export const kube = async (method: string, path: string, body?: unknown, contentType = 'application/json', accept?: string): Promise<{ status: number; json: any }> => {
   const token = readFileSync(`${SA}/token`, 'utf8').trim()
   const ca = readFileSync(`${SA}/ca.crt`, 'utf8')
   const r = await fetch(`${API}${path}`, {
     method,
-    headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { 'content-type': contentType } : {}) },
+    headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { 'content-type': contentType } : {}), ...(accept ? { accept } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(15_000),
     tls: { ca },

@@ -1,11 +1,16 @@
 // Part of the control layer's program (src/control.ts says what the program is): the cache's hot set across a sleep (src/lfc.ts says what it is). This layer is the "endpoint storage" compute_ctl
-// saves its list of cached pages to and reads it from, keeps one Secret `lfc-<database>` for each, asks a compute to save it as it is put to sleep, and cancels a prewarm that runs too long.
-import { CNS, LFC_STATE } from './config'
+// saves its list of cached pages to and reads it from, keeps one object in the object store for each database (not a Secret: etcd holds no per-database list), moves the Secrets an earlier release
+// kept into the store, asks a compute to save its list as it is put to sleep, and cancels a prewarm that runs too long.
+import { CNS, LFC_STATE, S3_PREFIX } from './config'
 import { kube, ok, tenantTokenOk } from './cluster'
 import { getDb } from './db-records'
 import { adminToken, livePod, podReady } from './compute'
 import { bump } from './watch'
-import { LFC_PATH, LFC_SAVE_HARD_MS, LFC_SAVE_WAIT_MS, LFC_STATE_MAX_BYTES, lfcSecretName, nameOfEndpoint, prewarmVerdict } from '../lfc'
+import { objectStore } from './store'
+import { isLeader } from './leader'
+import { LFC_PATH, LFC_SAVE_HARD_MS, LFC_SAVE_WAIT_MS, LFC_SECRET_LABEL, LFC_STATE_MAX_BYTES, frameList, lfcObjectKey, lfcSecretName, nameOfEndpoint, prewarmVerdict, sameBytes, unframeList } from '../lfc'
+
+const keyOf = (name: string): string => lfcObjectKey(S3_PREFIX, name)
 
 /** The seams a test replaces: time, and a call to a pod's compute_ctl. */
 export const lfcIo = {
@@ -41,10 +46,26 @@ async function readCapped(req: Request, max: number): Promise<Uint8Array | null>
   return Buffer.concat(parts)
 }
 
+const secretPath = (name: string): string => `/api/v1/namespaces/${CNS}/secrets/${lfcSecretName(name)}`
+const fromBase64 = (v: unknown): Buffer => Buffer.from(String(v ?? ''), 'base64')
+/** What a Secret of an earlier release held: the timeline the list was taken on and the list, or null for a Secret that is neither. */
+function secretList(secret: any): { timeline: string; state: Uint8Array } | null {
+  const timeline = fromBase64(secret?.data?.timeline).toString(), state = fromBase64(secret?.data?.state)
+  return /^[0-9a-f]{32}$/.test(timeline) && state.length > 0 ? { timeline, state } : null
+}
+const storeDown = (name: string, what: string, e: unknown): Response => {
+  bump('lfc_state_store_errors_total')
+  console.log(`lfc: ${name}: the store did not ${what} (${String(e).slice(0, 200)})`)
+  return answer(502)
+}
+
 /**
  * compute_ctl's two calls (`GET` and `PUT <tenant>/<timeline>/<endpoint>/lfc_state`), answered for a database's own compute only: the bearer token is that database's tenant token (the one its spec holds for
  * the storage), the timeline is the one the database is on now, and a list saved on another timeline is not given back. The list is compressed by compute_ctl and opaque here; its size is bounded
- * (LFC_STATE_MAX_BYTES), a bigger one is refused and the list kept stays as it was. 404 is what compute_ctl takes for "nothing saved yet", and is not an error to it.
+ * (LFC_STATE_MAX_BYTES), a bigger one is refused and the list kept stays as it was. 404 is what compute_ctl takes for "nothing saved yet", and is not an error to it; a store that does not answer is a 502,
+ * never a 404 (a compute told "nothing saved" would go on to save its own cold list over the kept one).
+ *
+ * The list is one object in the store (lfcObjectKey). A database whose list is still in the Secret an earlier release kept is given it from there until the migration (migrateLfcSecrets) has moved it.
  */
 export async function lfcStateCall(req: Request, path: string): Promise<Response> {
   const m = LFC_PATH.exec(path)
@@ -55,31 +76,111 @@ export async function lfcStateCall(req: Request, path: string): Promise<Response
   const name = nameOfEndpoint(endpoint)
   const d = await getDb(name)
   if (!d || d.tenant !== tenant || d.timeline !== timeline) return answer(404)
-  const secret = `/api/v1/namespaces/${CNS}/secrets/${lfcSecretName(name)}`
+  const key = keyOf(name)
   if (req.method === 'GET') {
-    const got = await kube('GET', secret)
-    if (got.status !== 200 || Buffer.from(String(got.json.data?.timeline ?? ''), 'base64').toString() !== timeline || !got.json.data?.state) return answer(404)
+    let object: Uint8Array | null
+    try { object = await objectStore.get(key) } catch (e) { return storeDown(name, 'give the list', e) }
+    let list = object ? unframeList(object) : null
+    if (!object) {
+      const old = await kube('GET', secretPath(name))
+      list = old.status === 200 ? secretList(old.json) : null
+    }
+    if (!list || list.timeline !== timeline) return answer(404)
     bump('lfc_state_served_total')
-    return new Response(Buffer.from(got.json.data.state, 'base64'), { status: 200, headers: { 'content-type': 'application/octet-stream' } })
+    return new Response(Buffer.from(list.state), { status: 200, headers: { 'content-type': 'application/octet-stream' } })
   }
   const body = await readCapped(req, LFC_STATE_MAX_BYTES)
   if (!body) { bump('lfc_state_refused_total'); console.log(`lfc: ${name}: a list over ${LFC_STATE_MAX_BYTES} bytes was refused; the one kept stays`); return answer(413) }
   if (body.length === 0) return answer(400)
-  const state = Buffer.from(body).toString('base64'), stamp = Buffer.from(timeline).toString('base64')
-  // A list the same as the one kept is not written again: a database that holds still saves the same list every `saveEvery`, and each write of a Secret of up to 700 KiB is a version in etcd's
-  // quota (a database per Secret, a rewrite every 5 minutes). The kept Secret's `at` is then the time the list last changed.
-  const kept = await kube('GET', secret)
-  if (kept.status === 200 && kept.json.data?.state === state && kept.json.data?.timeline === stamp) { bump('lfc_state_unchanged_total'); return answer(200) }
-  const obj = { apiVersion: 'v1', kind: 'Secret', metadata: { name: lfcSecretName(name), namespace: CNS, labels: { 'peat-lfc-state': 'true', compute: name } }, data: { state, timeline: stamp, at: Buffer.from(new Date(lfcIo.now()).toISOString()).toString('base64') } }
-  const made = await kube('POST', `/api/v1/namespaces/${CNS}/secrets`, obj)
-  if (made.status === 409) ok(await kube('PUT', secret, obj), `replace ${lfcSecretName(name)}`)
-  else ok(made, `create ${lfcSecretName(name)}`)
+  const frame = frameList(timeline, body)
+  // A list the same as the one kept is not written again: a database that holds still saves the same list every `saveEvery`, and the store charges for each write.
+  let kept: Uint8Array | null
+  try { kept = await objectStore.get(key) } catch (e) { return storeDown(name, 'be read', e) }
+  if (kept && sameBytes(kept, frame)) { bump('lfc_state_unchanged_total'); return answer(200) }
+  try { await objectStore.put(key, frame) } catch (e) { return storeDown(name, 'take the list', e) }
   bump('lfc_state_saved_total')
+  // a Secret an earlier release kept is older than the list just saved: it goes once the store gives back what was written
+  await dropSupersededSecret(name, frame).catch((e) => console.log(`lfc: ${name}: its old Secret was not removed (${String(e).slice(0, 160)})`))
   return answer(200)
 }
 
-/** A database's list removed (its database is deleted, or its old copy is). */
-export const forgetLfcState = async (name: string): Promise<void> => { await kube('DELETE', `/api/v1/namespaces/${CNS}/secrets/${lfcSecretName(name)}`).catch(() => {}) }
+/**
+ * The old Secret of a database whose list has just been written to the store: removed only when the store gives back exactly the bytes written, and only the version of the Secret that was read (one an earlier
+ * release's pod wrote meanwhile is left for the migration). Nothing is read from the store, and no Secret asked for, when there is none.
+ */
+async function dropSupersededSecret(name: string, frame: Uint8Array): Promise<void> {
+  const old = await kube('GET', secretPath(name))
+  if (old.status !== 200) return
+  const back = await objectStore.get(keyOf(name))
+  if (!back || !sameBytes(back, frame)) return
+  ok(await kube('DELETE', secretPath(name), { preconditions: { resourceVersion: old.json.metadata?.resourceVersion } }), `remove ${lfcSecretName(name)}`, [404, 409])
+}
+
+// ---- the Secrets an earlier release kept move to the store
+// A list was kept as a Secret `lfc-<database>` in the compute namespace: one per database, up to 700 KiB each, and each rewrite a new version in etcd's quota. At thousands of large databases that fills it. The list is a
+// hot set of pages, and the only copy of one is a Secret until it is moved, so a Secret is deleted only after the store has been READ BACK and holds exactly the bytes the Secret held.
+export type SecretMove = 'none' | 'moved' | 'kept' | 'unreadable' | 'not written' | 'changed'
+/**
+ * One database's Secret moved into the store. The Secret is read; its list is written to the store when the store has no object for the database (never over one: an object there was saved after the Secret was
+ * kept, and is newer); the object is read back; and the Secret is deleted, at the version that was read, only when the bytes read back are the bytes the Secret held. Otherwise it stays, and the answer says why:
+ * `kept` the store holds another list (a newer one: the next save of the database removes the Secret), `not written` the store has no object after the write, `unreadable` the Secret is not one of ours,
+ * `changed` the Secret was written again between the read and the delete. A store that does not answer throws, and the Secret stays.
+ */
+export async function migrateLfcSecret(name: string): Promise<SecretMove> {
+  const got = await kube('GET', secretPath(name))
+  if (got.status === 404) return 'none'
+  ok(got, `read ${lfcSecretName(name)}`)
+  const old = secretList(got.json)
+  if (!old) return 'unreadable'
+  const frame = frameList(old.timeline, old.state)
+  const key = keyOf(name)
+  let there = await objectStore.get(key)
+  if (there === null) { await objectStore.put(key, frame); there = await objectStore.get(key) }
+  if (there === null) return 'not written'
+  if (!sameBytes(there, frame)) return 'kept'
+  const gone = await kube('DELETE', secretPath(name), { preconditions: { resourceVersion: got.json.metadata?.resourceVersion } })
+  if (gone.status === 409) return 'changed'
+  ok(gone, `remove ${lfcSecretName(name)}`, [404])
+  return 'moved'
+}
+const MOVES_PER_PASS = 20
+const RETRY_STUCK_MS = 3_600_000
+const RETRY_ERROR_MS = 300_000
+const notBefore = new Map<string, number>()
+/**
+ * The acting control layer's loop: every Secret of an earlier release is moved (migrateLfcSecret), at most MOVES_PER_PASS a pass. The Secrets are listed by name only (the API server's metadata listing: a list with
+ * their data would be up to 700 KiB each). A Secret that stays, a database that is not there (its list is of no use, and is not copied into the store), or a store that does not answer, is tried again later, not at once.
+ */
+export async function migrateLfcSecrets(): Promise<void> {
+  if (!isLeader || !LFC_STATE.enabled) return
+  const listed = ok(await kube('GET', `/api/v1/namespaces/${CNS}/secrets?labelSelector=${LFC_SECRET_LABEL}%3Dtrue`, undefined, 'application/json', 'application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1'), 'list the old cache lists')
+  const t = lfcIo.now()
+  const moved: string[] = []
+  let tried = 0
+  for (const item of listed.json.items ?? []) {
+    const secret = String(item.metadata?.name ?? '')
+    if (!secret.startsWith('lfc-') || (notBefore.get(secret) ?? 0) > t) continue
+    const name = secret.slice('lfc-'.length)
+    if (tried >= MOVES_PER_PASS) break
+    if (!(await getDb(name))) { notBefore.set(secret, t + RETRY_STUCK_MS); bump('lfc_state_orphan_total'); console.log(`lfc: ${secret} has no database: left as it is`); continue }
+    tried++
+    let result: SecretMove
+    try { result = await migrateLfcSecret(name) } catch (e) {
+      notBefore.set(secret, t + RETRY_ERROR_MS); bump('lfc_state_store_errors_total')
+      console.log(`lfc: ${name}: its Secret was not moved (${String(e).slice(0, 200)}); the pass ends`)
+      break
+    }
+    if (result === 'moved') { moved.push(name); bump('lfc_state_moved_total') }
+    else if (result !== 'none') { notBefore.set(secret, t + RETRY_STUCK_MS); bump('lfc_state_kept_total'); console.log(`lfc: ${secret} stays (${result})`) }
+  }
+  if (moved.length) console.log(`lfc: ${moved.length} cache list(s) moved from Secrets to the store: ${moved.join(', ')}`)
+}
+
+/** A database's list removed (its database is deleted, or its old copy is): its object in the store, and its Secret if one is left. */
+export const forgetLfcState = async (name: string): Promise<void> => {
+  await objectStore.delete(keyOf(name)).catch((e) => console.log(`lfc: ${name}: its list in the store was not removed (${String(e).slice(0, 160)})`))
+  await kube('DELETE', secretPath(name)).catch(() => {})
+}
 
 /**
  * Before a compute is stopped: it is asked to save its list now (compute_ctl's `POST /lfc/offload`), so that the next wake starts from what this awake period held, however short it was: a database awake for less
