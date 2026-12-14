@@ -14,7 +14,7 @@ import { issuerProblems, podReasons, secretProblems, storeProblems, type StorePr
 import { choosePlacements, imagesOf, resolve, sameStore, specOf, storeIdentity, withRecordedStore, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved, type StoreIdentity } from './platform'
 import { haltedAt, stopPass, type StopState } from './stop'
 import { storageOf, type Storage } from './storage'
-import { UNRECORDED, decide, identicalImages, imagesFor, pageserverOf, sameImages, settingsOf, stepApplies, stepsOf, type UpgradeState } from './upgrade'
+import { UNRECORDED, computeImagesOf, decide, identicalImages, imagesFor, pageserverOf, sameImages, settingsOf, stepApplies, stepsOf, type UpgradeState } from './upgrade'
 import { piecesOf, podReady, runStep, safekeeperOps, safekeeperOutdated } from './upgrade-run'
 import { differences } from './differences'
 import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
@@ -22,6 +22,7 @@ import { moveExecPods, moveExecRole } from '../move'
 import { LOGIN_WAIT, READY_ASLEEP } from '../databases'
 import { BUDGET_LABEL, platformStop, rolloverExecPods } from '../rollover'
 import { quantityBytes } from '../usage'
+import { durationMs } from '../api/schema'
 import { mayBePooled, poolerOffered, pooledName } from '../pooling'
 
 export const FIELD_MANAGER = OPERATOR
@@ -54,7 +55,7 @@ const kindOf = (key: string) => RENDERED_KINDS.find((x) => x.kind === key.split(
 export interface PassResult { platform?: string; phase: string; message: string; applied: number; pruned: number; refused: string[] }
 
 /** The upgrade's optional fields: in a merge patch a field left out is kept, so a cleared one is written as null (which removes it). */
-const UPGRADE_CLEARABLE = ['step', 'phase', 'since', 'halted', 'lastCheck', 'retried', 'complete', 'refill', 'reason'] as const
+const UPGRADE_CLEARABLE = ['step', 'phase', 'since', 'halted', 'lastCheck', 'retried', 'complete', 'refill', 'reason', 'earlierCompute'] as const
 /** Writes the status, unless it would change nothing (a pass every few seconds over a settled platform writes nothing); null removes a field. */
 async function writeStatus(k: Kube, p: Platform, status: Record<string, unknown>): Promise<void> {
   const u = status['upgrade'] as Record<string, unknown> | undefined
@@ -627,7 +628,8 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // the authority that signs the databases' certificates: with an issuer, only the one keys.caSecret names (none is published otherwise)
   const caPublished = !r.spec.certificates.issuer || Boolean(r.spec.keys.caSecret)
   const pub = await published(k, r, keys, caPublished)
-  const rendered = [...render(r, keys, at, live ? [live.fromImages.storage, live.toImages.storage] : steady ? [steady.storage, r.images.storage] : [r.images.storage]), ...pub.manifests]
+  // the compute images of both ends of the last upgrade, under way or finished (the Deployments of the computes may hold either: a rollover's clean-up puts the older back)
+  const rendered = [...render(r, keys, at, live ? [live.fromImages.storage, live.toImages.storage] : steady ? [steady.storage, r.images.storage] : [r.images.storage], computeImagesOf(upgrade ?? (status.upgrade as UpgradeState | undefined))), ...pub.manifests]
   // a piece whose pod template would change is left as it runs until its own step applies it (in an upgrade, or in a change of settings)
   const heldBack: string[] = []
   for (const m of rendered.filter((x) => x.kind !== 'Namespace')) {
@@ -708,14 +710,19 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const apiNote = r.network.apiServerFrom === 'any' ? '; the pieces reach the API server at any address on 443 and 6443 (no EndpointSlice kubernetes in default to read, and no network.apiServer)' : ''
   // a Platform made before the cache's ceiling was each database's own holds a stored default in computes.cache: it is not read, and the status says so
   const cacheNote = spec.computes.cache !== undefined && quantityBytes(spec.computes.cache) !== 0 ? `; computes.cache (${spec.computes.cache}) is not read any more, only 0 (the cache off) is: a compute's cache is as large as its database's ceiling (the most of its range, or the top of its step for a fixed size), and computes.cacheMax is the bound an operator sets` : ''
+  // a Platform made before a stale compute was rolled at once holds a stored staleAfter of 24h (the old default): it is read as the wait it says, as a deliberate 24h cannot be told from it, and the status says what it is
+  const staleNote = !spec.upgrades.restartHours?.length && staleAfterIsOldDefault(spec.computes.rollover.staleAfter) ? `; computes.rollover.staleAfter is ${spec.computes.rollover.staleAfter}, which was the default before a stale compute was rolled as soon as it is seen: it waits that long as it says, and 0s (the default now) rolls it at once` : ''
   const lostNote = lostControlMachines.length ? `; control.outside.machines: no machine named ${lostControlMachines.join(', ')} (the pod for ${lostControlMachines.length > 1 ? 'each' : 'it'} waits, and the other acts; name a machine that exists, or lower control.replicas)` : ''
   const heldNote = heldBack.length ? `; ${heldBack.join(', ')} ${heldBack.length > 1 ? 'keep their' : 'keeps its'} running settings until a step applies the change` : ''
-  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + lostNote + heldNote + cacheNote + mapNote + apiNote + storeNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
+  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + lostNote + heldNote + cacheNote + staleNote + mapNote + apiNote + storeNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
   // the release every piece runs, recorded once all are ready on it, whatever is refused: what the next upgrade starts from; never a
   // release no record names, nor images the pieces do not agree on (the images recorded under the release recorded)
   const record = !notReady.length && !status.release && (decision.kind === 'none' || startHeld) && !unstartable && running?.release !== UNRECORDED
   const recordedRelease = running?.release ?? spec.release
   return done(phase, message, { ...more, namespaces: spec.namespaces, ...(record ? { release: recordedRelease, images: { ...(running?.images ?? r.images), release: recordedRelease } } : {}) }, counts)
 }
+
+/** True for a wait of one day, which was `computes.rollover.staleAfter`'s default until a stale compute was rolled as soon as it was seen. */
+const staleAfterIsOldDefault = (d: string | undefined): boolean => { try { return d !== undefined && durationMs(d) === 86_400_000 } catch { return false } }
 
 export { GROUP }

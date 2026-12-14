@@ -1165,13 +1165,38 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
   k get platform peat -o jsonpath='{range .status.pieces[*]}  {.kind} {.name} {.release}{"\n"}{end}'
   # a database woken after the upgrade runs the new compute image (the control layer and the gateways rolled: their tunnels start again)
   retunnel control 18080; retunnel front 15432
-  curl -fsS -X POST localhost:18080/db/upg/stop >/dev/null || fail 'upg was not stopped'
+  # a stale compute is rolled as soon as the platform sees it (computes.rollover.staleAfter is 0s), so upg's compute may be under its rollover onto the new image now,
+  # and a stop asked meanwhile is refused (409) until the rollover ends: it is asked again
+  t0=$(date +%s); until curl -fsS -X POST localhost:18080/db/upg/stop >/dev/null 2>&1; do [ "$(since "$t0")" -lt 300 ] || fail 'upg was not stopped'; sleep 3; done
   t0=$(date +%s); while k -n peat-compute get pods -l compute=upg -o name 2>/dev/null | grep -q .; do [ "$(since "$t0")" -lt 120 ] || fail 'upg did not go to sleep'; sleep 2; done
   # the first start on the new compute image may pull it first
   t0=$(date +%s); until upg 'select 1' >/dev/null 2>&1; do [ "$(since "$t0")" -lt 240 ] || fail 'upg did not wake after the upgrade'; sleep 3; done
   woke_on=$(k -n peat-compute get pods -l compute=upg -o jsonpath='{.items[0].spec.containers[0].image}')
   [ "$woke_on" = "$compute19" ] || fail "upg woke on $woke_on, not the new compute image $compute19"
   echo "  the upgrade took $upgrade_s s; $acked inserts acknowledged, none missing ($stored stored); the longest gaps: a reader's $max_gap s, a writer's $max_write_gap s; upg woke on the new compute image"
+
+  step "the guards after the upgrade, judged by the API server: the control layer's account may put a compute back to the release before, and to no other image"
+  # A rollover an upgrade came in the middle of is put back by the control layer, to the template the Deployment had: the image of the release before.
+  # The policy named only the new release's images once the upgrade had finished, and refused it (HTTP 422); it names the last upgrade's two ends now.
+  from_compute=$(k get platform peat -o jsonpath="{.status.upgrade.fromImages.compute['19']}")
+  [ -n "$from_compute" ] && [ "$from_compute" != "$compute19" ] || fail "the finished upgrade does not record the release before's compute image (read \"$from_compute\", the new one is $compute19)"
+  k -n peat-compute apply -f - >/dev/null <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: guard-probe-upgrade }
+spec:
+  replicas: 0
+  selector: { matchLabels: { app: guard-probe-upgrade } }
+  template:
+    metadata: { labels: { app: guard-probe-upgrade } }
+    spec: { automountServiceAccountToken: false, containers: [ { name: compute, image: "$compute19" } ] }
+EOF
+  k "${as_control[@]}" -n peat-compute patch deployment guard-probe-upgrade --type json -p "[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/image\",\"value\":\"$from_compute\"}]" --dry-run=server >/dev/null || fail "the control layer's account was refused a compute Deployment's image put back to the release before ($from_compute)"
+  echo "  allowed: the compute image of the release before ($from_compute)"
+  if out=$(k "${as_control[@]}" -n peat-compute patch deployment guard-probe-upgrade --type json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"docker.io/library/busybox:1.36"}]' --dry-run=server 2>&1); then fail 'the control layer was allowed a compute Deployment of an image the guard does not name after the upgrade'; fi
+  grep -q "only of the platform's compute images" <<< "$out" || fail "refused for another reason than the compute images: $out"
+  echo "  refused: an image of neither release"
+  k -n peat-compute delete deployment guard-probe-upgrade --wait=false >/dev/null
 fi
 
 echo "== the Platform deleted: the platform keeps running as it is; only the operator's own way out to the store goes"

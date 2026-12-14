@@ -978,6 +978,16 @@ const rolloverDrills: DrillSpec[] = [
         c.record(`fault ${fault}: how the rollover ended, seconds`, `${r.status?.phase ?? 'no status'}; ${r.seconds ?? 'NOT within 360 s'}`, said(r.status))
         await serving(`fault ${fault}`)
         c.record(`fault ${fault}: standby pods left behind`, String((await c.pods(ns, sel)).length > 1 ? 'MORE THAN ONE COMPUTE POD' : 'none'))
+        // the sequence of 2026-12-14, as far as a drill platform can play it: the acting layer ended while the standby was made, and the one that took over put the rollover back. A rollover asked for next must
+        // start and end, and leave one Ready compute. This does NOT reach the leftover path (a pod of an abandoned template that is never Ready, taken back by the loop): on a drill platform the clean-up is
+        // admitted, as the admission policy refuses it only after an upgrade came in the middle of the rollover, so nothing is left behind to take back. That path is played by control-layer.test.ts (a refused clean-up,
+        // a transient API error, a Ready pod under the label), and the install test has the API server judge the clean-up after its upgrade.
+        if (fault === 'crash-preparing') {
+          const later = await rollOnce(c, D, null, 240)
+          c.record('fault crash-preparing: a rollover asked for next, with no fault: how it ended, seconds', `${later.status?.phase ?? 'no status'}; ${later.seconds ?? 'NOT within 240 s'}`, said(later.status))
+          const pods = await c.pods(ns, sel)
+          c.record('fault crash-preparing: the compute pods after the next rollover (one, Ready)', pods.length === 1 && pods[0]!.ready ? 'one, Ready' : `NOT ONE READY COMPUTE: ${pods.map((x) => `${x.name} ${x.ready ? 'Ready' : 'not Ready'}`).join(', ') || 'none'}`)
+        }
       }
       // (the next rollover is asked with no fault, which clears the annotation)
 

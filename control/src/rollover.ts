@@ -90,7 +90,7 @@ export interface RolloverSettings {
   putOffMs: number
   /** Failures in a day after which it stops and asks a person. */
   failuresPerDay: number
-  /** Without restart hours, how long a compute that runs an old release or old settings is left before it is rolled. */
+  /** Without restart hours, how long a compute that runs an old release or old settings is left before it is rolled (0: at once). */
   staleAfterMs: number
   /** How long a drain waits for the rollover of the compute it holds before it goes on and cuts it (the disruption budget is lifted then), and the age at which a rollover for a drain no longer waits for a long transaction. */
   drainWaitMs: number
@@ -103,7 +103,7 @@ export interface RolloverSettings {
   /** How many rollovers may be under way at once across the platform when one the platform starts by itself (a stale compute, a database that outgrew its step) begins: those that fall due together start one after another, not all in one pass. A person's request, a drain, and the owner's resize (a larger size, a size its machine cannot hold) are never held by it. */
   concurrency: number
 }
-export const DEFAULT_ROLLOVER_SETTINGS: RolloverSettings = { enabled: true, longTransactionMs: 5000, waitMs: 120_000, putOffMs: 900_000, failuresPerDay: 3, staleAfterMs: 86_400_000, drainWaitMs: 600_000, resumeAfter: 0, stepUp: true, stepUpsPerDay: 3, concurrency: 1 }
+export const DEFAULT_ROLLOVER_SETTINGS: RolloverSettings = { enabled: true, longTransactionMs: 5000, waitMs: 120_000, putOffMs: 900_000, failuresPerDay: 3, staleAfterMs: 0, drainWaitMs: 600_000, resumeAfter: 0, stepUp: true, stepUpsPerDay: 3, concurrency: 1 }
 export const rolloverSettingsOf = (env: Record<string, string | undefined>): RolloverSettings => {
   const n = (k: string, f: number) => { const v = Number(env[k]); return env[k] && Number.isFinite(v) && v >= 0 ? v : f }
   const ms = (k: string, f: number) => { try { return env[k] ? durationMs(String(env[k])) : f } catch { return f } }
@@ -132,6 +132,19 @@ export function isStandbyPod(pod: any, rollover: RolloverStatus | undefined): bo
 }
 
 /**
+ * Whether a compute pod was made for a rollover that is over without it serving, and is not Ready: it carries the label of a rollover that is neither under way nor the last that ended with its
+ * standby serving (`completed`). That is what a rollover that was put back leaves when the Deployment keeps its template (the clean-up was refused, or never finished): the Deployment goes on making
+ * a pod of that template, which is told to hold (`standbyAnswer`) and is never Ready. It is nobody's compute, and no rollover waits for it. A Ready pod is never one: it is serving.
+ */
+export function isLeftoverPod(pod: any, rollover: RolloverStatus | undefined): boolean {
+  const id = pod?.metadata?.labels?.[ROLL_LABEL]
+  if (!id || rollover?.completed === id || (rolloverActive(rollover) && rollover!.id === id)) return false
+  return !pod.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')
+}
+/** Whether a compute pod is no compute of its database and never will be: a rollover's standby, or a pod a rollover left behind. The database's compute is the newest pod that is not one of these. */
+export const isNotCompute = (pod: any, rollover: RolloverStatus | undefined): boolean => isStandbyPod(pod, rollover) || isLeftoverPod(pod, rollover)
+
+/**
  * What a compute pod that was made for a rollover is told when it starts (it asks the control layer, `GET /compute/standby`): `standby` while its rollover is under way (it starts as a
  * replica on the standby spec), `primary` once its rollover ended with it serving (it starts from the stored spec, as every compute does), and `hold` otherwise (a rollover that was
  * put back, or another's: it starts nothing, and is removed). Never `primary` for a pod whose rollover did not end with it serving: that is how two writers would come.
@@ -147,7 +160,7 @@ export function standbyAnswer(roll: string, rollover: RolloverStatus | undefined
 
 /** Whether the control layer's `/compute/current` may say yes for a pod: never for the old compute once its rollover is switching (its compute_ctl has ended or is about to, and it is never started again), nor for a standby. */
 export function currentDuringRollover(pod: any, rollover: RolloverStatus | undefined): boolean {
-  if (isStandbyPod(pod, rollover)) return false
+  if (isNotCompute(pod, rollover)) return false
   if (rollover?.phase === 'switching' && pod?.metadata?.name === rollover.oldPod) return false
   return true
 }
@@ -169,12 +182,15 @@ export function staleReason(pod: any, now: { image: string; stamp: string }): st
   return null
 }
 
+/** A wait written for a person: whole hours when it is a whole number of them (24 h), else minutes (90 min), else seconds. */
+export const waitText = (ms: number): string => ms % 3_600_000 === 0 ? `${ms / 3_600_000} h` : ms % 60_000 === 0 ? `${ms / 60_000} min` : `${Math.round(ms / 1000)} s`
+
 export interface RolloverFacts {
   now: number
   settings: RolloverSettings
   /** The platform's quiet hours. */
   quiet: Window[]
-  /** The platform's restart hours (a stale compute is rolled inside them; none: after `staleAfterMs`). */
+  /** The platform's restart hours (a stale compute is rolled inside them; none: after `staleAfterMs`, at once by default). */
   restartHours: Window[]
   status: RolloverStatus | undefined
   /** What asks for a rollover now. */
@@ -225,7 +241,7 @@ export const AUTOMATIC_EVERY_MS = 3_600_000
 /**
  * What a database that is awake and not being rolled does about a rollover now. Pure: the same facts give the same verdict.
  * A person's request is always taken, at any hour and on any day (it ignores the put-off, and a rollover of it that ends well clears the failures and the stop; one that is only put off clears nothing) but still waits for a free machine and for a moment with no long transaction;
- * the owner's change of step is a person's resize and goes at once too; a stale compute is rolled inside the restart hours when the platform names some, and otherwise a day after it was first seen,
+ * the owner's change of step is a person's resize and goes at once too; a stale compute is rolled inside the restart hours when the platform names some, and otherwise `staleAfterMs` after it was first seen (at once by default),
  * and never inside the quiet hours (one that is under way when they begin waits for them to end: control/rollover.ts). Three failures in a day stop a database's automatic rollovers until a person
  * asks for one; `platformStop` stops every database's. A database an automatic rollover ended well on less than an hour ago is not rolled again by itself.
  */
@@ -261,11 +277,11 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
   if (quiet) return { kind: 'wait', message: `waits for the end of the platform's quiet hours (${windowText(quiet)})`, until: f.now + 60_000 }
   if (f.node && f.busyNodes.has(f.node)) return { kind: 'wait', message: `waits for another rollover on its machine ${f.node} to end`, until: f.now + 10_000 }
   if (trigger.kind === 'release') {
-    // a stale compute is not urgent: inside the restart hours when there are some, else a day after it was first seen
+    // a stale compute is rolled inside the restart hours when there are some, else `staleAfterMs` after it was first seen (0 by default: at once)
     const first = Date.parse(String(s?.staleSince ?? '')) || f.now
     if (f.restartHours.length) {
       if (!windowAt(f.restartHours, new Date(f.now))) return { kind: 'wait', message: `stale (${trigger.why}): rolled in the restart hours`, staleSince: first }
-    } else if (f.now - first < f.settings.staleAfterMs) return { kind: 'wait', message: `stale (${trigger.why}): rolled ${Math.round(f.settings.staleAfterMs / 3_600_000)} h after it was first seen`, staleSince: first }
+    } else if (f.now - first < f.settings.staleAfterMs) return { kind: 'wait', message: `stale (${trigger.why}): rolled ${waitText(f.settings.staleAfterMs)} after it was first seen`, staleSince: first }
   }
   // the rollovers the platform starts by itself (a stale compute, growth past a step) that fall due together start one after another, not all in one pass: each standby needs room beside its compute, and standbys of
   // rollovers started together land on one another's machines and are put off. The owner's larger size and a resize its machine cannot hold are the owner's doing, and go at once as a person's do. Last, so that only a
@@ -277,7 +293,7 @@ export function rolloverVerdict(f: RolloverFacts): RolloverVerdict {
 /** How many databases must have had the switch of an automatic rollover fail, within the window below and since the platform operator last cleared it, for every automatic rollover on the platform to stop: one database failing is its own trouble, two may be chance, three is a pattern (a release that rolls badly), and the cost of stopping early is small (a stale compute takes the settings at its next sleep or in the restart hours, as before). */
 export const PLATFORM_STOP_AFTER = 3
 /**
- * How recent those failures must be: a day. A release that rolls badly shows itself within a day (its stale computes are rolled inside the restart hours, or a day after they were first seen), and
+ * How recent those failures must be: a day. A release that rolls badly shows itself within a day (its stale computes are rolled inside the restart hours, or at once, or after `staleAfter`), and
  * three failures of unrelated causes months apart are not a pattern: they would stop every automatic rollover for ever with no one the wiser. The stop therefore ends by itself a day after the failure
  * that made it three, if the operator did not clear it sooner, and the operator is told when it trips (an event on the Platform, and its status).
  */
@@ -360,8 +376,8 @@ export function rolloverExecPods(db: { metadata: { name: string; deletionTimesta
   return [...new Set(named)].filter((n) => { const p = byName.get(n); return !!p && !p.deleting && p.labels['app'] === 'peat-compute' && p.labels['compute'] === db.metadata.name }).sort().slice(0, 2)
 }
 
-/** Whether a pod is the rollover's to judge, not the compute reconciler's: the standby, and the old compute while the switch stops it (neither is Ready by design). */
-export const rolloverOwns = (pod: any, rollover: RolloverStatus | undefined): boolean => isStandbyPod(pod, rollover) || (rollover?.phase === 'switching' && pod?.metadata?.name === rollover.oldPod)
+/** Whether a pod is the rollover's to judge, not the compute reconciler's: the standby, the old compute while the switch stops it (neither is Ready by design), and a pod a rollover left behind (the rollover loop removes it). */
+export const rolloverOwns = (pod: any, rollover: RolloverStatus | undefined): boolean => isNotCompute(pod, rollover) || (rollover?.phase === 'switching' && pod?.metadata?.name === rollover.oldPod)
 
 /** Comment lines out of a spec's settings: compute_ctl's own parser of them (a build for testing) takes every line for `name=value`. */
 export const withoutComments = (conf: string): string => conf.split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n')

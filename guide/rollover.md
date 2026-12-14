@@ -69,8 +69,8 @@ old compute is not touched.
 - **Its size is in a higher step than its compute runs in**, because you gave it a larger fixed size or a higher range: your resize
   goes at once, at any hour, too. The new compute has the higher step's buffer and connection limit. A size that no machine can
   hold does not count (the compute runs in the highest step a machine can place, and that is the step it is judged against), and a lower size never does. A compute
-  with no step recorded (made by a release older than the memory steps) is never rolled for one: it is stale, and the restart hours replace
-  it (and the new compute records its step). An upgrade therefore replaces no database at once.
+  with no step recorded (made by a release older than the memory steps) is never rolled for one: it is stale, and is replaced like any
+  stale compute, as below (and the new compute records its step).
 - **Its memory need has passed the top of its step** (a database with a range, `--min` and `--max`): autoscale gives it memory in place,
   but the buffer and the connection limit are fixed when its compute starts, so a database that needs more than its step's top for
   15 minutes in a row (what its sessions hold, or the data it reads when that is more) is rolled warm into the step that holds what it
@@ -101,10 +101,17 @@ old compute is not touched.
   resize is infeasible there). The compute rolls to a machine that can hold it, at once, and the new compute has the new size. A
   resize that only waits for room on its machine is left to wait, as before.
 - **Its compute is older than the platform:** a new compute image, or new settings that a start fixes (the steps, the cache rules).
-  Inside `upgrades.restartHours` when you set them, else a day (`computes.rollover.staleAfter`) after the platform first saw it. It
-  never switches inside `upgrades.quietHours`: one that is preparing when they begin is put off and its standby is removed (it
-  is not kept running for hours), and it is tried again after they end. A compute made by a release before the rollover is rolled
-  the same way. A plain upgrade replaces no running compute at once.
+  By default it is rolled as soon as the platform first sees it stale (`computes.rollover.staleAfter` is `0s`), so a day of old and
+  new releases side by side after an upgrade does not happen. It is still one at a time across the platform, waits for a moment with no long
+  transaction, and waits for a machine no other rollover is using. On a large platform that adds up: one at a time, each waiting
+  up to `computes.rollover.wait` for a moment with no long transaction and put off for `computes.rollover.putOff` when there is none, a
+  rollover of every database can take hours, so the platform is not on the new release all at once. To wait, set `computes.rollover.staleAfter` (`24h` waits a day after
+  the platform first saw it, which is what it was before), or set `upgrades.restartHours` and it is rolled only inside them.
+  **A Platform made before this default holds `staleAfter: 24h`**: the API server stored the old default in it, and a stored value cannot be
+  told from a wait you chose, so it is kept and the Platform's status says it. Set `staleAfter: 0s` (or remove the field) to roll at once. If you set
+  `upgrades.quietHours` (there are none unless you do), it never switches inside them: one that is preparing when they begin is put off and its
+  standby is removed (it is not kept running for hours), and it is tried again after they end. A compute made by a release before the
+  rollover is rolled the same way. An upgrade does not replace a running compute itself; the platform does, as soon as it sees it stale.
 
 Automatic rollovers (a larger size, a resize that does not fit, a stale compute) happen at most once an hour for a database, counted from the end of the last automatic one; a
 person's own rollover does not hold your resize's.
@@ -113,7 +120,7 @@ person's own rollover does not hold your resize's.
 several databases pass the top of their step by their use) start one after another, not all in one pass: such a rollover begins only while fewer than
 `computes.rollover.concurrency` (1) rollovers of any kind are under way on the platform, and the others say in `status.rollover` that they
 wait for another rollover to end and start as soon as it has ended. Waiting this way is not a put-off: it counts
-against nothing, and it does not move the time a put-off, a stale compute's day or the hour between two automatic rollovers is counted
+against nothing, and it does not move the time a put-off, a stale compute's wait (`staleAfter`) or the hour between two automatic rollovers is counted
 from. A person's request, a drain and your own resize (a larger size, or one its machine cannot hold) are never held by it.
 
 ## Drains
@@ -211,7 +218,7 @@ put-offs: they count against nothing, because a tenant can bring each of them ab
   (`RolloverStopped`, raised once when it trips) tells the operator. Three is the least that is a pattern and not one database's
   own trouble (a release that rolls badly), and stopping costs little: a stale compute takes the new settings at its next sleep
   or in the restart hours, as before. The window is a day, not the current release: a release that rolls badly shows itself
-  within the day (a stale compute is rolled in the restart hours or a day after it was first seen), and three failures of
+  within the day (a stale compute is rolled as soon as it is seen, or in the restart hours or after `staleAfter` when you set them), and three failures of
   unrelated causes months apart are not a pattern and must not stop every rollover for ever with no one the wiser. The stop
   therefore ends by itself a day after the last of the three, and the operator can end it sooner: **only the platform operator
   clears it**, by setting the Platform's `computes.rollover.resumeAfter` to the time now, and failures before that time are not
@@ -237,6 +244,17 @@ If the control layer itself restarts in the middle, the one that takes over read
 back; after it, a standby that serves has the spec applied and the rollover is finished, and otherwise the cold way is taken. A
 control layer that loses its lease stops where it is and touches nothing more: the acting one goes on from the status.
 
+**When the clean-up could not put the Deployment back** (the API server refused the change, or the control layer that was doing it ended), the
+Deployment keeps the abandoned rollover's template and goes on making a pod of it. That pod is told to hold, so it is never Ready, and it
+serves nothing: the old compute is still the database's compute. The control layer does not take it for the compute, and does not wait for it
+before a rollover: on its next pass (every few seconds) it puts the Deployment back as it was (from the copy kept in the compute's Secret),
+removes the pod and the copy's keys, and only then may a rollover of the database start. Nothing is cut: the old compute is not touched. It
+says so in its log (`the pods of the rollover ... were never Ready`) and counts it (`peat_control_rollover_leftovers_cleared_total`). If the
+Deployment cannot be put back, or the API server fails for a moment while it is read (anything but "found" or "gone"), nothing is removed
+and the copy's keys stay, and the next pass tries again. If it still cannot, no rollover of that database starts (a rollover keeps the Deployment's template as the one to put back, and it
+must be the compute's own), and `status.rollover.message` says why; `peat stop <db>` clears it, since the next start makes the Deployment's
+template again. A pod that is Ready is never taken for one of these.
+
 ## Read replicas
 
 A replica is not rolled over: it restarts as before. When a database moves to a higher step, its awake replicas are put to sleep once
@@ -245,6 +263,6 @@ connections as its primary).
 
 ## Settings
 
-`computes.rollover` on the Platform: `enabled`, `longTransaction`, `wait`, `putOff`, `failuresPerDay`, `staleAfter`, `drainWait`, `concurrency`, `resumeAfter`. With
+`computes.rollover` on the Platform: `enabled`, `longTransaction`, `wait`, `putOff`, `failuresPerDay`, `staleAfter` (`0s`: a stale compute is rolled as soon as it is seen; `24h` waits a day), `drainWait`, `concurrency`, `resumeAfter`. With
 `enabled: false` nothing starts by itself and `peat rollover` still works. `spec.rollover.automatic: false` on a Database opts it out;
 see [Settings](settings.md).
