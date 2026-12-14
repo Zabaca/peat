@@ -2,8 +2,8 @@
 //
 //   - the pooler's logins: one master secret for the platform (Secret `pooler-login`, made once, never leaving this program), from which each database's own password for the pooler is derived (so that what
 //     one database learns opens no other), the key the pause calls carry, and the authority's public certificate the pooler checks the computes' certificates against;
-//   - a pooled name's certificate, signed by the platform's own authority, made here and handed to the gateways over the cluster network. It is never written to a log, a Secret or a file
-//     (the gateways keep it in memory; a restart asks again);
+//   - a pooled name's certificate, handed to the gateways over the cluster network, never written to a log or a file (the gateways keep it in memory; a restart asks again). Signed here by the platform's own
+//     authority, and then never written to a Secret either; or, on a platform whose certificates come from an issuer, asked of that issuer (cert-manager keeps it in a Secret of the compute namespace);
 //   - a database made ready for pooling: awake, and with the one function the pooler calls in it (`peat_pool.lookup`: the stored verifier of the user who is connecting) and the role it calls it as,
 //     made by the database's own login so that the pooler never reads a password from a file. They are made by a sweep of this layer (`makeLookups`), never on a pooled client's coming: nothing is
 //     written to a database for a client that has not proved it knows the database's login. What is sent to a compute is a SCRAM verifier, never a password;
@@ -13,23 +13,24 @@ import { existsSync, readFileSync } from 'node:fs'
 import { newLeaf } from '../operator/keys'
 import { type Db } from '../records'
 import { POOL_KEY_HEADER, mayBePooled, POOLED_SUFFIX, POOLER_LOOKUP, POOLER_SCHEMA, poolerRoleOf, pooledName } from '../pooling'
-import { CA_DIR, CERT_ISSUER, DB_DOMAIN, DB_NS, GW_NS, NS, poolerEnabled } from './config'
+import { CA_DIR, CNS, DB_DOMAIN, DB_NS, GW_NS, NS, certIssuer, poolerEnabled } from './config'
 import { kube, ok } from './cluster'
 import { dbObjects, getDb, listDbs, recordObjects } from './db-records'
 import { isLeader } from './leader'
 import { livePod, podReady, scram } from './compute'
-import { startPlaced } from './database'
+import { ensurePooledCertificate, startPlaced } from './database'
 
 export const POOLER_SECRET = 'pooler-login'
 /**
- * Whether this platform offers the pooled address: the setting is on (`gateways.pooler.enabled`) and its own authority signs the names (a platform whose certificates come from an issuer has no key of
- * its own to make them with). Off, this layer makes no Secret, no pooled Service and writes nothing into any database.
+ * Whether this platform offers the pooled address: the operator says so (`poolerEnabled`: the setting is on, and with an issuer its certificate is given in `keys.caSecret`), and the authority's certificate is
+ * mounted, with its key when this layer signs the names itself (with an issuer the key is the issuer's, which this layer never holds). Off, this layer makes no Secret, no pooled Service, no pooled
+ * certificate and writes nothing into any database.
  */
-export const poolingOffered = (): boolean => poolerEnabled() && !CERT_ISSUER && existsSync(`${CA_DIR}/tls.crt`) && existsSync(`${CA_DIR}/tls.key`)
+export const poolingOffered = (): boolean => poolerEnabled() && existsSync(`${CA_DIR}/tls.crt`) && (!!certIssuer() || existsSync(`${CA_DIR}/tls.key`))
 
 /** The platform's master secret for the pooler: made on first ask, then the same. It never leaves this program: what the gateways get is derived from it. */
 async function master(): Promise<string> {
-  if (!poolingOffered()) throw new Error('the pooled address is not offered: this platform has no authority of its own to sign its names')
+  if (!poolingOffered()) throw new Error('the pooled address is not offered on this platform')
   const path = `/api/v1/namespaces/${NS}/secrets/${POOLER_SECRET}`
   let got = await kube('GET', path)
   if (got.status === 404) {
@@ -54,17 +55,27 @@ export async function poolerLogin(): Promise<{ ca: string; key: string }> {
 }
 
 // ---- a pooled name's certificate
-const names = (database: string) => { const n = `${database}${POOLED_SUFFIX}`; return [`${n}.${DB_NS}.svc`, `${n}.${DB_NS}.svc.cluster.local`, ...(DB_DOMAIN ? [`${n}.${DB_DOMAIN}`] : [])] }
+// Signed by the platform's own authority, made here and kept in memory; or, with an issuer, asked of it as a cert-manager Certificate (the issuer of the databases' own, database.ts), whose Secret this layer
+// reads when a gateway asks (cert-manager renews it, and the gateway asks again within the hour). No compute mounts that Secret.
+export const pooledDnsNames = (database: string) => { const n = pooledName(database); return [`${n}.${DB_NS}.svc`, `${n}.${DB_NS}.svc.cluster.local`, ...(DB_DOMAIN ? [`${n}.${DB_DOMAIN}`] : [])] }
+/** The Secret (and Certificate) of a database's pooled names, with an issuer. Its prefix is not `tls-`, so that no database's name can make it another's. */
+export const pooledTlsSecret = (database: string) => `pooled-tls-${database}`
 const LEAF_DAYS = 90
 const certs = new Map<string, { cert: string; key: string; notAfter: number }>()
-/** The certificate and key of a database's pooled names, or null when it is no database. Kept in memory, made again 30 days before it ends. */
+/** The certificate and key of a database's pooled names, or null when it is no database (or, with an issuer, its certificate is not made yet). Signed here: kept in memory, made again 30 days before it ends. */
 export async function pooledCert(database: string): Promise<{ cert: string; key: string } | null> {
   const d = await getDb(database)
   if (!d || d.closed || d.mode === 'replica') return null
   if (!poolingOffered() || !(await hasPooledAddress(database))) return null
+  if (certIssuer()) {
+    await ensurePooledCertificate(database)
+    const got = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/${pooledTlsSecret(database)}`)
+    const field = (k: string) => Buffer.from(String(got.json?.data?.[k] ?? ''), 'base64').toString()
+    return got.status === 200 && field('tls.crt') && field('tls.key') ? { cert: field('tls.crt'), key: field('tls.key') } : null
+  }
   const hit = certs.get(database)
   if (hit && hit.notAfter - Date.now() > 30 * 86_400_000) return { cert: hit.cert, key: hit.key }
-  const leaf = newLeaf({ certPem: readFileSync(`${CA_DIR}/tls.crt`, 'utf8'), keyPem: readFileSync(`${CA_DIR}/tls.key`, 'utf8') }, names(database), new Date(), LEAF_DAYS)
+  const leaf = newLeaf({ certPem: readFileSync(`${CA_DIR}/tls.crt`, 'utf8'), keyPem: readFileSync(`${CA_DIR}/tls.key`, 'utf8') }, pooledDnsNames(database), new Date(), LEAF_DAYS)
   certs.set(database, { cert: leaf.certPem, key: leaf.keyPem, notAfter: Date.parse(new X509Certificate(leaf.certPem).validTo) })
   return { cert: leaf.certPem, key: leaf.keyPem }
 }
@@ -202,8 +213,8 @@ export async function hasPooledAddress(name: string): Promise<boolean> {
   if ((await recordObjects()).some((o) => o.metadata?.name === name && o.spec?.pooled === false)) return false
   return !(await getDb(pooledName(name)))
 }
-/** Whether a platform that does not offer the pooled address has switched it off (the setting, or certificates from an issuer): its pooled Services are then taken away. A platform that only lacks its authority's files for a moment is left as it is. */
-export const poolingSwitchedOff = (): boolean => !poolerEnabled() || !!CERT_ISSUER
+/** Whether a platform that does not offer the pooled address has switched it off (the setting, or an issuer whose certificate `keys.caSecret` does not give): its pooled Services and certificates are then taken away. A platform that only lacks its authority's files for a moment is left as it is. */
+export const poolingSwitchedOff = (): boolean => !poolerEnabled()
 
 /**
  * The database is ready for a pooled client: it is awake (started as a connection would start it), its compute is Ready, and its lookup is there (made by `makeLookups`, which is waited for

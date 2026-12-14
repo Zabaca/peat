@@ -595,7 +595,7 @@ describe('what a client of a database needs, in its own namespace', () => {
     expect(r.pruned).toBe(0)
     expect(k.get('v1', 'secrets', 'shop', 'orders-dev-login')).toBeDefined() // the API server's garbage collector removes it, not the operator
   })
-  test('the login also names the pooled address (the same name with -pooled after the database\'s, at the same front door), unless the pooler is off or the platform\'s certificates come from an issuer', async () => {
+  test('the login also names the pooled address (the same name with -pooled after the database\'s, at the same front door), unless the pooler is off or the platform\'s certificates come from an issuer whose own certificate is not given', async () => {
     const orders = () => k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 } } })
     k.put(platform({ gateways: { domain: 'db.example.com' } }))
     await reconcile(k)
@@ -615,6 +615,22 @@ describe('what a client of a database needs, in its own namespace', () => {
     k.put(platform({ gateways: { domain: 'db.example.com', pooler: { enabled: false } } }))
     await reconcile(k)
     expect(k.get('v1', 'secrets', 'shop', 'orders-login').data.pooledUrl).toBeUndefined()
+    // an issuer with no certificate of its authority given (keys.caSecret): none either
+    const issuer = { name: 'corp-ca', kind: 'ClusterIssuer' }
+    k.put({ apiVersion: 'cert-manager.io/v1', kind: 'ClusterIssuer', metadata: { name: 'corp-ca' }, spec: {} })
+    k.put(platform({ gateways: { domain: 'db.example.com' }, certificates: { issuer } }))
+    await reconcile(k)
+    expect(k.get('v1', 'secrets', 'shop', 'orders-login').data.pooledUrl).toBeUndefined()
+    // and with it given, the issuer's platform has the pooled address too, verified against the same authority as the direct one (peat-ca)
+    const { newCa } = await import('../src/operator/keys')
+    const authority = newCa()
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'corp-ca', namespace: 'peat' }, data: { 'ca.crt': Buffer.from(authority.certPem).toString('base64') } })
+    k.put(platform({ gateways: { domain: 'db.example.com' }, certificates: { issuer }, keys: { caSecret: 'corp-ca' } }))
+    await reconcile(k)
+    expect(decode(k.get('v1', 'secrets', 'shop', 'orders-login'), 'pooledUrl')).toBe('postgresql://app:s3cret%20word@orders-pooled.db.example.com:5432/app?sslmode=verify-full')
+    expect(k.get('v1', 'configmaps', 'peat-db', 'peat-ca').data['ca.crt']).toBe(authority.certPem)
+    expect(Buffer.from(k.get('v1', 'secrets', 'peat', 'peat-issuer-ca').data['tls.crt'], 'base64').toString()).toBe(authority.certPem)
+    expect(k.get('v1', 'secrets', 'peat', 'peat-issuer-ca').data['tls.key']).toBeUndefined()
   })
   test('a database made before names ending in -pooled were refused has its direct address in its login and no pooled one, and neither has the database whose pooled name it has as its own', async () => {
     const mk = (name: string) => k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 } } })
