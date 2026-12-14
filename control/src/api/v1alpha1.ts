@@ -126,9 +126,13 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
   controller: obj("The storage controller and the broker: where each database's data is placed, and the storage pieces' meeting point.", {
     records: str("Where the controller keeps its records: kubernetes (the default: objects in the platform namespace, copied to the store after every change) or postgres (a database you run, named below).", { enum: ['kubernetes', 'postgres'], default: 'kubernetes' }),
     postgres: obj('The Postgres the records are kept in, for records postgres.', { urlSecret: str('A Secret in the platform namespace holding the database URL.'), key: str('The key of that Secret.', { default: 'uri' }) }, { required: ['urlSecret'] }),
-    machine: str('The machine of the controller and the broker, by node name; never a pageserver\'s (spread machines); default the operator chooses.'),
+    machine: str('The machine of the controller and the broker, by node name, one of the platform\'s (it carries the machine label); never a pageserver\'s (spread machines); default the operator chooses. A machine named here wins over the one they ran on before (they keep nothing on it), so changing it moves them.'),
+    outside: obj('A machine outside the platform\'s for the controller and the broker, for one: the machine of a control plane, say. They run there by its name and nothing else of the platform does, since it carries no machine label and no other piece is ever placed by name on it. The control layer probes it with the platform\'s machines and counts it in the rule that nothing is declared dead when half or more of the machines fail at once, so that a platform of two machines can still declare one dead; it never declares this machine dead and never taints it. Like machine, it wins over the machine they ran on before. Name the controller\'s machine here or in machine, not both.', {
+      machine: str('The machine, by node name. It must exist, must not carry the machine label, and may not be a pageserver\'s.'),
+      tolerations,
+    }, { required: ['machine'] }),
     memory: memory('the controller', '64Mi', '256Mi'),
-  }, { default: {}, ...rules(["!has(self.records) || self.records != 'postgres' || has(self.postgres)", 'records postgres needs controller.postgres: the Secret holding the database\'s URL']) }),
+  }, { default: {}, ...rules(["!has(self.records) || self.records != 'postgres' || has(self.postgres)", 'records postgres needs controller.postgres: the Secret holding the database\'s URL'], ['!has(self.machine) || !has(self.outside)', 'name the controller\'s machine in machine or in outside, not both']) }),
   gateways: obj('The gateways: the one front door every database is reached through, which wakes a sleeping database when a client connects.', {
     count: int('How many, each on its own machine.', { minimum: 1, maximum: 16, default: 2 }),
     domain: str('The domain the databases are reached under from outside the cluster: a client connects to <database>.<domain> and the front door reads the name from TLS. Point its wildcard at the front door.'),
@@ -397,7 +401,7 @@ export interface PlatformSpec {
   objectStore: { endpoint: string; region: string; egressExcept?: string[]; bucket?: string; credentialsSecret?: string; pageservers?: Store; safekeepers?: Store; records?: Store; walTrim?: { credentialsSecret: string } }
   pageservers: { count?: number; machines?: string[]; memory: Memory; storage: Storage }
   safekeepers: { count: 3 | 5; zoneLabel: string; machines?: string[]; outside?: { machines?: string[]; label: { key: string; value: string }; tolerations?: Record<string, unknown>[] }; memory: Memory; storage: Storage }
-  controller: { records: 'kubernetes' | 'postgres'; postgres?: { urlSecret: string; key: string }; machine?: string; memory: Memory }
+  controller: { records: 'kubernetes' | 'postgres'; postgres?: { urlSecret: string; key: string }; machine?: string; outside?: { machine: string; tolerations?: Record<string, unknown>[] }; memory: Memory }
   gateways: { count: number; domain?: string; service: { type: 'ClusterIP' | 'LoadBalancer' | 'NodePort'; annotations?: Record<string, string> }; memory: Memory; pooler: { enabled: boolean; poolSize: number; maxClients: number; handshakeSeconds: number }; allowFrom: string[] }
   network: { apiServer?: { addresses: string[]; ports: number[] } }
   certificates: { issuer?: { name: string; kind: 'Issuer' | 'ClusterIssuer' } }

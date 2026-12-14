@@ -16,6 +16,7 @@ import {
   decommissionDecision,
   formatSeedGroup,
   isPullTimelineFailure,
+  judgeProbes,
   keeperNodeProblem,
   keeperReplacementVerdict,
   memoryGauges,
@@ -1190,6 +1191,63 @@ describe('a running compute reloads a renewed certificate (Postgres reads ssl_ce
     expect(fn).not.toContain('stopCompute')
     expect(control).toContain("void loop('reload renewed certificates', 300_000, reloadRenewedCerts)")
     expect(controlImports('./storage-spec')).toEqual(expect.arrayContaining(['certInfo', 'certNeedsReload', 'tcpUp', 'memoryGauges', 'startVerdict', 'within', 'MemberAt']))
+  })
+})
+
+describe("when the control layer declares a platform machine dead", () => {
+  const machine = () => ({ fails: 0, oks: 0, dead: false })
+  const witness = () => ({ fails: 0, oks: 0 })
+  /** `rounds` of probes with the same answers (true: the kubelet answered); what was declared and recovered, over all of them. */
+  const run = (platform: ReturnType<typeof machine>[], witnesses: ReturnType<typeof witness>[], platformAnswers: boolean[], witnessAnswers: boolean[], rounds = 3) => {
+    const declared: ReturnType<typeof machine>[] = [], recovered: ReturnType<typeof machine>[] = []
+    for (let i = 0; i < rounds; i++) { const o = judgeProbes(platform, witnesses, { platform: platformAnswers, witnesses: witnessAnswers }, 3); declared.push(...o.declared); recovered.push(...o.recovered) }
+    return { declared, recovered }
+  }
+  test('three platform machines, no witness: one failing is declared after three rounds, as it always was', () => {
+    const m = [machine(), machine(), machine()]
+    const o = judgeProbes(m, [], { platform: [false, true, true], witnesses: [] }, 3)
+    expect(o.declared).toEqual([]); expect(m[0]!.fails).toBe(1)
+    const done = run(m, [], [false, true, true], [], 2)
+    expect(done.declared).toEqual([m[0]!]); expect(m[0]!.dead).toBe(true); expect(m[1]!.dead || m[2]!.dead).toBe(false)
+  })
+  test('two platform machines alone: one failing is half, and nothing is declared (the rule that the program\'s own network is more likely)', () => {
+    const m = [machine(), machine()]
+    expect(run(m, [], [false, true], []).declared).toEqual([])
+    expect(m.some((x) => x.dead)).toBe(false)
+  })
+  test('two platform machines and two witnesses that answer: one platform machine failing is declared, as one of three is today', () => {
+    const m = [machine(), machine()], w = [witness(), witness()]
+    const done = run(m, w, [true, false], [true, true])
+    expect(done.declared).toEqual([m[1]!])
+    expect(m.map((x) => x.dead)).toEqual([false, true])
+  })
+  test('a witness that fails with it holds the declaration back: half of the four fail at once', () => {
+    const m = [machine(), machine()], w = [witness(), witness()]
+    expect(run(m, w, [true, false], [true, false]).declared).toEqual([])
+    expect(m.some((x) => x.dead)).toBe(false)
+    // and when the witness answers again the declaration follows, in the three rounds after
+    expect(run(m, w, [true, false], [true, true]).declared).toEqual([m[1]!])
+  })
+  test('a witness is never declared: failing for any number of rounds, it only counts, and only a platform machine is returned', () => {
+    const m = [machine(), machine(), machine()], w = [witness()]
+    const done = run(m, w, [true, true, true], [false], 20)
+    expect(done.declared).toEqual([])
+    expect(w[0]!.fails).toBe(20)
+    expect(run(m, w, [true, true, true], [true], 1).declared).toEqual([]); expect(w[0]!.fails).toBe(0)
+  })
+  test("four platform machines and a witness: a platform machine failing with the witness is two of five and is declared; two with the witness is three of five and is not", () => {
+    const m = [machine(), machine(), machine(), machine()], w = [witness()]
+    expect(run(m, w, [false, true, true, true], [false]).declared).toEqual([m[0]!])
+    const m2 = [machine(), machine(), machine(), machine()], w2 = [witness()]
+    expect(run(m2, w2, [false, false, true, true], [false]).declared).toEqual([])
+  })
+  test('a declared machine that answers three rounds in a row is recovered', () => {
+    const m = [machine(), machine(), machine()]
+    run(m, [], [false, true, true], [])
+    expect(m[0]!.dead).toBe(true)
+    expect(run(m, [], [true, true, true], [], 2).recovered).toEqual([])
+    expect(run(m, [], [true, true, true], [], 1).recovered).toEqual([m[0]!])
+    expect(m[0]!.dead).toBe(false)
   })
 })
 

@@ -93,7 +93,10 @@ One Peat platform: its storage, its control layer, its gateways and how its data
   - **`postgres`** (group): The Postgres the records are kept in, for records postgres.
     - **`urlSecret`** (text, required): A Secret in the platform namespace holding the database URL.
     - **`key`** (text): The key of that Secret. Default: `uri`.
-  - **`machine`** (text): The machine of the controller and the broker, by node name; never a pageserver's (spread machines); default the operator chooses.
+  - **`machine`** (text): The machine of the controller and the broker, by node name, one of the platform's (it carries the machine label); never a pageserver's (spread machines); default the operator chooses. A machine named here wins over the one they ran on before (they keep nothing on it), so changing it moves them.
+  - **`outside`** (group): A machine outside the platform's for the controller and the broker, for one: the machine of a control plane, say. They run there by its name and nothing else of the platform does, since it carries no machine label and no other piece is ever placed by name on it. The control layer probes it with the platform's machines and counts it in the rule that nothing is declared dead when half or more of the machines fail at once, so that a platform of two machines can still declare one dead; it never declares this machine dead and never taints it. Like machine, it wins over the machine they ran on before. Name the controller's machine here or in machine, not both.
+    - **`machine`** (text, required): The machine, by node name. It must exist, must not carry the machine label, and may not be a pageserver's.
+    - **`tolerations`** (list of groups): Tolerations, as a pod spec carries them.
   - **`memory`** (group): The memory the controller asks for and may use.
     - **`request`** (text): What the pod asks for (a Kubernetes quantity). Default: `64Mi`.
     - **`limit`** (text): What it may use before it is killed. Default: `256Mi`.

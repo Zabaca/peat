@@ -90,6 +90,7 @@ export function specOf(p: Platform): { spec: PlatformSpec } | { errors: string[]
   for (const piece of ['pageservers', 'safekeepers', 'records'] as const) if (!store[piece] && !(store.bucket && store.credentialsSecret)) missing.push(piece)
   if (missing.length) errors.push(`objectStore: no bucket and credentialsSecret for ${missing.join(', ')} (give the one bucket and its Secret, or one for each piece)`)
   if (spec.controller.records === 'postgres' && !spec.controller.postgres) errors.push('controller.postgres: is required when records is postgres')
+  if (spec.controller.machine && spec.controller.outside) errors.push('controller: name the controller\'s machine in machine or in outside, not both')
   // adoption is not in this release: its fields are refused, never ignored (a cluster that judges the kind's rules refuses them first)
   if (spec.adopt !== undefined) errors.push('adopt: not in this release: the operator takes over nothing it did not make (an existing object it did not make is refused and left alone)')
   if ((spec.requests as any)?.applyPending !== undefined) errors.push('requests.applyPending: not in this release (it belonged to adoption)')
@@ -116,10 +117,19 @@ const storeRef = (spec: PlatformSpec, own: Store | undefined, prefix: string): S
   own ? { bucket: own.bucket, credentialsSecret: own.credentialsSecret, prefix: own.prefix ?? prefix } : { bucket: spec.objectStore.bucket!, credentialsSecret: spec.objectStore.credentialsSecret!, prefix }
 
 /**
- * The machine of each pinned piece. What was chosen before is kept (the data is there); a machine the Platform names is used; the rest are
- * chosen from the labelled machines in name order. With spread `machines`: the pageservers on distinct machines, the controller on a machine
- * with no pageserver, the safekeepers' first members on distinct machines; a placement that breaks a rule is refused with the rule. With
- * spread `none`: every piece on the first machine.
+ * The machine of each pinned piece. What was chosen before is kept (the data is on it), except where its machine has left: a machine the
+ * Platform names is used (the controller's, named in `controller.machine` or `controller.outside.machine`, wins over the one it ran on
+ * before: it keeps nothing there); the rest are chosen from the labelled machines in name order. With spread `machines`: the pageservers
+ * on distinct machines, the controller on a machine with no pageserver, the safekeepers' first members on distinct machines; a placement
+ * that breaks a rule is refused with the rule. With spread `none`: every piece on the first machine.
+ *
+ * A kept machine that no longer carries the label (and is not an outside machine of that piece) is chosen again by the rules of a first
+ * choice, for the controller and for a safekeeper's slot (the slot keeps its id; the outside keeper machine comes last, as the control
+ * layer's seed group already puts a member there). Placements start, move and stop nothing: a safekeeper that runs is not touched by it.
+ * A pageserver's kept machine that has left is refused, as its data is there.
+ *
+ * The controller's outside machine (`controller.outside`) is no platform machine: it holds the controller and the broker and nothing else,
+ * so it is never in `machines`, is never chosen for another piece, and must not carry the label.
  */
 export function choosePlacements(spec: PlatformSpec, machines: string[], kept: Partial<Placements> = {}, zones: Record<string, string> = {}): { placements: Placements } | { errors: string[] } {
   const errors: string[] = []
@@ -127,25 +137,31 @@ export function choosePlacements(spec: PlatformSpec, machines: string[], kept: P
   const zoneOf = (m: string) => zones[m] ?? m
   const sorted = [...machines].sort()
   if (sorted.length === 0) return { errors: [`no machine carries the label ${spec.machines.label.key}=${spec.machines.label.value}: label the machines the platform may use, kubectl label node <node> ${spec.machines.label.key}=${spec.machines.label.value} (${spec.spread === 'none' ? 'one is enough with spread none' : 'three for the default spread, or one with spread none'})`] }
-  // what was chosen is kept (the data is on that machine); a count raised adds members on machines not yet used; a count lowered is refused
-  const pick = (what: string, count: number, named: string[] | undefined, keptList: { id: number; node: string }[] | undefined, avoid: string[] = []): { id: number; node: string }[] => {
+  // what was chosen is kept (the data is on that machine); a count raised adds members on machines not yet used; a count lowered is refused;
+  // a member whose machine has left (`left`) is chosen again, keeping its id, from the free machines and then `elsewhere` (the outside machines)
+  const pick = (what: string, count: number, named: string[] | undefined, keptList: { id: number; node: string }[] | undefined, avoid: string[] = [], elsewhere: string[] = [], left: (node: string) => boolean = () => false): { id: number; node: string }[] => {
     if (keptList?.length && keptList.length > count) { errors.push(`${what}.count: ${count} is fewer than the ${keptList.length} the platform has; a ${what.replace(/s$/, '')} holds data, so one is removed by hand (drained first), never by lowering the count`); return keptList }
-    if (named) return named.map((node, i) => ({ id: keptList?.[i]?.id ?? i + 1, node: keptList?.[i]?.node ?? node }))
-    const out = [...(keptList ?? [])]
-    const used = new Set(out.map((x) => x.node))
-    const free = spec.spread === 'none' ? [sorted[0]!] : [...sorted.filter((m) => !avoid.includes(m) && !used.has(m)), ...sorted.filter((m) => avoid.includes(m) && !used.has(m))]
-    for (let i = out.length, f = 0; i < count; i++) out.push({ id: Math.max(0, ...out.map((x) => x.id)) + 1, node: spec.spread === 'none' ? sorted[0]! : (free[f++] ?? '') })
+    if (named) return named.map((node, i) => ({ id: keptList?.[i]?.id ?? i + 1, node: keptList?.[i] && !left(keptList[i]!.node) ? keptList[i]!.node : node }))
+    const out = (keptList ?? []).map((x) => ({ ...x }))
+    const used = new Set(out.filter((x) => !left(x.node)).map((x) => x.node))
+    const free = spec.spread === 'none' ? [sorted[0]!] : [...sorted.filter((m) => !avoid.includes(m) && !used.has(m)), ...sorted.filter((m) => avoid.includes(m) && !used.has(m)), ...elsewhere.filter((m) => !used.has(m))]
+    let f = 0
+    for (const x of out) if (left(x.node)) x.node = spec.spread === 'none' ? sorted[0]! : (free[f++] ?? '')
+    for (let i = out.length; i < count; i++) out.push({ id: Math.max(0, ...out.map((x) => x.id)) + 1, node: spec.spread === 'none' ? sorted[0]! : (free[f++] ?? '') })
     return out
   }
   const pageservers = pick('pageservers', spec.pageservers.count!, spec.pageservers.machines, kept.pageservers)
   const psNodes = pageservers.map((p) => p.node)
-  const controller = kept.controller ?? spec.controller.machine ?? (spec.spread === 'none' ? sorted[0]! : (sorted.find((m) => !psNodes.includes(m)) ?? ''))
+  const ctlOutside = spec.controller.outside?.machine
+  const keptController = kept.controller && (machines.includes(kept.controller) || kept.controller === ctlOutside) ? kept.controller : undefined
+  const controller = ctlOutside ?? spec.controller.machine ?? keptController ?? (spec.spread === 'none' ? sorted[0]! : (sorted.find((m) => !psNodes.includes(m)) ?? ''))
   // the safekeepers' first members on machines of distinct zones (the controller picks each timeline's members from distinct zones, so a set
   // needs as many zones as members): one machine of each zone first, in name order
   const byZone: string[] = []
   for (const m of sorted) if (!byZone.some((x) => zoneOf(x) === zoneOf(m))) byZone.push(m)
   const skOrder = spec.spread === 'none' ? sorted : [...byZone, ...sorted.filter((m) => !byZone.includes(m))]
-  const safekeepers = pick('safekeepers', spec.safekeepers.count, spec.safekeepers.machines, kept.safekeepers, sorted.filter((m) => !skOrder.slice(0, spec.safekeepers.count).includes(m)))
+  const keeperOutside = spec.safekeepers.outside?.machines ?? []
+  const safekeepers = pick('safekeepers', spec.safekeepers.count, spec.safekeepers.machines, kept.safekeepers, sorted.filter((m) => !skOrder.slice(0, spec.safekeepers.count).includes(m)), keeperOutside.filter((m) => !machines.includes(m)), (node) => !machines.includes(node) && !keeperOutside.includes(node))
   if (spec.spread === 'machines') {
     if (pageservers.some((p) => !p.node)) errors.push(`spread machines: ${spec.pageservers.count} pageservers need ${spec.pageservers.count} machines, and ${sorted.length} carry the label`)
     if (new Set(psNodes).size !== psNodes.length) errors.push('spread machines: two pageservers on one machine')
@@ -156,7 +172,12 @@ export function choosePlacements(spec: PlatformSpec, machines: string[], kept: P
     else if (new Set(sk).size !== sk.length) errors.push('spread machines: two safekeepers on one machine (a machine lost would take two of a timeline\'s members)')
     else if (new Set(sk.map(zoneOf)).size !== sk.length) errors.push(`spread machines: ${spec.safekeepers.count} safekeepers need ${spec.safekeepers.count} zones of ${spec.safekeepers.zoneLabel}, and their machines are in ${new Set(sk.map(zoneOf)).size} (the controller picks a timeline's members from distinct zones)`)
   }
-  for (const n of [...psNodes, controller, ...safekeepers.map((s) => s.node)]) if (n && !machines.includes(n) && !(spec.safekeepers.outside?.machines ?? []).includes(n)) errors.push(`${n} does not carry the label ${spec.machines.label.key}=${spec.machines.label.value}`)
+  if (ctlOutside) {
+    if (machines.includes(ctlOutside)) errors.push(`controller.outside.machine: ${ctlOutside} carries the label ${spec.machines.label.key}=${spec.machines.label.value}, so it is one of the platform's machines (name it in controller.machine, or give a machine that does not carry the label)`)
+    if (psNodes.includes(ctlOutside)) errors.push(`controller.outside.machine: ${ctlOutside} is a pageserver's machine`)
+  }
+  for (const n of [...psNodes, ...safekeepers.map((s) => s.node)]) if (n && !machines.includes(n) && !keeperOutside.includes(n)) errors.push(`${n} does not carry the label ${spec.machines.label.key}=${spec.machines.label.value}`)
+  if (controller && !machines.includes(controller) && controller !== ctlOutside) errors.push(`${controller} does not carry the label ${spec.machines.label.key}=${spec.machines.label.value}`)
   return errors.length ? { errors: [...new Set(errors)] } : { placements: { pageservers, safekeepers, controller } }
 }
 

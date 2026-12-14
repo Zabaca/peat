@@ -1,7 +1,7 @@
 // Part of the control layer's program (src/control.ts says what the program is): what is watched: computes that are lost, certificates renewed, storage nodes warming up.
-import { certInfo, certNeedsReload, givePlacement, soleDeploymentPod, replaceAtOnce, replaceInOrder, tcpUp } from '../storage-spec'
+import { certInfo, certNeedsReload, givePlacement, judgeProbes, soleDeploymentPod, replaceAtOnce, replaceInOrder, tcpUp } from '../storage-spec'
 import { type Db, knownDb, readRecords } from '../records'
-import { CNS, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE } from './config'
+import { CNS, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE, WITNESS_MACHINES } from './config'
 import { kube, ok, pageserverHost, scoped, storcon } from './cluster'
 import { dbObjects, getDb, listDbs, recordObjects, RECORDS } from './db-records'
 import { computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, notReadyFor, podReady, podsOf, postStoredSpec, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
@@ -17,6 +17,11 @@ import { rolloverOwns } from '../rollover'
 // A control layer on the dead machine itself can do nothing: Kubernetes' own eviction (5 s toleration, after its 50 s) is the fallback.
 interface NodeState { name: string; ip: string; fails: number; oks: number; dead: boolean; tainted?: boolean }
 export const nodeStates = new Map<string, NodeState>()
+// The machines outside the platform's that are probed too (WITNESS_MACHINES: a keeper's outside machine, the controller's): they weigh in the rule below
+// and are never declared dead or tainted, and no other part of this layer reads them as machines of the platform (the replacement pools and the
+// gateway view read `nodeStates` alone).
+interface WitnessState { name: string; ip: string; fails: number; oks: number }
+export const witnessStates = new Map<string, WitnessState>()
 let nodesRead = 0
 export const counters: Record<string, number> = {}
 export const bump = (k: string, by = 1) => { counters[k] = (counters[k] ?? 0) + by }
@@ -29,8 +34,8 @@ const taintNode = async (name: string, on: boolean) => {
 }
 export async function probeNodes() {
   if (Date.now() - nodesRead > 10_000) {
-    // ONLY the platform's machines: nodes are listed by their label, so the probes, the "half the machines at once" rule and the dead taint below cover them and no other node (the main node, the database machine, the CI and sandbox machines
-    // are never listed, never probed and never tainted; the admission rule peat-control-keeps-to-peat-nodes refuses a change to any other node whatever this code does)
+    // The platform's machines: nodes are listed by their label, so what is declared dead and tainted below is these and no other node (the main node, the database machine, the CI and sandbox machines
+    // are never listed as one of them; the admission rule peat-control-keeps-to-peat-nodes refuses a change to any other node whatever this code does). The witnesses are read by name below.
     const r = await kube('GET', `/api/v1/nodes?labelSelector=${encodeURIComponent(`${PEAT_LABEL}=${PEAT_LABEL_VALUE}`)}`)
     if (r.status === 200) {
       nodesRead = Date.now()
@@ -44,25 +49,37 @@ export async function probeNodes() {
       }
       const listed = new Set((r.json.items as any[]).map((n) => n.metadata.name as string))
       for (const k of [...nodeStates.keys()]) if (!listed.has(k)) nodeStates.delete(k)
+      await readWitnesses()
     }
   }
   const all = [...nodeStates.values()]
-  const answers = await Promise.all(all.map((s) => tcpUp(s.ip, 10250, 1500)))
-  const failing = answers.filter((a) => !a).length
-  for (let i = 0; i < all.length; i++) {
-    const s = all[i]!
-    if (answers[i]) { s.fails = 0; s.oks++ } else { s.oks = 0; s.fails++ }
-    // "everything is down" is more likely this program's own network than every machine: nothing is declared dead when half or more of the machines fail at once
-    if (!s.dead && s.fails >= DEAD_AFTER && failing * 2 < all.length) {
-      s.dead = true
-      console.log(`reconcile: machine ${s.name} (${s.ip}) is dead: ${s.fails} probes of its kubelet failed`)
-      bump('machines_declared_dead_total')
-    } else if (s.dead && s.oks >= DEAD_AFTER) {
-      s.dead = false
-      console.log(`reconcile: machine ${s.name} answers again`)
-    }
+  const outside = [...witnessStates.values()]
+  const [platformAnswers, witnessAnswers] = await Promise.all([Promise.all(all.map((s) => tcpUp(s.ip, 10250, 1500))), Promise.all(outside.map((w) => tcpUp(w.ip, 10250, 1500)))])
+  // "everything is down" is more likely this program's own network than every machine: nothing is declared dead when half or more of the machines (the witnesses too) fail at once
+  const { declared, recovered } = judgeProbes(all, outside, { platform: platformAnswers, witnesses: witnessAnswers }, DEAD_AFTER)
+  for (const s of declared) { console.log(`reconcile: machine ${s.name} (${s.ip}) is dead: ${s.fails} probes of its kubelet failed`); bump('machines_declared_dead_total') }
+  for (const s of recovered) console.log(`reconcile: machine ${s.name} answers again`)
+  for (const s of all) {
     // only the acting control layer changes a machine's taints (it also repairs one a former leader left behind)
     if (isLeader && s.dead !== s.tainted) { s.tainted = s.dead; await taintNode(s.name, s.dead).catch((e) => { s.tainted = !s.dead; console.log(`taint ${s.name}: ${e}`) }) }
+  }
+}
+/**
+ * The witnesses, read by name (they carry no platform label): a machine outside the platform's that is probed with it. One that is a platform
+ * machine is not a witness; one the cluster does not know (a 404) is dropped; a read that fails otherwise leaves what is known as it is.
+ */
+async function readWitnesses() {
+  for (const name of WITNESS_MACHINES) {
+    if (nodeStates.has(name)) { witnessStates.delete(name); continue }
+    const g = await kube('GET', `/api/v1/nodes/${encodeURIComponent(name)}`).catch(() => null)
+    if (!g) continue
+    if (g.status === 404) { witnessStates.delete(name); continue }
+    if (g.status !== 200) continue
+    const ip = ((g.json.status?.addresses ?? []) as any[]).find((a) => a.type === 'InternalIP')?.address
+    if (!ip) continue
+    const w = witnessStates.get(name)
+    if (w) w.ip = ip
+    else witnessStates.set(name, { name, ip, fails: 0, oks: 0 })
   }
 }
 

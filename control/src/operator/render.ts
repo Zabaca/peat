@@ -94,6 +94,16 @@ function platformPod(names: Names, extra: Record<string, any> = {}, apiAccess = 
 }
 const pinTo = (node: string) => ({ 'kubernetes.io/hostname': node })
 /**
+ * The pod of the storage controller and the broker (`extra` pins it to the controller's machine by name): a platform pod, or, with
+ * `controller.outside`, a pod on that machine by its name alone with the tolerations the Platform gives (the machine carries no platform label, and no other piece
+ * selects it: nothing else of the platform can land there).
+ */
+function controllerPod(r: Resolved, extra: Record<string, any>, apiAccess = false) {
+  const outside = r.spec.controller.outside
+  if (!outside) return platformPod(r.names, extra, apiAccess)
+  return { automountServiceAccountToken: apiAccess, enableServiceLinks: false, ...extra, tolerations: outside.tolerations ?? [] }
+}
+/**
  * Where the safekeeper on `node` may run, as the control layer makes it from the environment this operator gives it (`placementFor`):
  * the keeper's label and tolerations on a keeper machine, the platform's label and taint everywhere else. The machine pin is not part of it.
  */
@@ -166,7 +176,7 @@ export function broker(r: Resolved, image = r.images.storage): Manifest[] {
     service(r, 'storage-broker', 'storage-broker', [{ name: 'grpc', port: PORTS.brokerGrpc }]),
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'storage-broker', r.names.namespace),
-      spec: { replicas: 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: platformPod(r.names, {
+      spec: { replicas: 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: controllerPod(r, {
         nodeSelector: pinTo(r.placements.controller),
         containers: [{ name: 'storage-broker', image, command: ['/usr/local/bin/storage_broker', '--listen-addr', `0.0.0.0:${PORTS.brokerGrpc}`], ports: [{ containerPort: PORTS.brokerGrpc }], resources: { requests: { cpu: '50m', memory: '32Mi' }, limits: { memory: '128Mi' } }, readinessProbe: { tcpSocket: { port: PORTS.brokerGrpc }, periodSeconds: 5 } }],
       }) } },
@@ -208,7 +218,7 @@ export function controller(r: Resolved, image = r.images.storage): Manifest[] {
     ] : []),
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'storage-controller', n.namespace),
-      spec: { replicas: 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: platformPod(n, {
+      spec: { replicas: 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: controllerPod(r, {
         serviceAccountName: CONTROLLER_ACCOUNT,
         nodeSelector: pinTo(r.placements.controller),
         containers: [{
@@ -419,6 +429,8 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'KEEPER_MACHINES', value: (outside?.machines ?? []).join(',') },
     { name: 'KEEPER_LABEL', value: outside ? `${outside.label.key}=${outside.label.value}` : `${GROUP}/keeper=true` },
     { name: 'KEEPER_TOLERATIONS', value: JSON.stringify(outside?.tolerations ?? []) },
+    // the controller's machine when it is outside the platform's: a witness (probed and counted, never declared dead or tainted)
+    { name: 'CONTROLLER_OUTSIDE_MACHINE', value: s.controller.outside?.machine ?? '' },
   ]
 }
 
