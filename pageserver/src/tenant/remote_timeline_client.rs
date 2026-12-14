@@ -2103,7 +2103,9 @@ impl RemoteTimelineClient {
         loop {
             // If we're requested to shut down, close up shop and exit.
             //
-            // The shutdown request also ends an upload that is under way (the remote storage
+            // The shutdown request (the stop of the upload tasks, which a `Hard` shutdown of the
+            // timeline does at once, and the other modes after the queue has drained) also ends an
+            // upload that is under way (the remote storage
             // calls below are given `cancel`: an S3 request is dropped mid-way, which leaves
             // nothing behind, since an object appears only when its upload completes). A task
             // that waited for the upload to finish held up whoever shut the timeline down (a
@@ -2929,11 +2931,6 @@ mod tests {
                 held.push(socket);
             }
         });
-        // the credentials the client signs with (a test runs in a process of its own)
-        unsafe {
-            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-        }
         let config = remote_storage::S3Config {
             bucket_name: "bucket".to_string(),
             bucket_region: "us-east-1".to_string(),
@@ -2946,13 +2943,20 @@ mod tests {
             upload_storage_class: None,
         };
         // a request is given a minute, as a slow link may need: far longer than the test waits
-        let bucket = remote_storage::S3Bucket::new(&config, Duration::from_secs(60))
-            .await
-            .unwrap();
+        // any key will do for a store on this machine
+        let bucket = remote_storage::S3Bucket::new_with_static_key(
+            &config,
+            Duration::from_secs(60),
+            "test",
+            "test",
+        )
+        .await
+        .unwrap();
         (GenericRemoteStorage::AwsS3(Arc::new(bucket)), taken)
     }
 
-    /// A timeline's shutdown (a detach, a tenant's deletion) ends an upload that is under way
+    /// A timeline's hard shutdown (a detach, a tenant's deletion: the stop of the upload tasks that
+    /// follows `ShutdownMode::Hard`) ends an upload that is under way
     /// rather than waiting for it to finish or time out: on a link slower than the data written
     /// to it that is as long as the request timeout (twenty minutes in a Peat platform), and
     /// until then the tenant refuses every other change ("Tenant is being modified concurrently").
