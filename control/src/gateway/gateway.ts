@@ -225,7 +225,8 @@ const S_BYTE = 0x53
  * A caller the front door (front.ts) hands to the gateway inside this process, in place of a loopback connection to the route's listener: a hop that cost every statement a second read and write
  * in the one thread that passes every database's bytes. `request` is the SSLRequest the caller sent (the door has answered it with `S` itself); `after` is what the caller sent next, from its
  * ClientHello on, which goes to the database only once the database has answered the SSLRequest. `refused` is called once if that answer never comes as `S`: the database said something else,
- * went, or did not answer within `answerMs`; the door counts the caller as failed then.
+ * went, or did not answer within `answerMs`; and once if the gateway gives up on the caller before any database has it (the wake failed or ran out its limit). The door counts the
+ * caller as failed then. A caller that leaves is not told, so it stays counted as routed.
  */
 export interface Hello {
   request: Buffer
@@ -1470,8 +1471,9 @@ export function createGateway(opts: Options) {
     let answered = hello === undefined
     // The door is told once that the answer did not come as `S` (it counts the caller as failed): the database said another thing, went, or was not heard from in `answerMs`.
     let told = false
+    let callerLeft = false
     const refuse = () => {
-      if (answered || told) return
+      if (answered || told || callerLeft) return
       told = true
       hello?.refused?.()
     }
@@ -1534,6 +1536,8 @@ export function createGateway(opts: Options) {
       }, closeGraceMs)
       cut.unref()
     }
+    // the caller's own end, error or close is read before the pair's ending (`over`) ends the database's side, whose close would otherwise be told to the door as a refusal
+    for (const event of ['end', 'error', 'close'] as const) client.once(event, () => void (callerLeft = true))
     for (const side of sides) {
       side.once('end', over)
       side.once('error', over)
@@ -1638,7 +1642,10 @@ export function createGateway(opts: Options) {
       w.waiting -= 1
     }
     if (!reached) {
+      // the wake failed or ran out its limit: the door counts the caller failed, not routed. A caller that had already gone (`gone` closed it) is not told.
+      const left = client.destroyed
       client.destroy()
+      if (!left) hello?.refused?.()
       return
     }
     if (client.destroyed) {

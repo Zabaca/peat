@@ -681,6 +681,36 @@ describe('a caller handed over by the front door, inside the process', () => {
     expect(refused).toBe(1)
   })
 
+  test('a caller that leaves before the database has answered is not told to the door as refused', async () => {
+    const { db, gateway, port } = await setup({ closeGraceMs: 300 })
+    const upstream: import('node:net').Socket[] = []
+    await silent(db, upstream)
+    let refused = 0
+    const d = await door((socket) => gateway.adopt(port, socket, { request: SSL_REQUEST, after: Buffer.from('CLIENTHELLO'), refused: () => void refused++ }), Buffer.alloc(0))
+    const c = new Client(d.port)
+    cleanups.push(() => c.destroy())
+    await c.connected()
+    c.write('x')
+    await until(() => upstream.length === 1 && sample(gateway, 'pg_gateway_sessions_open') === 1)
+    c.destroy()
+    await until(() => sample(gateway, 'pg_gateway_sessions_open') === 0 && upstream.every((s) => s.destroyed), 4000)
+    expect(refused).toBe(0)
+  })
+
+  test('a caller closed because the wake ran out its limit is told to the door as refused, once', async () => {
+    const { api, gateway, port } = await setup({ holdLimitMs: 300 })
+    api.clusters.set(DB, asleep(true))
+    let refused = 0
+    const d = await door((socket) => gateway.adopt(port, socket, { request: SSL_REQUEST, after: Buffer.from('CLIENTHELLO'), refused: () => void refused++ }), Buffer.alloc(0))
+    const c = new Client(d.port)
+    cleanups.push(() => c.destroy())
+    await c.connected()
+    c.write('x')
+    await c.isClosed()
+    expect(wakes(gateway, 'timed_out')).toBe(1)
+    expect(refused).toBe(1)
+  })
+
   test('a caller already gone when it is handed over is not taken up: no connection to the database, none counted', async () => {
     const { db, gateway, port } = await setup()
     await db.listen()

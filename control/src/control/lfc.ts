@@ -65,7 +65,12 @@ export async function lfcStateCall(req: Request, path: string): Promise<Response
   const body = await readCapped(req, LFC_STATE_MAX_BYTES)
   if (!body) { bump('lfc_state_refused_total'); console.log(`lfc: ${name}: a list over ${LFC_STATE_MAX_BYTES} bytes was refused; the one kept stays`); return answer(413) }
   if (body.length === 0) return answer(400)
-  const obj = { apiVersion: 'v1', kind: 'Secret', metadata: { name: lfcSecretName(name), namespace: CNS, labels: { 'peat-lfc-state': 'true', compute: name } }, data: { state: Buffer.from(body).toString('base64'), timeline: Buffer.from(timeline).toString('base64'), at: Buffer.from(new Date(lfcIo.now()).toISOString()).toString('base64') } }
+  const state = Buffer.from(body).toString('base64'), stamp = Buffer.from(timeline).toString('base64')
+  // A list the same as the one kept is not written again: a database that holds still saves the same list every `saveEvery`, and each write of a Secret of up to 700 KiB is a version in etcd's
+  // quota (a database per Secret, a rewrite every 5 minutes). The kept Secret's `at` is then the time the list last changed.
+  const kept = await kube('GET', secret)
+  if (kept.status === 200 && kept.json.data?.state === state && kept.json.data?.timeline === stamp) { bump('lfc_state_unchanged_total'); return answer(200) }
+  const obj = { apiVersion: 'v1', kind: 'Secret', metadata: { name: lfcSecretName(name), namespace: CNS, labels: { 'peat-lfc-state': 'true', compute: name } }, data: { state, timeline: stamp, at: Buffer.from(new Date(lfcIo.now()).toISOString()).toString('base64') } }
   const made = await kube('POST', `/api/v1/namespaces/${CNS}/secrets`, obj)
   if (made.status === 409) ok(await kube('PUT', secret, obj), `replace ${lfcSecretName(name)}`)
   else ok(made, `create ${lfcSecretName(name)}`)
