@@ -24,11 +24,12 @@ const platform = {
     release: 'release-a', objectStore: { endpoint: 'https://s3.example.com', bucket: 'b', credentialsSecret: 's' },
     machines: { label: { key: 'example.com/pool', value: 'db' }, taint },
     safekeepers: { outside: { machines: ['outside-1'], label: { key: 'example.com/keeper', value: 'true' }, tolerations: [keeperToleration] } },
+    controller: { outside: { machine: 'control-plane-1' } },
   },
 }
 const checked = specOf(platform as any)
 if (!('spec' in checked)) throw new Error(checked.errors.join('; '))
-const r = resolve(platform as any, checked.spec, { pageservers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }], safekeepers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }, { id: 3, node: 'machine-3' }], controller: 'machine-3' })
+const r = resolve(platform as any, checked.spec, { pageservers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }], safekeepers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }, { id: 3, node: 'outside-1' }], controller: 'control-plane-1' })
 
 const saved = new Map<string, string | undefined>()
 const set = (name: string, value: string) => { if (!saved.has(name)) saved.set(name, process.env[name]); process.env[name] = value }
@@ -4078,6 +4079,49 @@ describe('a reset to the parent and a restore in place', () => {
       expect(obj('orders-dev').status.message).toContain('had not gone')
     } finally { nodeStates.delete('machine-9'); api.forced.clear() }
   })
+})
+
+describe('the machines probed with the platform\'s: witnesses', () => {
+  // The machines answer on 10250 of 127.0.0.1 (a listener here) or fail (127.0.0.2, where nothing listens). The nodes are read once in ten seconds,
+  // so one set of machines runs the whole test and a witness is made to fail by its address in the state the program keeps.
+  const UP = '127.0.0.1', DOWN = '127.0.0.2'
+  const nodeOf = (name: string, ip: string, labelled: boolean) => ({ apiVersion: 'v1', kind: 'Node', metadata: { name, labels: labelled ? { 'example.com/pool': 'db' } : {} }, spec: {}, status: { addresses: [{ type: 'InternalIP', address: ip }] } })
+  const patches = () => api.calls.filter((c) => c.startsWith('PATCH /api/v1/nodes/'))
+  const rounds = async (n: number) => { const log = console.log; console.log = () => {}; try { for (let i = 0; i < n; i++) await watch.probeNodes() } finally { console.log = log } }
+  test('the keeper\'s machine and the controller\'s are read by name and counted, never declared dead and never tainted; a platform machine is, once two machines and two witnesses weigh it', async () => {
+    const listener = Bun.listen({ hostname: UP, port: 10250, socket: { open() {}, data() {}, close() {}, error() {} } })
+    try {
+      const config = await import('../src/control/config')
+      expect(config.WITNESS_MACHINES).toEqual(['outside-1', 'control-plane-1'])
+      api = new FakeKube()
+      const log = console.log; console.log = () => {}
+      try { await leader.leaderTick() } finally { console.log = log }
+      expect(leader.isLeader).toBe(true)
+      // the machine of the platform that fails first, and the witnesses that answer
+      for (const [n, ip, labelled] of [['machine-1', UP, true], ['machine-2', DOWN, true], ['outside-1', UP, false], ['control-plane-1', UP, false]] as const) api.put(nodeOf(n, ip, labelled))
+      for (const n of ['machine-1', 'machine-2']) watch.nodeStates.delete(n)
+      await rounds(2)
+      expect([...watch.nodeStates.keys()].sort()).toEqual(['machine-1', 'machine-2'])
+      expect([...watch.witnessStates.keys()].sort()).toEqual(['control-plane-1', 'outside-1'])
+      expect(watch.nodeStates.get('machine-2')!.dead).toBe(false)
+      await rounds(1)
+      expect(watch.nodeStates.get('machine-2')).toMatchObject({ dead: true, tainted: true })
+      expect(watch.nodeStates.get('machine-1')!.dead).toBe(false)
+      // only the platform machine is tainted, and no witness is patched at all
+      expect(patches().filter((c) => !c.endsWith('/machine-1') && !c.endsWith('/machine-2'))).toEqual([])
+      expect(api.get('v1', 'nodes', null, 'machine-1').spec.taints ?? []).toEqual([])
+      expect(api.get('v1', 'nodes', null, 'machine-2').spec.taints).toEqual([{ key: 'peat.zabaca.com/dead', value: expect.any(String), effect: 'NoSchedule' }])
+      // a witness that fails: nothing more is declared, and it is never one of the machines declared
+      api.get('v1', 'nodes', null, 'control-plane-1').status.addresses[0].address = DOWN // (read again within ten seconds or not: the same answer)
+      watch.witnessStates.get('control-plane-1')!.ip = DOWN
+      watch.nodeStates.get('machine-2')!.dead = false
+      watch.nodeStates.get('machine-2')!.fails = 0
+      await rounds(4)
+      expect(watch.nodeStates.get('machine-2')!.dead).toBe(false)
+      expect(watch.witnessStates.get('control-plane-1')!.fails).toBeGreaterThanOrEqual(3)
+      expect(patches().filter((c) => c.includes('outside-1') || c.includes('control-plane-1'))).toEqual([])
+    } finally { listener.stop(true); for (const n of [...watch.nodeStates.keys()]) watch.nodeStates.delete(n); for (const n of [...watch.witnessStates.keys()]) watch.witnessStates.delete(n) }
+  }, 30_000)
 })
 
 describe('the pooled address, on the control layer\'s side', () => {

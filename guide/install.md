@@ -11,7 +11,7 @@ Every command below names `release-2026-12-11.1`. Newer releases are listed at
 | You need | Detail |
 |---|---|
 | A Kubernetes cluster, 1.30 or newer | Tested on 1.30 and 1.34. amd64 or arm64. IPv6-only clusters are not supported yet. |
-| Three machines (nodes) for Peat | Each keeps data on a local directory (`/var/lib/peat` by default, which Peat makes) or on a storage class you name. Three is the fewest that survives the loss of one ([why](how-it-works.md#why-three-machines)). One machine is enough for a trial. |
+| Three machines (nodes) for Peat | Each keeps data on a local directory (`/var/lib/peat` by default, which Peat makes) or on a storage class you name. Three is the fewest that survives the loss of one ([why](how-it-works.md#why-three-machines)). One machine is enough for a trial. Two also do when a keeper and the storage controller run on machines outside them ([why](how-it-works.md#why-three-machines)). |
 | An S3-compatible bucket and a key for it | Made by you, before the install. AWS S3, Cloudflare R2, MinIO and others work. This is where the databases' data lives for good. |
 | `kubectl` with cluster-admin rights | The install file makes namespaces, object kinds and admission rules. |
 | `psql`, or any Postgres client | To connect at the end. |

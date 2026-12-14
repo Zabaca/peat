@@ -44,6 +44,18 @@ survives.
 These are Kubernetes nodes. Three virtual machines on one physical box pass the rule and survive one virtual machine failing, but not
 the box.
 
+Two machines of the platform also pass it, when two other machines stand beside them. Each of the three safekeepers must still be on a
+machine of its own, so the third goes on a machine outside the platform's (`spec.safekeepers.outside`), and the storage controller, which
+may not share a pageserver's machine, goes on another machine outside it (`spec.controller.outside`, the node of a control plane, say).
+Nothing else of the platform is ever placed on either: they carry no machine label, and a pod is placed on them by the machine's name
+alone. The same two machines are witnesses when the control layer decides a platform machine is dead: it probes them with the platform's
+machines and does not declare anything dead when half or more of all of them fail at once, so with two machines and two witnesses it
+still declares one of the two dead within seconds (a witness that is itself unreachable only holds that back, never causes it), and it
+never declares a witness dead or taints it. The cost against three machines of the platform's own is what lives outside: the controller
+and the keeper there are the platform's to keep running, the loss of one platform machine puts that outside keeper on the write path
+(a commit then waits on it), and a keeper on a machine gone for half an hour is not replaced when no other platform machine is free of a
+member, so the platform runs on the two that are left until the machine returns.
+
 A one-machine trial (`spread: none`) runs everything on one node. It works fully, and its status says it survives no machine's loss.
 
 ## Where things live

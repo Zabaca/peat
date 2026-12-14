@@ -1153,3 +1153,91 @@ describe('a Platform deleted', () => {
     expect(pol()).toBeDefined()
   })
 })
+
+describe('a platform of two machines, with a controller and a keeper outside them', () => {
+  const cpToleration = { key: 'node-role.example.com/control-plane', operator: 'Exists', effect: 'NoSchedule' }
+  const keeperNode = { apiVersion: 'v1', kind: 'Node', metadata: { name: 'keeper-1', labels: { 'peat.zabaca.com/keeper': 'true', 'kubernetes.io/hostname': 'keeper-1' } }, status: { addresses: [{ type: 'InternalIP', address: '198.51.100.30' }], conditions: [{ type: 'Ready', status: 'True' }] } }
+  const cpNode = (labelled = false) => ({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'cp-1', labels: { 'kubernetes.io/hostname': 'cp-1', ...(labelled ? LABEL : {}) } }, status: { addresses: [{ type: 'InternalIP', address: '198.51.100.40' }], conditions: [{ type: 'Ready', status: 'True' }] } })
+  const dropNode = (name: string) => k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${name}`))!)
+  const shape = (extra: Record<string, unknown> = {}) => platform({ safekeepers: { outside: { machines: ['keeper-1'] } }, controller: { outside: { machine: 'cp-1', tolerations: [cpToleration] } }, ...extra })
+  const placements = () => JSON.parse(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP).data['placements.json'])
+  const hostOf = (o: any) => o.spec.template.spec.nodeSelector['kubernetes.io/hostname']
+  beforeEach(() => {
+    dropNode('machine-3')
+    k.put(keeperNode)
+    k.put(cpNode())
+  })
+
+  test('the controller and the broker are made on that machine and nothing else of the platform is; the control layer may probe its kubelet', async () => {
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).not.toBe('Failed')
+    expect(hostOf(k.get('apps/v1', 'deployments', 'peat', 'storage-controller'))).toBe('cp-1')
+    expect(hostOf(k.get('apps/v1', 'deployments', 'peat', 'storage-broker'))).toBe('cp-1')
+    expect(k.get('apps/v1', 'deployments', 'peat', 'storage-controller').spec.template.spec.tolerations).toEqual([cpToleration])
+    const onIt = [...k.all('deployments'), ...k.all('statefulsets'), ...k.all('jobs')].filter((o) => o.spec.template.spec.nodeSelector?.['kubernetes.io/hostname'] === 'cp-1').map((o) => o.metadata.name).sort()
+    expect(onIt).toEqual(['storage-broker', 'storage-controller'])
+    expect(placements()).toMatchObject({ controller: 'cp-1', pageservers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }], safekeepers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }, { id: 3, node: 'keeper-1' }] })
+    expect(env(k.get('apps/v1', 'deployments', 'peat', 'peat-control'))['CONTROLLER_OUTSIDE_MACHINE']).toBe('cp-1')
+    // its kubelet port is one the control layer's rule allows, beside the keeper machine's
+    const kubelet = k.get('networking.k8s.io/v1', 'networkpolicies', 'peat', 'peat-control').spec.egress.filter((e: any) => e.ports?.some((x: any) => x.port === 10250))[0].to.map((x: any) => x.ipBlock.cidr)
+    expect(kubelet).toContain('198.51.100.40/32')
+    expect(kubelet).toContain('198.51.100.30/32')
+  })
+  test('a machine that does not exist is refused by name, and nothing is made', async () => {
+    dropNode('cp-1')
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('controller.outside.machine: no machine named cp-1')
+    expect(k.all('deployments')).toEqual([])
+  })
+  test('a machine that carries the platform label is refused: it would be a platform machine', async () => {
+    k.put(cpNode(true))
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('controller.outside.machine: cp-1 carries the label')
+    expect(k.all('deployments')).toEqual([])
+  })
+  test('a platform made on three machines whose third is deleted: its kept placements are chosen again, the keeper slot on the keeper machine, no pageserver moved, and the Platform is not Failed', async () => {
+    // made as it was: three machines, a keeper machine, the controller on the third
+    k.put(node('machine-3'))
+    k.put(platform({ safekeepers: { outside: { machines: ['keeper-1'] } } }))
+    await reconcile(k)
+    const before = placements()
+    expect(before.controller).toBe('machine-3')
+    expect(before.safekeepers.map((x: any) => x.node)).toEqual(['machine-1', 'machine-2', 'machine-3'])
+    // the third machine leaves; the platform now names the controller's machine outside
+    dropNode('machine-3')
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).not.toBe('Failed')
+    const after = placements()
+    expect(after.pageservers).toEqual(before.pageservers)
+    expect(after.controller).toBe('cp-1')
+    expect(after.safekeepers).toEqual([before.safekeepers[0], before.safekeepers[1], { id: 3, node: 'keeper-1' }])
+    expect(hostOf(k.get('apps/v1', 'deployments', 'peat', 'storage-controller'))).toBe('cp-1')
+    // nothing of the safekeepers was made, patched or deleted by the operator: they are the control layer's
+    expect(k.all('statefulsets').filter((o) => o.metadata.name.startsWith('safekeeper'))).toEqual([])
+  })
+  test('the same deletion with no controller outside: the controller has no machine, and the Platform says so', async () => {
+    k.put(node('machine-3'))
+    k.put(platform({ safekeepers: { outside: { machines: ['keeper-1'] } } }))
+    await reconcile(k)
+    dropNode('machine-3')
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('the controller needs a machine with no pageserver')
+  })
+  test('a pageserver\'s machine that is deleted is still refused: its data was there', async () => {
+    k.put(node('machine-3'))
+    k.put(shape())
+    k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').spec.pageservers = { count: 2, machines: ['machine-1', 'machine-3'] }
+    await reconcile(k)
+    dropNode('machine-3')
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('machine-3 does not carry the label')
+  })
+})

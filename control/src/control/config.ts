@@ -29,6 +29,11 @@ export const KEEPER = parseLabel(process.env['KEEPER_LABEL'] || `${GROUP}/keeper
 export const KEEPER_LABEL = KEEPER.key
 export const KEEPER_PLACEMENT = { nodeSelector: { [KEEPER.key]: KEEPER.value }, tolerations: JSON.parse(process.env['KEEPER_TOLERATIONS'] || '[]') as Record<string, unknown>[] }
 export const KEEPER_MACHINES = (process.env['KEEPER_MACHINES'] ?? '').split(',').filter(Boolean)
+// The controller's machine when it is outside the platform's (CONTROLLER_OUTSIDE_MACHINE, a node name; none otherwise). With the keeper machines it
+// is a witness: probed with the platform's machines and counted in the rule that nothing is declared dead when half or more fail at once, never
+// declared dead itself and never tainted. The control layer reads these nodes by name; they carry no platform label.
+export const CONTROLLER_OUTSIDE_MACHINE = process.env['CONTROLLER_OUTSIDE_MACHINE'] ?? ''
+export const WITNESS_MACHINES = [...new Set([...KEEPER_MACHINES, CONTROLLER_OUTSIDE_MACHINE].filter(Boolean))]
 // The Secrets the safekeepers read: the store's key, Neon's public key and the safekeepers' own token
 export const SK_SECRETS = { store: process.env['SAFEKEEPER_STORE_SECRET'] || 'peat-store-safekeeper', auth: process.env['AUTH_PUBLIC_SECRET'] || 'peat-auth-public', tokens: process.env['SAFEKEEPER_TOKENS_SECRET'] || 'peat-safekeeper-tokens' }
 // The directory on each machine that holds its safekeepers' data (one subdirectory per member), and whether it must exist already

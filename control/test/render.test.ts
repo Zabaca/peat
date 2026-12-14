@@ -5,7 +5,7 @@ import { AUTH_PRIVATE, makeMissing } from '../src/operator/keys'
 import { storageOf } from '../src/operator/storage'
 import { pageserverTuning } from '../src/storage-spec'
 import { choosePlacements, resolve, specOf, type Resolved } from '../src/operator/platform'
-import { COMPUTE_POLICY, CONTROL_ACCOUNT, EXEC_SHAPE_POLICY, NODE_POLICY, SECRETS, SERVICE_POLICY, STATEFULSET_POLICY, moveExecGrant, render, type Manifest } from '../src/operator/render'
+import { COMPUTE_POLICY, CONTROL_ACCOUNT, EXEC_SHAPE_POLICY, NODE_POLICY, SECRETS, SERVICE_POLICY, STATEFULSET_POLICY, controlEnv, moveExecGrant, render, type Manifest } from '../src/operator/render'
 
 // What the operator renders for a platform: where each pod runs, what it mounts and reads, what each account may do, what may reach each
 // pod, and the admission rules that hold the control layer's account. Read from the objects, as the API server would receive them.
@@ -556,6 +556,43 @@ describe('the guards', () => {
     expect(text).toContain("object.metadata.namespace == 'peat-db'")
     expect(text).toContain(`object.spec.externalName == '${frontDoor(r.names)}'`)
     expect(frontDoor(r.names)).toBe('pg-front.peat-gateway.svc.cluster.local')
+  })
+})
+
+describe("the controller outside the platform's machines", () => {
+  const cpToleration = { key: 'node-role.example.com/control-plane', operator: 'Exists', effect: 'NoSchedule' }
+  const two = resolved({ controller: { outside: { machine: 'cp-1', tolerations: [cpToleration] } }, safekeepers: { outside: { machines: ['keeper-1'] } } }, ['machine-1', 'machine-2'])
+  const twoAll = render(two, KEPT)
+  const storcon = podOf(named(twoAll, 'Deployment', 'storage-controller'))
+  const broker = podOf(named(twoAll, 'Deployment', 'storage-broker'))
+
+  test("the controller and the broker are placed on that machine by its name alone, with the tolerations given and none of the platform's", () => {
+    for (const pod of [storcon, broker]) {
+      expect(pod.nodeSelector).toEqual({ 'kubernetes.io/hostname': 'cp-1' })
+      expect(pod.tolerations).toEqual([cpToleration])
+    }
+    expect(storcon.serviceAccountName).toBe('storage-controller')
+    expect(storcon.automountServiceAccountToken).toBe(true)
+    expect(broker.automountServiceAccountToken).toBe(false)
+  })
+  test('no other piece is placed on it: nothing of the platform selects that machine, and the pieces that select a machine by its name go only to platform machines', () => {
+    const onIt = workloads(twoAll).filter((m) => JSON.stringify(podOf(m).nodeSelector).includes('cp-1')).map((m) => m.metadata.name).sort()
+    expect(onIt).toEqual(['storage-broker', 'storage-controller'])
+    for (const m of workloads(twoAll).filter((m) => !onIt.includes(m.metadata.name) && m.metadata.name !== 'keeper-prep')) expect([m.metadata.name, podOf(m).nodeSelector?.['peat.zabaca.com/machine']]).toEqual([m.metadata.name, 'true'])
+  })
+  test('the pageservers are on the two machines and the keepers are seeded on them and the keeper machine', () => {
+    expect(twoAll.filter((m) => m.kind === 'StatefulSet' && m.metadata.name.startsWith('pageserver-w')).map(nodeOf).sort()).toEqual(['machine-1', 'machine-2'])
+    const seed = (controlEnv(two).find((e) => e.name === 'SAFEKEEPER_SEED')!.value as string).split(',').map((x) => x.split('=')[1])
+    expect(seed).toEqual(['machine-1', 'machine-2', 'keeper-1'])
+  })
+  test('the control layer is told the machine, to probe it as a witness', () => {
+    expect(controlEnv(two).find((e) => e.name === 'CONTROLLER_OUTSIDE_MACHINE')!.value).toBe('cp-1')
+    expect(controlEnv(r).find((e) => e.name === 'CONTROLLER_OUTSIDE_MACHINE')!.value).toBe('')
+  })
+  test("a platform without it renders the controller and the broker as before: the platform's label and taint, pinned by name", () => {
+    expect(podOf(named(all, 'Deployment', 'storage-controller')).nodeSelector).toEqual({ 'peat.zabaca.com/machine': 'true', 'kubernetes.io/hostname': nodeOf(named(all, 'Deployment', 'storage-controller')) })
+    expect(Object.keys(podOf(named(all, 'Deployment', 'storage-controller')))).toEqual(['automountServiceAccountToken', 'enableServiceLinks', 'serviceAccountName', 'nodeSelector', 'containers', 'tolerations'])
+    expect(Object.keys(podOf(named(all, 'Deployment', 'storage-broker')))).toEqual(['automountServiceAccountToken', 'enableServiceLinks', 'nodeSelector', 'containers', 'tolerations'])
   })
 })
 

@@ -23,7 +23,7 @@ import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './contr
 import { depPath, livePod, PROBE_EVERY_MS } from './control/compute'
 import { makeLookups, poolerLogin, pooledCert, readyForPooling } from './control/pooling'
 import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
-import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts } from './control/watch'
+import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts, witnessStates } from './control/watch'
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
 import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
 import { acquireLease, gatewayPeers, isLeader, leaderTick, leaseSeen, ME } from './control/leader'
@@ -331,7 +331,7 @@ Bun.serve({
         const top = Object.entries(h.objectTypeCounts ?? {}).sort((a, b) => b[1] - a[1]).slice(0, 25)
         return json({ me: ME, leader: isLeader, uptimeS: Math.round(process.uptime()), memory: process.memoryUsage(), heap: { size: h.heapSize, capacity: h.heapCapacity, extra: h.extraMemorySize }, objectTypes: Object.fromEntries(top), maps: { nodeStates: nodeStates.size, podFails: podFails.size, certReloaded: certReloaded.size, missingSince: missingSince.size, recoveredAt: recoveredAt.size, walFloors: walFloors.size, trimmedAt: trimmedAt.size, skSeen: skSeen.size, skJobHistory: skJobHistory.length, hookLog: hookLog.length, gauges: Object.keys(gauges).length, counters: Object.keys(counters).length, firstStarted: firstStarted.size, leaseSeen: leaseSeen.size } })
       }
-      if (req.method === 'GET' && path === '/reconcile') return json({ me: ME, leader: isLeader, counters, machines: [...nodeStates.values()] })
+      if (req.method === 'GET' && path === '/reconcile') return json({ me: ME, leader: isLeader, counters, machines: [...nodeStates.values()], witnesses: [...witnessStates.values()] })
       if (req.method === 'GET' && path === '/metrics') {
         const lines = Object.entries(counters).map(([k, v]) => `peat_control_${k} ${v}`)
         lines.push(`peat_control_is_leader ${isLeader ? 1 : 0}`)
@@ -341,6 +341,7 @@ Bun.serve({
         for (const [id, n] of Object.entries(missingAttached)) lines.push(`peat_control_attached_tenants_missing{node="${id}"} ${n}`)
         for (const [id, sec] of Object.entries(nodeWarming)) lines.push(`peat_control_node_warming_up_seconds{node="${id}"} ${sec}`)
         for (const s of nodeStates.values()) lines.push(`peat_control_machine_dead{machine="${s.name}"} ${s.dead ? 1 : 0}`)
+        for (const s of witnessStates.values()) lines.push(`peat_control_witness_failing{machine="${s.name}"} ${s.fails > 0 ? 1 : 0}`)
         // the databases' computes, from the pod that acts only (a sum over the pods is then the platform's); a list that fails leaves them out of this reading
         if (isLeader) lines.push(...await computeUsage().catch(() => []))
         return new Response(lines.join('\n') + '\n', { headers: { 'content-type': 'text/plain' } })
