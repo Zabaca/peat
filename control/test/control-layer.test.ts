@@ -4033,6 +4033,30 @@ describe('the pooled address, on the control layer\'s side', () => {
     expect(pooling.makeLookups.toString()).toContain('ensureLookup')
   })
 
+  test('the sweep runs as the tenant\'s own login and trusts nothing the tenant can set for it: its session sets its own search path first, its checks qualify every name and operator, and each database is a task of its own with a short budget', () => {
+    const src = pooling.asApp.toString()
+    expect(src.indexOf('set search_path = pg_catalog')).toBeGreaterThan(-1)
+    expect(src.indexOf('set search_path = pg_catalog')).toBeLessThan(src.indexOf('set lock_timeout'))
+    expect(src.indexOf('set search_path = pg_catalog')).toBeLessThan(src.indexOf('run(sql)'))
+    // no `=` between names in the check: each is `operator(pg_catalog.=)`, and every function and relation is in pg_catalog
+    const sql = pooling.checkSql('peat_pool_orders')
+    expect(sql).not.toMatch(/[^(]\s=\s/)
+    expect(sql).toContain('operator(pg_catalog.=)')
+    expect(sql).not.toMatch(/(?<!pg_catalog\.)\bcount\(/)
+    expect(pooling.lookupSql('peat_pool_orders', 'SCRAM-SHA-256$4096:c2FsdA==$a2V5:a2V5')[0]).toContain('operator(pg_catalog.=)')
+    expect(pooling.LOOKUP_BUDGET_MS).toBeLessThanOrEqual(10_000)
+    // a database\'s lookup is a task started and not waited for in the loop over the databases
+    const sweep = pooling.makeLookups.toString()
+    expect(sweep).toContain('tasks.push')
+    expect(sweep).not.toMatch(/await ensureLookup[^]*\n\s*for\b/)
+  })
+
+  test('a client that has not logged in is told only that the pooled address is not ready, never why', () => {
+    const src = pooling.readyForPooling.toString()
+    expect(src).not.toMatch(/error: `[^`]*(cannot start|was not Ready)/)
+    expect(src.match(/error: NOT_READY/g)?.length).toBe(3)
+  })
+
   test('a name that is a database\'s own, ending in -pooled, keeps its direct address and has no pooled one; the database before it has none either, and nothing of the other\'s is touched', async () => {
     const mk = (name: string) => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: dbNs }, spec: {}, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, port: 15040, tenant, timeline, created: new Date().toISOString(), pg: 19 } } })
     ;(await import('../src/control/db-records')).forgetDbs()

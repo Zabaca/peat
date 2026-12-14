@@ -132,12 +132,15 @@ export interface FrontOptions {
     upstream: { host: string; port: number }
     /** The most pooled connections the door holds at once (what the pooler takes): one more is refused before any TLS is made for it, so that a flood of them costs the gateway no more memory than the full number does. */
     maxClients?: number
+    /** How long a pooled connection has to finish its TLS handshake and send its startup message (default 5 s): a client that starts one and stops is not held for the runtime's own limit (120 s), which would let unfinished handshakes fill `maxClients`. */
+    handshakeMs?: number
   }
 }
 
 export function startFront(o: FrontOptions) {
   const log = o.log ?? ((l: string) => console.log(l))
   let pooledOpen = 0
+  const handshaking = new Map<number, ReturnType<typeof setTimeout>>() // the loopback port of a pooled connection's inner leg -> its handshake's timer
   const counts = { accepted: 0, routed: 0, pooled: 0, refusedFull: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, failed: 0 }
   // ---- the pooled names: TLS ends in a server of this program's own, on the loopback, one for each database (its certificate is the database's: Bun's TLS server takes no per-name certificate callback)
   const servers = new Map<string, { at: number; port: Promise<number>; server: ReturnType<typeof createTlsServer> | undefined }>()
@@ -173,6 +176,9 @@ export function startFront(o: FrontOptions) {
   const servePooled = async (sock: Socket & { servername?: string }, database: string) => {
     sock.setNoDelay(true)
     sock.on('error', () => {})
+    // the timer of this connection's handshake and startup message (started where it was handed to this server): it ends when the startup message has been read (TLS 1.3 calls a handshake done at the server before the client's last message arrives)
+    const leg = sock.remotePort ?? -1
+    const started = () => { const hs = handshaking.get(leg); if (hs) { clearTimeout(hs); handshaking.delete(leg) } }
     const rd = new Reader(sock)
     try {
       if (!o.pooled) { sock.destroy(); return }
@@ -183,6 +189,7 @@ export function startFront(o: FrontOptions) {
       const length = head.readUInt32BE(0)
       if (length < 8 || length > 10_000) { sock.destroy(); return }
       const msg = Buffer.concat([head, length > 8 ? await rd.take(length - 8, 10_000) : Buffer.alloc(0)])
+      started()
       let out: Buffer = msg
       if (code !== CODE.cancel) {
         const r = pooledStartup(msg, database)
@@ -245,6 +252,11 @@ export function startFront(o: FrontOptions) {
         inner.setNoDelay(true)
         inner.on('error', () => {})
         await new Promise<void>((resolve, reject) => { inner.once('connect', () => resolve()); inner.once('error', reject) })
+        const leg = inner.localPort
+        if (leg !== undefined) {
+          handshaking.set(leg, setTimeout(() => { handshaking.delete(leg); c.destroy() }, o.pooled.handshakeMs ?? 5000))
+          inner.once('close', () => { clearTimeout(handshaking.get(leg)); handshaking.delete(leg) })
+        }
         rd.stop()
         inner.write(Buffer.concat([rec, body, rd.rest()]))
         c.on('data', (d) => { if (!inner.destroyed) inner.write(d) })

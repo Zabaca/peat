@@ -47,8 +47,12 @@ A gateway restarted by an upgrade drops the connections it holds, pooled or not 
 
 The release that brought the pooled address also refuses new databases named `...-pooled` or `pgbouncer`. A database that already has such a name keeps working at its own address, and has no pooled address.
 
-The gateways' memory limit stays what your Platform holds: the default was raised for the pooler (to 512 MiB, which holds the 10,000 clients), but a Platform made before keeps the 192 MiB it was given, which holds about 3,000.
-A gateway takes only as many pooled clients as its limit holds (it says so in its log); set `gateways.memory.limit` to `512Mi` (or more) to take the 10,000.
+The control layer now writes into every awake database a schema `peat_pool`, a function `peat_pool.lookup` and a role `peat_pool_<database>` (what the pooled address needs; a database that sleeps keeps them in its data). It checks them about once a minute, logging in as the database's own `app` login for a few seconds, and puts them right if they were changed. Owners should leave them alone: they show in `pg_dump` and, while checked, in `pg_stat_activity`. A restore of a dump that holds them into another database is harmless (the control layer makes them again), and a database made after dropping them gets them back within a minute.
+
+Each root database's SCRAM verifier changes once, at its next start: the platform now keeps a random salt for it in its login Secret (a field `salt`, given once), where it was drawn at each start before. Its password is the same and its clients notice nothing.
+
+The gateways' memory limit stays what your Platform holds: the default was raised for the pooler (to 512 MiB, which holds the 10,000 clients), but a Platform made before keeps the 192 MiB it was given until `gateways.memory.limit` is raised. That limit holds about 3,300 pooled clients per gateway.
+A gateway takes only as many pooled clients as its limit holds (it says so in its log, and refuses the next before any TLS is made for it); set `gateways.memory.limit` to `512Mi` (or more) to take the 10,000.
 
 A database's own compute takes the new release the next time it starts. One that stays awake is replaced by a
 [warm rollover](rollover.md): a compute that is already running is promoted in place of the old one, inside `upgrades.restartHours`
