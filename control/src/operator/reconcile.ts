@@ -312,6 +312,8 @@ export interface Deps {
   releaseImages?: ReleaseImages
   /** One request to the store, for the bucket check of a first install (the operator's pod passes the real one; none: no check). */
   storeProbe?: StoreProbe
+  /** Throws when the pod may not change anything now (it was told to stop, or no longer surely holds its Lease: fence.ts): asked before each call to the storage that is not a read. */
+  mayWrite?: () => void
 }
 
 /**
@@ -568,7 +570,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
       return [...found.problems, ...found.unanswered]
     },
     piecesNotReady: async () => (await pieces(k, r, render(r, keys), true)).filter((x) => !x.ready).map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`),
-    storage: () => (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!)))(r, keys),
+    storage: () => (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!, fetch, deps.mayWrite)))(r, keys),
     begin: async (state) => { await writeStatus(k, p, { stop: state, store: storeIdentity(spec) }) },
   })
   r.halted = haltedAt(stop.state?.phase)
@@ -672,7 +674,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   let stepMessage = ''
   if (decision.kind === 'continue' && !startHeld) {
     const before = await pieces(k, r, render(r, keys, imagesFor(upgrade, r.images)))
-    const storage = (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!)))(r, keys)
+    const storage = (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!, fetch, deps.mayWrite)))(r, keys)
     const work = await runStep(k, r, storage, upgrade!, now, before.filter((x) => !x.ready).map((x) => x.name))
     upgrade = work.state
     stepMessage = work.message

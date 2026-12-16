@@ -21,10 +21,12 @@ export interface Storage {
 
 interface Answer { status: number; json: any }
 
-export function storageOf(r: Resolved, privatePem: string, fetcher: typeof fetch = fetch): Storage {
+/** `mayWrite` throws when this pod may not change anything now (fence.ts): asked before every call that is not a GET. */
+export function storageOf(r: Resolved, privatePem: string, fetcher: typeof fetch = fetch, mayWrite: () => void = () => {}): Storage {
   const ns = r.names.namespace
   const controller = `http://storage-controller.${ns}.svc:${PORTS.controller}`
   const call = async (url: string, scope: string, method = 'GET', body?: unknown): Promise<Answer> => {
+    if (method !== 'GET') mayWrite()
     const res = await fetcher(url, { method, headers: { authorization: `Bearer ${mintToken(privatePem, scope)}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20_000) })
     const text = await res.text()
     let json: any = text
