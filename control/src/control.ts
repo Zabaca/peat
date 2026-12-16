@@ -13,7 +13,7 @@
 // Its records are the Database objects (the status of each holds its record); its other marks are ConfigMaps and Secrets in the platform
 // namespace. Run by Bun from the control image, under the account `peat-control`.
 // The program is this file, which answers the calls and starts the loops, and the files of src/control/, one per part of the work.
-import { restoreCopy } from './records-copy'
+import { dryRefusal, restoreCopy } from './records-copy'
 import { callerVerdict, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
 import { copyRecords, type Db, DB_API, dbObjectPath, HELD_SELECTOR, purgeHeld } from './records'
 import { DB_NAME, DRILL, NEW_DB_NAME } from './databases'
@@ -133,7 +133,10 @@ const server = Bun.serve({
       const rec = path.match(/^\/db\/([a-z][a-z0-9-]{0,30})\/recover$/)
       if (req.method === 'POST' && rec) {
         // a real call runs on the acting control layer only (as a move does): two pods would each make a timeline, since the guard against a second call is in one pod's memory
-        if (!isLeader && url.searchParams.get('dry') !== '1') {
+        const dry = url.searchParams.get('dry') === '1'
+        const refused = dryRefusal(path, url.searchParams.has('dry'))
+        if (refused) return json({ error: refused.error }, refused.status)
+        if (!isLeader && !(dry && path === '/records-copy/restore')) {
           const lease = await kube('GET', `/apis/coordination.k8s.io/v1/namespaces/${NS}/leases/peat-control-leader`)
           return json({ error: `this pod is not the acting control layer: call the pod that holds the lease, ${lease.json?.spec?.holderIdentity ?? 'unknown'}` }, 409)
         }
@@ -235,12 +238,17 @@ const server = Bun.serve({
       // (`replace` is the count the state shows). Loopback only. A restore and a take-over run on the acting pod, which holds the copy's writer.
       if (req.method === 'GET' && path === '/records-copy') return json({ leader: isLeader, ...recordsCopy.status })
       if (req.method === 'POST' && (path === '/records-copy/restore' || path === '/records-copy/take-over')) {
-        if (!isLeader && url.searchParams.get('dry') !== '1') {
+        const dry = url.searchParams.get('dry') === '1'
+        const refused = dryRefusal(path, url.searchParams.has('dry'))
+        if (refused) return json({ error: refused.error }, refused.status)
+        if (!isLeader && !(dry && path === '/records-copy/restore')) {
           const lease = await kube('GET', `/apis/coordination.k8s.io/v1/namespaces/${NS}/leases/peat-control-leader`)
           return json({ error: `this pod is not the acting control layer: call the pod that holds the lease, ${lease.json?.spec?.holderIdentity ?? 'unknown'}` }, 409)
         }
         if (path === '/records-copy/take-over') { const n = Number(url.searchParams.get('replace')); const r = Number.isInteger(n) && n >= 0 ? await recordsCopy.takeOver(n) : { status: 400, body: { error: 'replace=<the number of records and logins the copy holds>' } }; return json(r.body, r.status) }
-        const r = await restoreCopy(copyDeps(), url.searchParams.get('dry') === '1')
+        // `from=previous/<time>.json` restores a kept copy, `missing=1` writes only what a cluster that lost some of its own records lacks
+        const opts = { ...(url.searchParams.get('from') ? { from: url.searchParams.get('from')! } : {}), ...(url.searchParams.get('missing') === '1' ? { missing: true } : {}) }
+        const r = dry ? await restoreCopy(copyDeps(), true, opts) : await recordsCopy.restore(false, opts)
         return json(r.body, r.status)
       }
       if (req.method === 'GET' && path === '/hook-log') return json(hookLog)

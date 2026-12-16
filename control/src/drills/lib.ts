@@ -147,10 +147,10 @@ export function diffSnapshots(a: Snapshot, b: Snapshot, o: { platform: readonly 
 
 export interface Placement { attached: number; secondary: number[] }
 /**
- * Whether the platform should hold a secondary copy of each tenant: it should when the storage controller lists two pageservers or more, and it cannot when it lists one (a `spread: none` platform has one pageserver, and a
+ * Whether the platform should hold a secondary copy of each tenant: it should for any count but one (a count of none is a fault to show, not a platform that needs no secondary), and it cannot when the controller lists one (a `spread: none` platform has one pageserver, and a
  * secondary needs another to sit on). An unreadable count (null) is read as "should", so the check stays as strict as it was wherever it cannot tell.
  */
-export const secondaryExpected = (pageservers: number | null): boolean => pageservers === null || pageservers >= 2
+export const secondaryExpected = (pageservers: number | null): boolean => pageservers !== 1
 /** The known-good-state check's line for a tenant's placement, and whether it passes: a tenant with no secondary fails where the platform should hold one, and reads plainly where it cannot. */
 export function placementLine(db: string, p: Placement, pageservers: number | null): { line: string; ok: boolean } {
   if (p.secondary.length > 0) return { line: `tenant ${db} attached ${p.attached}, secondary ${p.secondary.join(',')}`, ok: true }
