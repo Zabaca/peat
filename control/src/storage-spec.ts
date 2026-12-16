@@ -400,13 +400,14 @@ export function staleNewMember(o: { ready: boolean; seeded: boolean; machineGone
  * What `POST /db/<name>/recover` is waiting for, in words: the members that are lost and not yet retired (a person retires them, `POST /sk/<id>/decommission`, once their disks are checked), the members being made that are not
  * Ready or not registered yet, and otherwise the control layer's next pass (it makes the missing members itself).
  */
-export function recoveryWaitingFor(o: { target: number; members: { id: number; active: boolean; answers: boolean; lostMark: boolean }[]; starting: number[] }): string {
-  const lost = o.members.filter((m) => !m.answers).map((m) => m.id)
+export function recoveryWaitingFor(o: { target: number; members: { id: number; active: boolean; answers: boolean; lostMark: boolean; nodeGone?: string }[]; starting: number[] }): string {
+  const lost = o.members.filter((m) => !m.answers && !m.nodeGone).map((m) => m.id)
   const parts: string[] = []
+  for (const m of o.members.filter((x) => !x.answers && x.nodeGone)) parts.push(`safekeeper ${m.id} does not answer and its machine ${m.nodeGone} has no Node: its disk may still hold the newest writes, so bring the machine back, or retire it with POST /sk/${m.id}/decommission?force=1 to accept losing what was not uploaded`)
   if (lost.length) parts.push(`safekeeper ${lost.join(', ')} ${lost.length === 1 ? 'does' : 'do'} not answer${o.members.some((m) => !m.answers && m.lostMark) ? ' (a lost disk is marked)' : ''} and ${lost.length === 1 ? 'is' : 'are'} not retired: when each one's disk is checked to be gone, retire it with POST /sk/<id>/decommission, in any order`)
   if (o.starting.length) parts.push(`safekeeper ${o.starting.join(', ')} ${o.starting.length === 1 ? 'is' : 'are'} being made and ${o.starting.length === 1 ? 'is' : 'are'} not Ready and registered yet`)
   const answering = o.members.filter((m) => m.answers && m.active).length
-  if (answering + o.starting.length < o.target && !lost.length && !o.starting.length) parts.push(`the control layer makes the missing members itself on its next pass (every 5 s; each then takes some seconds to start) (${answering} of ${o.target} exist)`)
+  if (answering + o.starting.length < o.target && !parts.length) parts.push(`the control layer makes the missing members itself on its next pass (every 5 s; each then takes some seconds to start) (${answering} of ${o.target} exist)`)
   return parts.join('; ') || 'nothing is known to be missing: ask again'
 }
 
@@ -432,10 +433,15 @@ export function totalLossEvidence(others: MemberEvidence[]): boolean {
  * lost), or when the closing count for it says close (every timeline answered about, none lists it); otherwise refused with the counts, unless forced (which reports how many timelines still list it). A member whose machine is
  * rebooting looks lost for a minute; retiring it then would leave every timeline on two members of three with nothing to replace it.
  */
-export function decommissionDecision(o: { answers: boolean; othersAnswering: number; lossEvidenced: boolean; count: { todo: number; unknown: number; close: boolean } | null; force: boolean }): { allow: boolean; why: string } {
+export function decommissionDecision(o: { answers: boolean; othersAnswering: number; lossEvidenced: boolean; count: { todo: number; unknown: number; close: boolean } | null; force: boolean; goneMachine?: string }): { allow: boolean; why: string } {
   if (o.answers) return { allow: false, why: 'it answers' }
-  if (o.othersAnswering === 0 && o.lossEvidenced) return { allow: true, why: 'a total loss: no other member answers and each is shown lost' }
+  if (o.othersAnswering === 0 && o.lossEvidenced && !o.goneMachine) return { allow: true, why: 'a total loss: no other member answers and each is shown lost' }
   if (o.count?.close) return { allow: true, why: 'every timeline was answered about and none lists it' }
+  // a member known only to have lost its Node: its disk may be whole and hold the newest writes, which no surviving quorum is shown to hold (a closing count that says close is the way without force, and when every timeline was answered about by a surviving member the usual refusal stands: the replacement is moving them)
+  if (o.goneMachine && !(o.count && o.count.unknown === 0)) {
+    const m = `the disks on ${o.goneMachine} may still hold the newest writes: bring the machine back (its Node, and its label if it is a platform machine), or add force=1 to accept losing what was not uploaded`
+    return o.force ? { allow: true, why: `forced; ${m}` } : { allow: false, why: m }
+  }
   const c = o.othersAnswering === 0 ? 'nobody answers, which a reboot or a blip also causes, and the other members are not shown lost' : o.count ? `${o.count.todo} timelines still list it and ${o.count.unknown} were not answered about` : 'the timelines could not be read'
   if (o.force) return { allow: true, why: `forced; ${c}` }
   return { allow: false, why: `${c} (force=1 retires it anyway)` }
