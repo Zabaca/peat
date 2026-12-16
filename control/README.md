@@ -169,6 +169,11 @@ outside the cluster. Three disasters, each with a checklist below (each command 
 | A machine is gone for good | [A machine lost](#a-machine-lost) | 2 min 29 s from the machine's loss to the platform reading Ready again (3 min 12 s before the operator changes of PR 170); writes stalled 37 s and lost no row (the machine held a pageserver, a control pod and one keeper) |
 | The whole cluster is gone, the store and what was kept outside remain | [The whole cluster lost](#the-whole-cluster-lost) | 2 min 1 s from the first command to the first answered query, steps pasted as written (88 s to the last `recover`, the rest the name reaching the new cluster's DNS) |
 
+On a platform in single mode (`spread: none`: all three keepers and the pageserver on one machine) the rehearsal of these checklists on kind took, each to the first write: disks lost 53 s, machine lost 245 s, cluster lost 104 s (42 s of it making the lab's new cluster).
+
+The Platform's status speaks of Peat's pieces, not of each database. After the disks died it read Ready again at 23 s, while no database took a write until `recover`: after any of these, the proof is a
+write to each database, not the status. And while the operator's own machine is down the status stays as last written; only `checkedAt` in it (`kubectl get platform peat -o jsonpath='{.status.checkedAt}'`) shows that nothing has refreshed it.
+
 What `recover` answers about the loss, before you start: it says the **amount is unknown**, and gives the moment the recovered data reaches (`reachesAt`, the last commit the store
 holds) when the pageserver can tell it; **everything written after that moment is lost**. A pageserver that lost its disk cannot know what it held, so the answer never gives a
 count that could read as "nothing lost". `loss.atLeastBytes` appears only when the pageserver still held records past its upload (a real number, and a floor). On the first `?dry=1` ask it adds that waiting for the
@@ -205,24 +210,24 @@ that lets nobody else read them, and the store's key is read from the keyboard i
 
 ```sh
 (
-  umask 077; mkdir -p "$HOME/peat-work" && cd "$HOME/peat-work"
-  # the key pair the storage's tokens are signed with (the same two commands as docs/authentication.md, "CLI")
+  umask 077; mkdir -p "$HOME/peat-work" && cd "$HOME/peat-work" || exit 1
   openssl genpkey -algorithm ed25519 -out auth_private_key.pem
   openssl pkey -in auth_private_key.pem -pubout -out auth_public_key.pem
-  # the authority: a P-256 key (any subject will do; this is one)
   openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out tls.key
   openssl req -x509 -new -key tls.key -sha256 -days 3650 -subj '/CN=Peat platform CA' \
     -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -out tls.crt
-  # the store's key, typed (nothing is shown, and nothing goes in the history)
   printf 'access key id: ';     read -rs v; echo; printf %s "$v" > AWS_ACCESS_KEY_ID
   printf 'secret access key: '; read -rs v; echo; printf %s "$v" > AWS_SECRET_ACCESS_KEY; unset v
+  for f in auth_private_key.pem auth_public_key.pem tls.key tls.crt AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do [ -s "$f" ] || { echo "$f is empty: nothing was made"; exit 1; }; done
   kubectl -n peat create secret generic peat-store     --from-file=AWS_ACCESS_KEY_ID --from-file=AWS_SECRET_ACCESS_KEY
   kubectl -n peat create secret generic peat-kept-auth --from-file=auth_private_key.pem --from-file=auth_public_key.pem
   kubectl -n peat create secret generic peat-kept-ca   --from-file=tls.crt --from-file=tls.key
 )
 ```
 
-and in the Platform `objectStore: { credentialsSecret: peat-store, ... }` and `keys: { authSecret: peat-kept-auth, caSecret: peat-kept-ca }`. (`openssl` is OpenSSL 3 here; the LibreSSL that macOS ships does not take `-addext`;
+The first two commands make the key pair the storage's tokens are signed with (the same two as `docs/authentication.md`, "CLI"); the next two make the authority, a P-256 key (any subject will do, this is one); the two `read` lines take the store's key from the keyboard, showing nothing and leaving nothing in the history; the loop stops the recipe, before anything reaches the cluster, if any file came out empty. The blocks here carry no comments, so that they paste safely into an interactive zsh (macOS's default), where a comment is not a comment and an apostrophe in one swallows the lines after it, as into bash.
+
+In the Platform `objectStore: { credentialsSecret: peat-store, ... }` and `keys: { authSecret: peat-kept-auth, caSecret: peat-kept-ca }`. (`openssl` is OpenSSL 3 here; the LibreSSL that macOS ships does not take `-addext`;
 `brew install openssl` does. A store given a key of its own for each piece (`objectStore.pageservers`, `safekeepers`, `records`) has a Secret for each: make the same two files for each, with other names.)
 **Any subject name will do** for the authority, with an ECDSA key (P-256, P-384 or P-521) or an RSA key of at least 2048 bits; an authority of your own that is an intermediate goes with its chain in
 `tls.crt` (this certificate first, each issuer after it up to the root), which is what clients verify against. A certificate that is not an authority, one that has expired, a key that is not its own, and an
@@ -259,7 +264,7 @@ cd "$HOME" && rm -r "$HOME/peat-work"
 The machine is back (or never left), its pageserver and safekeeper disks are empty, and the platform's pods are running. The store holds everything up to the pageserver's last upload.
 
 1. Check the loss is real: the safekeepers' data disk is mounted on the machine where the Platform's safekeeper `hostPath` points (on Talos `talosctl -n <machine> get mountstatus`, elsewhere
-   `findmnt <path>`). A member that started empty only because its disk was not mounted is not lost: mount it and delete its pod.
+   `findmnt -T <path>`, whose TARGET column must be the mount you expect for that folder, not `/`: plain `findmnt <path>` prints nothing when the folder is not a mount of its own, which says nothing about the disk). A member that started empty only because its disk was not mounted is not lost: mount it and delete its pod.
 2. See which members the control layer found empty (each has a mark), and wait for its replacements to start:
    ```sh
    kubectl -n peat get cm -o name | grep 'sk-lost-'
@@ -277,7 +282,7 @@ The machine is back (or never left), its pageserver and safekeeper disks are emp
    peatctl POST '/db/<name>/recover'
    ```
    The first answers 409 with `retryAfterS` (30) while a retired member's pod is being removed; ask again. The 200 carries `reachesAt` and the `loss`: read them, and tell whoever needs to know that everything written after `reachesAt` is gone.
-5. Check: a client connects with its old connection string and reads its rows (the compute starts on the first connection).
+5. Check: a client connects with its old connection string and reads its rows (the compute starts on the first connection). The first connection to a sleeping database right after `recover` can drop once; try again.
 
 ### A machine lost
 
@@ -331,13 +336,16 @@ The machine coming back instead (a Node of its name, with the label) needs none 
 not settled: safekeeper-w<id> is not ready"), `Halted` after ten minutes of it, or `Failed` for want of machines. The new members never started, so they hold nothing. The cause is the control layer's settings, which still name
 the lost machine for the members it seeds, and the operator's step that would correct them waits for every piece to be ready. What does **not** get out of it: deleting the Pending member's StatefulSet (tried: the control layer makes it again, on the machine it recorded,
 "finishing a seeding that stopped half way"), `stopped: true` (tried: a stop waits for the settings change to end, and sat there fifteen minutes), and retiring the member (it was never registered with the storage controller, so
-`decommission` has nothing to retire; by the code, not tried). What does, tried in the lab and taking about three and a half minutes, is one edit to the Pending member's StatefulSet, to a live machine that holds no other member:
+`decommission` has nothing to retire; by the code, not tried). What does, tried in the lab (the whole block as written, on the code with PR 170: Ready a minute after the patch on a platform with no databases; about three and a half minutes with two databases, before PR 170), is one edit to the Pending member's StatefulSet, to a live machine that holds no other member:
+When no labelled machine without a member is left (the Platform reads `Failed` for want of one), first label one:
 ```sh
-kubectl label node <machine> peat.zabaca.com/machine=true       # when no labelled machine without a member is left (the Platform reads Failed for want of one)
+kubectl label node <machine> peat.zabaca.com/machine=true
+```
+Then the patch, which stops unless the member never started (its pod is Pending) and the storage controller does not list it: a member that ran, or is listed, holds or is named by timelines, and is not to be moved by a selector:
+```sh
 (
   set -e
   id=<id>; machine=<machine>
-  # stops unless the member never started (its pod is Pending) and the storage controller does not list it: a member that ran, or is listed, holds or is named by timelines, and is not to be moved by a selector
   [ "$(kubectl -n peat get pod safekeeper-w$id-0 -o jsonpath='{.status.phase}')" = Pending ] || { echo "safekeeper $id is not Pending: not patched"; exit 1; }
   if kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com safekeeper-$id >/dev/null 2>&1; then echo "safekeeper $id is listed by the storage controller: not patched"; exit 1; fi
   kubectl -n peat patch sts safekeeper-w$id --type merge -p "{\"spec\":{\"template\":{\"spec\":{\"nodeSelector\":{\"kubernetes.io/hostname\":\"$machine\"}}}}}"
@@ -364,7 +372,7 @@ of each pageserver). That second case follows from the code (`choosePlacements`,
    ```sh
    cd "$HOME/peat-work"
    kubectl apply --server-side -f peat.yaml
-   kubectl label node <machine> peat.zabaca.com/machine=true        # once for each machine
+   kubectl label node <machine> peat.zabaca.com/machine=true
    kubectl -n peat create secret generic peat-store     --from-file=AWS_ACCESS_KEY_ID --from-file=AWS_SECRET_ACCESS_KEY
    kubectl -n peat create secret generic peat-kept-auth --from-file=auth_private_key.pem --from-file=auth_public_key.pem
    kubectl -n peat create secret generic peat-kept-ca   --from-file=tls.crt --from-file=tls.key
@@ -382,18 +390,17 @@ of each pageserver). That second case follows from the code (`choosePlacements`,
    field() { kubectl get platform peat -o jsonpath="{.spec.objectStore$1}"; }
    PS_SECRET=$(field .pageservers.credentialsSecret); PS_SECRET=${PS_SECRET:-$(field .credentialsSecret)}
    RC_SECRET=$(field .records.credentialsSecret);     RC_SECRET=${RC_SECRET:-$(field .credentialsSecret)}
-   CA_CONFIGMAP=$(field .ca.configMap); CA_KEY=$(field .ca.key); CA_KEY=${CA_KEY:-ca.crt}
+   CA_CONFIGMAP=$(field .ca.configMap); CA_KEY=$(field .ca.key); CA_KEY=${CA_KEY:-ca.crt}; CA_MARK=${CA_CONFIGMAP:+'#CA#'}
    echo "$PS"; echo "$RC"; echo "$PS_SECRET $RC_SECRET ${CA_CONFIGMAP:-no private authority}"
    ```
    Expect two lines starting `remote_storage={ endpoint=`, then the Secrets' names. (`pageserver-w1` is the first pageserver; every pageserver has the same store.)
 3. **The tool's pod, and the storage controller's records.** A pod made of the storage image, under the storage controller's account and with its label (its network policy lets it reach the store), from
-   [`examples/records-tool.yaml`](examples/records-tool.yaml), run from this folder (`control/` of a checkout of this repository). It mounts each store's Secret, and the private authority's ConfigMap when there is one (the `sed` takes the `#CA#` marker off those
-   lines only then), and the key is read inside the pod:
+   [`examples/records-tool.yaml`](examples/records-tool.yaml), run from this folder (`control/` of a checkout of this repository). It mounts each store's Secret, and the private authority's ConfigMap when there is one (`CA_MARK` is `#CA#` only then, and the `sed` takes it off those lines), and the key is read inside the pod:
    ```sh
    cd <this folder>
    IMAGE=$(kubectl -n peat get deploy storage-controller -o jsonpath='{.spec.template.spec.containers[0].image}')
    sed -e "s|@IMAGE@|$IMAGE|g" -e "s|@PS_SECRET@|$PS_SECRET|g" -e "s|@RC_SECRET@|$RC_SECRET|g" -e "s|@CA_CONFIGMAP@|$CA_CONFIGMAP|g" -e "s|@CA_KEY@|$CA_KEY|g" \
-     ${CA_CONFIGMAP:+-e 's|^#CA#||'} examples/records-tool.yaml | kubectl apply -f -
+     -e "s|^$CA_MARK||" examples/records-tool.yaml | kubectl apply -f -
    kubectl -n peat wait --for=condition=Ready pod/records-tool --timeout=180s
    kubectl -n peat exec records-tool -- sh -c 'AWS_ACCESS_KEY_ID=$(cat /ps/AWS_ACCESS_KEY_ID) AWS_SECRET_ACCESS_KEY=$(cat /ps/AWS_SECRET_ACCESS_KEY) storcon_records scan-generations --pageserver-storage "$1" --output /tmp/generations.json' sh "$PS"
    kubectl -n peat exec records-tool -- sh -c 'AWS_ACCESS_KEY_ID=$(cat /rc/AWS_ACCESS_KEY_ID) AWS_SECRET_ACCESS_KEY=$(cat /rc/AWS_SECRET_ACCESS_KEY) storcon_records restore --to kubernetes --records-copy-storage "$1" --generations /tmp/generations.json --assume-stopped --accept-silent-safekeepers' sh "$RC"
@@ -617,7 +624,7 @@ The way on:
    by members that answer, or `force=1` is added to accept losing what was not uploaded.
 2. A person checks that the loss is real before retiring anything: every lost member's machine has its data disk mounted where the
    Platform's safekeeper `hostPath` points (on Talos, `talosctl -n <machine> mounts` or `talosctl -n <machine> get mountstatus`;
-   elsewhere `findmnt <path>` or `df <path>` on the machine). A member that restarted on an empty folder because its disk was not
+   elsewhere `findmnt -T <path>` or `df <path>` on the machine; read the TARGET or the Mounted-on column). A member that restarted on an empty folder because its disk was not
    mounted is not lost: mount the disk and restart its pod, and it starts on its data (the replacement made meanwhile is then finished
    by the control layer, its timelines moved to the new member, as for any lost member that answers again).
 3. The person retires each lost member, `POST /sk/<id>/decommission`, in any order and at any moment, also while a replacement job
