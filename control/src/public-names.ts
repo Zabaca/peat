@@ -74,6 +74,7 @@ export const GITHUB_OWNERS: Record<string, string> = {
   'nextest-rs': 'cargo-nextest, the Rust test runner CI installs',
   mozilla: 'sccache, the compiler cache CI installs',
   rhysd: 'actionlint, the workflow linter CI runs',
+  burningalchemist: 'sql_exporter, the metrics exporter the regression suite runs (the release the compute image carries)',
 }
 
 /** The maintainer's name, and the places it may stand: its public addresses. */
