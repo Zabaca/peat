@@ -1274,7 +1274,7 @@ describe('a platform of two machines, with a controller and a keeper outside the
     expect(r.phase).toBe('Failed')
     expect(r.message).toContain('the controller needs a machine with no pageserver')
   })
-  test('a pageserver\'s machine that is deleted is still refused: its data was there', async () => {
+  test('a pageserver the Platform names on a machine that is deleted is refused, the status saying to name another: the name is the Platform\'s own', async () => {
     k.put(node('machine-3'))
     k.put(shape())
     k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').spec.pageservers = { count: 2, machines: ['machine-1', 'machine-3'] }
@@ -1283,6 +1283,7 @@ describe('a platform of two machines, with a controller and a keeper outside the
     const r = await reconcile(k)
     expect(r.phase).toBe('Failed')
     expect(r.message).toContain('machine-3 does not carry the label')
+    expect(r.message).toContain('name another machine for this pageserver')
   })
 })
 
@@ -1353,5 +1354,194 @@ describe('the control layer on machines outside the platform\'s', () => {
     const r = await reconcile(k)
     expect(r.phase).toBe('Failed')
     expect(r.message).toContain('control.replicas: 3 pods do not fit the 2 machines')
+  })
+})
+
+describe('the machine of the only pageserver is lost', () => {
+  const dropNode = (name: string) => k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${name}`))!)
+  const placements = () => JSON.parse(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP).data['placements.json'])
+  const pinOf = (o: any) => o.spec.template.spec.nodeSelector['kubernetes.io/hostname']
+  const pod = (name: string, nodeName: string) => k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name, namespace: 'peat', uid: `u-${name}` }, spec: { nodeName }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })
+  const podOf = () => k.get('v1', 'pods', 'peat', 'pageserver-w1-0')
+  const scriptOf = () => String(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1').spec.template.spec.initContainers[1].args[0])
+  const envOf = () => k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1').spec.template.spec.containers[0].env as any[]
+  /** A one-machine platform run to Ready on machine-1, its pageserver's pod there. */
+  const running = async (zone?: 'legacy') => {
+    k.put(platform({ spread: 'none', pageservers: { count: 1 }, gateways: { count: 1 }, control: { replicas: 1 } }))
+    await reconcile(k)
+    if (zone === 'legacy') {
+      // a platform made before zones were kept: its placement has none, and its pod registers under its machine's name
+      const cm = k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP)
+      const kept = JSON.parse(cm.data['placements.json'])
+      cm.data['placements.json'] = JSON.stringify({ ...kept, pageservers: kept.pageservers.map(({ id, node }: any) => ({ id, node })) })
+      await reconcile(k)
+    }
+    for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas, updatedReplicas: o.spec.replicas }
+    for (const i of [1, 2, 3]) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${i}`, namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, template: { spec: { nodeSelector: { 'kubernetes.io/hostname': 'machine-1' }, containers: [{ name: 'safekeeper', image: 'ghcr.io/zabaca/peat/storage:release-2026-12-01' }] } } }, status: { readyReplicas: 1, updatedReplicas: 1 } })
+    pod('pageserver-w1-0', 'machine-1')
+    const r = await reconcile(k)
+    expect(r.phase, r.message).toBe('Ready')
+  }
+
+  test('its Node deleted: the pageserver, the controller and the broker go to the other machine at once, with no walk of settings, and the pod made again', async () => {
+    await running('legacy')
+    expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-1')
+    const before = placements()
+    dropNode('machine-1')
+    const r = await reconcile(k)
+    expect(r.phase).not.toBe('Failed')
+    // no walk of settings is held up for the pieces that were moved: the control layer's own step (its seed of keepers names the machine
+    // they were on, and the replacement of the keepers is the control layer's) is the only one, and it waits on its own checks
+    expect(statusOf().upgrade?.steps ?? []).not.toContain('controller')
+    expect(statusOf().upgrade?.steps ?? []).not.toContain('pageserver-w1')
+    expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-2', zone: 'machine-1' }])
+    expect(before.pageservers).toEqual([{ id: 1, node: 'machine-1' }])
+    expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-2')
+    expect(pinOf(k.get('apps/v1', 'deployments', 'peat', 'storage-controller'))).toBe('machine-2')
+    expect(pinOf(k.get('apps/v1', 'deployments', 'peat', 'storage-broker'))).toBe('machine-2')
+    // its zone is the name of the machine it left, kept as it was registered
+    expect(envOf().find((e) => e.name === 'PEAT_ZONE')).toEqual({ name: 'PEAT_ZONE', value: 'machine-1' })
+    expect(scriptOf()).toContain("availability_zone='${PEAT_ZONE}'")
+    expect(scriptOf()).toContain('"$PEAT_ZONE" > /vol/neon/metadata.json')
+    // the pod bound to the lost machine is deleted, to be made again by its StatefulSet on the new template
+    expect(podOf()).toBeUndefined()
+    // and it is done once: the next pass changes nothing and starts nothing
+    const after = JSON.stringify([...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template))
+    await reconcile(k)
+    expect(JSON.stringify([...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template))).toBe(after)
+    expect(statusOf().upgrade?.steps ?? []).not.toContain('controller')
+  })
+
+  test('a machine that is only unreachable (its Node still there, not Ready) moves nothing: two pageservers of one identity are the danger', async () => {
+    await running()
+    const before = JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])
+    const n = k.get('v1', 'nodes', null, 'machine-1')
+    n.status = { conditions: [{ type: 'Ready', status: 'Unknown' }] }
+    n.spec = { taints: [{ key: 'node.kubernetes.io/unreachable', effect: 'NoExecute' }] }
+    for (let i = 0; i < 3; i++) expect((await reconcile(k)).phase).not.toBe('Failed')
+    expect(JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])).toBe(before)
+    expect(podOf()).toBeDefined()
+    // it returns: still where it was
+    n.status = { conditions: [{ type: 'Ready', status: 'True' }] }
+    await reconcile(k)
+    expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-1')
+    expect(podOf()).toBeDefined()
+  })
+
+  test('a machine whose label is taken off, its Node still there, is still refused, and the status says to delete the Node when the machine is lost', async () => {
+    await running()
+    delete k.get('v1', 'nodes', null, 'machine-1').metadata.labels['peat.zabaca.com/machine']
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('machine-1 does not carry the label')
+    expect(r.message).toContain('kubectl delete node machine-1')
+    expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-1')
+  })
+
+  test('a pageserver pod made again from the old template while its machine was going (Pending for the machine that is gone) is deleted; one of the current template, or one that runs, is not', async () => {
+    await running()
+    const sts = () => k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1')
+    const seen = (yes = true) => { sts().status = { ...sts().status, updateRevision: 'rev-new', observedGeneration: yes ? 1000 : 0 } }
+    const pending = (rev: string) => k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'pageserver-w1-0', namespace: 'peat', uid: `u-${rev}`, labels: { 'controller-revision-hash': rev } }, spec: {}, status: { phase: 'Pending' } })
+    seen()
+    pending('rev-new')
+    await reconcile(k)
+    expect(podOf()).toBeDefined()
+    seen()
+    pending('rev-old')
+    await reconcile(k)
+    expect(podOf()).toBeUndefined()
+    // not while its StatefulSet's controller has not seen the template: its revision is the old one's still
+    seen(false)
+    pending('rev-old')
+    await reconcile(k)
+    expect(podOf()).toBeDefined()
+  })
+
+  describe('the record of placements is read, never guessed', () => {
+    const path = '/api/v1/namespaces/peat/configmaps/' + PLACEMENTS_CONFIG_MAP
+    const state = () => JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])
+    const passFails = async () => { let thrown: unknown; try { await reconcile(k) } catch (e) { thrown = e } return thrown }
+    for (const status of [429, 500, 503]) {
+      test(`an answer of ${status} to its read stops the pass and writes nothing: the pageserver is not chosen again`, async () => {
+        await running('legacy')
+        const before = state()
+        const rv = k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP).metadata.resourceVersion
+        k.forced.set(`GET ${path}`, { status, json: { message: 'busy' } })
+        expect(await passFails()).toBeDefined()
+        k.forced.delete(`GET ${path}`)
+        expect(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP).metadata.resourceVersion).toBe(rv)
+        expect(state()).toBe(before)
+        expect((await reconcile(k)).phase).toBe('Ready')
+      })
+    }
+    test('a record that does not parse stops the pass and writes nothing', async () => {
+      await running('legacy')
+      const cm = k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP)
+      cm.data['placements.json'] = '{"pageservers": [{"id":1,'
+      const before = JSON.stringify(cm)
+      expect(await passFails()).toBeDefined()
+      expect(JSON.stringify(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP))).toBe(before)
+      expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-1')
+      for (const bad of ['[]', 'null', '"x"']) { cm.data['placements.json'] = bad; expect(await passFails()).toBeDefined() }
+      delete cm.data['placements.json']
+      expect(await passFails()).toBeDefined()
+    })
+    test('no record on a new platform is a first install: placements are chosen and written', async () => {
+      k.put(platform({ spread: 'none', pageservers: { count: 1 } }))
+      expect((await reconcile(k)).phase).toBe('Installing')
+      expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-1', zone: 'pageserver-1' }])
+    })
+    test('no record on a platform that has run is refused, with the way on, and nothing is written; its pieces are left as they are', async () => {
+      await running('legacy')
+      const before = state()
+      k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${PLACEMENTS_CONFIG_MAP}`))!)
+      const r = await reconcile(k)
+      expect(r.phase).toBe('Failed')
+      expect(r.message).toContain('is missing on a platform that has run')
+      expect(r.message).toContain('kubectl -n peat create configmap peat-placements')
+      expect(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP)).toBeUndefined()
+      expect([...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)).toEqual(JSON.parse(before).slice(1))
+    })
+    test('the same when the status is lost: the pageserver\'s StatefulSet says the platform has run', async () => {
+      await running('legacy')
+      const p = k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat')
+      delete p.status
+      k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${PLACEMENTS_CONFIG_MAP}`))!)
+      expect((await reconcile(k)).message).toContain('is missing on a platform that has run')
+    })
+    test('and when it is not Ready yet but its pageserver was made (a first install that stopped half way): refused too, since the pageserver may have data', async () => {
+      k.put(platform({ spread: 'none', pageservers: { count: 1 } }))
+      await reconcile(k)
+      k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${PLACEMENTS_CONFIG_MAP}`))!)
+      expect((await reconcile(k)).message).toContain('is missing on a platform that has run')
+    })
+  })
+
+  test('a platform made with this release registers its pageserver under a zone of its own, so a machine change keeps it; none is the machine\'s name', async () => {
+    await running()
+    expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-1', zone: 'pageserver-1' }])
+    expect(envOf().find((e) => e.name === 'PEAT_ZONE')?.value).toBe('pageserver-1')
+    dropNode('machine-1')
+    await reconcile(k)
+    expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-2', zone: 'pageserver-1' }])
+    expect(envOf().find((e) => e.name === 'PEAT_ZONE')?.value).toBe('pageserver-1')
+  })
+
+  test('a platform running with no zone recorded is changed by nothing: its placement and its pod template are as they were', async () => {
+    await running('legacy')
+    const before = JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])
+    expect(scriptOf()).toContain("availability_zone='${NODE_NAME}'")
+    expect(envOf().find((e) => e.name === 'PEAT_ZONE')).toBeUndefined()
+    await reconcile(k)
+    expect(JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])).toBe(before)
+    expect(statusOf().upgrade).toBeUndefined()
+  })
+
+  test('the Platform names the zones of a platform made again over a store whose records are restored', async () => {
+    k.put(platform({ spread: 'none', pageservers: { count: 1, zones: ['machine-old'] }, gateways: { count: 1 }, control: { replicas: 1 } }))
+    await reconcile(k)
+    expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-1', zone: 'machine-old' }])
+    expect(envOf().find((e) => e.name === 'PEAT_ZONE')?.value).toBe('machine-old')
   })
 })

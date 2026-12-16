@@ -118,6 +118,7 @@ export const platformSpec: Schema = obj('One Peat platform: its storage, its con
   pageservers: obj('The pageservers: where the databases\' pages are kept and served.', {
     count: int('How many; default 2, and 1 with spread none (which allows no more: two would share one machine\'s directory).', { minimum: 1, maximum: 64 }),
     machines: list('The machine of each, by node name, in order; default the operator chooses from the labelled machines.', str('A node name.')),
+    zones: list('The availability zone each registers under with the storage controller, in order, for a pageserver the platform has not placed before; default `pageserver-<id>`. A zone belongs to the pageserver, not to its machine, so that it can run on another machine: the controller refuses a pageserver that registers again under another zone. Name them only for a platform made again over a store whose controller records are restored, whose pageservers were registered under the names the earlier install gave (the machine names, for an install before zones were kept); a platform that has placed a pageserver keeps the zone it has.', str('A zone name.', { pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$' })),
     memory: memory('a pageserver', '768Mi', '1536Mi', ' The pageserver\'s own settings follow the limit, so that it is not killed under load: the size of the layers it writes (a thirty-second of the limit, 48 MiB at the default, from 16 MiB to Neon\'s 256 MiB), how many wait before it merges them (4 at the default, from 2 to Neon\'s 10), at most twice that many before writes are slowed, and a page cache of a sixteenth of the limit (at most 64 MiB). One merge then holds a quarter of the limit at most. Raise the limit and they grow with it.'),
     storage: storage('the pageservers', '/var/lib/peat/pageserver'),
   }, { default: {} }),
@@ -431,7 +432,7 @@ export interface PlatformSpec {
   spread: 'machines' | 'none'
   stopped: boolean
   objectStore: { endpoint: string; region: string; egressExcept?: string[]; ca?: { configMap: string; key: string }; concurrency?: number; uploads: UploadLimits; bucket?: string; credentialsSecret?: string; pageservers?: Store; safekeepers?: Store; records?: Store; walTrim?: { credentialsSecret: string } }
-  pageservers: { count?: number; machines?: string[]; memory: Memory; storage: Storage }
+  pageservers: { count?: number; machines?: string[]; zones?: string[]; memory: Memory; storage: Storage }
   safekeepers: { count: 3 | 5; zoneLabel: string; machines?: string[]; outside?: { machines?: string[]; label: { key: string; value: string }; tolerations?: Record<string, unknown>[] }; memory: Memory; storage: Storage }
   controller: { records: 'kubernetes' | 'postgres'; postgres?: { urlSecret: string; key: string }; machine?: string; outside?: { machine: string; tolerations?: Record<string, unknown>[] }; memory: Memory }
   gateways: { count: number; domain?: string; service: { type: 'ClusterIP' | 'LoadBalancer' | 'NodePort'; annotations?: Record<string, string> }; memory: Memory; pooler: { enabled: boolean; poolSize: number; maxClients: number; handshakeSeconds: number }; allowFrom: string[] }

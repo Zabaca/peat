@@ -283,7 +283,7 @@ export const PAGESERVER_GRACE_S = 300
  * registers itself with the controller from) and REFUSES when the directory already holds another node's identity. It restarts only when
  * its pod is deleted (OnDelete): an image change never restarts two at once, and an upgrade restarts each in turn, drained first.
  */
-export function pageserver(r: Resolved, at: { id: number; node: string }, image = r.images.storage): Manifest {
+export function pageserver(r: Resolved, at: { id: number; node: string; zone?: string }, image = r.images.storage): Manifest {
   const n = r.names
   const id = at.id
   const labels = { app: 'pageserver', 'node-id': String(id) }
@@ -291,6 +291,10 @@ export function pageserver(r: Resolved, at: { id: number; node: string }, image 
   const vol = r.spec.pageservers.storage.hostPath!
   // the memory settings follow the container's limit (pageserverTuning says how and why); a limit that is no quantity (the kind forbids one) gets the default's
   const tune = pageserverTuning(quantityBytes(r.spec.pageservers.memory.limit) ?? 1536 * 2 ** 20)
+  // the zone the pageserver registers under: its own, kept when its machine changes (the controller refuses a node id that registers again
+  // under another); a placement that has none (made before zones were kept) uses its machine's name as it always did, and its pod is unchanged
+  const zoneVar = at.zone === undefined ? 'NODE_NAME' : 'PEAT_ZONE'
+  const zoneEnv = at.zone === undefined ? [] : [{ name: 'PEAT_ZONE', value: at.zone }]
   const script = `set -eu
 id=${id}
 mkdir -p /vol/neon
@@ -305,7 +309,7 @@ broker_endpoint='http://storage-broker:${PORTS.brokerGrpc}'
 pg_distrib_dir='/usr/local/'
 listen_pg_addr='0.0.0.0:${PORTS.pageserverPg}'
 listen_http_addr='0.0.0.0:${PORTS.pageserverHttp}'
-availability_zone='\${NODE_NAME}'
+availability_zone='\${${zoneVar}}'
 control_plane_api='http://storage-controller:${PORTS.controller}/upcall/v1/'
 pg_auth_type='NeonJWT'
 http_auth_type='NeonJWT'
@@ -318,7 +322,7 @@ checkpoint_distance=${tune.checkpointDistance}
 compaction_threshold=${tune.compactionThreshold}
 l0_flush_delay_threshold=${tune.l0FlushDelayThreshold}
 TOML
-printf '{"host":"%s","http_host":"%s","http_port":${PORTS.pageserverHttp},"port":${PORTS.pageserverPg},"availability_zone_id":"%s"}' "$host" "$host" "$NODE_NAME" > /vol/neon/metadata.json
+printf '{"host":"%s","http_host":"%s","http_port":${PORTS.pageserverHttp},"port":${PORTS.pageserverPg},"availability_zone_id":"%s"}' "$host" "$host" "$${zoneVar}" > /vol/neon/metadata.json
 `
   return {
     apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: meta(r, pageserverPiece(id), n.namespace),
@@ -332,13 +336,13 @@ printf '{"host":"%s","http_host":"%s","http_port":${PORTS.pageserverHttp},"port"
         initContainers: [
           // the volume's root too is the pageserver's (uid 1000): a pageserver whose folder was wiped under it makes it again as it restarts
           { name: 'prep', image, securityContext: { runAsUser: 0 }, command: ['/bin/sh', '-c', 'set -eu; chown 1000:1000 /vol; mkdir -p /vol/neon; chown 1000:1000 /vol/neon'], volumeMounts: [{ name: 'volume', mountPath: '/vol' }] },
-          { name: 'config', image, env: [{ name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }], command: ['/bin/sh', '-c'], args: [script], volumeMounts: [{ name: 'volume', mountPath: '/vol' }, { name: 'tok', mountPath: '/tok' }, ...storeCaMount(r)] },
+          { name: 'config', image, env: [{ name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }, ...zoneEnv], command: ['/bin/sh', '-c'], args: [script], volumeMounts: [{ name: 'volume', mountPath: '/vol' }, { name: 'tok', mountPath: '/tok' }, ...storeCaMount(r)] },
         ],
         containers: [{
           name: 'pageserver', image,
           // the config script again before the pageserver (the same identity guard): a restart after the folder was wiped writes it afresh, as
           // a pod made again would, and the pageserver re-attaches its tenants from the controller
-          env: [...storeEnv(r.store.pageservers.credentialsSecret), ...storeCaEnv(r), secretEnv('NEON_AUTH_TOKEN', SECRETS.pageserverTokens, 'pageserver_to_safekeepers.jwt'), { name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }],
+          env: [...storeEnv(r.store.pageservers.credentialsSecret), ...storeCaEnv(r), secretEnv('NEON_AUTH_TOKEN', SECRETS.pageserverTokens, 'pageserver_to_safekeepers.jwt'), { name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }, ...zoneEnv],
           command: ['/bin/sh', '-c', `${script}exec /usr/local/bin/pageserver -D /vol/neon\n`],
           ports: [{ containerPort: PORTS.pageserverPg }, { containerPort: PORTS.pageserverHttp }],
           resources: { requests: { cpu: '500m', memory: r.spec.pageservers.memory.request }, limits: { memory: r.spec.pageservers.memory.limit } },

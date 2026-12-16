@@ -6,7 +6,7 @@ import { AUTH_PRIVATE, makeMissing } from '../src/operator/keys'
 import { storageOf } from '../src/operator/storage'
 import { pageserverTuning, uploadLimitsProblem } from '../src/storage-spec'
 import { choosePlacements, resolve, specOf, type Resolved } from '../src/operator/platform'
-import { COMPUTE_POLICY, CONTROL_ACCOUNT, EXEC_SHAPE_POLICY, NODE_POLICY, SECRETS, SERVICE_POLICY, STATEFULSET_POLICY, controlEnv, moveExecGrant, render, type Manifest } from '../src/operator/render'
+import { COMPUTE_POLICY, CONTROL_ACCOUNT, EXEC_SHAPE_POLICY, NODE_POLICY, SECRETS, SERVICE_POLICY, STATEFULSET_POLICY, controlEnv, moveExecGrant, pageserver, render, type Manifest } from '../src/operator/render'
 
 // What the operator renders for a platform: where each pod runs, what it mounts and reads, what each account may do, what may reach each
 // pod, and the admission rules that hold the control layer's account. Read from the objects, as the API server would receive them.
@@ -120,6 +120,21 @@ describe('volumes', () => {
     expect(podOf(ps).initContainers[0].command[2]).toBe('set -eu; chown 1000:1000 /vol; mkdir -p /vol/neon; chown 1000:1000 /vol/neon')
     expect(podOf(ps).initContainers[1].args[0]).toContain('echo "id=$id" > /vol/neon/identity.toml')
     expect(podOf(ps).initContainers[1].args[0]).not.toContain('/data')
+  })
+  test('the zone a pageserver registers under is its own when its placement has one, and its machine\'s name when it has none, as before zones were kept', () => {
+    const scripts = (ps: Manifest) => podOf(ps).initContainers[1].args[0] as string
+    const own = pageserver(r, { id: 1, node: 'machine-1', zone: 'pageserver-1' })
+    const legacy = pageserver(r, { id: 1, node: 'machine-1' })
+    expect(scripts(own)).toContain("availability_zone='${PEAT_ZONE}'")
+    expect(scripts(own)).toContain('"$PEAT_ZONE" > /vol/neon/metadata.json')
+    expect(scripts(own)).not.toContain('NODE_NAME')
+    for (const c of [podOf(own).initContainers[1], podOf(own).containers[0]]) expect(c.env).toContainEqual({ name: 'PEAT_ZONE', value: 'pageserver-1' })
+    // the placement with no zone is the pod it always was: the machine's name, no further variable
+    expect(scripts(legacy)).toContain("availability_zone='${NODE_NAME}'")
+    expect(scripts(legacy)).toContain('"$NODE_NAME" > /vol/neon/metadata.json')
+    expect(JSON.stringify(legacy)).not.toContain('PEAT_ZONE')
+    // the machine the pod runs on is no part of what it registers under
+    expect(scripts(pageserver(r, { id: 1, node: 'machine-2', zone: 'pageserver-1' }))).toBe(scripts(own))
   })
   test('no workload of the render mounts a host directory through subPath', () => {
     for (const m of workloads(all)) {

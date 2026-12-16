@@ -18,7 +18,7 @@ import { storageOf, type Storage } from './storage'
 import { UNRECORDED, computeImagesOf, decide, identicalImages, imagesFor, pageserverOf, sameImages, settingsOf, stepApplies, stepsOf, type UpgradeState } from './upgrade'
 import { piecesOf, podReady, runStep, safekeeperOps, safekeeperOutdated } from './upgrade-run'
 import { differences } from './differences'
-import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
+import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, pageserverPiece, render, type Manifest } from './render'
 import { moveExecPods, moveExecRole } from '../move'
 import { LOGIN_WAIT, READY_ASLEEP } from '../databases'
 import { BUDGET_LABEL, platformStop, rolloverExecPods } from '../rollover'
@@ -122,10 +122,18 @@ async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[], control
   return { ...(apiServer ? { apiServer } : {}), machines }
 }
 
-async function readPlacements(k: Kube, ns: string): Promise<Partial<Placements>> {
-  const r = await k.request('GET', `/api/v1/namespaces/${ns}/configmaps/${PLACEMENTS_CONFIG_MAP}`)
-  if (r.status !== 200) return {}
-  try { return JSON.parse(r.json.data?.['placements.json'] ?? '{}') } catch { return {} }
+/**
+ * The operator's record of its placements: the record, or none when there is none (a 404). Any other answer than 200 or 404 (a 429, a 5xx)
+ * stops the pass, and so does a record that does not read as the placements: a pass that took either for "none" would choose every
+ * placement again and write them over the record, moving a running pageserver onto another machine and zone.
+ */
+async function readPlacements(k: Kube, ns: string): Promise<{ record?: Partial<Placements> }> {
+  const r = ok(await k.request('GET', `/api/v1/namespaces/${ns}/configmaps/${PLACEMENTS_CONFIG_MAP}`), 'read the placements', [404])
+  if (r.status === 404) return {}
+  let parsed: unknown
+  try { parsed = JSON.parse(String(r.json.data?.['placements.json'])) } catch { throw new Error(`the placements (ConfigMap ${PLACEMENTS_CONFIG_MAP} in ${ns}) are not JSON`) }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`the placements (ConfigMap ${PLACEMENTS_CONFIG_MAP} in ${ns}) are not an object`)
+  return { record: parsed as Partial<Placements> }
 }
 
 /**
@@ -421,7 +429,15 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     if (served.status !== 200) return failed(`controller.records kubernetes needs the storage controller's record kinds (${RECORDS_GROUP}), which this cluster does not serve: apply an install file and storage images of a release that has them, or set records postgres`, spec.namespaces.computes)
   }
   const machines = await labelledMachines(k, spec.machines.label)
-  const kept = await readPlacements(k, spec.namespaces.platform)
+  const placementRead = await readPlacements(k, spec.namespaces.platform)
+  const kept = placementRead.record ?? {}
+  // No record on a platform that has run is not a first install: choosing again would put its pageserver on a machine it has no data on,
+  // under another zone, and the storage controller would refuse it. It is refused, with the way on, and nothing is written.
+  if (!placementRead.record) {
+    const sts = ok(await k.request('GET', `/apis/apps/v1/namespaces/${spec.namespaces.platform}/statefulsets`), 'list the StatefulSets of the platform')
+    const ran = Boolean(st0.firstReadyAt) || (sts.json.items as any[]).some((x) => pageserverOf(String(x.metadata?.name)))
+    if (ran) return failed(`the operator's record of where each piece runs (ConfigMap ${PLACEMENTS_CONFIG_MAP} in ${spec.namespaces.platform}) is missing on a platform that has run: choosing the placements again could put a pageserver on a machine that holds none of its data and under another zone, which the storage controller refuses. Put the record back from a copy, or make it from where the pieces run now: kubectl -n ${spec.namespaces.platform} create configmap ${PLACEMENTS_CONFIG_MAP} --from-literal=placements.json='{"pageservers":[{"id":1,"node":"<the pageserver's machine>"}],"safekeepers":[...],"controller":"<the controller's machine>"}' (a pageserver entry with no zone keeps its pod as it is)`, spec.namespaces.computes)
+  }
   const zones = Object.fromEntries(machines.nodes.map((n) => [String(n.metadata.name), String(n.metadata?.labels?.[spec.safekeepers.zoneLabel] ?? n.metadata.name)]))
   // the controller's machine outside the platform's must exist (a name that matches no node would leave the controller Pending for ever)
   let controllerOutside: any
@@ -434,7 +450,12 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // (the upgrade, the stop, the repairs) for as long as a machine of the control layer is missing. The warning is in the status's message.
   const lostControlMachines: string[] = []
   for (const machine of spec.control.outside?.machines ?? []) if (!(await machineNamed(k, machine))) lostControlMachines.push(machine)
-  const chosen = choosePlacements(spec, machines.names, kept, zones)
+  // a pageserver's kept machine that no longer carries the label is moved only when the cluster no longer has the machine at all (its Node
+  // object is deleted: a person's or a cloud's word that it is lost for good). A machine that is unreachable or rebooting is still a Node,
+  // still labelled, and moves nothing: two pageservers of one identity are the danger.
+  const gone: string[] = []
+  for (const x of kept.pageservers ?? []) if (!machines.names.includes(x.node) && !gone.includes(x.node) && !(await machineNamed(k, x.node))) gone.push(x.node)
+  const chosen = choosePlacements(spec, machines.names, kept, zones, gone)
   if ('errors' in chosen) return failed(chosen.errors.join('; '), spec.namespaces.computes)
   const r = resolve(p, spec, chosen.placements, deps.releaseImages, await clusterRead(k, spec, machines.nodes, controllerOutside))
 
@@ -596,6 +617,27 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     if (m.kind === 'StatefulSet' && ns === r.names.namespace && pageserverOf(name)) return name
     return undefined
   }
+  // A pinned piece whose machine is gone from the cluster serves nothing and cannot be restarted onto anything: it is given its new machine
+  // at once, never in the walk, whose check before the first step waits for every piece to be ready (the pieces that cannot run until moved).
+  // Decided from the live object, so a pass that fails between the placement and the apply leaves it for the next. The pageserver's pod, of
+  // OnDelete, is deleted below so that it is made again on its new machine; a Deployment's rollout makes its new pod by itself.
+  const pinOf = (o: any): string => String(o?.spec?.template?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? '')
+  const absent = new Map<string, boolean>()
+  const machineAbsent = async (name: string): Promise<boolean> => {
+    if (!absent.has(name)) absent.set(name, !(await machineNamed(k, name)))
+    return absent.get(name)!
+  }
+  const atOnce = new Set<string>()
+  if (!stopActive && status.firstReadyAt) {
+    for (const m of render(r, keys, () => running?.images ?? r.images)) {
+      const s = stepOfWorkload(m)
+      if (!s || s === 'control' || s === 'gateways') continue
+      const live = await k.request('GET', pathOf(m))
+      if (live.status !== 200 || !(await owned.ours(key(m), live.json))) continue
+      const was = pinOf(live.json)
+      if (was && was !== pinOf(m) && (await machineAbsent(was))) atOnce.add(s)
+    }
+  }
   const canon = (x: unknown): string => JSON.stringify(x, (_k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v))
   const templateChanges = async (m: Manifest): Promise<boolean> => {
     // a platform that has never been Ready serves nothing yet: its install changes its pieces freely; a stopped one, and one that is starting,
@@ -614,7 +656,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const changed: string[] = []
   if (!stopActive && (!under || settingsOf(under))) {
     const base = under?.toImages ?? running?.images ?? r.images
-    for (const m of render(r, keys, () => base)) { const s = stepOfWorkload(m); if (s && !changed.includes(s) && (await templateChanges(m))) changed.push(s) }
+    for (const m of render(r, keys, () => base)) { const s = stepOfWorkload(m); if (s && !changed.includes(s) && !atOnce.has(s) && (await templateChanges(m))) changed.push(s) }
     for (const x of skToPlace) changed.push(String(x.metadata.name))
   }
   const decision: ReturnType<typeof decide> = stopActive ? { kind: 'none' } : decide({ release: spec.release, images: r.images, running, state: status.upgrade as UpgradeState | undefined, steps: stepsOf(r.placements.pageservers.map((x) => x.id), skNames), changed, retry: spec.requests?.retry, quietHours: spec.upgrades.quietHours, now })
@@ -644,8 +686,31 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const heldBack: string[] = []
   for (const m of rendered.filter((x) => x.kind !== 'Namespace')) {
     const s = stepOfWorkload(m)
-    if (s && !stepApplies(live, s) && (await templateChanges(m))) { heldBack.push(m.metadata.name); continue }
+    if (s && !stepApplies(live, s) && !atOnce.has(s) && (await templateChanges(m))) { heldBack.push(m.metadata.name); continue }
     await applyOne(m)
+  }
+  // A pageserver's pod that cannot run is deleted, to be made again from the StatefulSet's current template (an OnDelete StatefulSet makes
+  // none again by itself): one bound to a machine the cluster no longer has (the cluster's own clean-up of it comes after a while), and one
+  // no machine was found for that is of an older template than its StatefulSet's (made again when its machine went, from the template of
+  // that day, and Pending for ever: it asks for the machine that is gone). A pod that runs is never touched here.
+  for (const x of r.placements.pageservers) {
+    const name = pageserverPiece(x.id)
+    const [sts, pod] = await Promise.all([k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets/${name}`), k.request('GET', `/api/v1/namespaces/${r.names.namespace}/pods/${name}-0`)])
+    if (sts.status !== 200 || pod.status !== 200 || pod.json.metadata?.deletionTimestamp) continue
+    const bound = String(pod.json.spec?.nodeName ?? '')
+    const revision = sts.json.status?.updateRevision
+    const podRevision = pod.json.metadata?.labels?.['controller-revision-hash']
+    const settled = (sts.json.status?.observedGeneration ?? 0) >= (sts.json.metadata?.generation ?? 0)
+    const orphan = bound !== '' && !machines.names.includes(bound) && (await machineAbsent(bound))
+    const stuck = bound === '' && settled && Boolean(revision && podRevision && podRevision !== revision)
+    if (!orphan && !stuck) continue
+    const gonePod = ok(await k.request('DELETE', `/api/v1/namespaces/${r.names.namespace}/pods/${name}-0`, { apiVersion: 'v1', kind: 'DeleteOptions', ...(orphan ? { gracePeriodSeconds: 0 } : {}), preconditions: { uid: String(pod.json.metadata.uid) } }), `delete the pod of ${name} that cannot run`, [404, 409])
+    if (gonePod.status < 300) console.log(`${name}: its pod ${orphan ? `is bound to ${bound}, which the cluster no longer has` : 'has no machine and is of an older template than its StatefulSet\'s'}: deleted, to be made again from the current one`)
+  }
+  if (atOnce.size) {
+    const moved = [...atOnce].map((x) => (x === 'controller' ? 'the storage controller and the broker' : x)).join(', ')
+    console.log(`placed at once, their machine being gone from the cluster: ${moved}`)
+    await tellPlatform(k, p, 'MovedOffLostMachine', `${moved} placed on a machine of the platform at once: the machine they were on is no longer in the cluster`)
   }
   // a database's status names its copies once they are there: its login written (not a person's own Secret of that name, refused above)
   const loginsWritten = new Set(pub.manifests.filter((m) => m.kind === 'Secret').map(key).filter((k2) => !refused.some((x) => x.startsWith(`${k2} `))))

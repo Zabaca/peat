@@ -95,6 +95,66 @@ roots from the one file `SSL_CERT_FILE` names, so each makes a bundle of the ima
 it starts; the Bun pieces take it through `NODE_EXTRA_CA_CERTS` (the control layer) or the `ca` option of `fetch`'s `tls` (the operator's bucket check, since
 `S3Client` takes no per-client authority). The `concurrency` of `objectStore` is Neon's `concurrency_limit` (default 100) on each piece's remote storage.
 
+## A machine that is lost
+
+The operator keeps each pinned piece on the machine it chose (a pageserver's and a safekeeper's data is there). A machine that is lost
+for good is told to the operator one way: **delete its Node** (`kubectl delete node <machine>`, or the cloud does it when it removes the
+machine). The operator cannot tell a machine that is lost from one whose Node was deleted and made again (a cloud's controller that
+removes a Node of a machine that is only stopped, a machine that rejoins under its name): a pageserver on a Node that is deleted is
+moved either way, and reloads its databases cold from the store on the new machine, so delete a Node only for a machine that is not
+coming back soon. Label the machine that is to take its place (`kubectl label node <machine> peat.zabaca.com/machine=true`, or name it in
+`pageservers.machines`); a machine that is already labelled and has room needs nothing. For the pageserver and the storage controller
+nothing is edited by hand: not the placements, not a node selector, not the Platform's kind. (The safekeepers are the control layer's: a
+member on the machine that is gone stays pinned to it, and is replaced as any lost safekeeper is, which this does not change.
+With `spread none` every member was on that machine.)
+
+What the next pass does for a pageserver whose Node is gone: it chooses the pageserver's machine again by the rules of a first choice
+(`spread none`: the first labelled machine; `spread machines`: a labelled machine with no other pageserver, and not the controller's),
+keeps the id and the **zone** it registers with the storage controller under (below), gives its StatefulSet the new machine **at once**
+(not in a walk of settings, whose check before its first step waits for every piece to be ready, and these cannot be until they are moved),
+and deletes its pod, bound to the machine that is gone, so that the StatefulSet makes it again there. The storage controller's pieces
+(the controller and the broker, pinned to the controller's machine) move the same way when their machine is the one that is gone. The new
+pageserver starts with an empty directory, registers (the storage controller takes it for the same node), re-attaches its tenants at new
+generations and reads their layers from the store; the platform reads Ready when every piece does, and the event `MovedOffLostMachine`
+on the Platform says what was moved. Only what had been uploaded to the store comes back (a pageserver uploads each tenant at its
+checkpoint, `checkpoint_timeout`; the safekeepers' log is the control layer's, [the guide](../guide/troubleshooting.md#a-machine-is-lost)).
+
+**What does not move a pageserver.** A machine that is unreachable, rebooting or `NotReady` is still a Node and still labelled: nothing
+moves, and the pods wait for it (the cluster's own eviction applies to what it evicts, and a StatefulSet's pod of a machine that never
+answers waits for it). A machine whose label is taken off but whose Node is there is refused, as before (a pageserver may still run
+there); the status says to delete the Node if the machine is lost. Two pageservers of one identity is the danger, and the only thing that
+moves one is the cluster no longer having the machine.
+
+**A machine that comes back after its Node was deleted** is a new Node (its kubelet registers it again) with no pageserver on it: the
+placement was written down, so nothing is pinned to it, and its kubelet removes the containers of the pod the API no longer has. If a
+process of the old pageserver outlived that (a machine cut off from the cluster but still running), it is fenced by the storage layer's
+generations: the new pageserver's attach raised each tenant's generation, so the old one's uploads carry a number no reader takes, and its
+deletions are refused when it asks the storage controller to validate them. Its directory stays on that machine (`identity.toml` names the
+pageserver it was). A pageserver is placed there again only by a later move that chooses it (with `spread none`, the first labelled machine
+by name: a machine that returns still labelled, from its machine configuration, can be that one), and then the pageserver starts on the old
+directory of its own id. That is safe: at startup the storage controller's answer decides which tenants the pageserver holds (a tenant it
+does not list is detached and its directory purged, `pageserver/src/tenant/mgr.rs`, init), and each is attached at the generation the
+controller gives. Each timeline's local layers are then reconciled with the store's current index (`init::reconcile`,
+`tenant/timeline/init.rs`): a layer the index does not name is deleted, one of another size is deleted, one past the index's
+`disk_consistent_lsn` is deleted, and only one with the same name and size is kept as it is (a layer's name is its key and LSN range, and
+the local copy's generation suffix is not compared). The rest is read from the store as needed.
+
+**The zone.** A pageserver registers with the storage controller under an availability zone, and the controller refuses a node id that
+registers again under another one (`Node is already registered with different address`). The zone used to be the machine's name, so a
+pageserver could not change machines. It is now the pageserver's own, kept in its placement (`peat-placements`): `pageserver-<id>` for a
+pageserver placed by this release, and `pageservers.zones` for a platform made again over a store whose records are restored (the zones
+its pageservers were registered under; for an install made before, the names of their machines). A platform that was running with no zone
+recorded changes nothing when the operator is updated: its pod template is the same, and the zone is written down when its pageserver
+first moves, as the name of the machine it left. A zone is never changed once a placement has one.
+
+The record of placements (`peat-placements`) is what keeps a pageserver on its machine and its zone: the operator reads it each pass,
+stops the pass on any answer but 200 or 404 and on a record that does not parse, and never chooses again over a missing one on a
+platform that has run (it has been Ready, or a pageserver StatefulSet exists): the status says to put the record back, with the command.
+Only a platform with neither is a first install.
+
+A pod of a pageserver that is Pending with the template of before (made again when its machine went, from the template of that day, and
+never replaced by the StatefulSet's `OnDelete`) is deleted at once, as a safekeeper's is.
+
 ## Deleting a Platform
 
 Deleting the Platform object stops the operator acting; it does not take the platform apart. Everything it made stays as it is and keeps
