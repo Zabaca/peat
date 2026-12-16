@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { machineGone, otherReplacementOpen, recoverDecision, recoveryWaitingFor, topUpPlan, type MemberProbe, type ReplacementMark } from '../src/storage-spec'
+import { machineGone, otherReplacementOpen, staleNewMember, recoverDecision, recoveryWaitingFor, topUpPlan, type MemberProbe, type ReplacementMark } from '../src/storage-spec'
 import { controlSource } from './control-source'
 
 /**
@@ -80,7 +80,7 @@ describe('a recovery asked too early says what it waits for', () => {
   })
   test('members being made, and the control layer\'s own next pass, are named', () => {
     expect(recoveryWaitingFor({ target: 3, members: [{ id: 4, active: true, answers: true, lostMark: false }], starting: [5] })).toContain('safekeeper 5 is being made')
-    expect(recoveryWaitingFor({ target: 3, members: [{ id: 4, active: true, answers: true, lostMark: false }], starting: [] })).toContain('makes the missing members itself (1 of 3 exist)')
+    expect(recoveryWaitingFor({ target: 3, members: [{ id: 4, active: true, answers: true, lostMark: false }], starting: [] })).toContain('makes the missing members itself on its next pass (every 5 s; each then takes some seconds to start) (1 of 3 exist)')
   })
   test('the refusals carry it', () => {
     const waitingFor = 'safekeeper 5 is being made'
@@ -106,7 +106,7 @@ describe('a member pinned to a machine whose Node is gone is lost and replaced w
     expect(machineGone({ nodeStatus: null, absentSince: now - 600_000, now, afterS: 60 }).gone).toBe(false) // a read that did not come back keeps the run, and decides nothing
   })
   test('the control layer reads the Node by name (a removed label leaves it there), marks the member lost like one that refused, and the existing loop replaces it', () => {
-    const fn = control.slice(control.indexOf('async function markMembersOnGoneMachines'), control.indexOf('/** The machine a safekeeper\'s pod is on'))
+    const fn = control.slice(control.indexOf('async function nodeGone'), control.indexOf('/** The machine a safekeeper\'s pod is on'))
     expect(fn).toContain('/api/v1/nodes/${encodeURIComponent(machine)}')
     expect(fn).not.toContain('labelSelector')
     expect(fn).toContain('peat-sk-lost')
@@ -114,5 +114,29 @@ describe('a member pinned to a machine whose Node is gone is lost and replaced w
     expect(control).toContain('await markMembersOnGoneMachines(list.json as any[])')
     // the pod of a machine that went is removed with it: the StatefulSet's own pin is read then
     expect(control).toContain("nodeSelector?.['kubernetes.io/hostname']")
+  })
+})
+
+describe('review findings: a member that never becomes Ready, and the id a replacement takes', () => {
+  test('a member made and never registered is removed when its machine is gone or it is too old, never a Ready one or a seeding\'s', () => {
+    const base = { ready: false, seeded: false, machineGone: false, ageS: 30, boundS: 600 }
+    expect(staleNewMember(base)).toBe(false) // starting: left alone
+    expect(staleNewMember({ ...base, machineGone: true })).toBe(true)
+    expect(staleNewMember({ ...base, ageS: 601 })).toBe(true)
+    expect(staleNewMember({ ...base, ready: true, machineGone: true, ageS: 9999 })).toBe(false)
+    expect(staleNewMember({ ...base, seeded: true, machineGone: true, ageS: 9999 })).toBe(false)
+  })
+  test('the top-up removes such a member only from the StatefulSets that are not listed (they hold no timeline), and the job takes its id and machines over the listed members and those', () => {
+    const topUp = control.slice(control.indexOf('async function topUpSafekeepers'), control.indexOf('/** What a recovery that was asked too early'))
+    expect(topUp).toContain('made.filter((x) => !listedIds.includes(x))')
+    expect(topUp).toContain("kube('DELETE', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${id}`)")
+    const job = control.slice(control.indexOf('async function replaceSafekeeper'), control.indexOf('async function loop('))
+    expect(job.indexOf('skJob = job')).toBeLessThan(job.indexOf('all = await withUnlisted(all)')) // set first, so that a top-up in the same pass waits
+    expect(job).toContain('job.newId = Math.max(...all')
+  })
+  test('a mark made for a machine that came back is taken away, and only our own', () => {
+    const fn = control.slice(control.indexOf('async function markMembersOnGoneMachines'), control.indexOf('/** The machine a safekeeper\'s pod is on'))
+    expect(fn).toContain("had.json?.data?.gone === 'true'")
+    expect(fn).toContain('sk-replacement-${sk.id}')
   })
 })

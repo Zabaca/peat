@@ -390,6 +390,13 @@ export function topUpPlan(o: { target: number; have: number; topId: number; free
   return { make: nodes.map((node, i) => ({ id: o.topId + 1 + i, node })), short: need - nodes.length }
 }
 /**
+ * Whether a member that was made and never registered is removed: it is not Ready and either its machine's Node is gone or it is older than the bound. It holds no timeline (only a registered member is given one), so removing it
+ * loses nothing, and it stops counting as a member (a top-up then makes another on an allowed machine). A member of a seeding is left to the seeding's own pass.
+ */
+export function staleNewMember(o: { ready: boolean; seeded: boolean; machineGone: boolean; ageS: number; boundS: number }): boolean {
+  return !o.ready && !o.seeded && (o.machineGone || o.ageS > o.boundS)
+}
+/**
  * What `POST /db/<name>/recover` is waiting for, in words: the members that are lost and not yet retired (a person retires them, `POST /sk/<id>/decommission`, once their disks are checked), the members being made that are not
  * Ready or not registered yet, and otherwise the control layer's next pass (it makes the missing members itself).
  */
@@ -399,7 +406,7 @@ export function recoveryWaitingFor(o: { target: number; members: { id: number; a
   if (lost.length) parts.push(`safekeeper ${lost.join(', ')} ${lost.length === 1 ? 'does' : 'do'} not answer${o.members.some((m) => !m.answers && m.lostMark) ? ' (a lost disk is marked)' : ''} and ${lost.length === 1 ? 'is' : 'are'} not retired: when each one's disk is checked to be gone, retire it with POST /sk/<id>/decommission, in any order`)
   if (o.starting.length) parts.push(`safekeeper ${o.starting.join(', ')} ${o.starting.length === 1 ? 'is' : 'are'} being made and ${o.starting.length === 1 ? 'is' : 'are'} not Ready and registered yet`)
   const answering = o.members.filter((m) => m.answers && m.active).length
-  if (answering + o.starting.length < o.target && !lost.length && !o.starting.length) parts.push(`the control layer makes the missing members itself (${answering} of ${o.target} exist), within about a minute`)
+  if (answering + o.starting.length < o.target && !lost.length && !o.starting.length) parts.push(`the control layer makes the missing members itself on its next pass (every 5 s; each then takes some seconds to start) (${answering} of ${o.target} exist)`)
   return parts.join('; ') || 'nothing is known to be missing: ask again'
 }
 

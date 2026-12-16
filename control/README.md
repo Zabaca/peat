@@ -105,8 +105,9 @@ moved either way, and reloads its databases cold from the store on the new machi
 coming back soon. Label the machine that is to take its place (`kubectl label node <machine> peat.zabaca.com/machine=true`, or name it in
 `pageservers.machines`); a machine that is already labelled and has room needs nothing. For the pageserver and the storage controller
 nothing is edited by hand: not the placements, not a node selector, not the Platform's kind. (The safekeepers are the control layer's: a
-member on the machine that is gone stays pinned to it, and is replaced as any lost safekeeper is, which this does not change.
-With `spread none` every member was on that machine.)
+member pinned to the machine that is gone is marked lost a minute after its Node is gone, and replaced on an allowed machine as
+any lost safekeeper is, with no edit of its selectors; a person then retires it, `POST /sk/<id>/decommission`. With `spread none`
+every member was on that machine: the three are replaced, retired and `recover` run, as after a total loss.)
 
 What the next pass does for a pageserver whose Node is gone: it chooses the pageserver's machine again by the rules of a first choice
 (`spread none`: the first labelled machine; `spread machines`: a labelled machine with no other pageserver, and not the controller's),
@@ -291,8 +292,8 @@ each one wrote and the pageservers uploaded to the store is kept; what was writt
    by the control layer, its timelines moved to the new member, as for any lost member that answers again).
 3. The person retires each lost member, `POST /sk/<id>/decommission`, in any order and at any moment, also while a replacement job
    runs: a job whose member was retired stops and keeps what it made, and whatever the retirements leave short of the Platform's
-   number of members (the three, or five) the control layer makes itself, on machines that hold none, within a pass (5 s) and once no
-   replacement is running (`sk-topup:` in its log). A timeline no member answers about counts as answered when
+   number of members (the three, or five) the control layer makes itself, on machines that hold none, on its next pass (every 5 s, once no
+   replacement is running; each new member then takes some seconds to start) (`sk-topup:` in its log). A timeline no member answers about counts as answered when
    every member its set lists carries a lost-disk mark or is already retired; one member alive, or only silent with no mark, keeps
    it unknown and refuses (`force=1` retires anyway). A retirement removes the member's StatefulSet and marks it retired in the
    storage controller; its folder on the disk stays, but no command brings that member back.
