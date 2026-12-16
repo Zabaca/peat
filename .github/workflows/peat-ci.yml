@@ -373,6 +373,7 @@ jobs:
             libreadline8 libicu74 libseccomp2 libpq5 zstd lsof
           python -m pip install --quiet --require-hashes --no-deps -r .github/peat/poetry-requirements.txt
           ./scripts/pysync
+          .github/peat/install-sql-exporter.sh
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -469,6 +470,7 @@ jobs:
             libreadline8 libicu74 libseccomp2 libpq5 zstd lsof
           python -m pip install --quiet --require-hashes --no-deps -r .github/peat/poetry-requirements.txt
           ./scripts/pysync
+          .github/peat/install-sql-exporter.sh
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
