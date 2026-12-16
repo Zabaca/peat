@@ -1458,6 +1458,66 @@ describe('the machine of the only pageserver is lost', () => {
     expect(podOf()).toBeDefined()
   })
 
+  describe('the record of placements is read, never guessed', () => {
+    const path = '/api/v1/namespaces/peat/configmaps/' + PLACEMENTS_CONFIG_MAP
+    const state = () => JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])
+    const passFails = async () => { let thrown: unknown; try { await reconcile(k) } catch (e) { thrown = e } return thrown }
+    for (const status of [429, 500, 503]) {
+      test(`an answer of ${status} to its read stops the pass and writes nothing: the pageserver is not chosen again`, async () => {
+        await running('legacy')
+        const before = state()
+        const rv = k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP).metadata.resourceVersion
+        k.forced.set(`GET ${path}`, { status, json: { message: 'busy' } })
+        expect(await passFails()).toBeDefined()
+        k.forced.delete(`GET ${path}`)
+        expect(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP).metadata.resourceVersion).toBe(rv)
+        expect(state()).toBe(before)
+        expect((await reconcile(k)).phase).toBe('Ready')
+      })
+    }
+    test('a record that does not parse stops the pass and writes nothing', async () => {
+      await running('legacy')
+      const cm = k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP)
+      cm.data['placements.json'] = '{"pageservers": [{"id":1,'
+      const before = JSON.stringify(cm)
+      expect(await passFails()).toBeDefined()
+      expect(JSON.stringify(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP))).toBe(before)
+      expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-1')
+      for (const bad of ['[]', 'null', '"x"']) { cm.data['placements.json'] = bad; expect(await passFails()).toBeDefined() }
+      delete cm.data['placements.json']
+      expect(await passFails()).toBeDefined()
+    })
+    test('no record on a new platform is a first install: placements are chosen and written', async () => {
+      k.put(platform({ spread: 'none', pageservers: { count: 1 } }))
+      expect((await reconcile(k)).phase).toBe('Installing')
+      expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-1', zone: 'pageserver-1' }])
+    })
+    test('no record on a platform that has run is refused, with the way on, and nothing is written; its pieces are left as they are', async () => {
+      await running('legacy')
+      const before = state()
+      k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${PLACEMENTS_CONFIG_MAP}`))!)
+      const r = await reconcile(k)
+      expect(r.phase).toBe('Failed')
+      expect(r.message).toContain('is missing on a platform that has run')
+      expect(r.message).toContain('kubectl -n peat create configmap peat-placements')
+      expect(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP)).toBeUndefined()
+      expect([...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)).toEqual(JSON.parse(before).slice(1))
+    })
+    test('the same when the status is lost: the pageserver\'s StatefulSet says the platform has run', async () => {
+      await running('legacy')
+      const p = k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat')
+      delete p.status
+      k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${PLACEMENTS_CONFIG_MAP}`))!)
+      expect((await reconcile(k)).message).toContain('is missing on a platform that has run')
+    })
+    test('and when it is not Ready yet but its pageserver was made (a first install that stopped half way): refused too, since the pageserver may have data', async () => {
+      k.put(platform({ spread: 'none', pageservers: { count: 1 } }))
+      await reconcile(k)
+      k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${PLACEMENTS_CONFIG_MAP}`))!)
+      expect((await reconcile(k)).message).toContain('is missing on a platform that has run')
+    })
+  })
+
   test('a platform made with this release registers its pageserver under a zone of its own, so a machine change keeps it; none is the machine\'s name', async () => {
     await running()
     expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-1', zone: 'pageserver-1' }])

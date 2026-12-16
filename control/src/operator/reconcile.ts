@@ -122,10 +122,18 @@ async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[], control
   return { ...(apiServer ? { apiServer } : {}), machines }
 }
 
-async function readPlacements(k: Kube, ns: string): Promise<Partial<Placements>> {
-  const r = await k.request('GET', `/api/v1/namespaces/${ns}/configmaps/${PLACEMENTS_CONFIG_MAP}`)
-  if (r.status !== 200) return {}
-  try { return JSON.parse(r.json.data?.['placements.json'] ?? '{}') } catch { return {} }
+/**
+ * The operator's record of its placements: the record, or none when there is none (a 404). Any other answer than 200 or 404 (a 429, a 5xx)
+ * stops the pass, and so does a record that does not read as the placements: a pass that took either for "none" would choose every
+ * placement again and write them over the record, moving a running pageserver onto another machine and zone.
+ */
+async function readPlacements(k: Kube, ns: string): Promise<{ record?: Partial<Placements> }> {
+  const r = ok(await k.request('GET', `/api/v1/namespaces/${ns}/configmaps/${PLACEMENTS_CONFIG_MAP}`), 'read the placements', [404])
+  if (r.status === 404) return {}
+  let parsed: unknown
+  try { parsed = JSON.parse(String(r.json.data?.['placements.json'])) } catch { throw new Error(`the placements (ConfigMap ${PLACEMENTS_CONFIG_MAP} in ${ns}) are not JSON`) }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`the placements (ConfigMap ${PLACEMENTS_CONFIG_MAP} in ${ns}) are not an object`)
+  return { record: parsed as Partial<Placements> }
 }
 
 /**
@@ -421,7 +429,15 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     if (served.status !== 200) return failed(`controller.records kubernetes needs the storage controller's record kinds (${RECORDS_GROUP}), which this cluster does not serve: apply an install file and storage images of a release that has them, or set records postgres`, spec.namespaces.computes)
   }
   const machines = await labelledMachines(k, spec.machines.label)
-  const kept = await readPlacements(k, spec.namespaces.platform)
+  const placementRead = await readPlacements(k, spec.namespaces.platform)
+  const kept = placementRead.record ?? {}
+  // No record on a platform that has run is not a first install: choosing again would put its pageserver on a machine it has no data on,
+  // under another zone, and the storage controller would refuse it. It is refused, with the way on, and nothing is written.
+  if (!placementRead.record) {
+    const sts = ok(await k.request('GET', `/apis/apps/v1/namespaces/${spec.namespaces.platform}/statefulsets`), 'list the StatefulSets of the platform')
+    const ran = Boolean(st0.firstReadyAt) || (sts.json.items as any[]).some((x) => pageserverOf(String(x.metadata?.name)))
+    if (ran) return failed(`the operator's record of where each piece runs (ConfigMap ${PLACEMENTS_CONFIG_MAP} in ${spec.namespaces.platform}) is missing on a platform that has run: choosing the placements again could put a pageserver on a machine that holds none of its data and under another zone, which the storage controller refuses. Put the record back from a copy, or make it from where the pieces run now: kubectl -n ${spec.namespaces.platform} create configmap ${PLACEMENTS_CONFIG_MAP} --from-literal=placements.json='{"pageservers":[{"id":1,"node":"<the pageserver's machine>"}],"safekeepers":[...],"controller":"<the controller's machine>"}' (a pageserver entry with no zone keeps its pod as it is)`, spec.namespaces.computes)
+  }
   const zones = Object.fromEntries(machines.nodes.map((n) => [String(n.metadata.name), String(n.metadata?.labels?.[spec.safekeepers.zoneLabel] ?? n.metadata.name)]))
   // the controller's machine outside the platform's must exist (a name that matches no node would leave the controller Pending for ever)
   let controllerOutside: any
