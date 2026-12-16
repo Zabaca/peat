@@ -3,10 +3,10 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_NAMES } from '../src/names'
-import { DRILLS } from '../src/drills/drills'
+import { DRILLS, secondaryGate } from '../src/drills/drills'
 import { FAKE_MACHINES, FakeClock, FakeCtx, PlanExec, fakeSettings } from '../src/drills/fake'
 import { CLEAR_MINUTES, DEFAULT_VOLUMES, Guard, PEAT_ALERTS, RESTORED_CLUSTER, Refusal, SILENCE_MINUTES, assertMachine, assertNamespace, assertNoPending, assertReplayable, drillSettings, egressReachesStore, machineCommand, namespacesOf, parseMachineCommand, peatAlertNames, pendingPath, quietConflict, readPending, silenceMatchers, volumeTarget, type DrillSettings, type Exec, type Replay, type Result, type Shape } from '../src/drills/guard'
-import { DB, READER_EXPECT, READER_SQL, FILLER_BYTES, FILLER_ROWS, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, diffSnapshots, gainPercent, median, pgbenchTps, settled, sqlClientAction, type Snapshot } from '../src/drills/lib'
+import { DB, READER_EXPECT, READER_SQL, FILLER_BYTES, FILLER_ROWS, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, diffSnapshots, gainPercent, median, pgbenchTps, placementLine, secondaryExpected, settled, sqlClientAction, type Snapshot } from '../src/drills/lib'
 import { plan } from '../src/drills/run'
 
 /**
@@ -904,5 +904,36 @@ describe('the numbers the buffer measurement reads', () => {
     // sizes that leave out a quarter of the memory do not judge the bar
     const other = await run({ memMb: 2560, buffers: [128, 1024] })
     expect(other.said).toMatch(/the bar: .* = NOT JUDGED: the sizes asked for do not include a quarter of the memory/)
+  })
+})
+
+describe('a platform with one pageserver (spread: none): the known-good-state check and the drills that need a second', () => {
+  test('a tenant with no secondary passes where the controller lists one pageserver, and fails where it lists two or cannot be read', () => {
+    const none = { attached: 1, secondary: [] }
+    expect(placementLine('db', none, 1)).toMatchObject({ ok: true })
+    expect(placementLine('db', none, 1).line).toMatch(/one pageserver: there is none to hold one/)
+    expect(placementLine('db', none, 2)).toMatchObject({ ok: false })
+    expect(placementLine('db', none, 3).line).toMatch(/should hold one/)
+    expect(placementLine('db', none, null)).toMatchObject({ ok: false })
+    expect(placementLine('db', { attached: 1, secondary: [2] }, 2)).toMatchObject({ ok: true })
+    expect(placementLine('db', { attached: 1, secondary: [2] }, 1)).toMatchObject({ ok: true })
+    expect([secondaryExpected(null), secondaryExpected(1), secondaryExpected(2)]).toEqual([true, false, true])
+  })
+  test('only the failover drill needs a second pageserver, and it refuses with the reason on one; the restore drills do not', () => {
+    expect(DRILLS.filter((d) => d.needsSecondary).map((d) => d.name)).toEqual(['ps-hold'])
+    const hold = DRILLS.find((d) => d.name === 'ps-hold')!
+    expect(secondaryGate(hold, 1)).toMatch(/ps-hold measures a failover to a secondary pageserver, and this platform has 1.*Nothing was changed/)
+    expect(secondaryGate(hold, 2)).toBeNull()
+    expect(secondaryGate(hold, null)).toBeNull()
+    for (const name of ['restore-store', 'recover-name', 'ps-quick', 'sk1', 'disk-loss']) expect(secondaryGate(DRILLS.find((d) => d.name === name)!, 1), name).toBeNull()
+  })
+  test('neither restore drill reads a tenant\'s secondary', () => {
+    const t = read('drills.ts')
+    for (const name of ['restore-store', 'recover-name']) {
+      const from = t.indexOf(`name: '${name}'`)
+      const body = t.slice(from, t.indexOf("\n  {\n    name: '", from + 10) > 0 ? t.indexOf("\n  {\n    name: '", from + 10) : undefined)
+      expect(body.length, name).toBeGreaterThan(500)
+      expect(body, name).not.toMatch(/\.secondary|secondary\[/)
+    }
   })
 })

@@ -19,7 +19,7 @@
 // state directory.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DRILLS, byName, type DrillSpec, type Opts } from './drills'
+import { DRILLS, byName, secondaryGate, type DrillSpec, type Opts } from './drills'
 import { FakeClock, FakeCtx, PlanExec, fakeSettings } from './fake'
 import { Guard, RealExec, Refusal, assertNoPending, drillSettings, namespacesOf } from './guard'
 import { LiveCtx, diffSnapshots, type Ctx } from './lib'
@@ -96,6 +96,9 @@ async function runLive(spec: DrillSpec): Promise<void> {
   const started = new Date().toISOString()
   g.log(`== ${spec.name} run ${runNo}: ${spec.title}`)
   if (spec.group !== 'setup') {
+    // before the state check: a drill that needs a second pageserver says so plainly, whatever else is the matter with the platform
+    const noSecondary = secondaryGate(spec, await c.pageserverCount())
+    if (noSecondary) throw new Refusal(noSecondary)
     const s0 = await c.state()
     for (const l of s0.lines) g.log(`state: ${l}`)
     if (!s0.ok) throw new Error('the platform is not in a known good state: nothing was changed')
@@ -154,7 +157,7 @@ if (import.meta.main) {
   const [cmd, name] = argv
   try {
     if (cmd === 'list' || cmd === undefined) {
-      for (const d of DRILLS) console.log(`${d.name.padEnd(16)} ${d.group.padEnd(8)} ~${String(d.minutes).padStart(3)} min ${d.clear ? 'clear-of-quiet-hours ' : ''}${d.machineCut ? 'machine-cut ' : ''}${d.alerts ? `alerts:${d.alerts.tested.join(',')}${d.alerts.notify ? ' (let through)' : ''} ` : ''}\n    ${d.title}`)
+      for (const d of DRILLS) console.log(`${d.name.padEnd(16)} ${d.group.padEnd(8)} ~${String(d.minutes).padStart(3)} min ${d.clear ? 'clear-of-quiet-hours ' : ''}${d.machineCut ? 'machine-cut ' : ''}${d.needsSecondary ? 'needs-second-pageserver ' : ''}${d.alerts ? `alerts:${d.alerts.tested.join(',')}${d.alerts.notify ? ' (let through)' : ''} ` : ''}\n    ${d.title}`)
     } else if (cmd === 'recover') {
       await runRecover()
     } else if (cmd === 'plan' || cmd === 'run') {
