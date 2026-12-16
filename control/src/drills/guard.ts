@@ -511,7 +511,7 @@ export class Guard {
   }
 
   /**
-   * A short `checkpoint_timeout` on ONE drill database's tenant (the platform's default, 10 minutes, is left alone): the storage controller's tenant config. Only a database named drill*, only 10 to 120 seconds. The
+   * A short `checkpoint_timeout` on ONE drill database's tenant (a drill database's tenant is made with the platform's default, 60 seconds; this changes it for the drill): the storage controller's tenant config. Only a database named drill*, only 10 to 120 seconds. The
    * pageserver then flushes and uploads a write within about a minute, so "flushed" follows a load; the setting goes with the tenant when the database is deleted.
    */
   async setTenantCheckpoint(db: string, seconds: number): Promise<void> {
