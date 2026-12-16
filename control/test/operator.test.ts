@@ -113,6 +113,97 @@ describe('a first install from one Platform', () => {
   })
 })
 
+describe('the status says Ready only while every piece is serving', () => {
+  /** A first install made Ready: every workload ready, three safekeepers, and a pod of each pageserver on its machine. */
+  const ready = async () => {
+    k.put(platform())
+    await reconcile(k)
+    for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas, updatedReplicas: o.spec.replicas }
+    for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${i + 1}`, namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, selector: { matchLabels: { app: 'safekeeper', 'peat-sk-id': String(i + 1) } }, template: { spec: { nodeSelector: { 'kubernetes.io/hostname': m }, containers: [{ image: 'ghcr.io/zabaca/peat/storage:release-2026-12-01' }] } } }, status: { readyReplicas: 1, updatedReplicas: 1 } })
+    const ps = k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1')
+    k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'pageserver-w1-0', namespace: 'peat', labels: ps.spec.selector.matchLabels }, spec: { nodeName: 'machine-1' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } })
+    k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'safekeeper-w2-0', namespace: 'peat', labels: { app: 'safekeeper', 'peat-sk-id': '2' } }, spec: { nodeName: 'machine-2' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } })
+    const r = await pass()
+    expect(r.phase).toBe('Ready')
+    return r
+  }
+  // The keepers made here are not the control layer's own, so a pass that knows the platform has been Ready would start a change of their settings; the
+  // passes below are of a platform that has not recorded its first Ready (nothing starts a step there), which is all that is asked of the status.
+  const pass = () => { delete statusOf().firstReadyAt; return reconcile(k) }
+  const machineIs = (name: string, status: string) => k.put({ ...node(name), status: { conditions: [{ type: 'Ready', status, reason: status === 'Unknown' ? 'NodeStatusUnknown' : 'KubeletNotReady' }] } })
+  /** Everything but the Platform's own status, as it is stored: what an honest status must leave alone. */
+  const rest = () => JSON.stringify([...k.objects.entries()].filter(([key]) => !key.includes('|platforms|') && !key.includes('|nodes|')).map(([key, v]) => [key, { ...v, metadata: { ...v.metadata, resourceVersion: undefined, generation: undefined } }]))
+
+  test('a machine under a piece that is not Ready, or that does not report, is said and named while the pod still reads ready; it is Ready again the pass after the machine is', async () => {
+    await ready()
+    const before = rest()
+    machineIs('machine-1', 'False')
+    const r = await pass()
+    expect(r.phase).toBe('Installing')
+    expect(r.message).toBe('waiting for pageserver-w1 (machine machine-1 is not Ready (KubeletNotReady))')
+    expect(statusOf().pieces.find((x: any) => x.name === 'pageserver-w1')).toMatchObject({ ready: false, message: 'machine machine-1 is not Ready (KubeletNotReady)' })
+    machineIs('machine-1', 'Unknown')
+    expect((await pass()).message).toContain('machine machine-1 is not Ready (it does not report)')
+    machineIs('machine-2', 'Unknown')
+    expect((await pass()).message).toContain('safekeeper-w2 (machine machine-2 is not Ready (it does not report))')
+    // nothing but the status changed: a status that tells the truth starts and deletes nothing
+    machineIs('machine-1', 'True'); machineIs('machine-2', 'True')
+    const back = await pass()
+    expect(back.phase).toBe('Ready')
+    expect(rest()).toBe(before)
+  })
+  test('a pod on a machine whose Node object was deleted is said not to be served (its pod reads ready until Kubernetes removes it)', async () => {
+    await ready()
+    k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'safekeeper-w2-0', namespace: 'peat', labels: { app: 'safekeeper', 'peat-sk-id': '2' } }, spec: { nodeName: 'vanished-machine' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } })
+    const r = await pass()
+    expect(r.phase).toBe('Installing')
+    expect(r.message).toContain('safekeeper-w2 (machine vanished-machine is not in the cluster any more)')
+  })
+  test('a keeper the control layer marked lost (it refused to start on an empty disk) is named with the reason, whether or not its pod reads ready; the mark going ends it', async () => {
+    await ready()
+    k.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'sk-lost-2', namespace: 'peat', labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: '2', at: '2026-12-16T10:00:00Z' } })
+    const r = await pass()
+    expect(r.phase).toBe('Installing')
+    expect(r.message).toBe("waiting for safekeeper-w2 (it refused to start on an empty disk: its disk is lost (the control layer's mark sk-lost-2))")
+    k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('sk-lost-2'))!)
+    expect((await pass()).phase).toBe('Ready')
+    // a keeper whose machine is gone
+    k.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'sk-nodegone-3', namespace: 'peat', labels: { 'peat-sk-nodegone': 'true' } }, data: { id: '3', machine: 'machine-3' } })
+    expect((await pass()).message).toContain("safekeeper-w3 (its machine is gone from the cluster (the control layer's mark sk-nodegone-3))")
+  })
+  test('what is not trouble is not said: a pod that is going away on a machine that is not Ready, a pod not placed yet, a machine that still reads Ready', async () => {
+    await ready()
+    machineIs('machine-1', 'False')
+    const old = k.get('v1', 'pods', 'peat', 'pageserver-w1-0')
+    k.put({ ...old, metadata: { ...old.metadata, deletionTimestamp: '2026-12-16T10:00:00Z' } })
+    expect((await pass()).phase).toBe('Ready')
+    machineIs('machine-1', 'True')
+    k.put({ ...old, spec: {} }) // no machine yet: its readiness is the workload's to say
+    expect((await pass()).phase).toBe('Ready')
+  })
+  test('saying so deletes and moves nothing, and a pass over a settled platform writes the status once a minute at most', async () => {
+    await ready()
+    machineIs('machine-1', 'Unknown')
+    const r = await pass()
+    expect(r.phase).toBe('Installing')
+    expect(k.calls.some((c) => c.startsWith('DELETE') && c.includes('/pods/'))).toBe(false)
+  })
+  test('checkedAt moves once a minute, not with each pass', async () => {
+    await ready()
+    const T = Date.parse('2027-02-01T12:00:00Z')
+    const at = (ms: number) => { delete statusOf().firstReadyAt; return { now: () => new Date(T + ms) } }
+    await reconcile(k, at(0))
+    expect(statusOf().checkedAt).toBe('2027-02-01T12:00:00.000Z')
+    await reconcile(k, at(10_000)); await reconcile(k, at(59_000))
+    expect(statusOf().checkedAt).toBe('2027-02-01T12:00:00.000Z')
+    await reconcile(k, at(61_000))
+    expect(statusOf().checkedAt).toBe('2027-02-01T12:01:01.000Z')
+    // a clock that went back is not waited out
+    await reconcile(k, at(-3_600_000))
+    expect(statusOf().checkedAt).toBe('2027-02-01T11:00:00.000Z')
+  })
+})
+
 describe('a Platform made before the cache\'s ceiling was each database\'s own', () => {
   /** A first install made Ready, as the test above does. */
   const ready = async (spec: Record<string, unknown>) => {
@@ -267,6 +358,47 @@ describe('a given authority, and an issuer', () => {
     k.put(platform({ keys: { caSecret: 'my-ca' } }))
     await reconcile(k)
     expect(k.get('v1', 'configmaps', 'peat-db', 'peat-ca').data['ca.crt']).toBe(ca.certPem)
+  })
+  const caSecret = (cert: string, key: string, name = 'my-ca') => k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name, namespace: 'peat' }, data: { 'tls.crt': Buffer.from(cert).toString('base64'), 'tls.key': Buffer.from(key).toString('base64') } })
+  test('an authority of any name or key kind is taken: it signs, and peat-ca carries its certificate', async () => {
+    const { newCa } = await import('../src/operator/keys')
+    for (const shape of [{ commonName: 'Example Corp Root', organization: 'Example Corp' }, { key: 'rsa' as const }, { commonName: 'Example P-384 CA', key: 'p384' as const }]) {
+      const ca = newCa(new Date(), 3650, shape)
+      caSecret(ca.certPem, ca.keyPem)
+      k.put(platform({ keys: { caSecret: 'my-ca' } }))
+      const r = await reconcile(k)
+      expect(r.message).not.toContain('keys.caSecret')
+      expect(k.get('v1', 'configmaps', 'peat-db', 'peat-ca').data['ca.crt']).toBe(ca.certPem)
+    }
+  })
+  test('an authority that cannot sign is refused with keys.caSecret in the message, never a Ready platform; nothing is kept from it', async () => {
+    const { newCa } = await import('../src/operator/keys')
+    const { generateKeyPairSync } = await import('node:crypto')
+    const good = newCa(new Date('2026-01-01T00:00:00Z'))
+    const leaf = (await import('../src/operator/keys')).newLeaf(good, ['orders.peat-db.svc'])
+    const edKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }) as string
+    const refusals: [string, string, string, string][] = [
+      ['a key that is not its certificate\'s', good.certPem, newCa().keyPem, 'tls.key is not the key of tls.crt'],
+      ['a certificate that is not an authority', leaf.certPem, leaf.keyPem, 'is not a certificate authority'],
+      ['an expired authority', newCa(new Date('2020-01-01T00:00:00Z'), 30).certPem, newCa().keyPem, 'tls.crt has expired'],
+      ['a key kind that cannot sign here', good.certPem, edKey, 'ed25519'],
+      ['text that is no certificate', 'junk', good.keyPem, 'tls.crt is not a certificate'],
+    ]
+    k.put(platform({ keys: { caSecret: 'my-ca' } }))
+    for (const [what, cert, key, said] of refusals) {
+      caSecret(cert, key)
+      const r = await reconcile(k)
+      expect([what, r.phase]).toEqual([what, 'Failed'])
+      expect(r.message).toContain('keys.caSecret')
+      expect(r.message).toContain(said)
+      expect(statusOf().phase).toBe('Failed')
+    }
+    expect(k.get('v1', 'secrets', 'peat', KEYS_SECRET)).toBeUndefined()
+    // no Secret at all, or one without the pair: said in the status, as a failed pass says it
+    k.objects.delete([...k.objects.keys()].find((x) => x.includes('secrets') && x.endsWith('my-ca'))!)
+    expect((await reconcile(k)).message).toContain('keys.caSecret: peat/my-ca does not exist')
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'my-ca', namespace: 'peat' }, data: { 'tls.crt': Buffer.from(good.certPem).toString('base64') } })
+    expect((await reconcile(k)).message).toContain('keys.caSecret: peat/my-ca holds no tls.crt and tls.key')
   })
   test('with an issuer and no authority named, no peat-ca is published (the platform\'s own would sign nothing)', async () => {
     k.put(platform({ certificates: { issuer: { name: 'corp-ca', kind: 'ClusterIssuer' } } }))
@@ -1168,6 +1300,23 @@ describe('the network rules read from the cluster', () => {
     const role = m.find((x) => x.kind === 'Role' && x.metadata.name === 'peat-operator-api-endpoint')
     expect(role.metadata.namespace).toBe('default')
     expect(role.rules).toEqual([{ apiGroups: ['discovery.k8s.io'], resources: ['endpointslices'], resourceNames: ['kubernetes'], verbs: ['get'] }])
+  })
+})
+
+describe('the operator\'s own pod on a machine that is lost', () => {
+  test('it leaves an unreachable or not-ready machine after 5 s, as the platform\'s own pieces do (Kubernetes would keep it there 300 s), and runs as one pod that is replaced, never beside the old', () => {
+    const dep = (installManifests('img') as any[]).find((x) => x.kind === 'Deployment' && x.metadata.name === 'peat-operator')
+    const pod = dep.spec.template.spec
+    expect(pod.tolerations.filter((t: any) => t.tolerationSeconds === 5).map((t: any) => `${t.key}:${t.effect}`).sort()).toEqual(['node.kubernetes.io/not-ready:NoExecute', 'node.kubernetes.io/unreachable:NoExecute'])
+    expect(pod.tolerations).toHaveLength(2)
+    expect(dep.spec.replicas).toBe(1)
+    expect(dep.spec.strategy).toEqual({ type: 'Recreate' })
+    // the platform's own pieces carry the very same two
+    k.put(platform())
+    return reconcile(k).then(() => {
+      const control = k.get('apps/v1', 'deployments', 'peat', 'peat-control')
+      expect(control.spec.template.spec.tolerations.filter((t: any) => t.tolerationSeconds === 5)).toEqual(pod.tolerations)
+    })
   })
 })
 

@@ -20,7 +20,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { crds } from '../api/crds'
 import { DEFAULT_NAMES, GROUP } from '../names'
-import { COMPUTE_POLICY, EXEC_SHAPE_POLICY, NODE_POLICY, OPERATOR_NAMESPACE, PORTS, SERVICE_POLICY, STATEFULSET_POLICY, STATS_ACCOUNT } from '../operator/render'
+import { COMPUTE_POLICY, EXEC_SHAPE_POLICY, LEAVE_A_DEAD_MACHINE, NODE_POLICY, OPERATOR_NAMESPACE, PORTS, SERVICE_POLICY, STATEFULSET_POLICY, STATS_ACCOUNT } from '../operator/render'
 import { RELEASE_IMAGES_ENV, parseReleaseImages, type ReleaseImages } from '../operator/platform'
 
 export const OPERATOR_ACCOUNT = 'peat-operator'
@@ -152,6 +152,9 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
         replicas: 1, strategy: { type: 'Recreate' }, selector: { matchLabels: { app: 'peat-operator' } },
         template: { metadata: { labels: { app: 'peat-operator' } }, spec: {
           serviceAccountName: OPERATOR_ACCOUNT, enableServiceLinks: false,
+          // Kubernetes adds a 300 s toleration of an unreachable or not-ready machine to a pod: the operator that was on a machine that is lost would leave
+          // the platform without one for five minutes. Left after 5 s, as the platform's own pieces are; two operators are never both acting (the Lease, lease.ts).
+          tolerations: LEAVE_A_DEAD_MACHINE,
           securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: 'RuntimeDefault' } },
           containers: [{
             name: 'operator', image, args: ['operator'],

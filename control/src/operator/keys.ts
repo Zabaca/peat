@@ -13,7 +13,7 @@
 // private key, a certificate without its key), because overwriting one half would orphan everything signed or trusted by the other.
 // Certificates are written as DER by hand: Node can parse a certificate but cannot make one, and an external tool would put a private key
 // in a file or a process's arguments.
-import { X509Certificate, createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto'
+import { X509Certificate, createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify, type KeyObject } from 'node:crypto'
 
 export const AUTH_PRIVATE = 'auth_private_key.pem'
 export const AUTH_PUBLIC = 'auth_public_key.pem'
@@ -94,28 +94,149 @@ const time = (d: Date) => {
   const rest = `${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`
   return year < 2050 ? der(0x17, Buffer.from(`${p(year % 100)}${rest}`)) : der(0x18, Buffer.from(`${year}${rest}`))
 }
-const name = (commonName: string) => seq(der(0x31, seq(oid('2.5.4.3'), der(0x0c, Buffer.from(commonName)))))
-const ECDSA_SHA256 = seq(oid('1.2.840.10045.4.3.2'))
+const name = (commonName: string, organization?: string) => seq(
+  ...(organization ? [der(0x31, seq(oid('2.5.4.10'), der(0x0c, Buffer.from(organization))))] : []),
+  der(0x31, seq(oid('2.5.4.3'), der(0x0c, Buffer.from(commonName)))),
+)
 const extension = (id: string, critical: boolean, value: Buffer) => seq(oid(id), ...(critical ? [der(0x01, Buffer.from([0xff]))] : []), der(0x04, value))
 const serialNumber = () => {
   const s = randomBytes(16)
   s[0] = (s[0]! & 0x7f) | 0x01 // positive, and never a leading zero byte that DER would have to drop
   return s
 }
-const keyIdOf = (spki: Buffer) => createHash('sha1').update(spki.subarray(spki.length - 65)).digest() // RFC 5280, 4.2.1.2, method 1: a P-256 key's bit string
+const keyIdOf = (spki: Buffer) => createHash('sha1').update(tlvs(tlvs(spki)[0]!.body)[1]!.body.subarray(1)).digest() // RFC 5280, 4.2.1.2, method 1: the key's bit string, less its unused-bits byte
 const pem = (kind: string, b: Buffer) => `-----BEGIN ${kind}-----\n${b.toString('base64').match(/.{1,64}/g)!.join('\n')}\n-----END ${kind}-----\n`
-const signTbs = (tbs: Buffer, key: ReturnType<typeof createPrivateKey>) => seq(tbs, ECDSA_SHA256, der(0x03, Buffer.concat([Buffer.from([0x00]), sign('sha256', tbs, { key, dsaEncoding: 'der' })])))
+
+// ---- what a key signs with, and a certificate read back (just far enough to issue under it)
+
+/** The kinds of authority key that can sign a database's certificate: what a signature of each needs, by the key's own type. */
+/** The smallest RSA authority key OpenSSL clients take at their default security level (2). */
+export const MIN_RSA_BITS = 2048
+export const SIGNING_KEYS = 'ECDSA (P-256, P-384 or P-521) and RSA'
+type Signer = { algorithm: Buffer; signature: (tbs: Buffer) => Buffer }
+/** How a certificate is signed by `key` (RFC 5758, RFC 4055), or null for a kind of key this does not sign with (Ed25519, RSA-PSS, DSA...). */
+function signerOf(key: KeyObject): Signer | null {
+  if (key.asymmetricKeyType === 'rsa') return { algorithm: seq(oid('1.2.840.113549.1.1.11'), der(0x05, Buffer.alloc(0))), signature: (tbs) => sign('sha256', tbs, key) }
+  if (key.asymmetricKeyType !== 'ec') return null
+  const hashed = { prime256v1: ['sha256', '1.2.840.10045.4.3.2'], secp384r1: ['sha384', '1.2.840.10045.4.3.3'], secp521r1: ['sha512', '1.2.840.10045.4.3.4'] }[String(key.asymmetricKeyDetails?.namedCurve)]
+  return hashed ? { algorithm: seq(oid(hashed[1]!)), signature: (tbs) => sign(hashed[0]!, tbs, { key, dsaEncoding: 'der' }) } : null
+}
+const signTbs = (tbs: Buffer, signer: Signer) => seq(tbs, signer.algorithm, der(0x03, Buffer.concat([Buffer.from([0x00]), signer.signature(tbs)])))
+
+interface Tlv { tag: number; raw: Buffer; body: Buffer }
+/** The elements of a DER value that holds a sequence of them; throws on a length that runs past the value. */
+function tlvs(b: Buffer): Tlv[] {
+  const out: Tlv[] = []
+  for (let i = 0; i < b.length;) {
+    let at = i + 2, len = b[i + 1]!
+    if (len & 0x80) {
+      const n = len & 0x7f
+      if (n === 0 || n > 4 || at + n > b.length) throw new Error('not DER')
+      len = 0
+      for (let j = 0; j < n; j++) len = len * 256 + b[at++]!
+    }
+    if (at + len > b.length) throw new Error('not DER')
+    out.push({ tag: b[i]!, raw: b.subarray(i, at + len), body: b.subarray(at, at + len) })
+    i = at + len
+  }
+  return out
+}
+/** What issuing under an authority needs of its certificate, as its own bytes give it: its subject exactly as written, and its key identifier. */
+interface CaFields { subject: Buffer; keyId: Buffer; keyUsage?: Buffer }
+function caFieldsOf(cert: X509Certificate): CaFields {
+  const fields = tlvs(tlvs(tlvs(cert.raw)[0]!.body)[0]!.body)
+  const at = fields[0]!.tag === 0xa0 ? 1 : 0 // the version, when written
+  const subject = fields[at + 4]!.raw
+  const spki = fields[at + 5]!
+  const extensions = fields.find((f) => f.tag === 0xa3)
+  const find = (wanted: Buffer) => {
+    for (const e of extensions ? tlvs(tlvs(extensions.body)[0]!.body) : []) {
+      const [which, ...rest] = tlvs(e.body)
+      if (which!.raw.equals(wanted)) return tlvs(rest[rest.length - 1]!.body)[0]!
+    }
+    return undefined
+  }
+  // its own key identifier when it has one (a client matches the leaf's authority key identifier against it); else RFC 5280 4.2.1.2, method 1, over its key's bit string
+  const ski = find(oid('2.5.29.14'))
+  const bits = tlvs(spki.body)[1]!.body
+  return { subject, keyId: ski ? ski.body : createHash('sha1').update(bits.subarray(1)).digest(), keyUsage: find(oid('2.5.29.15'))?.body }
+}
+
+/**
+ * Whether a certificate names this authority as its issuer: its issuer name is the authority's subject, byte for byte, and its authority key
+ * identifier (when it has one) is the authority's key id. A certificate that does not was made by an older operator, which signed every
+ * certificate in the one name of its own authority whatever authority was given: a client cannot build a chain from it to the one it holds.
+ */
+export function issuedUnder(certPem: string, ca: string): boolean {
+  const cert = new X509Certificate(certPem)
+  const tbs = tlvs(tlvs(tlvs(cert.raw)[0]!.body)[0]!.body)
+  const fields = tbs[0]!.tag === 0xa0 ? tbs.slice(1) : tbs
+  const issuer = fields[2]!.raw
+  const authority = caFieldsOf(new X509Certificate(ca))
+  if (!issuer.equals(authority.subject)) return false
+  const extensions = tbs.find((f) => f.tag === 0xa3)
+  for (const e of extensions ? tlvs(tlvs(extensions.body)[0]!.body) : []) {
+    const [which, ...rest] = tlvs(e.body)
+    if (!which!.raw.equals(oid('2.5.29.35'))) continue
+    const keyId = tlvs(tlvs(rest[rest.length - 1]!.body)[0]!.body).find((f) => f.tag === 0x80)
+    return !keyId || keyId.body.equals(authority.keyId)
+  }
+  return true
+}
+
+/** Whether a keyUsage extension's bit string has keyCertSign (bit 5) set. */
+const mayIssue = (keyUsage: Buffer | undefined) => keyUsage === undefined || (keyUsage.length > 1 && (keyUsage[1]! & 0x04) !== 0)
+
+/**
+ * What is wrong with an authority a person gave (`keys.caSecret`, its certificate and key), by what it would do to the clients: each says `keys.caSecret`
+ * and names a property, never a value. A certificate that is not an authority, not yet valid or expired, a key that is not its key, and a key of a kind
+ * this cannot sign with would each give certificates no client accepts while everything else looked well. Empty when it can sign.
+ */
+export function suppliedCaProblems(given: { cert: string; key: string }, now: Date = new Date()): string[] {
+  const out: string[] = []
+  let cert: X509Certificate | undefined
+  try { cert = new X509Certificate(given.cert) } catch { out.push('keys.caSecret: tls.crt is not a certificate') }
+  let key: KeyObject | undefined
+  try { key = createPrivateKey(given.key) } catch { out.push('keys.caSecret: tls.key is not a private key') }
+  if (cert) {
+    if (!cert.ca) out.push('keys.caSecret: tls.crt is not a certificate authority (basicConstraints CA is not set)')
+    else try { if (!mayIssue(caFieldsOf(cert).keyUsage)) out.push('keys.caSecret: tls.crt may not sign certificates (its keyUsage lacks keyCertSign)') } catch { out.push('keys.caSecret: tls.crt cannot be read as a certificate') }
+    if (cert.validFromDate.getTime() > now.getTime()) out.push(`keys.caSecret: tls.crt is not valid until ${cert.validFromDate.toISOString()}`)
+    if (cert.validToDate.getTime() < now.getTime()) out.push('keys.caSecret: tls.crt has expired')
+  }
+  // an authority that is not self-signed is only as good as what clients hold above it: they verify against exactly what tls.crt holds (the ConfigMap
+  // peat-ca), and OpenSSL, as libpq has it, takes no certificate that is not self-signed as the end of a chain
+  if (cert && out.length === 0) {
+    const held = (given.cert.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? []).flatMap((c) => { try { return [new X509Certificate(c)] } catch { return [] } })
+    const selfSigned = (c: X509Certificate) => { try { return c.subject === c.issuer && c.verify(c.publicKey) } catch { return false } }
+    let top = cert
+    for (let i = 0; i < held.length && !selfSigned(top); i++) {
+      const next = held.find((o) => o !== top && top.checkIssued(o) && top.verify(o.publicKey))
+      if (!next) break
+      top = next
+    }
+    if (!selfSigned(top)) out.push(`keys.caSecret: tls.crt is an intermediate authority (issued by ${top.issuer.replace(/\n/g, ', ')}) and holds nothing above it: clients verify against exactly what tls.crt holds, and OpenSSL takes no certificate that is not self-signed as a trust anchor; put the chain in tls.crt, this certificate first and each issuer after it up to the root`)
+  }
+  if (key && key.asymmetricKeyType === 'rsa' && (key.asymmetricKeyDetails?.modulusLength ?? 0) < MIN_RSA_BITS) out.push(`keys.caSecret: tls.key is an RSA key of ${key.asymmetricKeyDetails?.modulusLength ?? 0} bits: OpenSSL clients at their default security level refuse certificates signed under less than ${MIN_RSA_BITS}`)
+  if (key && !signerOf(key)) out.push(`keys.caSecret: tls.key is a key of the kind ${key.asymmetricKeyType}${key.asymmetricKeyDetails?.namedCurve ? ` (${key.asymmetricKeyDetails.namedCurve})` : ''}, and ${SIGNING_KEYS} keys are the ones that can sign the databases' certificates`)
+  if (cert && key && !cert.checkPrivateKey(key)) out.push('keys.caSecret: tls.key is not the key of tls.crt')
+  return out
+}
 
 /** A self-signed authority: basicConstraints CA (critical), keyUsage keyCertSign and cRLSign (critical), its key identifier. */
-export function newCa(now: Date = new Date(), days: number = CA_DAYS): { certPem: string; keyPem: string } {
-  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+export function newCa(now: Date = new Date(), days: number = CA_DAYS, shape: { commonName?: string; organization?: string; key?: 'p256' | 'p384' | 'p521' | 'rsa'; rsaBits?: number; under?: { certPem: string; keyPem: string } } = {}): { certPem: string; keyPem: string } {
+  const curve = ({ p256: 'prime256v1', p384: 'secp384r1', p521: 'secp521r1', rsa: undefined } as const)[shape.key ?? 'p256']
+  const { publicKey, privateKey } = curve ? generateKeyPairSync('ec', { namedCurve: curve }) : generateKeyPairSync('rsa', { modulusLength: shape.rsaBits ?? 2048 })
   const spki = publicKey.export({ format: 'der', type: 'spki' })
-  const subject = name(CA_COMMON_NAME)
+  const subject = name(shape.commonName ?? CA_COMMON_NAME, shape.organization)
+  // an intermediate (`under`: the authority above it) is issued by that authority's subject and signed by its key; otherwise self-signed
+  const above = shape.under ? { fields: caFieldsOf(new X509Certificate(shape.under.certPem)), signer: signerOf(createPrivateKey(shape.under.keyPem))! } : undefined
+  const signer = above?.signer ?? signerOf(privateKey)!
   const tbs = seq(
     der(0xa0, der(0x02, Buffer.from([0x02]))),
     der(0x02, serialNumber()),
-    ECDSA_SHA256,
-    subject,
+    signer.algorithm,
+    above?.fields.subject ?? subject,
     seq(time(now), time(new Date(now.getTime() + days * 86_400_000))),
     subject,
     spki,
@@ -123,26 +244,31 @@ export function newCa(now: Date = new Date(), days: number = CA_DAYS): { certPem
       extension('2.5.29.19', true, seq(der(0x01, Buffer.from([0xff])))),
       extension('2.5.29.15', true, der(0x03, Buffer.from([0x01, 0x06]))), // keyCertSign (bit 5) and cRLSign (bit 6)
       extension('2.5.29.14', false, der(0x04, keyIdOf(spki))),
+      ...(above ? [extension('2.5.29.35', false, seq(der(0x80, above.fields.keyId)))] : []),
     )),
   )
-  return { certPem: pem('CERTIFICATE', signTbs(tbs, privateKey)), keyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }) as string }
+  return { certPem: pem('CERTIFICATE', signTbs(tbs, signer)), keyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }) as string }
 }
 
 /**
  * A database's server certificate, signed by the authority: its names in subjectAltName (the first is also its common name), keyUsage
  * digitalSignature and keyEncipherment, extendedKeyUsage serverAuth, and the authority's key identifier. A key of its own, P-256.
+ * Issued under the authority exactly as its certificate writes itself (its subject as the issuer, its own key identifier), and signed as its key
+ * signs (ECDSA P-256, P-384, P-521 or RSA): an authority a person gave need not be the one this makes. `suppliedCaProblems` is the check before.
  */
 export function newLeaf(ca: { certPem: string; keyPem: string }, dnsNames: string[], now: Date = new Date(), days = 365): { certPem: string; keyPem: string } {
   if (dnsNames.length === 0) throw new Error('a certificate needs at least one name')
-  const caCert = new X509Certificate(ca.certPem)
-  const caSpki = caCert.publicKey.export({ format: 'der', type: 'spki' })
+  const caKey = createPrivateKey(ca.keyPem)
+  const signer = signerOf(caKey)
+  if (!signer) throw new Error(`the authority's key is of the kind ${caKey.asymmetricKeyType}: only ${SIGNING_KEYS} keys sign certificates here`)
+  const issuer = caFieldsOf(new X509Certificate(ca.certPem))
   const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
   const spki = publicKey.export({ format: 'der', type: 'spki' })
   const tbs = seq(
     der(0xa0, der(0x02, Buffer.from([0x02]))),
     der(0x02, serialNumber()),
-    ECDSA_SHA256,
-    name(CA_COMMON_NAME),
+    signer.algorithm,
+    issuer.subject,
     seq(time(new Date(now.getTime() - 300_000)), time(new Date(now.getTime() + days * 86_400_000))), // five minutes back: a client whose clock is a little behind
     name(dnsNames[0]!),
     spki,
@@ -150,11 +276,11 @@ export function newLeaf(ca: { certPem: string; keyPem: string }, dnsNames: strin
       extension('2.5.29.15', true, der(0x03, Buffer.from([0x05, 0xa0]))), // digitalSignature (bit 0) and keyEncipherment (bit 2)
       extension('2.5.29.37', false, seq(oid('1.3.6.1.5.5.7.3.1'))), // serverAuth
       extension('2.5.29.17', false, seq(...dnsNames.map((n) => der(0x82, Buffer.from(n))))),
-      extension('2.5.29.35', false, seq(der(0x80, keyIdOf(caSpki)))),
+      extension('2.5.29.35', false, seq(der(0x80, issuer.keyId))),
       extension('2.5.29.14', false, der(0x04, keyIdOf(spki))),
     )),
   )
-  return { certPem: pem('CERTIFICATE', signTbs(tbs, createPrivateKey(ca.keyPem))), keyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }) as string }
+  return { certPem: pem('CERTIFICATE', signTbs(tbs, signer)), keyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }) as string }
 }
 
 // ---- what to make, from what is stored

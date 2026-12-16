@@ -1,15 +1,19 @@
 // The operator's pod: one acting at a time (a Lease in its own namespace, taken and renewed by compare-and-swap, as the control layer's
-// is), a pass of reconcile.ts every RECONCILE_EVERY_S seconds (10 by default), and /healthz and /metrics on 8081.
+// is: lease.ts), a pass of reconcile.ts every RECONCILE_EVERY_S seconds (10 by default), and /healthz and /metrics on 8081. Told to stop
+// (SIGTERM), it starts no pass and writes nothing more, gives the Lease up and exits (fence.ts). A pod that does not surely hold its Lease
+// writes nothing either: the Lease is renewed while a pass runs, and the writes of a pod whose renewal did not go through are refused.
 import { randomBytes } from 'node:crypto'
-import { inCluster, ok, type Kube } from '../kube'
+import { inCluster } from '../kube'
 import { reconcile } from './reconcile'
+import { Fenced, fence, fenced, stopOnTerm, term } from './fence'
+import { RENEW_EVERY_S, operatorLease } from './lease'
 import { bunStoreProbe } from './prereqs'
 import { GROUP } from '../names'
 import { RELEASE_IMAGES_ENV, parseReleaseImages, type ReleaseImages } from './platform'
 import { metricsText } from './metrics'
 
-const k = inCluster()
-const NS = process.env['OPERATOR_NAMESPACE'] || k.namespace
+const login = inCluster()
+const NS = process.env['OPERATOR_NAMESPACE'] || login.namespace
 const ME = process.env['POD_NAME'] ?? `operator-${randomBytes(3).toString('hex')}`
 const EVERY_S = Number(process.env['RECONCILE_EVERY_S'] ?? '10')
 // the image map of this operator's release, from its install file: one that cannot be read stops the operator, never runs it on tags
@@ -17,32 +21,14 @@ let releaseImages: ReleaseImages | undefined
 try { releaseImages = process.env[RELEASE_IMAGES_ENV] ? parseReleaseImages(process.env[RELEASE_IMAGES_ENV]!) : undefined }
 catch (e) { console.log(`${RELEASE_IMAGES_ENV}: ${String(e)}`); process.exit(1) }
 if (releaseImages) console.log(`image map of release ${releaseImages.release}: the pieces a Platform of that release does not pin run by digest`)
-const LEASE = 'peat-operator'
-const LEASE_S = 15
+const mine = operatorLease(NS, ME)
+// every write of the operator, to the API server and to the storage, asks first whether this pod was told to stop and whether it surely holds the Lease
+const mayWrite = () => fence(mine.held)
+const k = fenced(login, mayWrite)
 
 let leading = false
 let passes = 0, failures = 0, lastOk = 0
 let phase = ''
-const micro = () => new Date().toISOString().replace('Z', '000Z')
-let seen: { rv: string; at: number } | undefined
-
-/** Takes or renews the Lease. Another holder's Lease is taken over only when it has not changed for LEASE_S seconds on this pod's own clock. */
-export async function lease(kube: Kube): Promise<boolean> {
-  const path = `/apis/coordination.k8s.io/v1/namespaces/${NS}/leases`
-  const got = await kube.request('GET', `${path}/${LEASE}`)
-  if (got.status === 404) return (await kube.request('POST', path, { apiVersion: 'coordination.k8s.io/v1', kind: 'Lease', metadata: { name: LEASE, namespace: NS }, spec: { holderIdentity: ME, leaseDurationSeconds: LEASE_S, acquireTime: micro(), renewTime: micro(), leaseTransitions: 0 } })).status < 300
-  ok(got, 'read the lease')
-  const l = got.json
-  const rv = String(l.metadata.resourceVersion)
-  if (!seen || seen.rv !== rv) seen = { rv, at: Date.now() }
-  const mine = l.spec.holderIdentity === ME
-  if (!mine && Date.now() - seen.at <= LEASE_S * 1000) return false
-  const next = { ...l, spec: { ...l.spec, holderIdentity: ME, leaseDurationSeconds: LEASE_S, renewTime: micro(), ...(mine ? {} : { acquireTime: micro(), leaseTransitions: (l.spec.leaseTransitions ?? 0) + 1 }) } }
-  const r = await kube.request('PUT', `${path}/${LEASE}`, next)
-  if (r.status >= 300) return false
-  seen = { rv: String(r.json.metadata.resourceVersion), at: Date.now() }
-  return true
-}
 
 Bun.serve({
   port: 8081,
@@ -82,24 +68,41 @@ async function watchMoves(): Promise<never> {
 }
 void watchMoves()
 
-for (;;) {
+// the pass in hand (the Lease, then the reconcile), which a SIGTERM waits for a moment
+let inFlight: Promise<void> | undefined
+async function pass(): Promise<void> {
+  const was: boolean = leading
+  // the Lease is the one write that is not fenced: it is what makes this pod the acting one (and it is given up on the way out)
+  leading = await mine.take(login)
+  if (leading !== was) console.log(`lease: ${ME} ${leading ? 'acts now' : 'no longer acts'}`)
+  if (!leading) return
+  // renewed while the pass runs: a long pass must not be what lets the Lease go
+  const renew = setInterval(() => { void mine.take(login).then((got) => { leading = got }).catch(() => undefined) }, RENEW_EVERY_S * 1000)
   try {
-    const was: boolean = leading
-    leading = await lease(k)
-    if (leading !== was) console.log(`lease: ${ME} ${leading ? 'acts now' : 'no longer acts'}`)
-    if (leading) {
-      const r = await reconcile(k, { releaseImages, storeProbe: bunStoreProbe })
-      passes++
-      lastOk = Date.now()
-      phase = r.phase
-      if (r.applied || r.pruned || r.phase !== 'Ready') console.log(`pass: ${r.platform ?? '(none)'} ${r.phase}: ${r.message}${r.pruned ? ` (${r.pruned} removed)` : ''}`)
-    }
-  } catch (e) {
-    failures++
-    console.log(`pass failed: ${e}`)
+    const r = await reconcile(k, { releaseImages, storeProbe: bunStoreProbe, mayWrite })
+    passes++
+    lastOk = Date.now()
+    phase = r.phase
+    if (r.applied || r.pruned || r.phase !== 'Ready') console.log(`pass: ${r.platform ?? '(none)'} ${r.phase}: ${r.message}${r.pruned ? ` (${r.pruned} removed)` : ''}`)
+  } finally { clearInterval(renew) }
+}
+
+// told to stop (a scale to zero, a rollout, a drain): no new pass, no more writes, the Lease given up, and out: not left to the pod's 30 s of grace
+stopOnTerm({ inFlight: () => inFlight, wake: () => { if (wake) wake() }, release: () => mine.release(login) })
+
+while (!term.stopping) {
+  inFlight = pass()
+  try { await inFlight } catch (e) {
+    // a pass stopped by the fence is not a failure of the pass: it was told to stop, or its Lease was not renewed in time, and the next pass starts from the cluster as it is
+    if (e instanceof Fenced) console.log(`pass abandoned: ${e.message}`)
+    else { failures++; console.log(`pass failed: ${e}`) }
   }
+  inFlight = undefined
+  if (term.stopping) break
   // an ask that came during the pass is answered by the next one at once
   if (pending) pending = false
   else await new Promise<void>((res) => { const t = setTimeout(res, EVERY_S * 1000); wake = () => { clearTimeout(t); res() } })
   wake = undefined
 }
+// stopOnTerm exits the process once the pass in hand has ended and the Lease is given up
+await new Promise(() => {})

@@ -406,4 +406,20 @@ describe('reading', () => {
     expect(await peat('retry')).toBe(0)
     expect(k.get(DB, 'platforms', null, 'peat').spec.requests.retry).toBe('2026-12-01T12:00:00.000Z')
   })
+  test('status says so when the operator has not checked for minutes: a Ready that is old is the last it saw', async () => {
+    const platform = (checkedAt: string) => ({ apiVersion: DB, kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-2026-12-15' }, status: { phase: 'Ready', release: 'release-2026-12-15', survives: "one machine's loss", message: 'every piece is ready', checkedAt } })
+    k.put(platform(new Date(Date.now() - 20_000).toISOString()))
+    expect(await peat('status')).toBe(0)
+    expect(lines.join('\n')).not.toContain('last checked')
+    lines = []
+    k.put(platform(new Date(Date.now() - 12 * 60_000).toISOString()))
+    expect(await peat('status')).toBe(0)
+    expect(lines.join('\n')).toContain('last checked')
+    expect(lines.join('\n')).toContain('12 min ago): no pass of the operator has ended since: it is not running, cannot reach the cluster, or its passes keep failing')
+    // a status from before the field existed says nothing of it
+    lines = []
+    k.put({ ...platform('x'), status: { phase: 'Ready', release: 'release-2026-12-15', message: 'every piece is ready' } })
+    expect(await peat('status')).toBe(0)
+    expect(lines.join('\n')).not.toContain('last checked')
+  })
 })
