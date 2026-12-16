@@ -54,7 +54,12 @@ export interface StoreRef { bucket: string; credentialsSecret: string; prefix: s
 
 /** The machine each pinned piece runs on, kept by the operator once chosen (a pageserver's and a safekeeper's data is on its machine). */
 export interface Placements {
-  pageservers: { id: number; node: string }[]
+  /**
+   * `zone` is the availability zone the pageserver registers under with the storage controller, kept apart from its machine so that it
+   * stays when the machine changes (the controller refuses a node id that registers again under another zone). A placement kept without
+   * one (a platform made before it was recorded) registers under its machine's name, as it always did, and records its zone when it moves.
+   */
+  pageservers: { id: number; node: string; zone?: string }[]
   safekeepers: { id: number; node: string }[]
   controller: string
 }
@@ -119,6 +124,8 @@ export function specOf(p: Platform): { spec: PlatformSpec } | { errors: string[]
   for (const [field, ns] of Object.entries(spec.namespaces)) if (ns === 'default' || ns.startsWith('kube-')) errors.push(`namespaces.${field}: ${ns} is the cluster's own; the platform needs namespaces of its own`)
   if (spec.safekeepers.machines && spec.safekeepers.machines.length !== spec.safekeepers.count) errors.push(`safekeepers.machines: names ${spec.safekeepers.machines.length} machines for ${spec.safekeepers.count} safekeepers`)
   if (spec.pageservers.machines && spec.pageservers.machines.length !== spec.pageservers.count) errors.push(`pageservers.machines: names ${spec.pageservers.machines.length} machines for ${spec.pageservers.count} pageservers`)
+  if (spec.pageservers.zones && spec.pageservers.zones.length !== spec.pageservers.count) errors.push(`pageservers.zones: names ${spec.pageservers.zones.length} zones for ${spec.pageservers.count} pageservers`)
+  if (spec.pageservers.zones && new Set(spec.pageservers.zones).size !== spec.pageservers.zones.length) errors.push('pageservers.zones: a zone is named twice')
   if (spec.pageservers.storage.storageClass || spec.safekeepers.storage.storageClass) errors.push('storage.storageClass: not supported yet; use hostPath')
   // the control layer's pods on named machines: one on each, so the count must fit the names (the kind's own rule says the same to a cluster that judges it; a machine named twice is the list's own rule, `x-kubernetes-list-type: set`)
   const control = spec.control.outside?.machines
@@ -153,13 +160,18 @@ const storeRef = (spec: PlatformSpec, own: Store | undefined, prefix: string): S
  * A kept machine that no longer carries the label (and is not an outside machine of that piece) is chosen again by the rules of a first
  * choice, for the controller and for a safekeeper's slot (the slot keeps its id; the outside keeper machine comes last, as the control
  * layer's seed group already puts a member there). Placements start, move and stop nothing: a safekeeper that runs is not touched by it.
- * A pageserver's kept machine that has left is refused, as its data is there.
+ * A pageserver's kept machine that has left is refused while the machine still exists in the cluster (unlabelled: a pageserver may still
+ * run there, and its data is there); it is chosen again, by the same rules, when the cluster no longer has the machine at all (`gone`: the
+ * Node object is deleted, which is how a person or the cloud says the machine is lost for good). A machine that is only unreachable or
+ * rebooting is still in the cluster, still labelled, and never moves a pageserver: two with one identity are the danger. The pageserver's
+ * data in the store is what it comes back from; the zone it registers under (`zone`) is kept from before the move, so that the storage
+ * controller takes it for the same node.
  *
  * The controller's outside machine (`controller.outside`) is no platform machine: it holds the controller and the broker and nothing else,
  * so it is never in `machines`, is never chosen for another piece, and must not carry the label. The control layer's (`control.outside`) are
  * the same: placed by their names alone, no pinned piece is ever chosen for them, and they must not carry the label.
  */
-export function choosePlacements(spec: PlatformSpec, machines: string[], kept: Partial<Placements> = {}, zones: Record<string, string> = {}): { placements: Placements } | { errors: string[] } {
+export function choosePlacements(spec: PlatformSpec, machines: string[], kept: Partial<Placements> = {}, zones: Record<string, string> = {}, gone: string[] = []): { placements: Placements } | { errors: string[] } {
   const errors: string[] = []
   // a machine's zone: the value of safekeepers.zoneLabel on it (its own name with the default kubernetes.io/hostname)
   const zoneOf = (m: string) => zones[m] ?? m
@@ -167,10 +179,10 @@ export function choosePlacements(spec: PlatformSpec, machines: string[], kept: P
   if (sorted.length === 0) return { errors: [`no machine carries the label ${spec.machines.label.key}=${spec.machines.label.value}: label the machines the platform may use, kubectl label node <node> ${spec.machines.label.key}=${spec.machines.label.value} (${spec.spread === 'none' ? 'one is enough with spread none' : 'three for the default spread, or one with spread none'})`] }
   // what was chosen is kept (the data is on that machine); a count raised adds members on machines not yet used; a count lowered is refused;
   // a member whose machine has left (`left`) is chosen again, keeping its id, from the free machines and then `elsewhere` (the outside machines)
-  const pick = (what: string, count: number, named: string[] | undefined, keptList: { id: number; node: string }[] | undefined, o: { avoid?: string[]; elsewhere?: string[]; left?: (node: string) => boolean } = {}): { id: number; node: string }[] => {
+  const pick = (what: string, count: number, named: string[] | undefined, keptList: { id: number; node: string; zone?: string }[] | undefined, o: { avoid?: string[]; elsewhere?: string[]; left?: (node: string) => boolean } = {}): { id: number; node: string; zone?: string }[] => {
     const { avoid = [], elsewhere = [], left = () => false } = o
     if (keptList?.length && keptList.length > count) { errors.push(`${what}.count: ${count} is fewer than the ${keptList.length} the platform has; a ${what.replace(/s$/, '')} holds data, so one is removed by hand (drained first), never by lowering the count`); return keptList }
-    if (named) return named.map((node, i) => ({ id: keptList?.[i]?.id ?? i + 1, node: keptList?.[i] && !left(keptList[i]!.node) ? keptList[i]!.node : node }))
+    if (named) return named.map((node, i) => ({ ...keptList?.[i], id: keptList?.[i]?.id ?? i + 1, node: keptList?.[i] && !left(keptList[i]!.node) ? keptList[i]!.node : node }))
     const out = (keptList ?? []).map((x) => ({ ...x }))
     const used = new Set(out.filter((x) => !left(x.node)).map((x) => x.node))
     const free = spec.spread === 'none' ? [sorted[0]!] : [...sorted.filter((m) => !avoid.includes(m) && !used.has(m)), ...sorted.filter((m) => avoid.includes(m) && !used.has(m)), ...elsewhere.filter((m) => !used.has(m))]
@@ -179,10 +191,18 @@ export function choosePlacements(spec: PlatformSpec, machines: string[], kept: P
     for (let i = out.length; i < count; i++) out.push({ id: Math.max(0, ...out.map((x) => x.id)) + 1, node: spec.spread === 'none' ? sorted[0]! : (free[f++] ?? '') })
     return out
   }
-  const pageservers = pick('pageservers', spec.pageservers.count!, spec.pageservers.machines, kept.pageservers)
-  const psNodes = pageservers.map((p) => p.node)
   const ctlOutside = spec.controller.outside?.machine
   const keptController = kept.controller && (machines.includes(kept.controller) || kept.controller === ctlOutside) ? kept.controller : undefined
+  // a pageserver whose machine is gone from the cluster is chosen again, off the controller's machine (spread machines keeps them apart)
+  const picked = pick('pageservers', spec.pageservers.count!, spec.pageservers.machines, kept.pageservers, { avoid: keptController ? [keptController] : [], left: (node) => gone.includes(node) })
+  // the zone of each: kept where the placement has one; recorded from the machine it left when it moves (a placement that had none registered
+  // under its machine's name); the Platform's own (`pageservers.zones`) or one of the pageserver's own for a pageserver not placed before
+  const pageservers = picked.map((x, i) => {
+    const before = kept.pageservers?.find((b) => b.id === x.id)
+    const zone = before ? (before.node !== x.node ? (before.zone ?? before.node) : before.zone) : (spec.pageservers.zones?.[i] ?? `pageserver-${x.id}`)
+    return { ...x, ...(zone !== undefined ? { zone } : {}) }
+  })
+  const psNodes = pageservers.map((p) => p.node)
   const controller = ctlOutside ?? spec.controller.machine ?? keptController ?? (spec.spread === 'none' ? sorted[0]! : (sorted.find((m) => !psNodes.includes(m)) ?? ''))
   // the safekeepers' first members on machines of distinct zones (the controller picks each timeline's members from distinct zones, so a set
   // needs as many zones as members): one machine of each zone first, in name order
@@ -207,7 +227,7 @@ export function choosePlacements(spec: PlatformSpec, machines: string[], kept: P
     if (machines.includes(ctlOutside)) errors.push(`controller.outside.machine: ${ctlOutside} carries the label ${spec.machines.label.key}=${spec.machines.label.value}, so it is one of the platform's machines (name it in controller.machine, or give a machine that does not carry the label)`)
     if (psNodes.includes(ctlOutside)) errors.push(`controller.outside.machine: ${ctlOutside} is a pageserver's machine`)
   }
-  for (const n of [...psNodes, ...safekeepers.map((s) => s.node)]) if (n && !machines.includes(n) && !keeperOutside.includes(n)) errors.push(`${n} does not carry the label ${spec.machines.label.key}=${spec.machines.label.value}`)
+  for (const n of [...psNodes, ...safekeepers.map((s) => s.node)]) if (n && !machines.includes(n) && !keeperOutside.includes(n)) errors.push(`${n} does not carry the label ${spec.machines.label.key}=${spec.machines.label.value}${psNodes.includes(n) ? (gone.includes(n) ? ' (it is not in the cluster any more: name another machine for this pageserver, or label one the platform may use)' : " (a pageserver's data is on it, so it is not moved while the machine is in the cluster: label it again, or, if the machine is lost for good, delete its Node: kubectl delete node " + n + ')') : ''}`)
   if (controller && !machines.includes(controller) && controller !== ctlOutside) errors.push(`${controller} does not carry the label ${spec.machines.label.key}=${spec.machines.label.value}`)
   return errors.length ? { errors: [...new Set(errors)] } : { placements: { pageservers, safekeepers, controller } }
 }

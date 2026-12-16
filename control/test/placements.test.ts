@@ -12,7 +12,7 @@ const spec = (extra: Record<string, unknown> = {}) => {
   if ('errors' in checked) throw new Error(checked.errors.join('; '))
   return checked.spec
 }
-const choose = (extra: Record<string, unknown>, machines: string[], kept: Partial<Placements> = {}) => choosePlacements(spec(extra), machines, kept)
+const choose = (extra: Record<string, unknown>, machines: string[], kept: Partial<Placements> = {}, gone: string[] = []) => choosePlacements(spec(extra), machines, kept, {}, gone)
 const placed = (r: ReturnType<typeof choosePlacements>): Placements => { if ('errors' in r) throw new Error(r.errors.join('; ')); return r.placements }
 const errors = (r: ReturnType<typeof choosePlacements>): string[] => { if (!('errors' in r)) throw new Error('chosen, not refused'); return r.errors }
 
@@ -82,9 +82,10 @@ describe('a kept placement whose machine has left the platform', () => {
     expect(placed(choose(named, ['m1', 'm2'], kept)).safekeepers.map((x) => x.node)).toEqual(['m1', 'm2', 'mac'])
     expect(placed(choose(named, ['m1', 'm2', 'm3'], { ...kept, safekeepers: [{ id: 12, node: 'm2' }, { id: 13, node: 'm1' }, { id: 14, node: 'm3' }] })).safekeepers.map((x) => x.node)).toEqual(['m2', 'm1', 'm3'])
   })
-  test('a pageserver\'s kept machine that has left is still refused: its data is there', () => {
+  test('a pageserver\'s kept machine that has left the label but is still in the cluster is refused, and the refusal says what to do if it is lost', () => {
     const r = choose({ ...KEEPER, ...OUTSIDE }, ['m1', 'm3'], kept)
     expect(errors(r).join(' ')).toContain('m2 does not carry the label')
+    expect(errors(r).join(' ')).toContain('kubectl delete node m2')
   })
   test('a platform on its first choice, with machines enough, is as before', () => {
     const p = placed(choose({}, ['m1', 'm2', 'm3']))
@@ -105,5 +106,46 @@ describe('the control layer on named machines outside the platform\'s', () => {
     const r = errors(choose({ control: { outside: { machines: ['cp', 'm3'] } } }, ['m1', 'm2', 'm3'])).join(' ')
     expect(r).toContain('control.outside.machines: m3 carries the label')
     expect(r).not.toContain('cp carries')
+  })
+})
+
+describe('a pageserver\'s machine gone from the cluster', () => {
+  const two = { pageservers: [{ id: 1, node: 'm1' }, { id: 2, node: 'm2' }], controller: 'm3' }
+  test('with spread none the pageserver goes to the first labelled machine, its zone the name of the machine it was registered under', () => {
+    const p = placed(choose({ spread: 'none' }, ['m2', 'm3'], { pageservers: [{ id: 1, node: 'm1' }], controller: 'm1' }, ['m1']))
+    expect(p.pageservers).toEqual([{ id: 1, node: 'm2', zone: 'm1' }])
+    expect(p.controller).toBe('m2')
+  })
+  test('with spread machines it goes to a free machine, never the controller\'s, and the other pageserver stays', () => {
+    const p = placed(choose({}, ['m2', 'm3', 'm4'], two, ['m1']))
+    expect(p.pageservers).toEqual([{ id: 1, node: 'm4', zone: 'm1' }, { id: 2, node: 'm2' }])
+    expect(p.controller).toBe('m3')
+  })
+  test('with no free machine it is refused with the rule, never put on the controller\'s or the other pageserver\'s', () => {
+    expect(errors(choose({}, ['m2', 'm3'], two, ['m1'])).join(' ')).toContain('the controller may not run beside a pageserver (m3)')
+  })
+  test('a zone already recorded stays through any number of moves', () => {
+    const p = placed(choose({ spread: 'none' }, ['m3'], { pageservers: [{ id: 1, node: 'm2', zone: 'm1' }] }, ['m2']))
+    expect(p.pageservers).toEqual([{ id: 1, node: 'm3', zone: 'm1' }])
+  })
+  test('a machine that is not gone moves nothing, whatever the labelled machines are', () => {
+    const p = placed(choose({}, ['m1', 'm2', 'm3', 'm4'], two, []))
+    expect(p.pageservers).toEqual(two.pageservers)
+  })
+  test('named machines replace the gone one; a kept one that is not gone wins over its name', () => {
+    const named = { pageservers: { count: 2, machines: ['m1', 'm4'] } }
+    expect(placed(choose(named, ['m1', 'm2', 'm3', 'm4'], two, ['m2'])).pageservers).toEqual([{ id: 1, node: 'm1' }, { id: 2, node: 'm4', zone: 'm2' }])
+    expect(placed(choose(named, ['m1', 'm2', 'm3', 'm4'], two, [])).pageservers).toEqual(two.pageservers)
+  })
+  test('a pageserver placed for the first time gets a zone of its own, or the Platform\'s; a legacy placement keeps none', () => {
+    expect(placed(choose({}, ['m1', 'm2', 'm3'])).pageservers.map((x) => x.zone)).toEqual(['pageserver-1', 'pageserver-2'])
+    expect(placed(choose({ pageservers: { count: 2, zones: ['a', 'b'] } }, ['m1', 'm2', 'm3'])).pageservers.map((x) => x.zone)).toEqual(['a', 'b'])
+    expect(placed(choose({}, ['m1', 'm2', 'm3'], two)).pageservers).toEqual(two.pageservers)
+    // one added to a platform whose placements have no zone: its own, the others unchanged
+    expect(placed(choose({ pageservers: { count: 3 } }, ['m1', 'm2', 'm3', 'm4'], two)).pageservers).toEqual([...two.pageservers, { id: 3, node: 'm4', zone: 'pageserver-3' }])
+  })
+  test('zones are as many as the pageservers and none twice', () => {
+    expect(() => spec({ pageservers: { count: 2, zones: ['a'] } })).toThrow('names 1 zones for 2 pageservers')
+    expect(() => spec({ pageservers: { count: 2, zones: ['a', 'a'] } })).toThrow('named twice')
   })
 })

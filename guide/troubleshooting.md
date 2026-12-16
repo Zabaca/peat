@@ -127,8 +127,19 @@ platform machines: with one of the two lost and a witness down, two of the four 
 Kubernetes' own eviction replaces the databases after about a minute, and the control layer's declaration follows when the witness
 answers again. With three platform machines a witness that is down never holds a declaration back. A platform machine
 deleted from the cluster for good takes its placement with it: the next pass of the operator chooses it again (a keeper's slot goes
-to the outside keeper machine, and no keeper starts, stops or moves because of it), and a pageserver's machine that has left is still
-refused, as its data was there.
+to the outside keeper machine, and no keeper starts, stops or moves because of it), and a pageserver on it, and the storage controller
+and the broker if they were there, are placed on another machine of the platform at once.
+
+**A machine that is lost for good.** Tell the platform so one way: `kubectl delete node <machine>`. Label the machine that takes its
+place (`kubectl label node <machine> peat.zabaca.com/machine=true`), unless one is already labelled and free. The pageserver is then made
+again on it, registers as the same pageserver, and reads its databases back from the store; the event `MovedOffLostMachine` on the Platform
+says what was moved, and `peat status` reads Ready when every piece is ready. Nothing is edited by hand. A machine that is only
+unreachable or rebooting is not moved from: its Node is still there. A machine whose label was taken off but whose Node is there is
+refused (a pageserver may still be running on it), and the status says to delete the Node if it is lost. If the machine comes back
+after its Node was deleted, it is harmless: nothing is placed on it, and the new pageserver's generations fence out any process of the old
+one. The safekeepers are not part of this: a member on the lost machine is replaced by the control layer as for any lost safekeeper. A
+one-machine platform (`spread none`) has every member there, and loses the log of the last minutes with them: its databases come back as
+of the pageserver's last upload to the store (see "When every safekeeper is lost" in the control layer's README).
 
 With the control layer on machines of its own (`spec.control.outside`, [how it works](how-it-works.md#the-control-layer-on-machines-of-its-own)),
 the loss of one of those machines leaves its pod waiting for it and the other pod acting: `peat status` reads the control layer as 1 of
