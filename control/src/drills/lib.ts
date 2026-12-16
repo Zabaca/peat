@@ -146,6 +146,17 @@ export function diffSnapshots(a: Snapshot, b: Snapshot, o: { platform: readonly 
 // ---- the context a drill runs in
 
 export interface Placement { attached: number; secondary: number[] }
+/**
+ * Whether the platform should hold a secondary copy of each tenant: it should when the storage controller lists two pageservers or more, and it cannot when it lists one (a `spread: none` platform has one pageserver, and a
+ * secondary needs another to sit on). An unreadable count (null) is read as "should", so the check stays as strict as it was wherever it cannot tell.
+ */
+export const secondaryExpected = (pageservers: number | null): boolean => pageservers === null || pageservers >= 2
+/** The known-good-state check's line for a tenant's placement, and whether it passes: a tenant with no secondary fails where the platform should hold one, and reads plainly where it cannot. */
+export function placementLine(db: string, p: Placement, pageservers: number | null): { line: string; ok: boolean } {
+  if (p.secondary.length > 0) return { line: `tenant ${db} attached ${p.attached}, secondary ${p.secondary.join(',')}`, ok: true }
+  if (secondaryExpected(pageservers)) return { line: `tenant ${db} attached ${p.attached}, secondary none (the platform has ${pageservers ?? 'an unknown number of'} pageservers: it should hold one)`, ok: false }
+  return { line: `tenant ${db} attached ${p.attached}, no secondary (one pageserver: there is none to hold one)`, ok: true }
+}
 export interface PodInfo { name: string; node: string; ip: string; ready: boolean }
 export interface Ctx {
   readonly g: Guard
@@ -184,6 +195,8 @@ export interface Ctx {
   /** Has the attached pageserver uploaded everything of the database's timeline (remote_consistent_lsn = last_record_lsn)? */
   flushed(db: string): Promise<boolean>
   waitReady(ns: string, selector: string, seconds: number): Promise<boolean>
+  /** How many pageservers the storage controller lists (null when it cannot be read). */
+  pageserverCount(): Promise<number | null>
   /** Alerts firing or pending now: names with their state. */
   alerts(): Promise<{ name: string; state: string }[]>
   /** The drill's own result rows, written to its record. */
@@ -322,6 +335,9 @@ export class LiveCtx implements Ctx {
     const end = this.g.now() + seconds * 1000
     for (;;) { const p = await this.pods(ns, selector).catch(() => []); if (p.length > 0 && p.every((x) => x.ready)) return true; if (this.g.now() > end) return false; await this.g.sleep(3000) }
   }
+  async pageserverCount() {
+    try { return ((await this.g.storage('admin', `http://storage-controller.${this.n.namespace}.svc:1234/control/v1/node`)) as unknown[]).length } catch { return null }
+  }
   async alerts() {
     if (!this.g.settings.prometheus) return []
     const j = await this.g.monitoringGet('prometheus', '/api/v1/alerts')
@@ -369,15 +385,18 @@ export class LiveCtx implements Ctx {
     }
     const gw = await this.pods(this.n.gatewayNamespace, 'app=peat-gateway')
     lines.push(`gateways: ${gw.map((g) => `${g.name}${g.ready ? '' : ' NOT READY'}`).join(' ')}`); if (gw.length < 1 || gw.some((g) => !g.ready)) ok = false
+    let pageservers: number | null = null
     try {
       const nodes = await this.g.storage('admin', `http://storage-controller.${ns}.svc:1234/control/v1/node`)
+      pageservers = (nodes as any[]).length
       lines.push(`storage controller nodes: ${(nodes as any[]).map((n) => `${n.id}:${n.availability}/${n.scheduling}`).join(' ')}`)
       if ((nodes as any[]).some((n) => n.availability !== 'Active' || n.scheduling !== 'Active')) ok = false
     } catch (e) { lines.push(`storage controller: UNREACHABLE (${e})`); ok = false }
     try {
       const { tenant, timeline } = await this.dbInfo(DB)
       const pl = await this.placement(tenant)
-      lines.push(`tenant ${DB} attached ${pl.attached}, secondary ${pl.secondary.join(',') || 'none'}`); if (pl.secondary.length === 0) ok = false
+      const pLine = placementLine(DB, pl, pageservers)
+      lines.push(pLine.line); if (!pLine.ok) ok = false
       // the safekeepers are the ones the controller lists as Active (a replaced one has a new id)
       const sks = await this.g.storage('admin', `http://storage-controller.${ns}.svc:1234/control/v1/safekeeper`).catch(() => [] as any[])
       const active = (sks as any[]).filter((x) => x.scheduling_policy === 'Active')

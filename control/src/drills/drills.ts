@@ -4,7 +4,7 @@
 // is an index-only scan the compute keeps in memory and never asks the pageserver), "the store unreachable" is a NetworkPolicy taken off
 // the storage pods' egress (the store itself is never touched), a machine cut is the installer's own command (as a power cut does) and is
 // started again by the guard's undo log, and a lost safekeeper is replaced by the control layer's own automation (`/sk-replace`).
-import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, READER_SQL, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, loop, median, pgbenchTps, settled, type Ctx } from './lib'
+import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, READER_SQL, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, loop, median, pgbenchTps, secondaryExpected, settled, type Ctx } from './lib'
 import { RESTORED_CLUSTER } from './guard'
 
 /** `memMb` and `buffers` are the buffers drill's: the database's memory in MB (4096) and the buffer sizes in MB it is measured at (128, a quarter and a half of the memory; the first is the one the others are compared with). */
@@ -18,9 +18,17 @@ export interface DrillSpec {
   /** Cuts a machine, the store or loads the uplink: must be clear of the install's quiet hours. */
   clear: boolean
   machineCut: boolean
+  /** Needs a second pageserver, because what it measures is a tenant's failover to its secondary: it refuses to start on a platform with one pageserver (`secondaryGate`), saying so. Every other drill runs on one. */
+  needsSecondary?: boolean
   /** The alerts this drill is testing (an alert drill: they are left out of the silence, seen active in Alertmanager and, unless `notify`, silenced then) and whether the tested alert is let through to the install's receivers. */
   alerts?: { tested: string[]; notify: boolean }
   run(c: Ctx, o: Opts): Promise<void>
+}
+
+/** The refusal for a drill that needs a second pageserver on a platform that has one (null: it may run). */
+export function secondaryGate(spec: Pick<DrillSpec, 'name' | 'needsSecondary'>, pageservers: number | null): string | null {
+  if (!spec.needsSecondary || secondaryExpected(pageservers)) return null
+  return `${spec.name} measures a failover to a secondary pageserver, and this platform has ${pageservers}: there is none to fail over to. Nothing was changed. The drills that do not need a second pageserver run here.`
 }
 
 /** The wipes and the restore wipe whole volumes, losing whatever has not reached the store, of EVERY database on the platform: they refuse while the control layer lists one that is not a drill's own. (The drills delete their own databases through the control layer, and the storage then deletes those timelines' objects in the store; no other database's object is touched.) */
@@ -96,7 +104,7 @@ const podDrills: DrillSpec[] = [
     run: (c) => failureDrill(c, { clientNode: clientMachine, fault: async (i) => { await c.g.killPod(c.g.names.namespace, ps(i.attached)) } }),
   },
   {
-    name: 'ps-hold', group: 'pod', title: 'the attached pageserver killed and held down 240 s: does the controller fail over to the secondary, and how', minutes: 9, clear: false, machineCut: false,
+    name: 'ps-hold', group: 'pod', title: 'the attached pageserver killed and held down 240 s: does the controller fail over to the secondary, and how', minutes: 9, clear: false, machineCut: false, needsSecondary: true,
     run: (c) => failureDrill(c, { clientNode: clientMachine, fault: async (i) => { await c.g.killPod(c.g.names.namespace, ps(i.attached)); await c.g.holdDown(c.g.names.namespace, 'statefulset', `pageserver-w${i.attached}`, 240); c.note(`attached/secondary at the end of the hold: ${JSON.stringify(await c.placement(i.tenant))}`) } }),
   },
   {
