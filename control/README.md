@@ -346,6 +346,60 @@ is `guide/rollover.md`; this is how it keeps one writer.
 - **Drills** may inject a fault into a rollover of their own database: the control layer's own environment variable `ROLLOVER_DRILL_FAULT` (`<database>=<fault>`, set on its Deployment by the drills'
   guard and put back by its undo log; `standby-stuck`, `promote`, `crash-preparing`, `crash-after-terminate`), honoured only for a database named `drill*`. Nothing in a Database object turns a fault on.
 
+### The control layer's records, copied into the store
+
+The control layer's own records are Kubernetes objects of the platform namespace: a ConfigMap `db-<name>` for each database (its tenant, timeline,
+port and the database it was made from), `port-<n>` (a gateway port claimed), `held-<name>-<timeline>` (a deleted database's data kept for its hold),
+`recovered-<timeline>` and `restored-<timeline>` (where a recovered or restored timeline begins: a restore to a moment before a recovery reads them)
+and the login Secrets `db-<name>-login`. A cluster lost with its etcd would lose them, and with them the names, ports and logins of every database whose data
+is safe in the store. So the acting control layer keeps a copy of them in the store, in the safekeepers' bucket and folder under `control-records/records.json`, one
+document written again within about ten seconds of a change (and every ten minutes whether or not one came), whole.
+
+- **A failed copy is seen, never felt.** The copy is its own loop; a store that does not answer, a refusal or an unreadable cluster is a state (`GET /records-copy`
+  on the control pod's loopback: `state`, `message`, `lastWrittenAt`, `failures`) and the metrics `peat_control_records_copy_ok` (0 when the last pass
+  did not write or find the copy current), `peat_control_records_copy_blocked` (1 for the three states below that wait for a person),
+  `peat_control_records_copy_failures_total`, `peat_control_records_copy_age_seconds` (-1 before the first write) and `peat_control_records_copy_logins_left_out`,
+  from the acting pod. No database operation waits for it or fails with it.
+- **Logins are not in it in plain.** A password is sealed with AES-256-GCM under a key derived (HKDF-SHA256) from the platform's auth private key, the one the control layer
+  signs with, and is bound to the login's name and tenant. Whoever reads the bucket alone reads no password and no key. The key survives the cluster only if it is
+  kept: name a Secret in `keys.authSecret` (and one in `keys.caSecret`, so that clients' `peat-ca` stays valid) from the day the platform is made, and keep their content
+  outside the cluster, where the store's own credentials are. A platform whose keys were made anew by the operator cannot open the old logins: its restore brings back
+  every record and lists the logins to supply (below). A control layer that cannot read its key writes no login at all and says how many it left out.
+- **Whose copy it is.** The cluster has an origin, a random id in the ConfigMap `peat-records-origin` made by the first pass of a control layer on it, and the copy names the origin that
+  wrote it. The writer never overwrites a copy of another origin that holds records: a new, empty platform on an old bucket writes nothing, and says
+  `foreign` (`peat_control_records_copy_blocked 1`). It does not write a copy with no records over one that holds some either, until it has seen records in the cluster itself
+  (`held-back`: a cluster whose objects were all lost, or a pod started before a restore), and it never writes over a copy it cannot read (`unreadable`). The way on from
+  each is the restore below, or, for a copy that is meant to go, `POST /records-copy/take-over?replace=<n>` with the count of records and logins the state shows
+  (a wrong count changes nothing; the old copy is kept under `control-records/replaced/`).
+- **What it does not hold:** the Database objects' own settings (a Database object is made again from its record by `POST /records/copy`, with the defaults; apply your own Database objects from where you keep them), the
+  `pooler-login` master secret (made anew; the pooled lookups are made again by the control layer), the platform's keys and CA, and anything in the storage controller (its records
+  have their own copy: [the storage controller's records](../storage_controller/kubernetes/README.md#the-copy-in-the-bucket)).
+
+### The whole cluster lost
+
+The store (the bucket) survives and the kept Secrets (`keys.authSecret`, `keys.caSecret`, the store's credentials) and the Platform file are kept outside the cluster. Everything else
+is rebuilt from the bucket, in this order. Use the same cluster and node names where you can: a pageserver's registration names the machine it ran on (the node name), and a rebuilt cluster with other node names needs that record changed by hand.
+
+1. **A new cluster, the same Platform.** Install the operator, make the platform namespace and put the kept Secrets in it, the store's credentials Secret too, and apply the Platform with the same
+   `objectStore` (bucket, endpoint, region) and the same `keys`. Do not apply any Database object yet. The storage controller refuses to start, saying that the records in the namespace are empty
+   and the copy in the bucket is not: that is the next step.
+2. **The storage controller's records.** Scale the operator, the storage controller and the pageservers to zero, and run `storcon_records` from a pod made of the storage image under the
+   storage controller's account (the label `app=storage-controller`, for its network policy): `scan-generations`, then `restore --to kubernetes --assume-stopped --accept-silent-safekeepers`
+   (the flags and what they check are in [the tool's page](../storage_controller/kubernetes/README.md#the-copy-tool); the old controller's pod address and every safekeeper's disk went with
+   the cluster, which is what the last two flags say). Delete the pod and scale the operator back; the controller and the pageservers start, and the pageservers attach from the store.
+3. **The old safekeepers.** The restored records still name the lost members, and no StatefulSet exists for them, so the seeding of new ones waits until each is retired:
+   `POST /sk/<id>/decommission?force=1` for each (the first answer says why `force` is needed: nobody answers). The control layer then makes three new members.
+4. **The control layer's records.** On the acting control pod, `POST /records-copy/restore?dry=1` says what would come back (the copy's time, the records by kind, the logins that open and the ones that do not); `POST /records-copy/restore` writes
+   them. It refuses, and writes nothing, when the cluster already holds any record or login (a database made, a port claimed), when the bucket holds no copy and when the copy cannot be read; a write that fails part way takes back what it wrote, so it can be asked again.
+   The cluster becomes the copy's origin, so the same copy goes on being kept. With the same keys every login opens. With keys made anew the answer lists `loginsToSupply`: each of
+   those databases is back with no login, and it does not start until one exists: `kubectl -n <platform namespace> create secret generic db-<name>-login --from-literal=password=<the password>`
+   (the password the application holds, to keep it working; any other, and the applications are given the new one), then `kubectl annotate` it with `peat.zabaca.com/tenant=<the tenant the answer shows>`.
+5. **The Database objects.** Make the namespaces the databases lived in (a record names its namespace, and a copy into a namespace that is not there is refused, listed, and the rest go on). `POST /records/copy` makes a Database object for each record (the settings are the defaults), or apply yours: a Database object whose record is there attaches to the same data.
+6. **Each database, under its own name:** `POST /db/<name>/recover` (`?dry=1` first). The recovery point is the pageserver's last upload to the store (see the loss window in the safekeepers' section above); a
+   restore to a moment before an earlier recovery works, since the recovery marks came back.
+
+Clients keep their connection string; they verify the certificate against `peat-ca`, which is the same authority only when `keys.caSecret` named a kept Secret.
+
 ## Install on a real cluster
 
 To try Peat on a laptop first, run `examples/try-it.sh` (about two minutes; the root README says what it needs). The same install as a step-by-step guide is [the guide](../guide/install.md); this section is the reference. For a real cluster:
