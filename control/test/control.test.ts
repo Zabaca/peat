@@ -690,7 +690,7 @@ describe('the safekeepers: closing, seeding, moving, deciding', () => {
     expect(loop).toContain('const busy = await replacementOpen()')
     expect(loop).toContain('const busy = await replacementOpen()')
     expect(control).toContain('databaseAction(o, all, { replacementOpen: busy, records })')
-    expect(control.match(/'peat-sk-open': 'true'/g)?.length).toBe(2) // the lost mark and the replacement mark
+    expect(control.match(/'peat-sk-open': 'true'/g)?.length).toBe(3) // the lost mark (a refused empty disk, a machine whose Node is gone) and the replacement mark
   })
 
   test('decommissioning a safekeeper is an operator route: no caller class lists it, and a member that answers is refused', () => {

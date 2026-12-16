@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { otherReplacementOpen, recoverDecision, recoveryWaitingFor, topUpPlan, type MemberProbe, type ReplacementMark } from '../src/storage-spec'
+import { machineGone, otherReplacementOpen, recoverDecision, recoveryWaitingFor, topUpPlan, type MemberProbe, type ReplacementMark } from '../src/storage-spec'
 import { controlSource } from './control-source'
 
 /**
@@ -90,5 +90,29 @@ describe('a recovery asked too early says what it waits for', () => {
     expect(recoverDecision({ mode: 'primary', probes: [probe(1, 'silent'), probe(4, 'unknown')], replacementOpen: null, waitingFor }).why).toContain('Waiting for:')
     expect(recoverDecision({ mode: 'primary', probes: [probe(4, 'unknown'), probe(5, 'unknown'), probe(6, 'unknown')], replacementOpen: 'the replacement of safekeeper 1 is not closed', waitingFor }).why).toContain('Waiting for:')
     expect(recoverDecision({ mode: 'primary', probes: [probe(4, 'unknown'), probe(5, 'unknown'), probe(6, 'unknown')], replacementOpen: null, waitingFor }).allow).toBe(true)
+  })
+})
+
+describe('a member pinned to a machine whose Node is gone is lost and replaced with no hand edit', () => {
+  const now = 1_000_000
+  test('only a Node that has been absent (a 404) for the whole bound counts as gone', () => {
+    expect(machineGone({ nodeStatus: 404, now, afterS: 60 })).toEqual({ gone: false, absentSince: now }) // first look: the run begins
+    expect(machineGone({ nodeStatus: 404, absentSince: now - 30_000, now, afterS: 60 })).toEqual({ gone: false, absentSince: now - 30_000 })
+    expect(machineGone({ nodeStatus: 404, absentSince: now - 61_000, now, afterS: 60 }).gone).toBe(true)
+  })
+  test('a machine that is unreachable, rebooting, NotReady or only without its label is still a Node: never gone, and a Node that returns ends the run', () => {
+    expect(machineGone({ nodeStatus: 200, absentSince: now - 600_000, now, afterS: 60 })).toEqual({ gone: false })
+    expect(machineGone({ nodeStatus: 500, absentSince: now - 600_000, now, afterS: 60 }).gone).toBe(false) // a failed read says nothing
+    expect(machineGone({ nodeStatus: null, absentSince: now - 600_000, now, afterS: 60 }).gone).toBe(false) // a read that did not come back keeps the run, and decides nothing
+  })
+  test('the control layer reads the Node by name (a removed label leaves it there), marks the member lost like one that refused, and the existing loop replaces it', () => {
+    const fn = control.slice(control.indexOf('async function markMembersOnGoneMachines'), control.indexOf('/** The machine a safekeeper\'s pod is on'))
+    expect(fn).toContain('/api/v1/nodes/${encodeURIComponent(machine)}')
+    expect(fn).not.toContain('labelSelector')
+    expect(fn).toContain('peat-sk-lost')
+    expect(fn).toContain('machineGone(')
+    expect(control).toContain('await markMembersOnGoneMachines(list.json as any[])')
+    // the pod of a machine that went is removed with it: the StatefulSet's own pin is read then
+    expect(control).toContain("nodeSelector?.['kubernetes.io/hostname']")
   })
 })

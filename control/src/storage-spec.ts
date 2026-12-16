@@ -403,6 +403,17 @@ export function recoveryWaitingFor(o: { target: number; members: { id: number; a
   return parts.join('; ') || 'nothing is known to be missing: ask again'
 }
 
+/**
+ * Whether the machine a member is pinned to is gone: the cluster has no Node of that name (a 404), and has had none for `afterS` seconds (a machine that comes back registers its Node again within seconds, and a
+ * read that fails any other way says nothing). A machine that is only unreachable, rebooting or NotReady is still a Node; one whose platform label was removed is still a Node: neither is gone. The rule is the one the
+ * operator applies to a pageserver's kept machine (a deleted Node is the one way to say a machine is lost). `absentSince` is when the 404 was first seen in an unbroken run (ms), if it was.
+ */
+export function machineGone(o: { nodeStatus: number | null; absentSince?: number; now: number; afterS: number }): { gone: boolean; absentSince?: number } {
+  if (o.nodeStatus !== 404) return o.nodeStatus === null ? { gone: false, absentSince: o.absentSince } : { gone: false }
+  const since = o.absentSince ?? o.now
+  return { gone: o.now - since >= o.afterS * 1000, absentSince: since }
+}
+
 /** What an operator's decommission asks about each OTHER member when nothing answers: a lost-disk mark (its pod refused to start empty), whether its pod is Running on a Ready node, and whether it was still silent after a minute. */
 export interface MemberEvidence { lostMark: boolean; podRunningOnReadyNode: boolean; silentAfterWait: boolean }
 /** Silence is not evidence: a box reboot, or a blip on the control pod, silences every member. A total loss is shown only when each other member carries a lost-disk mark, or its pod is Running on a Ready node and is still silent after a minute. */

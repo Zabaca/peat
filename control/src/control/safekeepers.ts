@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): the safekeepers: owned, replaced and seeded by this layer.
-import { closeDecision, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
+import { closeDecision, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, machineGone, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
 import { GROUP } from '../names'
 import { CONTROL_URL, KEEPER, KEEPER_LABEL, KEEPER_MACHINES, KEEPER_PLACEMENT, NS, PLACEMENT, S3_PREFIX, SK_RESOURCES, SK_SECRETS, SK_SUFFIX, SK_VOLUME, SK_VOLUME_CREATE, SK_ZONE_LABEL, SPREAD } from './config'
 import { kube, ok, scoped, storcon } from './cluster'
@@ -45,6 +45,33 @@ export const skStatefulSet = (id: number, node: string) => {
   })
   if (RELEASE) o.metadata.annotations = { ...(o.metadata.annotations ?? {}), [`${GROUP}/release`]: RELEASE }
   return o
+}
+/** The machine a member is pinned to: its pod's (placed or waiting), else its StatefulSet's template (a pod the cluster removed with its machine is made again from it), or null. */
+async function memberMachine(id: number): Promise<string | null> {
+  const m = await skMachine(id)
+  if (m) return m
+  const s = await kube('GET', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${id}`)
+  return s.status === 200 ? ((s.json?.spec?.template?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? null) as string | null) : null
+}
+/**
+ * A member whose machine's Node is gone (deleted: the one way to say a machine is lost) stays Pending on it for ever, and nothing says it is lost (its pod never started, so it never refused an empty disk). It is marked
+ * lost like one that refused (`sk-lost-<id>`), and the loop below replaces it on an allowed machine and lets a person retire it, with no hand edit of its selectors. A machine that is unreachable, rebooting, NotReady, or whose label
+ * was removed is still a Node and is never marked (`machineGone`).
+ */
+const NODE_GONE_S = Number(process.env['SK_NODE_GONE_S'] ?? '60')
+const nodeAbsent = new Map<string, number>()
+async function markMembersOnGoneMachines(list: any[]) {
+  for (const sk of list) {
+    if (sk.scheduling_policy !== 'Active') continue
+    const machine = await memberMachine(sk.id)
+    if (!machine) continue
+    const n = await kube('GET', `/api/v1/nodes/${encodeURIComponent(machine)}`).catch(() => null)
+    const v = machineGone({ nodeStatus: n ? n.status : null, absentSince: nodeAbsent.get(machine), now: Date.now(), afterS: NODE_GONE_S })
+    if (v.absentSince === undefined) nodeAbsent.delete(machine); else nodeAbsent.set(machine, v.absentSince)
+    if (!v.gone) continue
+    const made = await kube('POST', `/api/v1/namespaces/${NS}/configmaps`, { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `sk-lost-${sk.id}`, namespace: NS, labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: String(sk.id), at: new Date().toISOString(), why: `the machine ${machine} is gone (its Node is deleted)` } })
+    if (made.status < 300) console.log(`sk-replace: safekeeper ${sk.id} is pinned to ${machine}, whose Node is gone: marked lost`)
+  }
 }
 /** The machine a safekeeper's pod is on (or pinned to while it waits), or null when it has no pod. */
 export async function skMachine(id: number): Promise<string | null> {
@@ -181,6 +208,7 @@ export async function skWatch() {
       }
     }
   }
+  await markMembersOnGoneMachines(list.json as any[]).catch((e) => console.log(`sk-replace: machines of the members: ${e}`))
   // a safekeeper that refused to start empty (the guard above) left a mark: it is lost now, whatever its pod does
   if (!skJob) {
     const marks = await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-sk-lost`)

@@ -281,6 +281,9 @@ each one wrote and the pageservers uploaded to the store is kept; what was writt
 1. The control layer's replacement job makes a new member for each lost one (it does so before anything else, one job at a time, a
    few seconds each), so three new members usually exist by the time a person looks; it then keeps the lost members and says
    "done with unknowns": it never accepts a total loss by itself. A job that ended that way holds back no other member's job.
+   A member pinned to a machine whose Node was deleted (the way to say a machine is lost) is marked lost after a minute and replaced the
+   same way, with no edit of its selectors (`sk-replace: ... whose Node is gone`); a machine that is only unreachable or rebooting,
+   or whose label was removed with the Node still there, is never treated so.
 2. A person checks that the loss is real before retiring anything: every lost member's machine has its data disk mounted where the
    Platform's safekeeper `hostPath` points (on Talos, `talosctl -n <machine> mounts` or `talosctl -n <machine> get mountstatus`;
    elsewhere `findmnt <path>` or `df <path>` on the machine). A member that restarted on an empty folder because its disk was not
