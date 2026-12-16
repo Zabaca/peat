@@ -133,10 +133,7 @@ const server = Bun.serve({
       const rec = path.match(/^\/db\/([a-z][a-z0-9-]{0,30})\/recover$/)
       if (req.method === 'POST' && rec) {
         // a real call runs on the acting control layer only (as a move does): two pods would each make a timeline, since the guard against a second call is in one pod's memory
-        const dry = url.searchParams.get('dry') === '1'
-        const refused = dryRefusal(path, url.searchParams.has('dry'))
-        if (refused) return json({ error: refused.error }, refused.status)
-        if (!isLeader && !(dry && path === '/records-copy/restore')) {
+        if (!isLeader && url.searchParams.get('dry') !== '1') {
           const lease = await kube('GET', `/apis/coordination.k8s.io/v1/namespaces/${NS}/leases/peat-control-leader`)
           return json({ error: `this pod is not the acting control layer: call the pod that holds the lease, ${lease.json?.spec?.holderIdentity ?? 'unknown'}` }, 409)
         }
