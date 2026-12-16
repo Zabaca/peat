@@ -580,17 +580,53 @@ export function lsnValue(t: string | null | undefined): bigint | null {
 export interface PageserverTimeline { remote_consistent_lsn?: string; remote_consistent_lsn_visible?: string; last_record_lsn?: string; ancestor_lsn?: string | null }
 /**
  * Where the new timeline branches off the old: the pageserver's last UPLOADED record (`remote_consistent_lsn_visible`, which has no gap on an idle timeline; else `remote_consistent_lsn`), never `last_record_lsn`: what the
- * pageserver holds only in memory is lost if it restarts, and the safekeepers that would replay it are gone. `unuploadedBytes` is how far the pageserver's last record is ahead of it (what a wait for the pageserver's own
- * flush, up to the checkpoint timeout, would still save); the position must not be behind the timeline's own branch point (the pageserver refuses a branch there).
+ * pageserver holds only in memory is lost if it restarts, and the safekeepers that would replay it are gone. `heldBytes` is how far the pageserver's last record is ahead of it: a real number, and only a floor for the loss (a
+ * wait for the pageserver's own flush, up to the checkpoint timeout, would still save it). It is 0 on a pageserver that was just attached from the store, which holds nothing past the upload because it lost whatever it had, not
+ * because nothing was written: 0 never means nothing was lost (`recoveryLoss`). The position must not be behind the timeline's own branch point (the pageserver refuses a branch there).
  */
-export function recoveryPoint(info: PageserverTimeline): { ok: true; lsn: string; unuploadedBytes: number } | { ok: false; why: string } {
+export function recoveryPoint(info: PageserverTimeline): { ok: true; lsn: string; heldBytes: number } | { ok: false; why: string } {
   const usable = [info.remote_consistent_lsn_visible, info.remote_consistent_lsn].find((x) => { const v = lsnValue(x); return v !== null && v > 0n })
   if (!usable) return { ok: false, why: 'the pageserver reports no uploaded position for the timeline (remote_consistent_lsn is 0/0 or missing)' }
   const at = lsnValue(usable)!
   const branch = lsnValue(info.ancestor_lsn)
   if (branch !== null && at < branch) return { ok: false, why: `the uploaded position ${usable} is behind the timeline's branch point ${info.ancestor_lsn}` }
   const last = lsnValue(info.last_record_lsn)
-  return { ok: true, lsn: usable, unuploadedBytes: last !== null && last > at ? Number(last - at) : 0 }
+  return { ok: true, lsn: usable, heldBytes: last !== null && last > at ? Number(last - at) : 0 }
+}
+
+/** The moment the pageserver's `get_timestamp_of_lsn` names (a JSON string in RFC 3339), or null when it names none (a 412 for a position before the first commit, an error, a timeout, anything that is not a date). */
+export function readReachesAt(answer: unknown): string | null {
+  if (typeof answer !== 'string' || answer === '' || Number.isNaN(Date.parse(answer))) return null
+  return answer
+}
+
+/**
+ * What a recovery tells about what it loses. The recovered data is the pageserver's last upload to the store; everything written after it is gone, and how much that was can never be known here: the pageserver that lost
+ * its disk does not know what it held, and the safekeepers that would are gone. So the amount is never given as a number that could read as "nothing" (the answer once said `unuploadedBytes: 0` while 31 to 46 s of
+ * acknowledged writes were lost). `atLeastBytes` is given only when the pageserver still held something past its upload (a real number, and a floor); `reachesAt` is the last commit's moment when the store can tell it.
+ */
+export interface RecoveryLoss { amount: 'unknown'; atLeastBytes?: number; note: string }
+export function recoveryLoss(point: { lsn: string; heldBytes: number }, reachesAt: string | null, dry: boolean): RecoveryLoss {
+  const to = reachesAt ? `the last commit at ${reachesAt} (log position ${point.lsn})` : `log position ${point.lsn} (the store could not tell the moment of it)`
+  const held = point.heldBytes > 0
+    ? ` At least ${point.heldBytes} bytes were still held in the pageserver's memory past it${dry ? `; asking again after the pageserver's next upload (within the checkpoint timeout) would save them` : ''}.`
+    : ''
+  return {
+    amount: 'unknown',
+    ...(held ? { atLeastBytes: point.heldBytes } : {}),
+    note: `The recovered data reaches ${to}. Everything written after that is lost, and how much that is cannot be known: a pageserver that lost its disk does not know what it held, and the safekeepers that would are gone.${held}`,
+  }
+}
+
+/** How long a call that needs the storage controller is asked again when it did not answer. */
+export const CONTROLLER_ASK_AGAIN_S = 30
+/** How long a call waits for the storage controller's list before it refuses (a controller that is down hangs the ask for the full minute of `storcon`). */
+export const CONTROLLER_ASK_MS = 5000
+/** The refusal of a call that reads the storage controller's list of safekeepers first, when the list did not come (no answer, or an answer that is not a list): it changes nothing, says what it waits for, and when to ask again. */
+export function controllerWait(answer: { status: number; json: unknown } | null): { allow: true; list: any[] } | { allow: false; why: string; waitingFor: string; retryAfterS: number } {
+  if (answer && answer.status === 200 && Array.isArray(answer.json)) return { allow: true, list: answer.json }
+  const seen = answer ? `it answered ${answer.status}` : `it gave no answer within ${CONTROLLER_ASK_MS / 1000} s`
+  return { allow: false, waitingFor: 'the storage controller to answer', retryAfterS: CONTROLLER_ASK_AGAIN_S, why: `the storage controller is not back (${seen}); nothing was changed. Waiting for: the storage controller to answer. Ask again in about ${CONTROLLER_ASK_AGAIN_S} s` }
 }
 
 /** A database's record as far as the recovery reads it. */

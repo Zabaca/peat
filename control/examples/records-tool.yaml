@@ -1,0 +1,26 @@
+# The pod the storage controller's records tool runs in (README, "A cluster lost", step 4). It is made of the storage image under the storage
+# controller's account, with the controller's label so that the controller's network policy lets it reach the store, and it holds the store's key.
+# Fill the two @...@ names and apply it; the tool's storage settings are not here, they go on its command line (the README gives them).
+#
+#   IMAGE=$(kubectl -n peat get deploy storage-controller -o jsonpath='{.spec.template.spec.containers[0].image}')
+#   STORE_SECRET=peat-store      # the Platform's objectStore.credentialsSecret
+#   sed -e "s|@IMAGE@|$IMAGE|" -e "s|@STORE_SECRET@|$STORE_SECRET|" examples/records-tool.yaml | kubectl apply -f -
+#
+# It sleeps for an hour; delete it when the restore is done (`kubectl -n peat delete pod records-tool`). Change `namespace` if the platform namespace is not `peat`.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: records-tool
+  namespace: peat
+  labels: { app: storage-controller }
+spec:
+  serviceAccountName: storage-controller
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: tool
+      image: "@IMAGE@"
+      command: [sleep, "3600"]
+      env:
+        - { name: AWS_ACCESS_KEY_ID, valueFrom: { secretKeyRef: { name: "@STORE_SECRET@", key: AWS_ACCESS_KEY_ID } } }
+        - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: "@STORE_SECRET@", key: AWS_SECRET_ACCESS_KEY } } }
