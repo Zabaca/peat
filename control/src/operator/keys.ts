@@ -181,7 +181,7 @@ export function suppliedCaProblems(given: { cert: string; key: string }, now: Da
     if (cert.validFromDate.getTime() > now.getTime()) out.push(`keys.caSecret: tls.crt is not valid until ${cert.validFromDate.toISOString()}`)
     if (cert.validToDate.getTime() < now.getTime()) out.push('keys.caSecret: tls.crt has expired')
   }
-  if (key && !signerOf(key)) out.push(`keys.caSecret: tls.key is a ${key.asymmetricKeyType}${key.asymmetricKeyDetails?.namedCurve ? ` (${key.asymmetricKeyDetails.namedCurve})` : ''} key, and ${SIGNING_KEYS} keys are the ones that can sign the databases' certificates`)
+  if (key && !signerOf(key)) out.push(`keys.caSecret: tls.key is a key of the kind ${key.asymmetricKeyType}${key.asymmetricKeyDetails?.namedCurve ? ` (${key.asymmetricKeyDetails.namedCurve})` : ''}, and ${SIGNING_KEYS} keys are the ones that can sign the databases' certificates`)
   if (cert && key && !cert.checkPrivateKey(key)) out.push('keys.caSecret: tls.key is not the key of tls.crt')
   return out
 }
@@ -220,7 +220,7 @@ export function newLeaf(ca: { certPem: string; keyPem: string }, dnsNames: strin
   if (dnsNames.length === 0) throw new Error('a certificate needs at least one name')
   const caKey = createPrivateKey(ca.keyPem)
   const signer = signerOf(caKey)
-  if (!signer) throw new Error(`the authority's key is a ${caKey.asymmetricKeyType} key: only ${SIGNING_KEYS} keys sign certificates here`)
+  if (!signer) throw new Error(`the authority's key is of the kind ${caKey.asymmetricKeyType}: only ${SIGNING_KEYS} keys sign certificates here`)
   const issuer = caFieldsOf(new X509Certificate(ca.certPem))
   const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
   const spki = publicKey.export({ format: 'der', type: 'spki' })

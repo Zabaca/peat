@@ -122,7 +122,7 @@ describe('a database certificate under an authority a person gave', () => {
     const key = privateKey.export({ format: 'pem', type: 'pkcs8' }) as string
     const ca = newCa()
     expect(() => newLeaf({ certPem: ca.certPem, keyPem: key }, ['orders.peat-db.svc'])).toThrow('ed25519')
-    expect(suppliedCaProblems({ cert: ca.certPem, key })[0]).toContain('keys.caSecret: tls.key is a ed25519 key')
+    expect(suppliedCaProblems({ cert: ca.certPem, key })[0]).toContain('keys.caSecret: tls.key is a key of the kind ed25519')
   })
 })
 
