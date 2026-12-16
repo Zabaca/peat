@@ -163,16 +163,16 @@ What survives is what reached the store: every database's data up to the pageser
 control layer's records and the storage controller's. What does not is anything written after that upload, and the keys and certificate authority unless they were kept
 outside the cluster. Three disasters, each with a checklist below (each command is the one to paste; `kubectl` points at the platform's cluster, and `peat` is the platform's namespace):
 
-| Disaster | Checklist | Seen in the lab (kind, one machine) |
+| Disaster | Checklist | Seen in the lab (kind, the default two pageservers and three keepers on separate machines, two databases) |
 |---|---|---|
-| The disks of the pageserver and the safekeepers are gone, the machine is back | [Disks lost](#disks-lost) | 39 s from the wipe to the first acknowledged write, under a steady writer |
-| A machine is gone for good | [A machine lost](#a-machine-lost) | 3 min 54 s from the machine's loss to the first write (replacements of the safekeepers, about 3 min of it); 211 s under a steady writer, with the operator's pod on the lost machine too |
-| The whole cluster is gone, the store and what was kept outside remain | [The whole cluster lost](#the-whole-cluster-lost) | 7 min 23 s from the first command to the first answered query, under other node names (5.5 min of it step 2, the pageserver's grace period) |
+| The disks of the pageserver and the safekeepers are gone, the machine is back | [Disks lost](#disks-lost) | 39 s from the wipe to the first acknowledged write, under a steady writer (a one-machine platform, an earlier run) |
+| A machine is gone for good | [A machine lost](#a-machine-lost) | 3 min 12 s from the machine's loss to the platform reading Ready again; writes stalled 26 s and lost no row (the machine held a pageserver, a control pod and one keeper) |
+| The whole cluster is gone, the store and what was kept outside remain | [The whole cluster lost](#the-whole-cluster-lost) | 2 min 1 s from the first command to the first answered query, steps pasted as written (88 s to the last `recover`, the rest the name reaching the new cluster's DNS) |
 
 What `recover` answers about the loss, before you start: it says the **amount is unknown**, and gives the moment the recovered data reaches (`reachesAt`, the last commit the store
 holds) when the pageserver can tell it; **everything written after that moment is lost**. A pageserver that lost its disk cannot know what it held, so the answer never gives a
-count that could read as "nothing lost". `loss.atLeastBytes` appears only when the pageserver still held records past its upload (a real number, and a floor: waiting for the
-pageserver's next upload and asking again, `?dry=1`, would save them).
+count that could read as "nothing lost". `loss.atLeastBytes` appears only when the pageserver still held records past its upload (a real number, and a floor). On the first `?dry=1` ask it adds that waiting for the
+pageserver's next upload and asking again would save them; a recovery already begun (its mark exists, so the position is fixed) does not say that, since a later upload would not move it.
 
 ### Reaching the control layer's own routes
 
@@ -182,53 +182,73 @@ without `control.outside`; `kubectl -n peat get lease peat-control-leader -o jso
 
 ```sh
 peatctl() {
-  pod=$(kubectl -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}')
+  until pod=$(kubectl -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}' 2>/dev/null) && [ -n "$pod" ]; do sleep 2; done
   kubectl -n peat exec "$pod" -c control -- bun -e 'const r = await fetch("http://localhost:8080" + process.argv[2], { method: process.argv[1] }); console.log(r.status, await r.text())' "$@"
 }
 peatctl GET /records-copy
 ```
 
-It prints the status and the answer's body. A call that changes something (a retirement, a real recovery) runs on the acting pod only: the other pod answers 409 and names the holder. With `control.outside`
-the acting pod also carries the label `peat.zabaca.com/acting=true` (`kubectl -n peat get pods -l peat.zabaca.com/acting=true`), which the control layer's Service selects by; without it
+It prints the status and the answer's body. The pod to ask is the acting one, since each call reads what only that pod holds in memory (a replacement's progress, the one-call guard of a recovery): `recover`
+(a real one), `move` and `records-copy/restore` refuse on the other pod with a 409 that names the holder; `decommission` and `records/copy` do not check, and are answered from whichever pod is asked, so ask the acting one.
+With `control.outside` the acting pod also carries the label `peat.zabaca.com/acting=true` (`kubectl -n peat get pods -l peat.zabaca.com/acting=true`), which the control layer's Service selects by; without it
 no pod carries the label, and the lease is the way to tell. A refusal that waits for the platform's own work (the storage controller not back, a retired member's pod not gone yet, a
-replacement open) is a 409 with `retryAfterS` and a sentence that starts "Waiting for": it changed nothing, and is asked again after that many seconds.
+replacement open, a machine's replacement not running) is a 409 with `retryAfterS` and a sentence that names what it waits for (`waitingFor`): it changed nothing, and is asked again after that many seconds.
 
 ### Keeping the keys
 
 The databases' logins are sealed in the control layer's records copy under a key derived from the platform's auth private key, and clients verify the certificates against the
 platform's certificate authority. Both are made anew by the operator unless the Platform names Secrets that hold kept ones, and then the old logins cannot be opened and every
-`verify-full` client is refused. So make them yourself before the platform is first applied, keep the files outside the cluster (where the store's key is kept), and name the Secrets:
+`verify-full` client is refused. So make them yourself before the platform is first applied, keep the files outside the cluster (where the store's key is kept), and name the Secrets.
+
+**Where the files are made.** A secret is never typed on a command line (it would stay in the shell's history and show in the process list): the files are made in a folder of your own, with a umask
+that lets nobody else read them, and the store's key is read from the keyboard into its two files. The folder is a working place only; the last step below moves it to where the keys are kept and removes it.
 
 ```sh
+umask 077; mkdir -p "$HOME/peat-work" && cd "$HOME/peat-work"
 # the key pair the storage's tokens are signed with (the same two commands as docs/authentication.md, "CLI")
 openssl genpkey -algorithm ed25519 -out auth_private_key.pem
 openssl pkey -in auth_private_key.pem -pubout -out auth_public_key.pem
-# the authority: subject CN=Peat platform CA, a P-256 key
+# the authority: a P-256 key (any subject will do; this is one)
 openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out tls.key
 openssl req -x509 -new -key tls.key -sha256 -days 3650 -subj '/CN=Peat platform CA' \
   -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -out tls.crt
+# the store's key, typed (nothing is shown, and nothing goes in the history)
+printf 'access key id: ';     read -rs v; echo; printf %s "$v" > AWS_ACCESS_KEY_ID
+printf 'secret access key: '; read -rs v; echo; printf %s "$v" > AWS_SECRET_ACCESS_KEY; unset v
+kubectl -n peat create secret generic peat-store     --from-file=AWS_ACCESS_KEY_ID --from-file=AWS_SECRET_ACCESS_KEY
 kubectl -n peat create secret generic peat-kept-auth --from-file=auth_private_key.pem --from-file=auth_public_key.pem
-kubectl -n peat create secret generic peat-kept-ca --from-file=tls.crt --from-file=tls.key
+kubectl -n peat create secret generic peat-kept-ca   --from-file=tls.crt --from-file=tls.key
 ```
 
-and in the Platform `keys: { authSecret: peat-kept-auth, caSecret: peat-kept-ca }`. (`openssl` is OpenSSL 3 here; the LibreSSL that macOS ships does not take `-addext`; `brew install openssl` does.)
-The authority must have the subject exactly `CN=Peat platform CA` and a P-256 key: the operator signs each database's certificate with an issuer name and key kind of its own
-making, so a certificate authority of another name or key kind (tried in the lab: another name, an added `O=`, RSA, P-384) leaves the platform reading Ready while every
-`verify-full` client is refused. Nothing is claimed here about other authorities.
+and in the Platform `objectStore: { credentialsSecret: peat-store, ... }` and `keys: { authSecret: peat-kept-auth, caSecret: peat-kept-ca }`. (`openssl` is OpenSSL 3 here; the LibreSSL that macOS ships does not take `-addext`;
+`brew install openssl` does. A store given a key of its own for each piece (`objectStore.pageservers`, `safekeepers`, `records`) has a Secret for each: make the same two files for each, with other names.)
+**Any subject name will do** for the authority, with an ECDSA key (P-256, P-384 or P-521) or an RSA key of at least 2048 bits; an authority of your own that is an intermediate goes with its chain in
+`tls.crt` (this certificate first, each issuer after it up to the root), which is what clients verify against. A certificate that is not an authority, one that has expired, a key that is not its own, and an
+intermediate with nothing above it fail the Platform with the reason in its status, and nothing is signed.
 
 **A platform that is running and made its own** keeps them in the Secret `peat-keys` of the platform namespace (entries `auth_private_key.pem`, `auth_public_key.pem`, `ca.crt`, `ca.key`).
-Copy them out into the same four files and keep those outside the cluster; in a lost cluster, make the two Secrets above from them and name them in the new Platform:
+Copy them out into the same four files, in the same kind of folder, and keep those outside the cluster; in a lost cluster, make the two Secrets above from them and name them in the new Platform:
 
 ```sh
+umask 077; mkdir -p "$HOME/peat-work" && cd "$HOME/peat-work"
 kubectl -n peat get secret peat-keys -o go-template='{{index .data "auth_private_key.pem"}}' | base64 -d > auth_private_key.pem
 kubectl -n peat get secret peat-keys -o go-template='{{index .data "auth_public_key.pem"}}' | base64 -d > auth_public_key.pem
 kubectl -n peat get secret peat-keys -o go-template='{{index .data "ca.crt"}}' | base64 -d > tls.crt
 kubectl -n peat get secret peat-keys -o go-template='{{index .data "ca.key"}}' | base64 -d > tls.key
 ```
 
-(Run on a platform whose keys came from kept Secrets, the four files are identical to the kept ones. An authority the operator made itself has the name and key kind above, by its code
-(`newCa`); using one in `keys.caSecret` of a new platform was not run.) Also keep outside the cluster: the Platform file, the Database files, the store's credentials, and each
+(Run on a platform whose keys came from kept Secrets, the four files are identical to the kept ones. The authority the operator makes is a self-signed P-256 authority that may sign certificates, so it
+meets the rule above; using one in `keys.caSecret` of a new platform was not run.) Also keep outside the cluster: the Platform file, the Database files, the store's credentials, and each
 application's password. The tokens in `peat-keys` are not kept: the new platform makes them again from the key pair.
+
+**Then move them and remove the copies.** Put the folder's files where they are kept (a password manager, an encrypted volume), check you can read them back from there, and remove the working folder; the same
+for the folder of the lost-cluster steps below:
+
+```sh
+cd "$HOME" && rm -r "$HOME/peat-work"
+```
+
+(On a disk with wear levelling a removed file is not wiped; the copies in the cluster's Secrets are the platform's own and stay.)
 
 ### Disks lost
 
@@ -257,36 +277,64 @@ The machine is back (or never left), its pageserver and safekeeper disks are emp
 
 ### A machine lost
 
-The machine is gone for good (with `spread: none` that is every piece; otherwise the pieces that were on it).
+The machine is gone for good (with `spread: none` that is every piece; otherwise the pieces that were on it: a pageserver, the controller or the control layer, and perhaps one safekeeper).
 
-1. Tell the cluster the machine is gone, and name the machine that takes its place:
+1. Tell the cluster the machine is gone, and name the machine that takes its place. The new machine must be one that holds no safekeeper of the platform (a safekeeper's replacement never goes beside another member), so with three
+   safekeepers on three machines it is a fourth:
    ```sh
    kubectl delete node <lost-machine>
    kubectl label node <new-machine> peat.zabaca.com/machine=true
    ```
    If the cluster has not noticed the machine yet (a `NotReady` Node is not moved, whatever its state), delete its Node anyway: a Node that is deleted is moved at once.
-2. Wait for the operator to place the pageserver, the storage controller and the control layer on the new machine (about 150 s in the lab, most of it the cluster's own wait before it evicts a pod of a
-   machine that is gone; the operator's pod was on the lost machine):
+2. Wait for the operator to place the pageserver, the storage controller and the control layer that were on the lost machine on the new one (a minute or two in the lab; up to 150 s when the operator's pod was
+   on the lost machine too, most of it the cluster's own wait before it evicts a pod of a machine that is gone):
    ```sh
    kubectl -n peat get pods -o wide
    kubectl get events --field-selector reason=MovedOffLostMachine
    ```
-   Expect the pageserver, controller and control pods Running 1/1 on the new machine and the event on the Platform.
-3. Wait for the control layer's replacements. It marks each safekeeper whose Node is gone (`sk-nodegone-<id>`, a minute or more after the Node was deleted) and makes a new member for each on the new machine, one at a
-   time, each blocked until the one before is ready. **Retire the old members only after the new ones run:** with none left to replace, the control layer seeds three new ones on the machine its own settings name,
-   which still names the lost one until the operator has moved them (a step that waits for every piece to be ready), and they stay Pending.
+   Expect every pod Running 1/1, none on the lost machine, and the event on the Platform. Until then `peatctl` may fail ("pods ... not found"): the lease can still name a control pod that was on the lost machine, and
+   the call is made when the acting pod is on a machine that is there.
+3. Wait for the control layer's replacements. It marks each safekeeper whose Node is gone (`sk-nodegone-<id>`, up to a minute or two after the Node was deleted) and makes a new member for each on the new machine, one at a
+   time. **Retire the old members only after the new ones run.** The retirement says so itself: for a member whose machine is gone, `decommission` answers 409 (with `force=1` too) until its replacement is Ready, and names what
+   it waits for. Retiring early is what it keeps you from: with no member left to replace, the control layer seeds three new ones on the machines its own settings name, which still name the lost one until the operator has moved
+   them (a step that waits for every piece to be ready), and they stay Pending.
    ```sh
    kubectl -n peat get pods -l app=safekeeper -o wide
    ```
-   Expect, after about three minutes, three pods with new ids Running 1/1 on the new machine, beside the old three, Pending.
-4. Retire each old member (the ids of the Pending pods) with `force=1`: its disk is not known to be lost, so a retirement without it is refused, saying so; `force=1` accepts the loss of what was not uploaded:
+   Expect a new pod (a new id) Running 1/1 on the new machine for each old member of the lost one, beside the old, Pending (about a minute and a half in the lab for one member; three more minutes for three).
+4. Retire each old member of the lost machine (the Pending pods' ids; the Zone column of `kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com` names the machine each was on) with `force=1`: its disk is not known to be
+   lost, so a retirement without it is refused, saying so; `force=1` accepts the loss of what was not uploaded:
    ```sh
-   for id in 1 2 3; do peatctl POST "/sk/$id/decommission?force=1"; done
+   peatctl POST '/sk/<id>/decommission?force=1'
    ```
-   (Here the old members were 1, 2 and 3.) Expect `200 {"decommissioned":1}` and so on for each. A 409 with `retryAfterS` is a wait: ask again after that many seconds.
-5. Recover each database as in [Disks lost](#disks-lost), step 4, and check as in step 5.
+   Expect `200 {"decommissioned":<id>}`. A 409 with `retryAfterS` is a wait: ask again after that many seconds. Its `waitingFor` is one of:
+   - `the control layer to make the replacement ...`: the control layer has not made it yet (it starts a minute or so after the Node was deleted);
+   - `the replacement of safekeeper <id>, member <new id>, to be Ready`: it is being made;
+   - `a machine that can take the replacement: label one ...`: **no machine can take it** (every labelled machine already holds a member, or is gone): label one with `kubectl label node <machine> peat.zabaca.com/machine=true`
+     and the control layer makes the replacement within a minute.
+   It never holds back a member whose machine is there (a disk that died: [Disks lost](#disks-lost); a machine that came back), nor the old members of a lost cluster, which have no pod.
+5. Wait for the platform, and recover only what the answer says is lost:
+   ```sh
+   kubectl wait --for=jsonpath='{.status.phase}'=Ready platform/peat --timeout=900s
+   peatctl POST '/db/<name>/recover?dry=1'
+   ```
+   With the default three keepers on three machines a machine holds one of them, so two still know each database's timeline: the answer is a 409 "nothing to recover" and the database is whole (the lab: both databases
+   kept every row). Recover as in [Disks lost](#disks-lost), step 4, when the lost machine held a majority of the keepers (with `spread: none`, all of them), and check as in its step 5.
 
 The machine coming back instead (a Node of its name, with the label) needs none of this: see "A machine that comes back" above.
+
+**Already retired too early (a release before the refusal)?** The signs: new safekeeper pods that stay Pending with no node (`kubectl -n peat get pods -l app=safekeeper -o wide`), and the Platform reading `Upgrading` ("precheck: the platform is
+not settled: safekeeper-w<id> is not ready"), `Halted` after ten minutes of it, or `Failed` for want of machines. The new members never started, so they hold nothing. The cause is the control layer's settings, which still name
+the lost machine for the members it seeds, and the operator's step that would correct them waits for every piece to be ready. What does **not** get out of it: deleting the Pending member's StatefulSet (tried: the control layer makes it again, on the machine it recorded,
+"finishing a seeding that stopped half way"), `stopped: true` (tried: a stop waits for the settings change to end, and sat there fifteen minutes), and retiring the member (it was never registered with the storage controller, so
+`decommission` has nothing to retire; by the code, not tried). What does, tried in the lab and taking about three and a half minutes, is one edit to the Pending member's StatefulSet, to a live machine that holds no other member:
+```sh
+kubectl label node <machine> peat.zabaca.com/machine=true       # when no labelled machine without a member is left (the Platform reads Failed for want of one)
+kubectl -n peat patch sts safekeeper-w<id> --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"<machine>"}}}}}'
+kubectl wait --for=jsonpath='{.status.phase}'=Ready platform/peat --timeout=900s
+```
+Do it for each Pending member, each on a machine of its own. The pod starts there, the control layer registers it, the check passes and the operator writes the settings with the machines that are there now. A platform that had already
+reached `Halted` (ten minutes of the check failing) needs the halted step asked for again once the member runs: `kubectl patch platform peat --type merge -p "{\"spec\":{\"requests\":{\"retry\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}}"` (what `peat retry` writes).
 
 ### The whole cluster lost
 
@@ -298,93 +346,93 @@ registered under their machines' names (a placement with no `zone`, made before 
 before the Platform is first applied, since a zone is never changed once placed: read them from the old platform's `peat-placements` or from the copy (`storcon_records dump`, below, `availabilityZoneId`
 of each pageserver). That second case follows from the code (`choosePlacements`, `render.ts`) and was not run.
 
-1. **A new cluster, the same Platform.** Install the operator, label the machines, put the kept Secrets in the platform namespace, and apply the Platform with the same `objectStore` and `keys`. Do not apply any
-   Database object. `peat.yaml` is the install file of the Platform's release.
+1. **A new cluster, the same Platform, applied stopped.** Install the operator, label every machine the platform is to run on (at least as many as its keepers, three by default), put the kept Secrets in the platform namespace,
+   and apply the Platform with the same `objectStore` and `keys` and **`spec.stopped: true`**: the operator makes every piece and starts none, so the pageservers and the controller never wait for records that are not there
+   yet (a pageserver started before the restore sits in a retry loop that ignores a stop for the whole of its five-minute grace period, which is what this order spares; it needs a release that has `spec.stopped`, this one does). Do not apply any Database object. `peat.yaml` is the install file of the Platform's release; the files are in the working folder of [Keeping the keys](#keeping-the-keys) (`cd "$HOME/peat-work"`, a private folder,
+   made with `umask 077`; the store's key is in its two `AWS_` files, so nothing secret is typed here):
    ```sh
+   cd "$HOME/peat-work"
    kubectl apply --server-side -f peat.yaml
-   kubectl label node <machine> peat.zabaca.com/machine=true
-   kubectl -n peat create secret generic peat-store --from-literal=AWS_ACCESS_KEY_ID=<key> --from-literal=AWS_SECRET_ACCESS_KEY=<secret>
+   kubectl label node <machine> peat.zabaca.com/machine=true        # once for each machine
+   kubectl -n peat create secret generic peat-store     --from-file=AWS_ACCESS_KEY_ID --from-file=AWS_SECRET_ACCESS_KEY
    kubectl -n peat create secret generic peat-kept-auth --from-file=auth_private_key.pem --from-file=auth_public_key.pem
-   kubectl -n peat create secret generic peat-kept-ca --from-file=tls.crt --from-file=tls.key
-   kubectl apply -f platform.yaml
+   kubectl -n peat create secret generic peat-kept-ca   --from-file=tls.crt --from-file=tls.key
+   kubectl patch --local -f platform.yaml --type merge -p '{"spec":{"stopped":true}}' -o yaml | kubectl apply -f -
+   kubectl wait --for=jsonpath='{.status.phase}'=Stopped platform/peat --timeout=600s
    ```
-   Wait until the storage controller refuses to start, saying why, and the operator has made its Deployment and the pageserver's StatefulSet (a minute or two; it is in a crash-loop meanwhile, which is the refusal):
-   ```sh
-   until kubectl -n peat logs deploy/storage-controller 2>/dev/null | grep -q 'restore them with'; do sleep 3; done
-   kubectl -n peat get deploy storage-controller; kubectl -n peat get sts
-   ```
-   Expect the log line "the records in namespace peat are empty but the copy in the bucket ... holds ...", and the Deployment and StatefulSet(s) listed. The Platform reads `Installing`.
-2. **Stop the operator, and wait for its pod to be gone, then stop the storage controller and the pageservers.** One command for all three does not hold: the operator's pod lives about 30 s after it is told to
-   stop, and in that time scales the other two back up; `--assume-stopped` in step 4 would then hide it, and the controller would sit in a back-off after the restore. In this order:
-   ```sh
-   kubectl -n peat-system scale deploy/peat-operator --replicas=0
-   kubectl -n peat-system wait --for=delete pod -l app=peat-operator --timeout=180s
-   kubectl -n peat scale deploy/storage-controller --replicas=0
-   kubectl -n peat get sts -o name | grep 'pageserver-' | xargs kubectl -n peat scale --replicas=0
-   kubectl -n peat wait --for=delete pod -l 'app in (storage-controller,pageserver)' --timeout=600s
-   ```
-   The last wait takes about five minutes on a platform that cannot start (this one: the pageserver is still waiting for a controller that refuses to run, and ends only when its five-minute grace period does). Expect each `wait` to print `condition met` for each pod (or nothing, when no pod was left), and `kubectl -n peat-system get pods` and `kubectl -n peat get pods -l 'app in (storage-controller,pageserver)'` to list none.
-3. **The tool's settings.** `storcon_records` takes the store as a `remote_storage` setting: `remote_storage={ endpoint='<objectStore.endpoint>', bucket_name='<bucket>', bucket_region='<region>', prefix_in_bucket='<folder>' }`,
-   with the folder `pageserver` for the pageservers' store and `storage-controller` for the copy of the records (the defaults; with a store of its own per piece, its own bucket). The key is the Secret `objectStore.credentialsSecret`
-   (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`). The platform's own pieces carry exactly the settings they run with, so read them from there:
+   (`peat-store` and the others are the names your Platform gives; with a store of its own for each piece, one Secret for each, made the same way.) Expect `platform.peat.zabaca.com/peat condition met` after a minute or two:
+   the Deployments and StatefulSets exist at no replicas, and `kubectl -n peat get pods` lists none.
+2. **The tool's settings.** `storcon_records` takes the store as a `remote_storage` setting: `remote_storage={ endpoint='<objectStore.endpoint>', bucket_name='<bucket>', bucket_region='<region>', prefix_in_bucket='<folder>' }`,
+   with the folder `pageserver` for the pageservers' store and `storage-controller` for the copy of the records (the defaults; with a store of its own per piece, that piece's bucket). The platform's own pieces carry exactly the settings
+   they run with, so read them from there, with the Secret that holds each store's key and the private authority, if the store has one:
    ```sh
    PS=$(kubectl -n peat get sts pageserver-w1 -o jsonpath='{.spec.template.spec.initContainers[1].args[0]}' | grep '^remote_storage=')
    RC=$(kubectl -n peat get deploy storage-controller -o jsonpath='{.spec.template.spec.containers[0].command}' | grep -o 'remote_storage=[^"]*')
-   echo "$PS"; echo "$RC"
+   field() { kubectl get platform peat -o jsonpath="{.spec.objectStore$1}"; }
+   PS_SECRET=$(field .pageservers.credentialsSecret); PS_SECRET=${PS_SECRET:-$(field .credentialsSecret)}
+   RC_SECRET=$(field .records.credentialsSecret);     RC_SECRET=${RC_SECRET:-$(field .credentialsSecret)}
+   CA_CONFIGMAP=$(field .ca.configMap); CA_KEY=$(field .ca.key); CA_KEY=${CA_KEY:-ca.crt}
+   echo "$PS"; echo "$RC"; echo "$PS_SECRET $RC_SECRET ${CA_CONFIGMAP:-no private authority}"
    ```
-   Expect two lines starting `remote_storage={ endpoint=`. (`pageserver-w1` is the first pageserver; every pageserver has the same store.)
-4. **The tool's pod, and the storage controller's records.** A pod made of the storage image, under the storage controller's account and with its label (its network policy lets it reach the store), from
-   [`examples/records-tool.yaml`](examples/records-tool.yaml); run from this folder (`control/`):
+   Expect two lines starting `remote_storage={ endpoint=`, then the Secrets' names. (`pageserver-w1` is the first pageserver; every pageserver has the same store.)
+3. **The tool's pod, and the storage controller's records.** A pod made of the storage image, under the storage controller's account and with its label (its network policy lets it reach the store), from
+   [`examples/records-tool.yaml`](examples/records-tool.yaml), run from this folder (`control/` of a checkout of this repository). It mounts each store's Secret, and the private authority's ConfigMap when there is one (the `sed` takes the `#CA#` marker off those
+   lines only then), and the key is read inside the pod:
    ```sh
+   cd <this folder>
    IMAGE=$(kubectl -n peat get deploy storage-controller -o jsonpath='{.spec.template.spec.containers[0].image}')
-   sed -e "s|@IMAGE@|$IMAGE|" -e "s|@STORE_SECRET@|peat-store|" examples/records-tool.yaml | kubectl apply -f -
+   sed -e "s|@IMAGE@|$IMAGE|g" -e "s|@PS_SECRET@|$PS_SECRET|g" -e "s|@RC_SECRET@|$RC_SECRET|g" -e "s|@CA_CONFIGMAP@|$CA_CONFIGMAP|g" -e "s|@CA_KEY@|$CA_KEY|g" \
+     ${CA_CONFIGMAP:+-e 's|^#CA#||'} examples/records-tool.yaml | kubectl apply -f -
    kubectl -n peat wait --for=condition=Ready pod/records-tool --timeout=180s
-   kubectl -n peat exec records-tool -- storcon_records scan-generations --pageserver-storage "$PS" --output /tmp/generations.json
-   kubectl -n peat exec records-tool -- storcon_records restore --to kubernetes --records-copy-storage "$RC" --generations /tmp/generations.json --assume-stopped --accept-silent-safekeepers
+   kubectl -n peat exec records-tool -- sh -c 'AWS_ACCESS_KEY_ID=$(cat /ps/AWS_ACCESS_KEY_ID) AWS_SECRET_ACCESS_KEY=$(cat /ps/AWS_SECRET_ACCESS_KEY) storcon_records scan-generations --pageserver-storage "$1" --output /tmp/generations.json' sh "$PS"
+   kubectl -n peat exec records-tool -- sh -c 'AWS_ACCESS_KEY_ID=$(cat /rc/AWS_ACCESS_KEY_ID) AWS_SECRET_ACCESS_KEY=$(cat /rc/AWS_SECRET_ACCESS_KEY) storcon_records restore --to kubernetes --records-copy-storage "$1" --generations /tmp/generations.json --assume-stopped --accept-silent-safekeepers' sh "$RC"
    kubectl -n peat delete pod records-tool
    ```
-   `peat-store` is the Platform's `objectStore.credentialsSecret`. Expect the scan to print `1 tenant shards ... found` and the restore to end with `restored and compared: equal`. The two last flags say what
-   the cluster's loss means: the old controller's pod address is gone (`--assume-stopped`: step 2 made sure nothing runs) and so is every safekeeper's disk (`--accept-silent-safekeepers`). The flags and what they check
+   Expect the scan to print `N tenant shards ... found` (N is every database's shards) and the restore to end with `restored and compared: equal`. The two last flags say what
+   the cluster's loss means: the old controller's pod address is gone (`--assume-stopped`: nothing runs, since step 1 started nothing) and so is every safekeeper's disk (`--accept-silent-safekeepers`). The flags and what they check
    are in [the tool's page](../storage_controller/kubernetes/README.md#the-copy-tool).
-5. **Start the operator again; the controller and the pageservers start, and the pageservers attach from the store.**
+4. **Start the platform; the controller and the pageservers start, and the pageservers attach from the store.**
    ```sh
-   kubectl -n peat-system scale deploy/peat-operator --replicas=1
-   kubectl -n peat wait --for=jsonpath='{.status.readyReplicas}'=1 deploy/storage-controller sts/pageserver-w1 deploy/peat-control --timeout=300s
+   kubectl patch platform peat --type merge -p '{"spec":{"stopped":false}}'
+   kubectl wait --for=jsonpath='{.status.phase}'=Starting platform/peat --timeout=300s
+   kubectl -n peat wait --for=condition=Ready pod -l 'app in (storage-controller,pageserver,peat-control)' --timeout=600s
    ```
-   Expect `condition met` for the three. (The safekeepers are not made yet: they wait for the next step.)
-6. **The old safekeepers.** The restored records still name the lost members, and no StatefulSet exists for them, so the seeding of new ones waits until each is retired. The list shows each member's scheduling; retire
-   every one that reads `active` (the ids are in the first column's names, `safekeeper-<id>`):
+   Expect `condition met` for every pod, about 20 s after the platform reads `Starting`, whatever the number of pageservers and control pods. (The safekeepers are not made yet: they wait for the next step, and the Platform
+   reads `Starting: waiting for safekeepers` until they are.)
+5. **The old safekeepers.** The restored records still name the lost members, and no StatefulSet exists for them, so the seeding of new ones waits until each is retired. Retire every member that is not already
+   `decomissioned` (the list reads each one's scheduling policy; a copy written after earlier losses has some retired already), with the `peatctl` of ["Reaching the control layer's own routes"](#reaching-the-control-layers-own-routes):
    ```sh
-   kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com
-   peatctl POST '/sk/1/decommission'
-   for id in 1 2 3; do peatctl POST "/sk/$id/decommission?force=1"; done
+   for name in $(kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com --no-headers | awk '$NF != "decomissioned" {print $1}'); do peatctl POST "/sk/${name#safekeeper-}/decommission?force=1"; done
+   kubectl wait --for=jsonpath='{.status.phase}'=Ready platform/peat --timeout=900s
    ```
-   (Here 1, 2 and 3 read `active`.) The first call, without `force`, is 409 and says why `force` is needed (nobody answers); the loop retires each: `200 {"decommissioned":1}` and so on. A 409 with `retryAfterS` before this is the
-   storage controller not being back yet: ask again. **When every listed member already reads `decomissioned`** (a copy written after earlier losses retired them: the lab's second rebuild), there is nothing to retire.
-   Either way the control layer then makes three new members: `kubectl -n peat get pods -l app=safekeeper` shows three, 1/1, within about half a minute.
-7. **The control layer's records.** On the acting control pod:
+   Expect `200 {"decommissioned":<id>}` for each (with no member left to retire, no output), and then the platform reads `Ready` within a minute or two: the control layer has made new members (`kubectl -n peat get pods -l app=safekeeper`).
+   `force=1` is needed because nobody answers; without it the call is 409 and says so. A 409 with `retryAfterS` and "Waiting for: the storage controller to answer" is the controller not being back: ask again. These
+   old members have no pod and no machine, so the refusal of [A machine lost](#a-machine-lost) never holds them.
+6. **The control layer's records.** On the acting control pod:
    ```sh
    peatctl POST '/records-copy/restore?dry=1'
    peatctl POST /records-copy/restore
    ```
    The dry answer gives the copy's time, the records by kind, and `loginsToSupply`; the second writes them. It refuses, and writes nothing, when the cluster already holds any record or login, when the bucket holds no copy and when the copy cannot be
    read; a write that fails part way takes back what it wrote, so it can be asked again. The cluster becomes the copy's origin, so the same copy goes on being kept. With the same keys every login opens (`loginsToSupply` is `[]`). With keys made anew, each of
-   those databases is back with no login and does not start until one exists: `kubectl -n peat create secret generic db-<name>-login --from-literal=password=<the password the application holds>`, then `kubectl -n peat annotate secret db-<name>-login peat.zabaca.com/tenant=<the tenant the answer shows>`.
-8. **The Database objects.** Make the namespaces the databases lived in (a record names its namespace), then either apply your Database files, or have the control layer make one for each record (with the default settings):
+   those databases is back with no login and does not start until one exists: put the password the application holds in a file in the working folder (typed as in [Keeping the keys](#keeping-the-keys): `read -rs`), then
+   `kubectl -n peat create secret generic db-<name>-login --from-file=password=<file>` and `kubectl -n peat annotate secret db-<name>-login peat.zabaca.com/tenant=<the tenant the answer shows>`.
+7. **The Database objects.** Make the namespaces the databases lived in (a record names its namespace), then either apply your Database files, or have the control layer make one for each record (with the default settings):
    ```sh
    kubectl create namespace <the database's namespace>
    peatctl POST /records/copy
    ```
    Expect `"copied":["<name>"...]`. A Database object whose record is there attaches to the same data.
-9. **Each database, under its own name.**
+8. **Each database, under its own name.**
    ```sh
    peatctl POST '/db/<name>/recover?dry=1'
    peatctl POST '/db/<name>/recover'
    ```
    A 404 `no database <name>` just after the previous step, or a 409 with `retryAfterS`, is asked again after that many seconds. The 200 gives `reachesAt` and the `loss` (everything after `reachesAt` is gone). A restore to a moment before an earlier recovery
    works, since the recovery marks came back with the records.
-10. **Check.** Give the operator half a minute to publish the database's name in its namespace (`kubectl -n peat-db get svc` lists it). A client connects with its old connection string, host and password, and verifies against the
+9. **Check.** Give the operator half a minute to publish the database's name in its namespace (`kubectl -n peat-db get svc` lists it). A client connects with its old connection string, host and password, and verifies against the
    same authority (`peat-ca`, the kept one): its rows are those up to `reachesAt`. Clients keep their connection string, once the name leads to the new cluster's gateways.
+10. **Put the keys away.** Move the working folder to where the keys are kept and remove it, as at the end of [Keeping the keys](#keeping-the-keys) (`cd "$HOME" && rm -r "$HOME/peat-work"`).
 
 ### Rehearsing with the drills
 

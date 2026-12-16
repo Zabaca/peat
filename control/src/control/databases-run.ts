@@ -5,7 +5,7 @@ import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
 import { rolloverOwns } from '../rollover'
 import { autoscaleOf, desiredMemory, growNow, scaledRequest, liveResize, mi, quantityBytes, resizeMissing, resizeNote, type ScaleState, scaleStep } from '../usage'
 import { cacheCeilingMb, type HeldState, heldNeed, heldSample, markOf, ownWithStep, readBytes, readsCounted, scaleBounds, stepFloor, stepIndexOf, stepRequest, wholeHeld } from '../steps'
-import { CONTROLLER_ASK_MS, controllerWait, type MemberProbe, ownMemberProbe, readReachesAt, refusedForMemory, recoverDecision, recoverStep, type RecoveryMark, recoveryLoss, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
+import { bytesPast, CONTROLLER_ASK_MS, controllerWait, type MemberProbe, ownMemberProbe, readReachesAt, refusedForMemory, recoverDecision, recoverStep, type RecoveryMark, recoveryLoss, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
 import { CACHE_RULE, CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE, STEP_SETTINGS } from './config'
 import { apply, hex32, kube, kubeletSummary, ok, scoped, storcon } from './cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordObjects, recordOf, RECORDS, saveDb } from './db-records'
@@ -203,7 +203,9 @@ export async function recoverDatabase(name: string, dry: boolean): Promise<{ sta
     let newTimeline = mark.status === 200 ? String(mark.json.data.to) : hex32()
     // the moment of the position the data reaches, when the pageserver can tell it (the commit times in its copy of the timeline); never an error: a recovery is not held up by it
     const reachesAt = await psGet(d.timeline, `/get_timestamp_of_lsn?lsn=${encodeURIComponent(lsn)}`).then(async (r) => (r.ok ? readReachesAt(await r.json().catch(() => null)) : null)).catch(() => null)
-    const loss = recoveryLoss({ lsn, heldBytes: point.heldBytes }, reachesAt, dry)
+    // a recovery that resumes from its mark has its position fixed there: what the pageserver holds past THAT position is what could be lost, and a later upload would not move it
+    const heldBytes = mark.status === 200 ? bytesPast(info.last_record_lsn, lsn) : point.heldBytes
+    const loss = recoveryLoss({ lsn, heldBytes }, reachesAt, dry && mark.status !== 200)
     const preview = { database: name, from: d.timeline, to: newTimeline, lsn, reachesAt, loss, repoint: scope.repoint, othersOfTheTenant: scope.others, resumed: mark.status === 200 }
     if (dry) return { status: 200, body: { dry: true, ...preview } }
     const dep = await kube('GET', depPath(name))
@@ -225,7 +227,7 @@ export async function recoverDatabase(name: string, dry: boolean): Promise<{ sta
     for (const n of scope.repoint) { const r = all.find((x) => x.name === n); if (r) await saveDb({ ...r, timeline: newTimeline }) }
     await kube('PATCH', `/api/v1/namespaces/${NS}/configmaps/${markName}`, { data: { state: 'done' } }, 'application/merge-patch+json')
     bump('db_recoveries_total')
-    console.log(`recover: ${name} (tenant ${d.tenant}) timeline ${d.timeline} -> ${newTimeline} at ${lsn} (${reachesAt ? `the last commit at ${reachesAt}` : 'no moment known'}; everything after it is lost, how much is unknown${point.heldBytes > 0 ? `, at least ${point.heldBytes} bytes` : ''}); ${scope.repoint.join(', ')} repointed`)
+    console.log(`recover: ${name} (tenant ${d.tenant}) timeline ${d.timeline} -> ${newTimeline} at ${lsn} (${reachesAt ? `the last commit at ${reachesAt}` : 'no moment known'}; everything after it is lost, how much is unknown${heldBytes > 0 ? `, at least ${heldBytes} bytes` : ''}); ${scope.repoint.join(', ')} repointed`)
     let ready = false
     if (awake) {
       await startCompute({ ...d, timeline: newTimeline })

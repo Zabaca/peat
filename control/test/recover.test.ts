@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ancestorFor, CONTROLLER_ASK_AGAIN_S, controllerWait, olderTimelineFor, ownMemberProbe, readReachesAt, recoverDecision, RECOVER_ASK_AGAIN_S, recoverStep, recoveryLoss, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint, type MemberProbe, type RecoveryMark, type TimelineProbe } from '../src/storage-spec'
+import { ancestorFor, bytesPast, CONTROLLER_ASK_AGAIN_S, controllerWait, NO_REPLACEMENT_MACHINE, retirementWait, olderTimelineFor, ownMemberProbe, readReachesAt, recoverDecision, RECOVER_ASK_AGAIN_S, recoverStep, recoveryLoss, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint, type MemberProbe, type RecoveryMark, type TimelineProbe } from '../src/storage-spec'
 import { controlImports, controlSource } from './control-source'
 
 /**
@@ -148,7 +148,7 @@ describe('a call that needs the storage controller before it is back', () => {
     }
     expect(controllerWait(null)).toMatchObject({ allow: false })
     const none = controllerWait(null)
-    expect(!none.allow && none.why).toContain('no answer within 5 s')
+    expect(!none.allow && none.why).toContain('the connection was refused, or nothing came within 5 s')
     const seen = controllerWait({ status: 503, json: {} })
     expect(!seen.allow && seen.why).toContain('it answered 503')
   })
@@ -173,6 +173,61 @@ describe('a call that needs the storage controller before it is back', () => {
     expect(fnSrc).toContain("storcon('GET', '/control/v1/safekeeper', undefined, CONTROLLER_ASK_MS)")
     expect(fnSrc).toContain('retryAfterS: back.retryAfterS')
     expect(fnSrc).not.toContain('the storage controller did not answer')
+  })
+})
+
+describe('a retirement before the replacement runs', () => {
+  const base = { id: 4, machineGone: true, replacement: null as { newId: number; ready: boolean } | null }
+
+  test('a member whose machine is gone is refused until its replacement is Ready, saying what it waits for, whatever force says', () => {
+    const none = retirementWait(base)
+    expect(none).toMatchObject({ allow: false, retryAfterS: CONTROLLER_ASK_AGAIN_S })
+    expect(!none.allow && none.waitingFor).toContain('the control layer to make the replacement of safekeeper 4')
+    expect(!none.allow && none.why).toContain('nothing was changed')
+    const making = retirementWait({ ...base, replacement: { newId: 7, ready: false } })
+    expect(!making.allow && making.waitingFor).toBe('the replacement of safekeeper 4, member 7, to be Ready')
+    expect(retirementWait({ ...base, replacement: { newId: 7, ready: true } })).toEqual({ allow: true })
+  })
+
+  test('with no machine to take the replacement the answer says to label one', () => {
+    const v = retirementWait({ ...base, lastJobNote: `Error: ${NO_REPLACEMENT_MACHINE}: waiting` })
+    expect(!v.allow && v.waitingFor).toContain('kubectl label node <machine> peat.zabaca.com/machine=true')
+    // a replacement that exists is waited for, whatever an older job said
+    const made = retirementWait({ ...base, replacement: { newId: 7, ready: false }, lastJobNote: NO_REPLACEMENT_MACHINE })
+    expect(!made.allow && made.waitingFor).toContain('member 7')
+  })
+
+  test('it never holds a member whose machine is there: a disk that died (sk-lost), a machine that came back, a lost cluster`s old members (no pod, so no machine)', () => {
+    expect(retirementWait({ ...base, machineGone: false })).toEqual({ allow: true })
+    expect(retirementWait({ ...base, machineGone: false, replacement: { newId: 7, ready: false } })).toEqual({ allow: true })
+  })
+
+  test('the route reads it after it knows the member does not answer and before it changes anything, force or not', () => {
+    const at = control.indexOf("const decom = path.match(")
+    const route = control.slice(at, control.indexOf("return json({ decommissioned: id })", at))
+    expect(route).toContain('if (!answersItself) {')
+    const gate = route.indexOf('retirementWait(')
+    expect(gate).toBeGreaterThan(route.indexOf('const answersItself'))
+    expect(gate).toBeLessThan(route.indexOf("force: url.searchParams.get('force')"))
+    expect(gate).toBeLessThan(route.indexOf("scheduling_policy: 'Decomissioned'"))
+    expect(gate).toBeLessThan(route.indexOf("kube('DELETE'"))
+    // a member with no pod has no machine: never held
+    expect(route).toContain('machine ? (await kube(')
+    expect(route).toContain('retryAfterS: wait.retryAfterS }, 409)')
+  })
+})
+
+describe('a recovery that resumes from its mark', () => {
+  test('what the pageserver holds is counted from the mark`s position, and no later upload is promised', () => {
+    expect(bytesPast('0/2000', '0/1000')).toBe(0x1000)
+    expect(bytesPast('0/1000', '0/2000')).toBe(0)
+    expect(bytesPast(undefined, '0/2000')).toBe(0)
+    const resumed = recoveryLoss({ lsn: '0/1000', heldBytes: 0x1000 }, null, false)
+    expect(resumed.atLeastBytes).toBe(0x1000)
+    expect(resumed.note).not.toContain('asking again')
+    const fnSrc = control.slice(control.indexOf('async function recoverDatabase'), control.indexOf('// ---- what the gateway copy reads'))
+    expect(fnSrc).toContain('recoveryLoss({ lsn, heldBytes }, reachesAt, dry && mark.status !== 200)')
+    expect(fnSrc).toContain('bytesPast(info.last_record_lsn, lsn)')
   })
 })
 

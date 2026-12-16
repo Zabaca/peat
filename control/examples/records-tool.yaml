@@ -1,10 +1,10 @@
-# The pod the storage controller's records tool runs in (README, "A cluster lost", step 4). It is made of the storage image under the storage
-# controller's account, with the controller's label so that the controller's network policy lets it reach the store, and it holds the store's key.
-# Fill the two @...@ names and apply it; the tool's storage settings are not here, they go on its command line (the README gives them).
+# The pod the storage controller's records tool runs in (README, "The whole cluster lost", step 3). It is made of the storage image under the storage
+# controller's account, with the controller's label so that the controller's network policy lets it reach the store, and it mounts the key of each store it reads:
+# the pageservers' (@PS_SECRET@) at /ps and the copy of the records' (@RC_SECRET@) at /rc, the same Secret when the Platform gives the pieces one bucket and one key.
+# The tool's storage settings are not here, they go on its command line (the README gives them), and the key is read inside the pod, never typed on a command line.
 #
-#   IMAGE=$(kubectl -n peat get deploy storage-controller -o jsonpath='{.spec.template.spec.containers[0].image}')
-#   STORE_SECRET=peat-store      # the Platform's objectStore.credentialsSecret
-#   sed -e "s|@IMAGE@|$IMAGE|" -e "s|@STORE_SECRET@|$STORE_SECRET|" examples/records-tool.yaml | kubectl apply -f -
+# A store with a private authority (the Platform's `ca` setting of its store): its ConfigMap is mounted too and the tool is told to trust it. Those lines are written out below with `#CA#`
+# in front; take that marker off (the README's `sed` does) and name @CA_CONFIGMAP@ and @CA_KEY@. Without it leave them marked: the lines stay comments.
 #
 # It sleeps for an hour; delete it when the restore is done (`kubectl -n peat delete pod records-tool`). Change `namespace` if the platform namespace is not `peat`.
 apiVersion: v1
@@ -21,6 +21,13 @@ spec:
     - name: tool
       image: "@IMAGE@"
       command: [sleep, "3600"]
-      env:
-        - { name: AWS_ACCESS_KEY_ID, valueFrom: { secretKeyRef: { name: "@STORE_SECRET@", key: AWS_ACCESS_KEY_ID } } }
-        - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: "@STORE_SECRET@", key: AWS_SECRET_ACCESS_KEY } } }
+      volumeMounts:
+        - { name: ps-key, mountPath: /ps, readOnly: true }
+        - { name: rc-key, mountPath: /rc, readOnly: true }
+#CA#        - { name: store-ca, mountPath: /store-ca, readOnly: true }
+#CA#      env:
+#CA#        - { name: SSL_CERT_FILE, value: "/store-ca/@CA_KEY@" }
+  volumes:
+    - { name: ps-key, secret: { secretName: "@PS_SECRET@" } }
+    - { name: rc-key, secret: { secretName: "@RC_SECRET@" } }
+#CA#    - { name: store-ca, configMap: { name: "@CA_CONFIGMAP@", items: [{ key: "@CA_KEY@", path: "@CA_KEY@" }] } }

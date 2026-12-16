@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): the safekeepers: owned, replaced and seeded by this layer.
-import { closeDecision, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, machineGone, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, staleNewMember, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
+import { NO_REPLACEMENT_MACHINE, closeDecision, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, machineGone, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, staleNewMember, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
 import { GROUP } from '../names'
 import { CONTROL_URL, KEEPER, KEEPER_LABEL, KEEPER_MACHINES, KEEPER_PLACEMENT, NS, PLACEMENT, S3_PREFIX, SK_RESOURCES, SK_SECRETS, SK_SUFFIX, SK_VOLUME, SK_VOLUME_CREATE, SK_ZONE_LABEL, SPREAD } from './config'
 import { kube, ok, scoped, storcon } from './cluster'
@@ -341,7 +341,7 @@ async function replacementMachinesNow(lost: number, all: any[]): Promise<string[
 }
 async function pickNode(lost: number, all: any[]): Promise<string> {
   const where = await replacementMachinesNow(lost, all)
-  if (!where.length) throw new Error('no machine without another member of the set is alive: waiting')
+  if (!where.length) throw new Error(`${NO_REPLACEMENT_MACHINE}: waiting`)
   return where[0]!
 }
 /**
