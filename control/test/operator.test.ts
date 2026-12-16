@@ -1212,6 +1212,23 @@ describe('the network rules read from the cluster', () => {
   })
 })
 
+describe('the operator\'s own pod on a machine that is lost', () => {
+  test('it leaves an unreachable or not-ready machine after 5 s, as the platform\'s own pieces do (Kubernetes would keep it there 300 s), and runs as one pod that is replaced, never beside the old', () => {
+    const dep = (installManifests('img') as any[]).find((x) => x.kind === 'Deployment' && x.metadata.name === 'peat-operator')
+    const pod = dep.spec.template.spec
+    expect(pod.tolerations.filter((t: any) => t.tolerationSeconds === 5).map((t: any) => `${t.key}:${t.effect}`).sort()).toEqual(['node.kubernetes.io/not-ready:NoExecute', 'node.kubernetes.io/unreachable:NoExecute'])
+    expect(pod.tolerations).toHaveLength(2)
+    expect(dep.spec.replicas).toBe(1)
+    expect(dep.spec.strategy).toEqual({ type: 'Recreate' })
+    // the platform's own pieces carry the very same two
+    k.put(platform())
+    return reconcile(k).then(() => {
+      const control = k.get('apps/v1', 'deployments', 'peat', 'peat-control')
+      expect(control.spec.template.spec.tolerations.filter((t: any) => t.tolerationSeconds === 5)).toEqual(pod.tolerations)
+    })
+  })
+})
+
 describe('a Platform deleted', () => {
   test('the platform is left running as it is; only the operator\'s own way out to the store goes, and a Platform applied again takes the rest up', async () => {
     k.put(platform())
