@@ -27,6 +27,8 @@ import { durationMs } from '../api/schema'
 import { mayBePooled, poolerOffered, pooledName } from '../pooling'
 
 export const FIELD_MANAGER = OPERATOR
+/** How often the status's `checkedAt` moves while nothing else changes. */
+export const CHECKED_EVERY_MS = 60_000
 /** The operator's record of where each pinned piece runs, in the platform namespace. */
 export const PLACEMENTS_CONFIG_MAP = 'peat-placements'
 /** Every kind the renderer makes, so a prune lists each. */
@@ -203,6 +205,49 @@ async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = fal
     const why = await podReasons(k, ns, o)
     return why ? { ready: false, message: `${j.message}: ${why}` } : j
   }
+  // A piece whose pods read ready is not serving when a machine under one is not Ready or is no longer in the cluster (Kubernetes marks the pods
+  // of a machine that is Unknown not ready itself, but not those of a machine whose Node object was deleted, which is how a person says it is lost),
+  // or when the control layer marked its keeper lost (it refused to start on an empty disk, or its machine is gone). Read only, and only for the
+  // status and the upgrade's holds: the start of a platform (`forStart`) judges as it did. None of it starts or deletes anything: the machine rules
+  // that do (a Node deleted) are the pass's own, further down, and read the cluster, not this answer.
+  const podsIn = new Map<string, any[]>()
+  const podsOf = async (o: any, ns: string): Promise<any[]> => {
+    const labels = (o?.spec?.selector?.matchLabels ?? {}) as Record<string, string>
+    if (!Object.keys(labels).length) return [] // a selector that names nothing would take every pod of the namespace for this piece's
+    if (!podsIn.has(ns)) { const l = await k.request('GET', `/api/v1/namespaces/${ns}/pods`); podsIn.set(ns, l.status === 200 ? ((l.json.items ?? []) as any[]) : []) }
+    return podsIn.get(ns)!.filter((p) => !p.metadata?.deletionTimestamp && Object.entries(labels).every(([a, b]) => p.metadata?.labels?.[a] === b))
+  }
+  const machines = new Map<string, string | undefined>()
+  const machineTrouble = async (name: string): Promise<string | undefined> => {
+    if (!machines.has(name)) {
+      machines.set(name, await machineNamed(k, name).then((n) => {
+        if (!n) return 'is not in the cluster any more'
+        const ready = ((n.status?.conditions ?? []) as any[]).find((c) => c.type === 'Ready')
+        return ready && ready.status !== 'True' ? `is not Ready (${ready.status === 'Unknown' ? 'it does not report' : String(ready.reason ?? 'NotReady')})` : undefined
+      }, () => undefined))
+    }
+    return machines.get(name)
+  }
+  const lost = new Map<string, string>()
+  if (!forStart) {
+    for (const [label, why] of [['peat-sk-lost', 'it refused to start on an empty disk: its disk is lost'], ['peat-sk-nodegone', 'its machine is gone from the cluster']] as const) {
+      const marks = await k.request('GET', `/api/v1/namespaces/${r.names.namespace}/configmaps?labelSelector=${label}`)
+      for (const x of (marks.status === 200 ? ((marks.json.items ?? []) as any[]) : [])) if (x.data?.id) lost.set(`safekeeper-w${x.data.id}`, `${why} (the control layer's mark ${x.metadata?.name})`)
+    }
+  }
+  const troubled = async (o: any, ns: string, j: { ready: boolean; message?: string }): Promise<{ ready: boolean; message?: string }> => {
+    if (forStart) return j
+    const why = lost.get(String(o.metadata?.name))
+    if (why) return { ready: false, message: j.ready ? why : `${j.message}: ${why}` }
+    if (!j.ready) return j
+    const bad: string[] = []
+    for (const pod of await podsOf(o, ns)) {
+      const node = String(pod.spec?.nodeName ?? '')
+      const trouble = node ? await machineTrouble(node) : undefined
+      if (trouble) bad.push(`machine ${node} ${trouble}`)
+    }
+    return bad.length ? { ready: false, message: [...new Set(bad)].join('; ') } : j
+  }
   for (const m of rendered.filter((x) => x.kind === 'Deployment' || x.kind === 'StatefulSet')) {
     const live = await k.request('GET', pathOf(m))
     if (live.status !== 200) { out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(m), ready: false, message: 'not made yet' }); continue }
@@ -213,10 +258,10 @@ async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = fal
       out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ready, message: ready ? undefined : `no ready pod carries the label ${ACTING_LABEL} yet (${live.json.status?.readyReplicas ?? 0} of ${live.json.spec?.replicas ?? 1} ready)${why ? `: ${why}` : ''}` })
       continue
     }
-    out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ...(await judged(live.json, m.metadata.namespace!)) })
+    out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ...(await troubled(live.json, m.metadata.namespace!, await judged(live.json, m.metadata.namespace!))) })
   }
   const sks = await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`)
-  for (const s of (sks.status === 200 ? sks.json.items : []) as any[]) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: s.metadata.name, release: releaseOf(s), ...(await judged(s, r.names.namespace)) })
+  for (const s of (sks.status === 200 ? sks.json.items : []) as any[]) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: s.metadata.name, release: releaseOf(s), ...(await troubled(s, r.names.namespace, await judged(s, r.names.namespace))) })
   if (sks.status === 200 && (sks.json.items as any[]).length < r.spec.safekeepers.count) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: 'safekeepers', release: r.images.release, ready: false, message: `${(sks.json.items as any[]).length} of ${r.spec.safekeepers.count} safekeepers made (the control layer makes them once it runs)` })
   return out
 }
@@ -388,7 +433,10 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     // the first time it is Ready, kept: from then on it is a platform that has run, never a first install
     const first = phase === 'Ready' && !(p.status as any)?.firstReadyAt ? { firstReadyAt: now.toISOString() } : {}
     const message = said + tail
-    await writeStatus(k, p, { phase, message, ...more, ...first })
+    // when the operator last looked, refreshed once a minute (a status that is written at every pass would never be left alone): a Ready that is old says so
+    const was = Date.parse(String((p.status as any)?.checkedAt ?? ''))
+    const checkedAt = Number.isFinite(was) && now.getTime() - was < CHECKED_EVERY_MS && now.getTime() >= was ? String((p.status as any).checkedAt) : now.toISOString()
+    await writeStatus(k, p, { phase, message, ...more, ...first, checkedAt })
     return { platform: p.metadata.name, phase, message, ...counts }
   }
   // a Platform just applied says at once that it is taken up (the first pass may take a while before it writes its outcome)

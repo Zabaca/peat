@@ -250,6 +250,7 @@ export const platformStatus: Schema = obj('What the operator found and did.', {
     message: str('Why.'), databases: list('The databases whose switch failed.', { type: 'string' }),
   }),
   survives: str("What the platform survives: one machine's loss, or none (spread none)."),
+  checkedAt: str('When the operator last made a pass over the platform, refreshed about once a minute while it acts: a status that says Ready with a time here long past is the last the operator saw, not what is now (it is not running, or cannot reach the cluster).', { format: 'date-time' }),
   firstReadyAt: str('When the platform was first Ready: the checks a first install needs from the store are made only before it.', { format: 'date-time' }),
   namespaces: obj('The namespaces the platform runs in, recorded: a Platform that names others is refused.', { platform: str('The platform namespace.'), computes: str('The computes\' namespace.'), gateways: str('The gateways\' namespace.'), databases: str('The database namespace.') }),
   store: obj("The store the pieces run on, recorded, in the fields of objectStore: a change of the endpoint, the region, a bucket, a Secret or the ca is applied only while the platform is stopped, and until then the platform keeps this one.", {
