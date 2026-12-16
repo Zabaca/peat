@@ -228,7 +228,7 @@ export async function skWatch() {
   if (!skJob) {
     const lost = ((await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-sk-lost`)).json?.items ?? []) as any[]
     const goneNode = ((await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-sk-nodegone`)).json?.items ?? []) as any[]
-    for (const m of [...lost.map((x) => ({ m: x, why: 'it refused to start on an empty disk' })), ...goneNode.map((x) => ({ m: x, why: `its machine ${x.data?.machine} has no Node` }))]) {
+    for (const m of [...lost.map((x) => ({ m: x, why: 'it refused to start on an empty disk' })), ...goneNode.map((x) => ({ m: x, why: `its machine ${x.data?.machine} is gone: its Node was deleted` }))]) {
       const id = Number(m.m.data?.id)
       if (!id || !(list.json as any[]).some((x) => x.id === id && x.scheduling_policy === 'Active')) { await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/${m.m.metadata.name}`); continue }
       if (otherReplacementOpen(replacementMarks, id) !== null) continue // another member's replacement is open: this one waits for it
