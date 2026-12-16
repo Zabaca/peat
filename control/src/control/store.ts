@@ -42,4 +42,17 @@ export const objectStore = {
     })
   },
   async delete(key: string): Promise<void> { await within(`delete ${key}`, async () => s3().file(key).delete()) },
+  /** The keys that begin with `prefix`, every page of the listing. */
+  async list(prefix: string): Promise<string[]> {
+    return within(`list ${prefix}`, async () => {
+      const keys: string[] = []
+      let token: string | undefined
+      do {
+        const page = await s3().list({ prefix, maxKeys: 1000, ...(token ? { continuationToken: token } : {}) })
+        for (const o of (page.contents ?? []) as { key: string }[]) keys.push(o.key)
+        token = page.isTruncated ? page.nextContinuationToken : undefined
+      } while (token)
+      return keys
+    })
+  },
 }

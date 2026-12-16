@@ -1,6 +1,7 @@
+import { generateKeyPairSync } from 'node:crypto'
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { RECORD_LABEL, TENANT_ANNOTATION, claimPort, copyRecords, ensureLogin, hold, save, type Db, type Deps } from '../src/records'
-import { ORIGIN_NAME, REFRESH_MS, RecordsCopy, buildDocument, openPassword, parseCopy, readHeld, restoreCopy, sealPassword, sealingKey, type BlobStore, type CopyDeps } from '../src/records-copy'
+import { ORIGIN_NAME, REFRESH_MS, RecordsCopy, buildDocument, dryRefusal, openPassword, PREVIOUS_KEEP, PREVIOUS_MAX_AGE_MS, parseCopy, readHeld, restoreCopy, sealPassword, sealingKey, type BlobStore, type CopyDeps } from '../src/records-copy'
 import { FakeKube } from './fake-kube'
 
 // The copy of the control layer's records in the store: what it holds and does not (no password in plain, no key), when it is written, that a failed store never throws, that an empty
@@ -11,12 +12,17 @@ class Store implements BlobStore {
   readonly objects = new Map<string, Uint8Array>()
   puts: string[] = []
   down = false
+  failPut = 0
   async get(key: string) { if (this.down) throw new Error('the store did not answer'); return this.objects.get(key) ?? null }
-  async put(key: string, bytes: Uint8Array) { if (this.down) throw new Error('the store did not answer'); this.puts.push(key); this.objects.set(key, bytes) }
+  async put(key: string, bytes: Uint8Array) { if (this.down || this.failPut > 0) { this.failPut = Math.max(0, this.failPut - 1); throw new Error('the store did not answer') }; this.puts.push(key); this.objects.set(key, bytes) }
+  async delete(key: string) { if (this.down) throw new Error('the store did not answer'); this.objects.delete(key) }
+  async list(prefix: string) { return [...this.objects.keys()].filter((k) => k.startsWith(prefix)).sort() }
   text(key: string) { return Buffer.from(this.objects.get(key) ?? new Uint8Array()).toString('utf8') }
 }
-const PEM_A = '-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA-test-key-a\n-----END PRIVATE KEY-----\n'
-const PEM_B = '-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA-test-key-b\n-----END PRIVATE KEY-----\n'
+// real keys, as the platform's auth key is (an ed25519 PKCS8 PEM): the sealing key is made from the key's bytes, so text that is no key makes none
+const newPem = () => generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }).toString()
+const PEM_A = newPem()
+const PEM_B = newPem()
 const hex = (c: string) => c.repeat(32)
 const FOLDER = 'safekeeper/control-records'
 const KEY = `${FOLDER}/records.json`
@@ -58,7 +64,7 @@ describe('what is copied', () => {
     expect(doc.logins).toHaveLength(1)
     expect(doc.logins[0]).toMatchObject({ name: 'db-orders-login', tenant: hex('a') })
     const text = store.text(KEY)
-    for (const secret of ['orders-secret-password-1', PEM_A, 'test-key-a', Buffer.from('orders-secret-password-1').toString('base64')]) expect(text).not.toContain(secret)
+    for (const secret of ['orders-secret-password-1', PEM_A, PEM_A.split('\n')[1]!, Buffer.from('orders-secret-password-1').toString('base64')]) expect(text).not.toContain(secret)
     expect(doc.origin).toBe(c.kube.get('v1', 'configmaps', 'peat', ORIGIN_NAME).data.id)
   })
   test('another cluster\'s logins open only under the same key, and a changed login name or tenant does not open', async () => {
@@ -71,6 +77,14 @@ describe('what is copied', () => {
     expect(openPassword(k, { ...l, tenant: hex('b') })).toBeNull()
     expect(openPassword(k, { ...l, name: 'db-y-login' })).toBeNull()
     expect(sealPassword(k, 'db-x-login', hex('a'), 'pw').sealed).not.toBe(s.sealed)
+  })
+  test('the sealing key is the key\'s bytes, not its text: the same key with other line endings, wrapping or a missing final newline opens the same logins', () => {
+    const body = PEM_A.split('\n')[1]!
+    const wrapped = `-----BEGIN PRIVATE KEY-----\r\n${body.match(/.{1,16}/g)!.join('\r\n')}\r\n-----END PRIVATE KEY-----`
+    const k = sealingKey(PEM_A), again = sealingKey(wrapped)
+    expect(again.id).toBe(k.id)
+    expect(openPassword(again, { name: 'db-x-login', tenant: hex('a'), ...sealPassword(k, 'db-x-login', hex('a'), 'pw') })).toBe('pw')
+    expect(() => sealingKey('not a key')).toThrow()
   })
   test('with no key readable no login is written, and the copy names the ones left out', async () => {
     await populate(c)
@@ -301,5 +315,147 @@ describe('the restore', () => {
     expect((r.body as any).loginsToSupply.map((l: any) => l.name)).toEqual(['db-orders-login'])
     const r2 = await restoreCopy(copyDeps(cluster(), store, null), true)
     expect((r2.body as any).loginsToSupply.map((l: any) => l.name)).toEqual(['db-orders-login'])
+  })
+})
+
+const wipe = async (k: Cluster) => {
+  for (const o of k.kube.all('configmaps')) if (o.metadata.name !== ORIGIN_NAME) await k.kube.request('DELETE', `/api/v1/namespaces/peat/configmaps/${o.metadata.name}`)
+  for (const x of k.kube.all('secrets')) await k.kube.request('DELETE', `/api/v1/namespaces/peat/secrets/${x.metadata.name}`)
+}
+const previous = () => [...store.objects.keys()].filter((k) => k.startsWith(`${FOLDER}/previous/`))
+
+describe('a mistaken delete does not leave the bucket with the mistake alone', () => {
+  test('a write that takes a record or a login out keeps the copy it replaces under previous/, and one that only adds or changes keeps none', async () => {
+    await populate(c)
+    let now = new Date('2026-12-01T00:00:00Z')
+    const w = new RecordsCopy(copyDeps(c, store, PEM_A, () => now))
+    await w.cycle()
+    await c.kube.request('PATCH', '/api/v1/namespaces/peat/configmaps/db-orders', { data: { port: '15000' } }, 'application/merge-patch+json')
+    now = new Date(now.getTime() + 1000); await w.cycle()
+    expect(previous()).toEqual([])
+    const before = store.text(KEY)
+    await c.kube.request('DELETE', '/api/v1/namespaces/peat/secrets/db-orders-login')
+    now = new Date(now.getTime() + 1000); await w.cycle()
+    expect(JSON.parse(store.text(KEY)).logins).toEqual([])
+    expect(previous()).toHaveLength(1)
+    expect(JSON.parse(store.text(previous()[0]!)).logins).toHaveLength(1)
+    expect(store.text(previous()[0]!)).toBe(before)
+  })
+  test('they are bounded in number and in age: a database deleted on purpose does not leave its sealed password there for ever', async () => {
+    await populate(c)
+    let now = new Date('2026-12-01T00:00:00Z')
+    const w = new RecordsCopy(copyDeps(c, store, PEM_A, () => now))
+    await w.cycle()
+    for (let i = 0; i < PREVIOUS_KEEP + 4; i++) {
+      await ensureLogin(c.deps, `n${i}`, hex('a'), () => 'pw')
+      now = new Date(now.getTime() + 1000); await w.cycle()
+      await c.kube.request('DELETE', `/api/v1/namespaces/peat/secrets/db-n${i}-login`)
+      now = new Date(now.getTime() + 1000); await w.cycle()
+    }
+    expect(previous()).toHaveLength(PREVIOUS_KEEP)
+    now = new Date(now.getTime() + PREVIOUS_MAX_AGE_MS + 5000)
+    await c.kube.request('DELETE', '/api/v1/namespaces/peat/secrets/db-orders-login')
+    await w.cycle()
+    expect(previous()).toHaveLength(1)
+  })
+  test('the records and logins deleted by mistake come back from the kept copy, and what the cluster still holds is left as it is', async () => {
+    await populate(c)
+    let now = new Date('2026-12-01T00:00:00Z')
+    const w = new RecordsCopy(copyDeps(c, store, PEM_A, () => now))
+    await w.cycle()
+    await c.kube.request('DELETE', '/api/v1/namespaces/peat/secrets/db-orders-login')
+    await c.kube.request('DELETE', '/api/v1/namespaces/peat/configmaps/db-ordersdev')
+    await c.kube.request('PATCH', '/api/v1/namespaces/peat/configmaps/db-orders', { data: { port: '15000' } }, 'application/merge-patch+json')
+    now = new Date(now.getTime() + 1000); await w.cycle()
+    const kept = previous()[0]!.slice(FOLDER.length + 1)
+    // a cluster that holds records is refused without `missing`, and a copy of another cluster is refused with it
+    expect((await restoreCopy(copyDeps(c, store, PEM_A, () => now), false, { from: kept })).status).toBe(409)
+    expect((await restoreCopy(copyDeps(cluster(), store, PEM_A, () => now), false, { from: kept, missing: true })).status).toBe(409)
+    expect((await restoreCopy(copyDeps(c, store, PEM_A, () => now), false, { from: '../records.json', missing: true })).status).toBe(400)
+    const dry = await restoreCopy(copyDeps(c, store, PEM_A, () => now), true, { from: kept, missing: true })
+    expect(dry.body).toMatchObject({ dry: true, restored: { records: 1, logins: 1 } })
+    expect(c.kube.get('v1', 'configmaps', 'peat', 'db-ordersdev')).toBeUndefined()
+    const r = await w.restore(false, { from: kept, missing: true })
+    expect(r.status).toBe(200)
+    expect(c.kube.get('v1', 'configmaps', 'peat', 'db-ordersdev')).toBeDefined()
+    expect(Buffer.from(c.kube.get('v1', 'secrets', 'peat', 'db-orders-login').data.password, 'base64').toString()).toBe('orders-secret-password-1')
+    expect(c.kube.get('v1', 'configmaps', 'peat', 'db-orders').data.port).toBe('15000')
+  })
+})
+
+describe('a restore holds the writer', () => {
+  test('no pass writes the copy while a restore runs, so a copy is never written of a cluster half way through one', async () => {
+    await populate(c)
+    const w0 = new RecordsCopy(copyDeps(c, store))
+    await w0.cycle()
+    await c.kube.request('DELETE', '/api/v1/namespaces/peat/configmaps/db-ordersdev')
+    await c.kube.request('DELETE', '/api/v1/namespaces/peat/secrets/db-orders-login')
+    await w0.cycle()
+    const kept = previous()[0]!.slice(FOLDER.length + 1)
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const slow = { ...copyDeps(c, store), kube: async (m: string, p: string, b?: unknown, ct?: string) => { if (m === 'POST' && p.endsWith('/secrets')) await gate; return c.deps.kube(m, p, b, ct) } } as CopyDeps
+    const w = new RecordsCopy(slow)
+    store.puts = []
+    const restoring = w.restore(false, { from: kept, missing: true })
+    const pass = w.cycle()
+    await new Promise((r) => setTimeout(r, 30))
+    expect(store.puts).toEqual([])
+    release()
+    await Promise.all([restoring, pass])
+    const doc = JSON.parse(store.text(KEY))
+    expect(doc.records.map((r: any) => r.name)).toContain('db-ordersdev')
+    expect(doc.logins).toHaveLength(1)
+  })
+})
+
+describe('a restore that fails part way and cannot take everything back says what is left', () => {
+  test('a delete that fails once is tried again, and the cluster holds no records', async () => {
+    const old = cluster(); await populate(old); await new RecordsCopy(copyDeps(old, store)).cycle()
+    const fresh = cluster()
+    fresh.kube.forcedOnce.set('POST /api/v1/namespaces/peat/secrets', { status: 500, json: { message: 'etcd is down' } })
+    fresh.kube.forcedOnce.set('DELETE /api/v1/namespaces/peat/configmaps/db-orders', { status: 500, json: { message: 'etcd is down' } })
+    await expect(restoreCopy(copyDeps(fresh, store), false)).rejects.toThrow(/restore db-orders-login: 500/)
+    expect(fresh.kube.all('configmaps')).toEqual([])
+  })
+  test('a delete that keeps failing is named, with the command that removes it', async () => {
+    const old = cluster(); await populate(old); await new RecordsCopy(copyDeps(old, store)).cycle()
+    const fresh = cluster()
+    fresh.kube.forcedOnce.set('POST /api/v1/namespaces/peat/secrets', { status: 500, json: { message: 'etcd is down' } })
+    fresh.kube.forced.set('DELETE /api/v1/namespaces/peat/configmaps/db-orders', { status: 500, json: { message: 'etcd is down' } })
+    const err = await restoreCopy(copyDeps(fresh, store), false).catch((e) => String(e.message))
+    expect(err).toMatch(/restore db-orders-login: 500/)
+    expect(err).toMatch(/1 of what this restore wrote could not be taken back and stays in peat: configmap\/db-orders\./)
+    expect(err).toMatch(/kubectl -n peat delete configmap\/db-orders/)
+    expect(fresh.kube.all('configmaps').map((x: any) => x.metadata.name)).toEqual(['db-orders'])
+  })
+})
+
+describe('a platform that emptied itself and restarted', () => {
+  test('is not mistaken for a lost one when its last pass saw the records go but could not write the empty copy; one that lost its records unseen is still held back', async () => {
+    await populate(c)
+    await new RecordsCopy(copyDeps(c, store)).cycle()
+    const w = new RecordsCopy(copyDeps(c, store))
+    await w.cycle()
+    await wipe(c)
+    store.failPut = 1
+    expect((await w.cycle()).state).toBe('failed')
+    const restarted = new RecordsCopy(copyDeps(c, store))
+    expect((await restarted.cycle()).state).toBe('ok')
+    expect(JSON.parse(store.text(KEY)).records).toEqual([])
+    // the mark is cleared once records are back, so a later loss is a loss again
+    await ensureLogin(c.deps, 'later', hex('a'), () => 'pw')
+    await restarted.cycle()
+    await wipe(c)
+    const again = new RecordsCopy(copyDeps(c, store))
+    expect((await again.cycle()).state).toBe('held-back')
+  })
+})
+
+describe('the routes\' rule for dry', () => {
+  test('a take-over has no dry run, a restore has one', () => {
+    expect(dryRefusal('/records-copy/take-over', true)?.status).toBe(400)
+    expect(dryRefusal('/records-copy/take-over', false)).toBeNull()
+    expect(dryRefusal('/records-copy/restore', true)).toBeNull()
   })
 })

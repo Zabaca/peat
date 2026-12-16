@@ -917,7 +917,7 @@ describe('a platform with one pageserver (spread: none): the known-good-state ch
     expect(placementLine('db', none, null)).toMatchObject({ ok: false })
     expect(placementLine('db', { attached: 1, secondary: [2] }, 2)).toMatchObject({ ok: true })
     expect(placementLine('db', { attached: 1, secondary: [2] }, 1)).toMatchObject({ ok: true })
-    expect([secondaryExpected(null), secondaryExpected(1), secondaryExpected(2)]).toEqual([true, false, true])
+    expect([secondaryExpected(null), secondaryExpected(0), secondaryExpected(1), secondaryExpected(2)]).toEqual([true, true, false, true])
   })
   test('only the failover drill needs a second pageserver, and it refuses with the reason on one; the restore drills do not', () => {
     expect(DRILLS.filter((d) => d.needsSecondary).map((d) => d.name)).toEqual(['ps-hold'])

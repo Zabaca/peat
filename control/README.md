@@ -391,7 +391,15 @@ document written again within about ten seconds of a change (and every ten minut
   `foreign` (`peat_control_records_copy_blocked 1`). It does not write a copy with no records over one that holds some either, until it has seen records in the cluster itself
   (`held-back`: a cluster whose objects were all lost, or a pod started before a restore), and it never writes over a copy it cannot read (`unreadable`). The way on from
   each is the restore below, or, for a copy that is meant to go, `POST /records-copy/take-over?replace=<n>` with the count of records and logins the state shows
-  (a wrong count changes nothing; the old copy is kept under `control-records/replaced/`).
+  (a wrong count changes nothing; the old copy is kept under `control-records/replaced/`, five of them for a week, and a take-over has no `dry`). A pod that restarts on a
+  platform that was emptied on purpose is not `held-back`: the pass that saw the records go marks the origin (`emptied`), and the mark is cleared when records come back.
+- **A mistaken delete.** The copy is a mirror, so deleting a database's record or its login by mistake reaches the bucket within ten seconds. A write that takes a record or a
+  login out of the copy keeps the copy it replaces under `control-records/previous/<time>.json`: at most ten, none older than 48 hours, so a database deleted on purpose does not
+  leave its sealed password in the bucket for ever. To get back what was deleted, read the key names (`aws s3 ls` on the bucket's `control-records/previous/`, or the store's own
+  listing), pick the last one from before the mistake, and on the acting control pod ask what would come back and then do it:
+  `POST /records-copy/restore?from=previous/<time>.json&missing=1&dry=1`, then the same without `dry`. `missing=1` writes only the records and logins the cluster lacks (what
+  it holds is left as it is) and only from a copy this cluster wrote; without it a restore refuses a cluster that holds any record. Take the kept copy before the ten
+  newer ones push it out, or the 48 hours pass.
 - **What it does not hold:** the Database objects' own settings (a Database object is made again from its record by `POST /records/copy`, with the defaults; apply your own Database objects from where you keep them), the
   `pooler-login` master secret (made anew; the pooled lookups are made again by the control layer), the platform's keys and CA, and anything in the storage controller (its records
   have their own copy: [the storage controller's records](../storage_controller/kubernetes/README.md#the-copy-in-the-bucket)).
@@ -411,7 +419,7 @@ is rebuilt from the bucket, in this order. Use the same cluster and node names w
 3. **The old safekeepers.** The restored records still name the lost members, and no StatefulSet exists for them, so the seeding of new ones waits until each is retired:
    `POST /sk/<id>/decommission?force=1` for each (the first answer says why `force` is needed: nobody answers). The control layer then makes three new members.
 4. **The control layer's records.** On the acting control pod, `POST /records-copy/restore?dry=1` says what would come back (the copy's time, the records by kind, the logins that open and the ones that do not); `POST /records-copy/restore` writes
-   them. It refuses, and writes nothing, when the cluster already holds any record or login (a database made, a port claimed), when the bucket holds no copy and when the copy cannot be read; a write that fails part way takes back what it wrote, so it can be asked again.
+   them. It refuses, and writes nothing, when the cluster already holds any record or login (a database made, a port claimed), when the bucket holds no copy and when the copy cannot be read; a write that fails part way takes back what it wrote (each delete tried three times), so it can be asked again; if some cannot be taken back the error names them and the `kubectl -n <platform namespace> delete` that removes them, and the restore is asked again after that. No pass writes the copy while a restore runs.
    The cluster becomes the copy's origin, so the same copy goes on being kept. With the same keys every login opens. With keys made anew the answer lists `loginsToSupply`: each of
    those databases is back with no login, and it does not start until one exists: `kubectl -n <platform namespace> create secret generic db-<name>-login --from-literal=password=<the password>`
    (the password the application holds, to keep it working; any other, and the applications are given the new one), then `kubectl annotate` it with `peat.zabaca.com/tenant=<the tenant the answer shows>`.
