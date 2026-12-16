@@ -151,7 +151,7 @@ export function safekeeperPlacement(r: Resolved, node: string): Placement {
   return placementFor(node, { keeperMachines: outside?.machines ?? [], platform: placement(r.names), keeper })
 }
 /** Kubernetes adds a 300 s toleration of an unreachable or not-ready machine to every pod: a pod of ours on a dead machine leaves it after 5. */
-const LEAVE_A_DEAD_MACHINE = [
+export const LEAVE_A_DEAD_MACHINE = [
   { key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
   { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
 ]

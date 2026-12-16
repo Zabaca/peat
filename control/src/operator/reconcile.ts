@@ -9,7 +9,7 @@
 import { API_VERSION, GROUP, type Platform, type PlatformSpec } from '../api/v1alpha1'
 import { ok, pathOf, serverApply, serverApplyPreview, type Kube } from '../kube'
 import { NONCE_ANNOTATION, Owned } from './owned'
-import { issuerCaFindings, keyProblems, makeMissing, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
+import { issuerCaFindings, keyProblems, makeMissing, suppliedCaProblems, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
 import { issuerProblems, podReasons, secretProblems, storeProblems, type StoreProbe } from './prereqs'
 import { ACTING_LABEL } from '../names'
 import { choosePlacements, imagesOf, resolve, sameStore, specOf, storeIdentity, withRecordedStore, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved, type StoreIdentity } from './platform'
@@ -27,6 +27,8 @@ import { durationMs } from '../api/schema'
 import { mayBePooled, poolerOffered, pooledName } from '../pooling'
 
 export const FIELD_MANAGER = OPERATOR
+/** How often the status's `checkedAt` moves while nothing else changes. */
+export const CHECKED_EVERY_MS = 60_000
 /** The operator's record of where each pinned piece runs, in the platform namespace. */
 export const PLACEMENTS_CONFIG_MAP = 'peat-placements'
 /** Every kind the renderer makes, so a prune lists each. */
@@ -138,9 +140,11 @@ async function readPlacements(k: Kube, ns: string): Promise<{ record?: Partial<P
 
 /**
  * The keys as kept, with any the install gives in place of the operator's own; and, with an issuer, the issuer's certificate alone
- * (`issuer`: issuerCaFindings, keys.ts), which is published and never kept; a Secret that holds the issuer's key fails the pass.
+ * (`issuer`: issuerCaFindings, keys.ts), which is published and never kept; a Secret that holds the issuer's key fails the pass. An authority
+ * given to sign with (`keys.caSecret`, no issuer) that cannot sign is `refused` (suppliedCaProblems, keys.ts): the pass fails with that, never
+ * a Ready platform whose certificates no client accepts.
  */
-async function readKeys(k: Kube, r: Resolved): Promise<{ kept: Record<string, string>; issuer?: ReturnType<typeof issuerCaFindings> }> {
+async function readKeys(k: Kube, r: Resolved): Promise<{ kept: Record<string, string>; issuer?: ReturnType<typeof issuerCaFindings>; refused?: string[] }> {
   const n = r.names
   const secretData = async (ns: string, name: string, what: string): Promise<Record<string, string> | null> => {
     const s = await k.request('GET', `/api/v1/namespaces/${ns}/secrets/${name}`)
@@ -161,9 +165,11 @@ async function readKeys(k: Kube, r: Resolved): Promise<{ kept: Record<string, st
   }
   if (r.spec.keys.caSecret) {
     const given = await secretData(n.namespace, r.spec.keys.caSecret, `read ${r.spec.keys.caSecret}`)
-    if (!given?.['tls.crt'] || !given?.['tls.key']) throw new Error(`keys.caSecret: ${n.namespace}/${r.spec.keys.caSecret} holds no tls.crt and tls.key`)
+    if (!given?.['tls.crt'] || !given?.['tls.key']) return { kept, refused: [`keys.caSecret: ${n.namespace}/${r.spec.keys.caSecret} ${given ? 'holds no tls.crt and tls.key' : 'does not exist'}`] }
     kept[CA_CERT] = given['tls.crt']
     kept[CA_KEY] = given['tls.key']
+    const refused = suppliedCaProblems({ cert: given['tls.crt'], key: given['tls.key'] })
+    if (refused.length) return { kept, refused }
   }
   return { kept }
 }
@@ -199,6 +205,49 @@ async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = fal
     const why = await podReasons(k, ns, o)
     return why ? { ready: false, message: `${j.message}: ${why}` } : j
   }
+  // A piece whose pods read ready is not serving when a machine under one is not Ready or is no longer in the cluster (Kubernetes marks the pods
+  // of a machine that is Unknown not ready itself, but not those of a machine whose Node object was deleted, which is how a person says it is lost),
+  // or when the control layer marked its keeper lost (it refused to start on an empty disk, or its machine is gone). Read only, and only for the
+  // status and the upgrade's holds: the start of a platform (`forStart`) judges as it did. None of it starts or deletes anything: the machine rules
+  // that do (a Node deleted) are the pass's own, further down, and read the cluster, not this answer.
+  const podsIn = new Map<string, any[]>()
+  const podsOf = async (o: any, ns: string): Promise<any[]> => {
+    const labels = (o?.spec?.selector?.matchLabels ?? {}) as Record<string, string>
+    if (!Object.keys(labels).length) return [] // a selector that names nothing would take every pod of the namespace for this piece's
+    if (!podsIn.has(ns)) { const l = await k.request('GET', `/api/v1/namespaces/${ns}/pods`); podsIn.set(ns, l.status === 200 ? ((l.json.items ?? []) as any[]) : []) }
+    return podsIn.get(ns)!.filter((p) => !p.metadata?.deletionTimestamp && Object.entries(labels).every(([a, b]) => p.metadata?.labels?.[a] === b))
+  }
+  const machines = new Map<string, string | undefined>()
+  const machineTrouble = async (name: string): Promise<string | undefined> => {
+    if (!machines.has(name)) {
+      machines.set(name, await machineNamed(k, name).then((n) => {
+        if (!n) return 'is not in the cluster any more'
+        const ready = ((n.status?.conditions ?? []) as any[]).find((c) => c.type === 'Ready')
+        return ready && ready.status !== 'True' ? `is not Ready (${ready.status === 'Unknown' ? 'it does not report' : String(ready.reason ?? 'NotReady')})` : undefined
+      }, () => undefined))
+    }
+    return machines.get(name)
+  }
+  const lost = new Map<string, string>()
+  if (!forStart) {
+    for (const [label, why] of [['peat-sk-lost', 'it refused to start on an empty disk: its disk is lost'], ['peat-sk-nodegone', 'its machine is gone from the cluster']] as const) {
+      const marks = await k.request('GET', `/api/v1/namespaces/${r.names.namespace}/configmaps?labelSelector=${label}`)
+      for (const x of (marks.status === 200 ? ((marks.json.items ?? []) as any[]) : [])) if (x.data?.id) lost.set(`safekeeper-w${x.data.id}`, `${why} (the control layer's mark ${x.metadata?.name})`)
+    }
+  }
+  const troubled = async (o: any, ns: string, j: { ready: boolean; message?: string }): Promise<{ ready: boolean; message?: string }> => {
+    if (forStart) return j
+    const why = lost.get(String(o.metadata?.name))
+    if (why) return { ready: false, message: j.ready ? why : `${j.message}: ${why}` }
+    if (!j.ready) return j
+    const bad: string[] = []
+    for (const pod of await podsOf(o, ns)) {
+      const node = String(pod.spec?.nodeName ?? '')
+      const trouble = node ? await machineTrouble(node) : undefined
+      if (trouble) bad.push(`machine ${node} ${trouble}`)
+    }
+    return bad.length ? { ready: false, message: [...new Set(bad)].join('; ') } : j
+  }
   for (const m of rendered.filter((x) => x.kind === 'Deployment' || x.kind === 'StatefulSet')) {
     const live = await k.request('GET', pathOf(m))
     if (live.status !== 200) { out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(m), ready: false, message: 'not made yet' }); continue }
@@ -209,10 +258,10 @@ async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = fal
       out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ready, message: ready ? undefined : `no ready pod carries the label ${ACTING_LABEL} yet (${live.json.status?.readyReplicas ?? 0} of ${live.json.spec?.replicas ?? 1} ready)${why ? `: ${why}` : ''}` })
       continue
     }
-    out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ...(await judged(live.json, m.metadata.namespace!)) })
+    out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ...(await troubled(live.json, m.metadata.namespace!, await judged(live.json, m.metadata.namespace!))) })
   }
   const sks = await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`)
-  for (const s of (sks.status === 200 ? sks.json.items : []) as any[]) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: s.metadata.name, release: releaseOf(s), ...(await judged(s, r.names.namespace)) })
+  for (const s of (sks.status === 200 ? sks.json.items : []) as any[]) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: s.metadata.name, release: releaseOf(s), ...(await troubled(s, r.names.namespace, await judged(s, r.names.namespace))) })
   if (sks.status === 200 && (sks.json.items as any[]).length < r.spec.safekeepers.count) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: 'safekeepers', release: r.images.release, ready: false, message: `${(sks.json.items as any[]).length} of ${r.spec.safekeepers.count} safekeepers made (the control layer makes them once it runs)` })
   return out
 }
@@ -308,6 +357,8 @@ export interface Deps {
   releaseImages?: ReleaseImages
   /** One request to the store, for the bucket check of a first install (the operator's pod passes the real one; none: no check). */
   storeProbe?: StoreProbe
+  /** Throws when the pod may not change anything now (it was told to stop, or no longer surely holds its Lease: fence.ts): asked before each call to the storage that is not a read. */
+  mayWrite?: () => void
 }
 
 /**
@@ -382,7 +433,10 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     // the first time it is Ready, kept: from then on it is a platform that has run, never a first install
     const first = phase === 'Ready' && !(p.status as any)?.firstReadyAt ? { firstReadyAt: now.toISOString() } : {}
     const message = said + tail
-    await writeStatus(k, p, { phase, message, ...more, ...first })
+    // when the operator last looked, refreshed once a minute (a status that is written at every pass would never be left alone): a Ready that is old says so
+    const was = Date.parse(String((p.status as any)?.checkedAt ?? ''))
+    const checkedAt = Number.isFinite(was) && now.getTime() - was < CHECKED_EVERY_MS && now.getTime() >= was ? String((p.status as any).checkedAt) : now.toISOString()
+    await writeStatus(k, p, { phase, message, ...more, ...first, checkedAt })
     return { platform: p.metadata.name, phase, message, ...counts }
   }
   // a Platform just applied says at once that it is taken up (the first pass may take a while before it writes its outcome)
@@ -521,6 +575,8 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   if (outside.length) return failed(outside.join('; '), r.names.computeNamespace)
 
   const read = await readKeys(k, r)
+  // an authority that cannot sign is refused before anything is made or kept from it
+  if (read.refused?.length) return failed(`the keys: ${read.refused.join('; ')}`, r.names.computeNamespace)
   let keys = read.kept
   const missing = makeMissing(keys)
   if (Object.keys(missing).length) {
@@ -562,7 +618,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
       return [...found.problems, ...found.unanswered]
     },
     piecesNotReady: async () => (await pieces(k, r, render(r, keys), true)).filter((x) => !x.ready).map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`),
-    storage: () => (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!)))(r, keys),
+    storage: () => (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!, fetch, deps.mayWrite)))(r, keys),
     begin: async (state) => { await writeStatus(k, p, { stop: state, store: storeIdentity(spec) }) },
   })
   r.halted = haltedAt(stop.state?.phase)
@@ -666,7 +722,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   let stepMessage = ''
   if (decision.kind === 'continue' && !startHeld) {
     const before = await pieces(k, r, render(r, keys, imagesFor(upgrade, r.images)))
-    const storage = (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!)))(r, keys)
+    const storage = (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!, fetch, deps.mayWrite)))(r, keys)
     const work = await runStep(k, r, storage, upgrade!, now, before.filter((x) => !x.ready).map((x) => x.name))
     upgrade = work.state
     stepMessage = work.message
