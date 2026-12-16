@@ -14,7 +14,7 @@
 // namespace. Run by Bun from the control image, under the account `peat-control`.
 // The program is this file, which answers the calls and starts the loops, and the files of src/control/, one per part of the work.
 import { dryRefusal, restoreCopy } from './records-copy'
-import { callerVerdict, CONTROLLER_ASK_MS, controllerWait, decommissionDecision, retirementWait, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
+import { callerVerdict, CONTROLLER_ASK_MS, controllerWait, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
 import { copyRecords, type Db, DB_API, dbObjectPath, HELD_SELECTOR, purgeHeld } from './records'
 import { DB_NAME, DRILL, NEW_DB_NAME } from './databases'
 import { GROUP } from './names'
@@ -26,7 +26,7 @@ import { makeLookups, poolerLogin, pooledCert, readyForPooling } from './control
 import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
 import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts, witnessStates } from './control/watch'
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
-import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
+import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, retirementGate, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
 import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, leaderTick, leaseHeld, leaseSeen, ME, releaseOnTerm } from './control/leader'
 import { notDeleting, reconcileNames, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
@@ -198,15 +198,7 @@ const server = Bun.serve({
         const answersItself = await answers(sk)
         // a member whose machine is gone is retired only once its replacement runs (`retirementWait`): the other way the control layer seeds its new members on the machine that is gone. A member that answers, one whose Node is there and one with no pod are never held here.
         if (!answersItself) {
-          const machine = await skMachine(id)
-          const marked = (await kube('GET', `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${id}`)).status === 200
-          const absent = machine ? (await kube('GET', `/api/v1/nodes/${encodeURIComponent(machine)}`)).status === 404 : false
-          const memo = await kube('GET', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${id}`)
-          const newId = memo.status === 200 ? Number(memo.json?.data?.newId) : NaN
-          const newPod = Number.isInteger(newId) ? await kube('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${newId}-0`) : null
-          const ready = Boolean(newPod && newPod.status === 200 && (newPod.json?.status?.conditions ?? []).some((c: any) => c.type === 'Ready' && c.status === 'True'))
-          const lastJobNote = [...skJobHistory, ...(skJob ? [skJob] : [])].filter((j) => j.lost === id).pop()?.note
-          const wait = retirementWait({ id, machineGone: marked || absent, replacement: Number.isInteger(newId) ? { newId, ready } : null, lastJobNote })
+          const wait = await retirementGate(id)
           if (!wait.allow) return json({ error: `safekeeper ${id} is not decommissioned: ${wait.why}`, waitingFor: wait.waitingFor, retryAfterS: wait.retryAfterS }, 409)
         }
         // Nobody answering is not evidence of a total loss (a box reboot or a blip on this pod silences every member): each other member must carry a lost-disk mark, or have its pod Running on a Ready node and still be silent after a minute

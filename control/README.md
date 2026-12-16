@@ -201,23 +201,25 @@ platform's certificate authority. Both are made anew by the operator unless the 
 `verify-full` client is refused. So make them yourself before the platform is first applied, keep the files outside the cluster (where the store's key is kept), and name the Secrets.
 
 **Where the files are made.** A secret is never typed on a command line (it would stay in the shell's history and show in the process list): the files are made in a folder of your own, with a umask
-that lets nobody else read them, and the store's key is read from the keyboard into its two files. The folder is a working place only; the last step below moves it to where the keys are kept and removes it.
+that lets nobody else read them, and the store's key is read from the keyboard into its two files. The folder is a working place only; the last step below moves it to where the keys are kept and removes it. The block is in parentheses, a subshell, so that the umask does not stay set in your shell.
 
 ```sh
-umask 077; mkdir -p "$HOME/peat-work" && cd "$HOME/peat-work"
-# the key pair the storage's tokens are signed with (the same two commands as docs/authentication.md, "CLI")
-openssl genpkey -algorithm ed25519 -out auth_private_key.pem
-openssl pkey -in auth_private_key.pem -pubout -out auth_public_key.pem
-# the authority: a P-256 key (any subject will do; this is one)
-openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out tls.key
-openssl req -x509 -new -key tls.key -sha256 -days 3650 -subj '/CN=Peat platform CA' \
-  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -out tls.crt
-# the store's key, typed (nothing is shown, and nothing goes in the history)
-printf 'access key id: ';     read -rs v; echo; printf %s "$v" > AWS_ACCESS_KEY_ID
-printf 'secret access key: '; read -rs v; echo; printf %s "$v" > AWS_SECRET_ACCESS_KEY; unset v
-kubectl -n peat create secret generic peat-store     --from-file=AWS_ACCESS_KEY_ID --from-file=AWS_SECRET_ACCESS_KEY
-kubectl -n peat create secret generic peat-kept-auth --from-file=auth_private_key.pem --from-file=auth_public_key.pem
-kubectl -n peat create secret generic peat-kept-ca   --from-file=tls.crt --from-file=tls.key
+(
+  umask 077; mkdir -p "$HOME/peat-work" && cd "$HOME/peat-work"
+  # the key pair the storage's tokens are signed with (the same two commands as docs/authentication.md, "CLI")
+  openssl genpkey -algorithm ed25519 -out auth_private_key.pem
+  openssl pkey -in auth_private_key.pem -pubout -out auth_public_key.pem
+  # the authority: a P-256 key (any subject will do; this is one)
+  openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out tls.key
+  openssl req -x509 -new -key tls.key -sha256 -days 3650 -subj '/CN=Peat platform CA' \
+    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -out tls.crt
+  # the store's key, typed (nothing is shown, and nothing goes in the history)
+  printf 'access key id: ';     read -rs v; echo; printf %s "$v" > AWS_ACCESS_KEY_ID
+  printf 'secret access key: '; read -rs v; echo; printf %s "$v" > AWS_SECRET_ACCESS_KEY; unset v
+  kubectl -n peat create secret generic peat-store     --from-file=AWS_ACCESS_KEY_ID --from-file=AWS_SECRET_ACCESS_KEY
+  kubectl -n peat create secret generic peat-kept-auth --from-file=auth_private_key.pem --from-file=auth_public_key.pem
+  kubectl -n peat create secret generic peat-kept-ca   --from-file=tls.crt --from-file=tls.key
+)
 ```
 
 and in the Platform `objectStore: { credentialsSecret: peat-store, ... }` and `keys: { authSecret: peat-kept-auth, caSecret: peat-kept-ca }`. (`openssl` is OpenSSL 3 here; the LibreSSL that macOS ships does not take `-addext`;
@@ -230,11 +232,13 @@ intermediate with nothing above it fail the Platform with the reason in its stat
 Copy them out into the same four files, in the same kind of folder, and keep those outside the cluster; in a lost cluster, make the two Secrets above from them and name them in the new Platform:
 
 ```sh
-umask 077; mkdir -p "$HOME/peat-work" && cd "$HOME/peat-work"
-kubectl -n peat get secret peat-keys -o go-template='{{index .data "auth_private_key.pem"}}' | base64 -d > auth_private_key.pem
-kubectl -n peat get secret peat-keys -o go-template='{{index .data "auth_public_key.pem"}}' | base64 -d > auth_public_key.pem
-kubectl -n peat get secret peat-keys -o go-template='{{index .data "ca.crt"}}' | base64 -d > tls.crt
-kubectl -n peat get secret peat-keys -o go-template='{{index .data "ca.key"}}' | base64 -d > tls.key
+(
+  umask 077; mkdir -p "$HOME/peat-work" && cd "$HOME/peat-work"
+  kubectl -n peat get secret peat-keys -o go-template='{{index .data "auth_private_key.pem"}}' | base64 -d > auth_private_key.pem
+  kubectl -n peat get secret peat-keys -o go-template='{{index .data "auth_public_key.pem"}}' | base64 -d > auth_public_key.pem
+  kubectl -n peat get secret peat-keys -o go-template='{{index .data "ca.crt"}}' | base64 -d > tls.crt
+  kubectl -n peat get secret peat-keys -o go-template='{{index .data "ca.key"}}' | base64 -d > tls.key
+)
 ```
 
 (Run on a platform whose keys came from kept Secrets, the four files are identical to the kept ones. The authority the operator makes is a self-signed P-256 authority that may sign certificates, so it
@@ -330,7 +334,14 @@ the lost machine for the members it seeds, and the operator's step that would co
 `decommission` has nothing to retire; by the code, not tried). What does, tried in the lab and taking about three and a half minutes, is one edit to the Pending member's StatefulSet, to a live machine that holds no other member:
 ```sh
 kubectl label node <machine> peat.zabaca.com/machine=true       # when no labelled machine without a member is left (the Platform reads Failed for want of one)
-kubectl -n peat patch sts safekeeper-w<id> --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"<machine>"}}}}}'
+(
+  set -e
+  id=<id>; machine=<machine>
+  # stops unless the member never started (its pod is Pending) and the storage controller does not list it: a member that ran, or is listed, holds or is named by timelines, and is not to be moved by a selector
+  [ "$(kubectl -n peat get pod safekeeper-w$id-0 -o jsonpath='{.status.phase}')" = Pending ] || { echo "safekeeper $id is not Pending: not patched"; exit 1; }
+  if kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com safekeeper-$id >/dev/null 2>&1; then echo "safekeeper $id is listed by the storage controller: not patched"; exit 1; fi
+  kubectl -n peat patch sts safekeeper-w$id --type merge -p "{\"spec\":{\"template\":{\"spec\":{\"nodeSelector\":{\"kubernetes.io/hostname\":\"$machine\"}}}}}"
+)
 kubectl wait --for=jsonpath='{.status.phase}'=Ready platform/peat --timeout=900s
 ```
 Do it for each Pending member, each on a machine of its own. The pod starts there, the control layer registers it, the check passes and the operator writes the settings with the machines that are there now. A platform that had already
@@ -391,13 +402,16 @@ of each pageserver). That second case follows from the code (`choosePlacements`,
    Expect the scan to print `N tenant shards ... found` (N is every database's shards) and the restore to end with `restored and compared: equal`. The two last flags say what
    the cluster's loss means: the old controller's pod address is gone (`--assume-stopped`: nothing runs, since step 1 started nothing) and so is every safekeeper's disk (`--accept-silent-safekeepers`). The flags and what they check
    are in [the tool's page](../storage_controller/kubernetes/README.md#the-copy-tool).
-4. **Start the platform; the controller and the pageservers start, and the pageservers attach from the store.**
+4. **Start the platform; the controller and the pageservers start, and the pageservers attach from the store.** Only now, and only after step 3 printed `restored and compared: equal`: a controller started before the records are
+   back refuses to run, and a pageserver started before it sits in a retry loop that ignores a stop for the whole of its five-minute grace period. Then wait until every Deployment and StatefulSet has all the replicas it wants
+   ready (read from the objects, so no count is assumed):
    ```sh
    kubectl patch platform peat --type merge -p '{"spec":{"stopped":false}}'
    kubectl wait --for=jsonpath='{.status.phase}'=Starting platform/peat --timeout=300s
-   kubectl -n peat wait --for=condition=Ready pod -l 'app in (storage-controller,pageserver,peat-control)' --timeout=600s
+   settled() { kubectl -n peat get deploy,sts --no-headers -o custom-columns=W:.spec.replicas,R:.status.readyReplicas | awk '$1 > 0 { n++ } $1 != ($2 + 0) { bad = 1 } END { exit !(n > 0 && !bad) }'; }
+   for i in $(seq 1 200); do settled && break; sleep 3; done; settled && echo ready || echo "not ready after 10 minutes"
    ```
-   Expect `condition met` for every pod, about 20 s after the platform reads `Starting`, whatever the number of pageservers and control pods. (The safekeepers are not made yet: they wait for the next step, and the Platform
+   Expect `ready` about 20 s after the platform reads `Starting`, whatever the number of pageservers and control pods. (The safekeepers are not made yet: they wait for the next step, and the Platform
    reads `Starting: waiting for safekeepers` until they are.)
 5. **The old safekeepers.** The restored records still name the lost members, and no StatefulSet exists for them, so the seeding of new ones waits until each is retired. Retire every member that is not already
    `decomissioned` (the list reads each one's scheduling policy; a copy written after earlier losses has some retired already), with the `peatctl` of ["Reaching the control layer's own routes"](#reaching-the-control-layers-own-routes):
