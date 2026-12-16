@@ -112,7 +112,7 @@ describe('a database certificate under an authority a person gave', () => {
     expect(c.issuer).toBe('CN=Peat platform CA')
     expect(c.checkIssued(new X509Certificate(ca.certPem))).toBeTruthy()
     const hex = (x: X509Certificate) => x.raw.toString('hex')
-    // the authority's subject key identifier (extension 2.5.29.14) is the leaf's authority key identifier (2.5.29.35), byte for byte
+    // the authority's subject key identifier is the leaf's authority key identifier, byte for byte
     const keyId = /0603551d0e04160414([0-9a-f]{40})/.exec(hex(new X509Certificate(ca.certPem)))![1]
     expect(hex(c)).toContain(`0603551d23041830168014${keyId}`)
     expect(hex(c)).toContain('06082a8648ce3d040302') // ecdsa-with-SHA256, the signature algorithm the leaf has always had

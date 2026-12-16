@@ -147,8 +147,7 @@ function caFieldsOf(cert: X509Certificate): CaFields {
   const subject = fields[at + 4]!.raw
   const spki = fields[at + 5]!
   const extensions = fields.find((f) => f.tag === 0xa3)
-  const find = (id: string) => {
-    const wanted = oid(id)
+  const find = (wanted: Buffer) => {
     for (const e of extensions ? tlvs(tlvs(extensions.body)[0]!.body) : []) {
       const [which, ...rest] = tlvs(e.body)
       if (which!.raw.equals(wanted)) return tlvs(rest[rest.length - 1]!.body)[0]!
@@ -156,9 +155,9 @@ function caFieldsOf(cert: X509Certificate): CaFields {
     return undefined
   }
   // its own key identifier when it has one (a client matches the leaf's authority key identifier against it); else RFC 5280 4.2.1.2, method 1, over its key's bit string
-  const ski = find('2.5.29.14')
+  const ski = find(oid('2.5.29.14'))
   const bits = tlvs(spki.body)[1]!.body
-  return { subject, keyId: ski ? ski.body : createHash('sha1').update(bits.subarray(1)).digest(), keyUsage: find('2.5.29.15')?.body }
+  return { subject, keyId: ski ? ski.body : createHash('sha1').update(bits.subarray(1)).digest(), keyUsage: find(oid('2.5.29.15'))?.body }
 }
 
 /** Whether a keyUsage extension's bit string has keyCertSign (bit 5) set. */
