@@ -14,8 +14,10 @@ case "$(uname -m)" in
   *) echo "::error::no sql_exporter for $(uname -m)"; exit 1 ;;
 esac
 dl=$(mktemp -d)
-curl -fsSL "https://github.com/burningalchemist/sql_exporter/releases/download/$version/sql_exporter-$version.linux-$arch.tar.gz" \
-  | tar xzf - --strip-components=1 -C "$dl"
+# retried: a 504 from GitHub's release host failed two shards of the first run on this script
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$dl/sql_exporter.tar.gz" \
+  "https://github.com/burningalchemist/sql_exporter/releases/download/$version/sql_exporter-$version.linux-$arch.tar.gz"
+tar xzf "$dl/sql_exporter.tar.gz" --strip-components=1 -C "$dl"
 echo "$sum  $dl/sql_exporter" | sha256sum -c -
 sudo install -m 0755 "$dl/sql_exporter" /usr/local/bin/sql_exporter
 rm -rf "$dl"
