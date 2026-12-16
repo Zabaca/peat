@@ -5406,6 +5406,50 @@ describe('the pooled address, on the control layer\'s side', () => {
     }
   })
 
+  describe('a database\'s certificate that this layer signs: kept while it is under the authority in use, and made again only when it is not', () => {
+    const secretOf = (leaf: { certPem: string; keyPem: string }, name = 'orders') => api.put({ apiVersion: 'v1', kind: 'Secret', type: 'kubernetes.io/tls', metadata: { name: `tls-${name}`, namespace: cns }, data: { 'tls.crt': Buffer.from(leaf.certPem).toString('base64'), 'tls.key': Buffer.from(leaf.keyPem).toString('base64') } })
+    const crt = (name = 'orders') => Buffer.from(api.get('v1', 'secrets', cns, `tls-${name}`).data['tls.crt'], 'base64').toString()
+    const run = async () => { const log = console.log; console.log = () => {}; try { await database.ensureCertificate('orders') } finally { console.log = log } }
+    const names = ['orders.peat-db.svc']
+    test('a certificate under the operator\'s own authority, in date, is never made again, however old its key id or name look', async () => {
+      const { newLeaf: leafOf } = await import('../src/operator/keys')
+      const mine = leafOf(authority, names)
+      secretOf(mine)
+      await run()
+      expect(crt()).toBe(mine.certPem)
+    })
+    test('a certificate an older operator signed under a supplied authority of another name, in date, is made again, now issued by that authority; and the one made then is kept', async () => {
+      const { issuedUnder } = await import('../src/operator/keys')
+      const supplied = newCa(new Date(), 3650, { commonName: 'Example Lab Root CA', organization: 'Example Lab', key: 'p384' })
+      // what the older code made: signed in the operator's own authority's name, whatever authority was given
+      const old = newLeaf(authority, names)
+      expect(issuedUnder(old.certPem, supplied.certPem)).toBe(false)
+      expect(issuedUnder(old.certPem, authority.certPem)).toBe(true)
+      secretOf(old)
+      writeFileSync(join(dir, 'tls.crt'), supplied.certPem); writeFileSync(join(dir, 'tls.key'), supplied.keyPem)
+      try {
+        await run()
+        expect(crt()).not.toBe(old.certPem)
+        expect(issuedUnder(crt(), supplied.certPem)).toBe(true)
+        expect(new X509Certificate(crt()).checkIssued(new X509Certificate(supplied.certPem))).toBeTruthy()
+        expect(new X509Certificate(crt()).verify(new X509Certificate(supplied.certPem).publicKey)).toBe(true)
+        const made = crt()
+        await run()
+        expect(crt()).toBe(made)
+      } finally { writeFileSync(join(dir, 'tls.crt'), authority.certPem); writeFileSync(join(dir, 'tls.key'), authority.keyPem) }
+    })
+    test('on a platform whose certificates come from an issuer, an existing Secret and Certificate are never touched by this check', async () => {
+      process.env['CERT_ISSUER'] = 'ClusterIssuer/ca-issuer'
+      try {
+        const other = newLeaf(newCa(new Date(), 3650, { commonName: 'Some Other Root' }), names)
+        secretOf(other)
+        await run()
+        expect(crt()).toBe(other.certPem)
+        expect(api.get('cert-manager.io/v1', 'certificates', cns, 'tls-orders')).toBeDefined()
+      } finally { delete process.env['CERT_ISSUER'] }
+    })
+  })
+
   test('a refused Database of the same name in another namespace (spec.pooled false, no record) is not its owner\'s word: the real database keeps its pooled name, certificate, readying and lookup', async () => {
     const forget = async () => (await import('../src/control/db-records')).forgetDbs()
     api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: dbNs }, spec: {}, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, port: 15070 } } })

@@ -1,7 +1,7 @@
 // Part of the control layer's program (src/control.ts says what the program is): a database's name and certificate.
 import { readFileSync } from 'node:fs'
 import { randomBytes, X509Certificate } from 'node:crypto'
-import { newLeaf } from '../operator/keys'
+import { issuedUnder, newLeaf } from '../operator/keys'
 import { type Db, dbObjectPath } from '../records'
 import { computeImageFor, startVerdict, within } from '../storage-spec'
 import { CA_DIR, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR, STEP_SETTINGS, certIssuer } from './config'
@@ -41,10 +41,10 @@ const certificate = (secretName: string, dnsNames: string[], label: string) => {
   }
 }
 const RENEW_BEFORE_MS = 30 * 86_400_000
-let caPair: { certPem: string; keyPem: string } | undefined
-const ca = () => (caPair ??= { certPem: readFileSync(`${CA_DIR}/tls.crt`, 'utf8'), keyPem: readFileSync(`${CA_DIR}/tls.key`, 'utf8') })
+/** The authority as the mounted Secret holds it now (read each time, as `pooledCert` does: a changed mount is followed, and a certificate is judged against the authority in use). */
+const ca = () => ({ certPem: readFileSync(`${CA_DIR}/tls.crt`, 'utf8'), keyPem: readFileSync(`${CA_DIR}/tls.key`, 'utf8') })
 /** The database's certificate exists and is not about to expire: made once by the issuer, or signed here and renewed here. */
-async function ensureCertificate(name: string): Promise<void> {
+export async function ensureCertificate(name: string): Promise<void> {
   if (certIssuer()) {
     // created once and left to cert-manager to renew: a replace of a custom resource needs its resourceVersion (found 2026-11-19, the first wake: 422), so an existing one is not touched
     ok(await kube('POST', `/apis/cert-manager.io/v1/namespaces/${CNS}/certificates`, certificate(tlsSecret(name), dnsNamesOf(name), 'peat-db-cert')), `create certificate ${tlsSecret(name)}`, [409])
@@ -52,8 +52,11 @@ async function ensureCertificate(name: string): Promise<void> {
   }
   const got = await kube('GET', `/api/v1/namespaces/${CNS}/secrets/${tlsSecret(name)}`)
   if (got.status === 200) {
-    const notAfter = (() => { try { return Date.parse(new X509Certificate(Buffer.from(String(got.json?.data?.['tls.crt'] ?? ''), 'base64').toString()).validTo) } catch { return 0 } })()
-    if (notAfter - Date.now() > RENEW_BEFORE_MS) return
+    const held = Buffer.from(String(got.json?.data?.['tls.crt'] ?? ''), 'base64').toString()
+    const notAfter = (() => { try { return Date.parse(new X509Certificate(held).validTo) } catch { return 0 } })()
+    // one an older operator signed in its own authority's name, under a supplied authority of another name, is no use to a client whatever its dates
+    const ours = (() => { try { return issuedUnder(held, ca().certPem) } catch { return true } })() // a certificate that cannot be read is by its dates (0, so replaced)
+    if (notAfter - Date.now() > RENEW_BEFORE_MS && ours) return
   }
   const leaf = newLeaf(ca(), dnsNamesOf(name))
   await apply(`/api/v1/namespaces/${CNS}/secrets`, tlsSecret(name), { apiVersion: 'v1', kind: 'Secret', type: 'kubernetes.io/tls', metadata: { name: tlsSecret(name), namespace: CNS, labels: { 'peat-db-cert': 'true' } }, stringData: { 'tls.crt': leaf.certPem, 'tls.key': leaf.keyPem, 'ca.crt': ca().certPem } })

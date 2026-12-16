@@ -145,6 +145,22 @@ describe('the Lease', () => {
     expect(await b.take(k)).toBe(true) // no wait of LEASE_S
     expect(lease().spec.holderIdentity).toBe('pod-b')
   })
+  test('it is timed on the process clock, never the wall clock: a clock set forward or back changes neither how long a holder acts nor when a taker may take', async () => {
+    const real = Date.now
+    let offset = 0
+    Date.now = () => real() + offset // the wall clock, as an operator can set it
+    try {
+      const a = operatorLease('peat-system', 'pod-a'), b = operatorLease('peat-system', 'pod-b') // the default clock
+      await a.take(k)
+      expect(await b.take(k)).toBe(false)
+      offset = 3_600_000 // an hour forward
+      expect(a.held()).toBe(true)
+      expect(await b.take(k)).toBe(false)
+      offset = -3_600_000 // and an hour back
+      expect(a.held()).toBe(true)
+      expect(await b.take(k)).toBe(false)
+    } finally { Date.now = real }
+  })
   test('two pods that both find it empty: one wins, the other\'s write is refused', async () => {
     const a = mineAt('pod-a'), b = mineAt('pod-b'), c = mineAt('pod-c')
     await c.take(k); await c.release(k)

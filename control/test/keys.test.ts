@@ -147,6 +147,46 @@ describe('an authority a person gave, checked before anything is signed', () => 
   })
 })
 
+describe('an authority a person gave: its strength, and what clients hold above it', () => {
+  const now = new Date()
+  const root = newCa(now, 3650, { commonName: 'Example Root', organization: 'Example' })
+  const inter = newCa(now, 1000, { commonName: 'Example Issuing CA', organization: 'Example', under: root })
+  const problems = (cert: string, key: string) => suppliedCaProblems({ cert, key }, now)
+  test('an RSA key under 2048 bits is refused (OpenSSL clients at security level 2 would refuse what it signs); 2048 is taken', () => {
+    const small = newCa(now, 3650, { key: 'rsa', rsaBits: 1024 })
+    expect(problems(small.certPem, small.keyPem)).toEqual(["keys.caSecret: tls.key is an RSA key of 1024 bits: OpenSSL clients at their default security level refuse certificates signed under less than 2048"])
+    const fine = newCa(now, 3650, { key: 'rsa' })
+    expect(problems(fine.certPem, fine.keyPem)).toEqual([])
+  })
+  test('an intermediate with nothing above it in the file is refused, saying what to put there', () => {
+    const [refused] = problems(inter.certPem, inter.keyPem)
+    expect(refused).toContain('keys.caSecret: tls.crt is an intermediate authority (issued by O=Example, CN=Example Root) and holds nothing above it')
+    expect(refused).toContain('put the chain in tls.crt, this certificate first')
+    // a certificate that is not its issuer's is no help
+    const other = newCa(now, 3650, { commonName: 'Another Root' })
+    expect(problems(inter.certPem + other.certPem, inter.keyPem)).toHaveLength(1)
+  })
+  test('the chain in the file, this certificate first: taken; and a client given exactly that file verifies a database certificate against it', async () => {
+    const bundle = inter.certPem + root.certPem
+    expect(problems(bundle, inter.keyPem)).toEqual([])
+    const third = newCa(now, 500, { commonName: 'Example Third', under: inter })
+    expect(problems(third.certPem + inter.certPem + root.certPem, third.keyPem)).toEqual([])
+    expect(problems(third.certPem + inter.certPem, third.keyPem)).toHaveLength(1)
+    const leaf = newLeaf({ certPem: bundle, keyPem: inter.keyPem }, ['orders.peat-db.svc'])
+    expect(new X509Certificate(leaf.certPem).issuer).toBe(new X509Certificate(inter.certPem).subject)
+    const server = createServer({ cert: leaf.certPem, key: leaf.keyPem }, (c) => c.end('ok'))
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+    const talk = (ca: string) => new Promise<string>((resolve, reject) => {
+      const c = connect({ host: '127.0.0.1', port: (server.address() as { port: number }).port, servername: 'orders.peat-db.svc', ca, rejectUnauthorized: true }, () => {})
+      let got = ''
+      c.on('data', (d) => { got += d }); c.on('end', () => resolve(got)); c.on('error', reject)
+    })
+    expect(await talk(bundle)).toBe('ok')
+    await expect(talk(inter.certPem)).rejects.toThrow() // the intermediate alone is what is refused above
+    server.close()
+  })
+})
+
 describe('an issuer\'s certificate, given with certificates.issuer', () => {
   const ca = newCa(new Date('2026-12-01T00:00:00Z'))
   const until = new X509Certificate(ca.certPem).validToDate

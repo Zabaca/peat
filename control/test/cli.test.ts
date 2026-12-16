@@ -415,7 +415,7 @@ describe('reading', () => {
     k.put(platform(new Date(Date.now() - 12 * 60_000).toISOString()))
     expect(await peat('status')).toBe(0)
     expect(lines.join('\n')).toContain('last checked')
-    expect(lines.join('\n')).toContain('12 min ago): the operator is not running or cannot reach the cluster')
+    expect(lines.join('\n')).toContain('12 min ago): no pass of the operator has ended since: it is not running, cannot reach the cluster, or its passes keep failing')
     // a status from before the field existed says nothing of it
     lines = []
     k.put({ ...platform('x'), status: { phase: 'Ready', release: 'release-2026-12-15', message: 'every piece is ready' } })

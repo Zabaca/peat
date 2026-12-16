@@ -390,9 +390,9 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
           const s = p.status ?? {}
           out.line(`${p.metadata.name}: ${s.phase ?? 'not read yet'}, release ${p.spec?.release}${s.release && s.release !== p.spec?.release ? ` (running ${s.release})` : ''}; survives ${s.survives ?? '?'}`)
           if (s.message) out.line(`  ${s.message}`)
-          // a status the operator no longer writes is the last it saw: its pass would have moved this time within a minute
+          // a status the operator no longer writes is the last it wrote: a pass that ends moves this time within a minute
           const quiet = Date.now() - Date.parse(String(s.checkedAt ?? ''))
-          if (Number.isFinite(quiet) && quiet > STALE_STATUS_MS) out.line(`  last checked ${s.checkedAt} (${Math.round(quiet / 60_000)} min ago): the operator is not running or cannot reach the cluster, so what is said here is what it last saw`)
+          if (Number.isFinite(quiet) && quiet > STALE_STATUS_MS) out.line(`  last checked ${s.checkedAt} (${Math.round(quiet / 60_000)} min ago): no pass of the operator has ended since: it is not running, cannot reach the cluster, or its passes keep failing (its log says which), so what is said here is what it last wrote`)
           for (const x of (s.pieces ?? []) as any[]) out.line(`  ${x.kind} ${x.namespace}/${x.name}: ${x.ready ? 'ready' : 'not ready'}, ${x.release}${x.message ? ` (${x.message})` : ''}`)
           if (s.upgrade?.halted) out.line(`  halted at ${s.upgrade.halted.step}: ${s.upgrade.halted.reason} (peat retry goes on; setting the earlier release back takes back what moved)`)
         }

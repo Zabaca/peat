@@ -1,6 +1,11 @@
 // What stops the operator's writes: the pod told to stop (SIGTERM), and a pod that no longer surely holds its Lease (lease.ts). Reads go on (a pass
 // that is told to stop is abandoned at its next write, and what it made is finished by the next pass of whichever pod acts: a pass that stops half
 // way is finished by the next, reconcile.ts), so a stopped operator is never one mid-way through a change of its own.
+//
+// The check is made before a request is sent, and the API server has no token that refuses a write from a pod that lost its Lease, so it narrows the
+// window and does not close it: a write sent just before the Lease ran out may land after (its request waits up to 30 s), and so may one sent just
+// after a pause between the check and the send (the process stopped, or starved, at that moment). Each is one server-side apply of the one desired
+// state, or a delete bound to the object's uid, and the next pass of the pod that acts corrects it.
 import type { Kube } from '../kube'
 
 export class Fenced extends Error {}
