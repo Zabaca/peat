@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_NAMES } from '../src/names'
-import { DRILLS, secondaryGate } from '../src/drills/drills'
+import { DRILLS, RECOVER_ASKS, recoverUnderName, secondaryGate } from '../src/drills/drills'
 import { FAKE_MACHINES, FakeClock, FakeCtx, PlanExec, fakeSettings } from '../src/drills/fake'
 import { CLEAR_MINUTES, DEFAULT_VOLUMES, Guard, PEAT_ALERTS, RESTORED_CLUSTER, Refusal, SILENCE_MINUTES, assertMachine, assertNamespace, assertNoPending, assertReplayable, drillSettings, egressReachesStore, machineCommand, namespacesOf, parseMachineCommand, peatAlertNames, pendingPath, quietConflict, readPending, silenceMatchers, volumeTarget, type DrillSettings, type Exec, type Replay, type Result, type Shape } from '../src/drills/guard'
 import { DB, READER_EXPECT, READER_SQL, FILLER_BYTES, FILLER_ROWS, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, diffSnapshots, gainPercent, median, pgbenchTps, placementLine, secondaryExpected, settled, sqlClientAction, type Snapshot } from '../src/drills/lib'
@@ -935,5 +935,44 @@ describe('a platform with one pageserver (spread: none): the known-good-state ch
       expect(body.length, name).toBeGreaterThan(500)
       expect(body, name).not.toMatch(/\.secondary|secondary\[/)
     }
+  })
+})
+
+describe('the recovery asked again, as a person would', () => {
+  /** A context that answers `answers` in turn to the recover call and records what the drill noted and how long it waited. */
+  function ctx(answers: { status: number; json: unknown }[]) {
+    const asked: string[] = [], slept: number[] = []
+    const c = { g: { control: async (_m: string, path: string) => { asked.push(path); return answers[Math.min(asked.length - 1, answers.length - 1)]! } }, note: () => {}, sleep: async (s: number) => { slept.push(s) } }
+    return { c: c as unknown as Parameters<typeof recoverUnderName>[0], asked, slept }
+  }
+  const waiting = { status: 409, json: { error: 'x is not recovered: safekeeper 1, 2, 3 was retired and its pod is not gone yet', retryAfterS: 30 } }
+  test('a refusal that says to wait is asked again after the wait it names, and a 200 ends it', async () => {
+    const t = ctx([waiting, waiting, { status: 200, json: { dry: true } }])
+    await recoverUnderName(t.c, 'db', true)
+    expect(t.asked).toEqual(['/db/db/recover?dry=1', '/db/db/recover?dry=1', '/db/db/recover?dry=1'])
+    expect(t.slept).toEqual([30, 30])
+  })
+  test('a wait that never ends is the drill\'s failure after a bounded number of asks, with the route\'s own words', async () => {
+    const t = ctx([waiting])
+    await expect(recoverUnderName(t.c, 'db', false)).rejects.toThrow(/409.*retired.*asked 6 times/)
+    expect(t.asked).toHaveLength(RECOVER_ASKS)
+  })
+  test('a refusal that names no wait, or any other answer, fails at once: the route\'s check is not loosened', async () => {
+    for (const a of [{ status: 409, json: { error: 'safekeeper 1 still knows its timeline' } }, { status: 502, json: { retryAfterS: 30 } }]) {
+      const t = ctx([a])
+      await expect(recoverUnderName(t.c, 'db', true)).rejects.toThrow(/recover db \(dry\): (409|502)/)
+      expect(t.asked).toHaveLength(1); expect(t.slept).toEqual([])
+    }
+  })
+  test('a wait the route names is capped, so a slow answer does not stall the drill', async () => {
+    const t = ctx([{ status: 409, json: { retryAfterS: 600 } }, { status: 200, json: {} }])
+    await recoverUnderName(t.c, 'db', true)
+    expect(t.slept).toEqual([30])
+  })
+  test('restore-store retires the lost members and recovers the database under its name, and checks the acknowledged rows', () => {
+    const t = read('drills.ts')
+    const from = t.indexOf("name: 'restore-store'")
+    const body = t.slice(from, t.indexOf("\n  {\n    name: '", from + 10))
+    for (const needle of ['retireLost(c, sks)', 'recoverUnderName(c, DB, true)', 'recoverUnderName(c, DB, false)', "'B: the acknowledged rows"]) expect(body, needle).toContain(needle)
   })
 })

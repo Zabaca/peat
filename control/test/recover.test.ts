@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ancestorFor, olderTimelineFor, ownMemberProbe, recoverDecision, recoverStep, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint, type MemberProbe, type RecoveryMark, type TimelineProbe } from '../src/storage-spec'
+import { ancestorFor, olderTimelineFor, ownMemberProbe, recoverDecision, RECOVER_ASK_AGAIN_S, recoverStep, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint, type MemberProbe, type RecoveryMark, type TimelineProbe } from '../src/storage-spec'
 import { controlImports, controlSource } from './control-source'
 
 /**
@@ -29,6 +29,23 @@ describe('when a database may be recovered', () => {
   test('a member that does not answer may hold the timeline, so nothing is recovered while one is silent', () => {
     expect(recoverDecision({ ...base, probes: [probe(7, 'silent'), probe(8, 'unknown'), probe(9, 'unknown')] }).why).toContain('does not answer')
     expect(recoverDecision({ ...base, probes: [...three, probe(4, 'silent', false)] }).allow).toBe(false)
+  })
+
+  test('a retired member whose pod is still being removed is a wait with a time to ask again; a member that may hold the timeline is not', () => {
+    const going = [...three, { ...probe(1, 'silent', false), retired: true }, { ...probe(2, 'silent', false), retired: true }]
+    const d = recoverDecision({ ...base, probes: going })
+    expect(d).toMatchObject({ allow: false, retryAfterS: RECOVER_ASK_AGAIN_S })
+    expect(d.why).toMatch(/safekeeper 1, 2 was retired and its pod is not gone yet/)
+    // one silent member that is not a retired one keeps the refusal and asks for no wait
+    const held = recoverDecision({ ...base, probes: [...going, probe(4, 'silent', false)] })
+    expect(held.allow).toBe(false); expect(held.retryAfterS).toBeUndefined(); expect(held.why).toContain('does not answer')
+    // once the pods are gone (a retired member whose pod is gone is `unknown`), the same probes allow it
+    expect(recoverDecision({ ...base, probes: [...three, { ...probe(1, 'unknown', false), retired: true }] }).allow).toBe(true)
+  })
+  test('too few Active members, and a replacement that is open, are waits too', () => {
+    expect(recoverDecision({ ...base, probes: [probe(7, 'unknown'), probe(8, 'unknown')] }).retryAfterS).toBe(RECOVER_ASK_AGAIN_S)
+    expect(recoverDecision({ ...base, replacementOpen: 'safekeeper 2' }).retryAfterS).toBe(RECOVER_ASK_AGAIN_S)
+    expect(recoverDecision({ ...base, mode: 'replica' }).retryAfterS).toBeUndefined()
   })
 
   test('a new timeline needs three Active members that answer (the seeding after a total loss makes them)', () => {
