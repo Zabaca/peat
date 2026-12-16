@@ -2,7 +2,7 @@
 import { beginMaking, claimPort, type Db, ensureLogin, hold, orphanedTenant, purgeHeld, readRecords } from '../records'
 import { DB_NAME, deleteAfter } from '../databases'
 import { POOLED_SUFFIX } from '../pooling'
-import { ancestorFor, computeImageFor, olderTimelineFor, requestedPgVersion } from '../storage-spec'
+import { ancestorFor, computeImageFor, DEFAULT_CHECKPOINT_S, olderTimelineFor, requestedPgVersion } from '../storage-spec'
 import { randomBytes } from 'node:crypto'
 import { windowAt } from '../quiet-hours'
 import { rolloverHandles } from '../rollover'
@@ -29,7 +29,7 @@ export async function createDb(name: string, asked: unknown, namespace: string):
   const { tenant, timeline } = ids
   const earlier = await orphanedTenant(RECORDS, name, tenant)
   if (earlier) throw new Refused(`an earlier database named ${name} lost its record and its data is still in the store (tenant ${earlier}): its login db-${name}-login names it. Write its record again (a copy of db-${name}) and run /records/copy, or delete that login to make a new, empty database under the name`)
-  ok(await storcon('POST', '/v1/tenant', { new_tenant_id: tenant, placement_policy: { Attached: SECONDARIES } }), 'create tenant', [409])
+  ok(await storcon('POST', '/v1/tenant', { new_tenant_id: tenant, placement_policy: { Attached: SECONDARIES }, checkpoint_timeout: `${DEFAULT_CHECKPOINT_S}s` }), 'create tenant', [409])
   ok(await storcon('POST', `/v1/tenant/${tenant}/timeline`, { new_timeline_id: timeline, pg_version: pg }), 'create timeline', [409])
   await ensureLogin(RECORDS, name, tenant, () => randomBytes(12).toString('hex'))
   const port = await claimPort(RECORDS, name, timeline, PORT_BASE, await usedPorts())
