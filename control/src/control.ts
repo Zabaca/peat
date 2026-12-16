@@ -13,6 +13,7 @@
 // Its records are the Database objects (the status of each holds its record); its other marks are ConfigMaps and Secrets in the platform
 // namespace. Run by Bun from the control image, under the account `peat-control`.
 // The program is this file, which answers the calls and starts the loops, and the files of src/control/, one per part of the work.
+import { restoreCopy } from './records-copy'
 import { callerVerdict, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
 import { copyRecords, type Db, DB_API, dbObjectPath, HELD_SELECTOR, purgeHeld } from './records'
 import { DB_NAME, DRILL, NEW_DB_NAME } from './databases'
@@ -27,12 +28,13 @@ import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
 import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
 import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, leaderTick, leaseHeld, leaseSeen, ME, releaseOnTerm } from './control/leader'
-import { notDeleting, restartStaleComputes } from './control/calls'
+import { notDeleting, reconcileNames, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
 import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
 import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
 import { repoint, resafekeepers, HookRetry } from './control/hooks'
 import { reconcileRollovers } from './control/rollover'
+import { copyDeps, recordsCopy, recordsCopyCycle, recordsCopyMetrics } from './control/records-copy'
 import { lfcStateCall, migrateLfcSecrets } from './control/lfc'
 import { LFC_PATH } from './lfc'
 import { currentDuringRollover, FAULT_ENV, faultFor, ROLL_ID, rolloverActive, standbyAnswer } from './rollover'
@@ -229,6 +231,18 @@ const server = Bun.serve({
       // nothing; `?held=<name>` (repeated) brings a deleted database back from its held data first. The ConfigMaps stay, marked
       // `peat-superseded`. Loopback only, like the routes below.
       if (req.method === 'POST' && path === '/records/copy') return json(await copyRecords(RECORDS, { dry: url.searchParams.get('dry') === '1', held: url.searchParams.getAll('held').filter((n) => HELD_SELECTOR.test(n)) }))
+      // The copy of the records in the store (records-copy.ts): its state, a restore of it into a cluster that holds no records (`?dry=1` reports only), and a person's word that another cluster's copy is to go
+      // (`replace` is the count the state shows). Loopback only. A restore and a take-over run on the acting pod, which holds the copy's writer.
+      if (req.method === 'GET' && path === '/records-copy') return json({ leader: isLeader, ...recordsCopy.status })
+      if (req.method === 'POST' && (path === '/records-copy/restore' || path === '/records-copy/take-over')) {
+        if (!isLeader && url.searchParams.get('dry') !== '1') {
+          const lease = await kube('GET', `/apis/coordination.k8s.io/v1/namespaces/${NS}/leases/peat-control-leader`)
+          return json({ error: `this pod is not the acting control layer: call the pod that holds the lease, ${lease.json?.spec?.holderIdentity ?? 'unknown'}` }, 409)
+        }
+        if (path === '/records-copy/take-over') { const n = Number(url.searchParams.get('replace')); const r = Number.isInteger(n) && n >= 0 ? await recordsCopy.takeOver(n) : { status: 400, body: { error: 'replace=<the number of records and logins the copy holds>' } }; return json(r.body, r.status) }
+        const r = await restoreCopy(copyDeps(), url.searchParams.get('dry') === '1')
+        return json(r.body, r.status)
+      }
       if (req.method === 'GET' && path === '/hook-log') return json(hookLog)
       // compute_ctl's save and read of its cache's list of pages (the "endpoint storage" its spec names: this layer)
       if ((req.method === 'GET' || req.method === 'PUT') && LFC_PATH.test(path)) return lfcStateCall(req, path)
@@ -344,6 +358,7 @@ const server = Bun.serve({
         for (const s of nodeStates.values()) lines.push(`peat_control_machine_dead{machine="${s.name}"} ${s.dead ? 1 : 0}`)
         for (const s of witnessStates.values()) lines.push(`peat_control_witness_failing{machine="${s.name}"} ${s.down ? 1 : 0}`)
         // the databases' computes, from the pod that acts only (a sum over the pods is then the platform's); a list that fails leaves them out of this reading
+        lines.push(...recordsCopyMetrics())
         if (isLeader) lines.push(...await computeUsage().catch(() => []))
         return new Response(lines.join('\n') + '\n', { headers: { 'content-type': 'text/plain' } })
       }
@@ -449,12 +464,14 @@ void loop('reconcile computes', PROBE_EVERY_MS + 1000, reconcileComputes)
 void loop('reload renewed certificates', 300_000, reloadRenewedCerts)
 void loop('renew the certificates this layer signs', 3_600_000, renewOwnCerts)
 void loop('pooled names', 60_000, reconcilePooledNames)
+void loop('database names', 30_000, reconcileNames)
 void loop('pooler lookups', 5_000, async () => { await makeLookups() })
 void loop('databases', 2000, reconcileDatabases)
 void loop('sizes', 5000, reconcileSizes)
 void loop('move the cache lists from Secrets to the store', 30_000, migrateLfcSecrets)
 void loop('restart hours', 60_000, restartStaleComputes)
 void loop('rollovers', 2000, reconcileRollovers)
+void loop('copy the records into the store', 10_000, recordsCopyCycle)
 void loop('remove held data whose hold is over', 3_600_000, async () => { if (isLeader) await purgeHeld(RECORDS, await notDeleting()) })
 // JavaScriptCore collects lazily and does not know the container's memory limit: run in the pod, the garbage of the loops and of every call piled up until the kernel killed the process at 256 MiB (read 2026-11-21: with the
 // program's own loops and calls, a local run of the same Bun held 1.6 MiB of heap with a full collection every 30 s and grew its live promises and closures without one). A full collection of a heap this small takes

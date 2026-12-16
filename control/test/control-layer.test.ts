@@ -5299,6 +5299,19 @@ describe('the pooled address, on the control layer\'s side', () => {
     expect(await pooling.hasPooledAddress('pgbouncer')).toBe(false)
   })
 
+  test('a database made from its record (a restore into a new cluster) is given its own name, and a name that is there, or a database that is being deleted, is left as it is', async () => {
+    const forget = async () => (await import('../src/control/db-records')).forgetDbs()
+    const mk = (name: string, more: Record<string, unknown> = {}) => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: dbNs, ...more }, spec: {}, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, parent: '', from: '', port: 15101 }, phase: 'Ready' } })
+    const calls = await import('../src/control/calls')
+    mk('restored'); mk('kept'); mk('going', { deletionTimestamp: new Date().toISOString(), finalizers: ['peat.zabaca.com/database'] })
+    api.put({ apiVersion: 'v1', kind: 'Service', metadata: { name: 'kept', namespace: dbNs, labels: { 'peat-route': 'true', mine: 'yes' } }, spec: { type: 'ExternalName', externalName: 'x.example.svc' } })
+    await forget()
+    await calls.reconcileNames()
+    expect(api.get('v1', 'services', dbNs, 'restored').spec.type).toBe('ExternalName')
+    expect(api.get('v1', 'services', dbNs, 'kept').metadata.labels.mine).toBe('yes')
+    expect(api.get('v1', 'services', dbNs, 'going')).toBeUndefined()
+  })
+
   test('a database that opted out (spec.pooled: false) has no pooled address: no name, no certificate, no readying, and an existing pooled name is taken away; the others keep theirs', async () => {
     const mk = (name: string, spec: Record<string, unknown>) => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: dbNs }, spec, status: { tenant, timeline, pgVersion: 19, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, port: 15050, tenant, timeline, created: new Date().toISOString() } } })
     const forget = async () => (await import('../src/control/db-records')).forgetDbs()

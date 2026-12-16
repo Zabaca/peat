@@ -170,6 +170,17 @@ export async function deleteDb(d: Db, holdData: boolean): Promise<void> {
 /** Every database whose object is not being deleted: what the purge must never take data from. */
 export const notDeleting = async (): Promise<Db[]> => (await dbObjects()).filter((o) => !o.metadata.deletionTimestamp).map(recordOf).filter((d): d is Db => d !== null)
 
+// ---- a database's own name
+/**
+ * Every database has its own name, the ExternalName Service its clients dial: made when a database is made, and made here for one whose Database object was made from its record (a restore of the
+ * records into a new cluster, `POST /records/copy`), which has none. The acting layer, every 30 seconds; a name that is there is left as it is, and a database that is being deleted is not given one.
+ */
+export async function reconcileNames(): Promise<void> {
+  if (!isLeader) return
+  const have = new Set((ok(await kube('GET', `/api/v1/namespaces/${DB_NS}/services`), 'list the names').json.items as any[]).map((x) => String(x.metadata.name)))
+  for (const d of await notDeleting()) if (!have.has(d.name)) await applyNames(d.name, d.mode === 'replica').catch((e) => console.log(`name of ${d.name}: ${e}`))
+}
+
 // ---- an awake compute on an image the platform no longer names, restarted onto the current one inside the restart hours
 export async function restartStaleComputes() {
   if (!isLeader || !windowAt(RESTART_HOURS, new Date())) return
