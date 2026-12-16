@@ -545,22 +545,28 @@ export function otherReplacementOpen(marks: ReplacementMark[], forId: number): n
 
 /** What one member said when asked about the timeline: it knows it (200), it answers and does not (404), or it did not answer (anything else). */
 export type TimelineProbe = 'knows' | 'unknown' | 'silent'
-export interface MemberProbe { id: number; active: boolean; probe: TimelineProbe }
+/** `retired` marks a member the timeline names itself that the storage controller no longer lists (a retirement removes its StatefulSet, so its pod goes within a minute). */
+export interface MemberProbe { id: number; active: boolean; probe: TimelineProbe; retired?: boolean }
+/** How long a refusal that waits on the control layer's own work asks the caller to wait before asking again, in seconds: a retired member's pod is removed, a missing member made, a replacement job ended, each within a pass or a few. */
+export const RECOVER_ASK_AGAIN_S = 30
 /** The storage controller picks a new timeline's members from the Active ones, three of distinct machines: fewer than this many that answer and are Active and a branch cannot be made. */
 export const RECOVER_MIN_MEMBERS = 3
 /**
  * Whether a database may be recovered: only when it is a primary, every member that is not decommissioned answered and none knows its timeline (a member that knows it means the database can start as it is, and a member that
  * is silent may hold it), at least three Active members answered, and no replacement is open (the storage controller could choose a dead Active member for the new timeline). It refuses when it is not needed.
  */
-export function recoverDecision(o: { mode: string; probes: MemberProbe[]; replacementOpen: string | null; waitingFor?: string }): { allow: boolean; why: string } {
+export function recoverDecision(o: { mode: string; probes: MemberProbe[]; replacementOpen: string | null; waitingFor?: string }): { allow: boolean; why: string; retryAfterS?: number } {
   if (o.mode !== 'primary') return { allow: false, why: 'it is a replica: recover its primary, and the replica follows' }
   const knows = o.probes.filter((p) => p.probe === 'knows').map((p) => p.id)
   if (knows.length) return { allow: false, why: `safekeeper ${knows.join(', ')} still knows its timeline: nothing to recover (a start of the database retries on its own)` }
   const silent = o.probes.filter((p) => p.probe === 'silent').map((p) => p.id)
+  // a retired member whose pod is still there is a pod being removed (the retirement removes its StatefulSet), not a member that may hold the timeline: the call is asked again in a moment
+  const going = silent.filter((id) => o.probes.find((p) => p.id === id)?.retired)
+  if (silent.length && going.length === silent.length) return { allow: false, why: `safekeeper ${going.join(', ')} was retired and its pod is not gone yet (the retirement removes it within a minute): ask again in about ${RECOVER_ASK_AGAIN_S} s`, retryAfterS: RECOVER_ASK_AGAIN_S }
   if (silent.length) return { allow: false, why: `safekeeper ${silent.join(', ')} does not answer: it may hold the timeline, so it is not known to be lost${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}` }
   const active = o.probes.filter((p) => p.active).length
-  if (active < RECOVER_MIN_MEMBERS) return { allow: false, why: `${active} Active safekeepers answer and a new timeline needs ${RECOVER_MIN_MEMBERS} (the control layer makes the missing members)${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}` }
-  if (o.replacementOpen) return { allow: false, why: `a safekeeper replacement is open: ${o.replacementOpen}${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}` }
+  if (active < RECOVER_MIN_MEMBERS) return { allow: false, why: `${active} Active safekeepers answer and a new timeline needs ${RECOVER_MIN_MEMBERS} (the control layer makes the missing members)${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}. Ask again in about ${RECOVER_ASK_AGAIN_S} s`, retryAfterS: RECOVER_ASK_AGAIN_S }
+  if (o.replacementOpen) return { allow: false, why: `a safekeeper replacement is open: ${o.replacementOpen}${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}. Ask again in about ${RECOVER_ASK_AGAIN_S} s`, retryAfterS: RECOVER_ASK_AGAIN_S }
   return { allow: true, why: 'no safekeeper knows its timeline and three Active ones answer' }
 }
 

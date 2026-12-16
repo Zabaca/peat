@@ -183,10 +183,10 @@ export async function recoverDatabase(name: string, dry: boolean): Promise<{ sta
     for (const m of timelineOwnMembers(named, members.map((x) => String(x.host)))) {
       const r = await fetch(`http://${m.host}:7676/v1/tenant/${d.tenant}/timeline/${d.timeline}`, { headers: scoped('safekeeperdata'), signal: AbortSignal.timeout(3000) }).catch(() => null)
       const podExists = r ? true : (await kube('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${m.id}-0`)).status === 200
-      probes.push({ id: m.id, active: false, probe: ownMemberProbe({ status: r ? r.status : null, podExists }) })
+      probes.push({ id: m.id, active: false, retired: true, probe: ownMemberProbe({ status: r ? r.status : null, podExists }) })
     }
     const verdict = recoverDecision({ mode: d.mode, probes, replacementOpen: await replacementOpen(), waitingFor: await recoveryWaiting(probes.filter((p) => members.some((x) => x.id === p.id)).map((p) => ({ id: p.id, active: p.active, answers: p.probe !== 'silent' }))).catch(() => undefined) })
-    if (!verdict.allow) return refuse(409, `${name} is not recovered: ${verdict.why}`, { probes })
+    if (!verdict.allow) return refuse(409, `${name} is not recovered: ${verdict.why}`, { probes, ...(verdict.retryAfterS ? { retryAfterS: verdict.retryAfterS } : {}) })
     const scope = recoveryScope((await listDbs()).map((r) => ({ name: r.name, tenant: r.tenant, timeline: r.timeline, mode: r.mode })), { name: d.name, tenant: d.tenant, timeline: d.timeline, mode: d.mode })
     // an earlier call that stopped half way recorded the new timeline and the point it branches at: both are reused (the new timeline already holds that point)
     const markName = `recovered-${d.timeline}`

@@ -322,7 +322,7 @@ The way on:
 4. If every listed member is retired and no safekeeper StatefulSet exists, the control layer seeds three.
 5. Each database is recovered under its own name, `POST /db/<name>/recover` (`?dry=1` first says what it would do): a new timeline
    from the store's last upload, the same name, address and login. Asked before three Active members answer, or while a lost member
-   is not retired, it refuses and says what it waits for ("Waiting for: safekeeper 1, 2 do not answer and are not retired: ...").
+   is not retired, it refuses and says what it waits for ("Waiting for: safekeeper 1, 2 do not answer and are not retired: ..."). Asked just after the retirements, while a retired member's pod is still being removed (a minute at most), or while the control layer is still making a missing member, the 409 carries `retryAfterS` (30) and says to ask again: that is a wait, not a refusal, and the drills ask again a bounded number of times (six) before they fail. A member that may still hold the timeline (not retired, silent) never carries one.
 
 ### The warm rollover
 

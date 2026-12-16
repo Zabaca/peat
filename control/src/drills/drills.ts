@@ -44,6 +44,40 @@ async function onlyRecreatable(c: Ctx): Promise<string[]> {
   if (others.length) throw new Error(`the platform holds databases that are not known to be recreatable (${others.join(', ')}): this drill loses every safekeeper's copy of every timeline. Nothing was changed.`)
   return dbs.map((d) => d.name)
 }
+/**
+ * After every safekeeper's disk is lost and its pod started again on an empty one: each lost member is retired (`POST /sk/<id>/decommission`, as the README's way on says: the control layer has already made a new member for each, and never
+ * accepts a total loss by itself), and the control layer's new members are waited for. Returns them.
+ */
+async function retireLost(c: Ctx, old: { id: number }[]): Promise<{ id: number; node: string }[]> {
+  for (const x of old) {
+    let r = await c.g.control('POST', `/sk/${x.id}/decommission`)
+    if (r.status !== 200) { c.note(`decommission ${x.id}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}; asked again in a minute`); await c.sleep(60); r = await c.g.control('POST', `/sk/${x.id}/decommission`) }
+    c.note(`decommission ${x.id}: ${r.status} ${JSON.stringify(r.json).slice(0, 200)}`)
+    if (r.status !== 200) throw new Error(`decommission ${x.id} was refused: not forced; the way on is by hand`)
+  }
+  const oldIds = new Set(old.map((x) => x.id))
+  let fresh: { id: number; node: string }[] = []
+  for (let k = 0; k < 200; k++) {
+    fresh = (await c.safekeepers()).filter((x) => !oldIds.has(x.id))
+    if (fresh.length >= 3 && (await c.waitReady(c.g.names.namespace, 'app=safekeeper', 3))) break
+    await c.sleep(3)
+  }
+  if (fresh.length < 3) throw new Error(`the control layer made ${fresh.length} new members in 10 minutes`)
+  return fresh
+}
+/** How long a recovery is asked again, as a person would, when the refusal says it waits for the control layer's own work (`retryAfterS`): a bounded number of asks, and then it is the drill's failure. */
+export const RECOVER_ASKS = 6
+/** `POST /db/<name>/recover` (`?dry=1` for the preview). A 409 that carries `retryAfterS` is asked again after that many seconds (at most RECOVER_ASKS asks); any other answer that is not 200 fails the drill, with the route's own words. */
+export async function recoverUnderName(c: Ctx, n: string, dry: boolean): Promise<void> {
+  for (let ask = 1; ; ask++) {
+    const r = await c.g.control('POST', `/db/${n}/recover${dry ? '?dry=1' : ''}`)
+    c.note(`recover ${n}${dry ? ' (dry)' : ''}${ask > 1 ? `, ask ${ask}` : ''}: ${r.status} ${JSON.stringify(r.json).slice(0, 600)}`)
+    if (r.status === 200) return
+    const wait = r.status === 409 ? Number((r.json as { retryAfterS?: number } | null)?.retryAfterS) : NaN
+    if (!(wait > 0) || ask >= RECOVER_ASKS) throw new Error(`recover ${n}${dry ? ' (dry)' : ''}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}${wait > 0 ? ` (asked ${ask} times)` : ''}`)
+    await c.sleep(Math.min(wait, 30))
+  }
+}
 const ps = (n: number) => `pageserver-w${n}-0`
 const sk = (n: number) => `safekeeper-w${n}-0`
 
@@ -636,7 +670,7 @@ const restoreDrills: DrillSpec[] = [
     },
   },
   {
-    name: 'restore-store', group: 'restore', title: 'restore from the store alone: every pageserver volume, then every safekeeper volume, wiped after the uploads have finished', minutes: 40, clear: false, machineCut: false,
+    name: 'restore-store', group: 'restore', title: 'restore from the store alone: every pageserver volume, then every safekeeper volume, wiped after the uploads have finished (the lost safekeepers retired, the database recovered under its own name)', minutes: 40, clear: false, machineCut: false,
     async run(c) {
       await onlyDrillDatabases(c)
       const before = await c.sql(DB, sum('alerts_bulk')), beforeRows = await c.sql(DB, 'select count(*), max(n) from proof_rows')
@@ -670,13 +704,18 @@ const restoreDrills: DrillSpec[] = [
       for (const x of sks) await c.g.wipeVolume(x.node, `${c.g.settings.volumes.safekeeper}/sk-${x.id}`)
       for (const x of sks) await c.g.release(c.g.names.namespace, 'statefulset', `safekeeper-w${x.id}`)
       c.note('every safekeeper\'s directory wiped and the pods started again: each is a registered member on an empty disk')
-      await c.sleep(120)
-      c.note(`safekeeper pods after 2 minutes: ${(await c.pods(c.g.names.namespace, 'app=safekeeper')).map((p) => `${p.name}:${p.ready ? 'ready' : 'not ready'}`).join(' ')}`)
-      c.note(`control layer's view: ${JSON.stringify((await c.g.control('GET', '/sk-replace').catch(() => ({ json: null }))).json).slice(0, 500)}`)
-      await c.g.control('POST', `/db/${DB}/start`).catch((e) => c.note(`start after the safekeepers' wipe: ${e}`))
+      await c.sleep(60)
+      c.note(`safekeeper pods a minute after: ${(await c.pods(c.g.names.namespace, 'app=safekeeper')).map((p) => `${p.name}:${p.ready ? 'ready' : 'not ready'}`).join(' ')}`)
+      // no database can start with every safekeeper lost (the README's way on): each lost member is retired, the control layer's new members are waited for, and the database is recovered under its own name from the store's last upload
+      const fresh = await retireLost(c, sks)
+      c.note(`new members: ${fresh.map((x) => `${x.id} on ${x.node}`).join(', ')}`)
+      await recoverUnderName(c, DB, true); await recoverUnderName(c, DB, false)
+      await c.g.control('POST', `/db/${DB}/start`).catch((e) => c.note(`start after the recovery: ${e}`))
       const ok = await c.waitReady(c.g.names.computeNamespace, `app=peat-compute,compute=${DB}`, 300)
       const afterB = ok ? await c.sqlRetry(DB, sum('alerts_bulk'), 300) : null
+      const rowsB = ok ? await c.sqlRetry(DB, 'select count(*), max(n) from proof_rows', 120) : null
       c.record('B: every safekeeper wiped: the database reads back (s)', afterB === null ? 'DOES NOT START' : `${Math.round((c.g.now() - b0) / 1000)}; ${before === afterB ? 'IDENTICAL' : 'DIFFERENT'}`)
+      c.record('B: the acknowledged rows (proof_rows count, max)', rowsB === null ? 'NOT READ' : rowsB === beforeRows ? 'IDENTICAL' : 'DIFFERENT', `before ${beforeRows}; after ${rowsB}`)
       const w = ok ? await c.sqlRetry(DB, 'insert into proof_rows default values returning n', 120) : null
       c.record('B: a write after the safekeepers\' wipe', w === null ? 'FAILS' : 'ok')
     },
@@ -724,27 +763,10 @@ const restoreDrills: DrillSpec[] = [
       await c.sleep(60)
       c.note(`safekeeper pods a minute after: ${(await c.pods(c.g.names.namespace, 'app=safekeeper')).map((p) => `${p.name}:${p.ready ? 'ready' : 'not ready'}`).join(' ')}`)
       // each lost member is retired (the control layer then makes three new ones)
-      for (const x of old) {
-        let r = await c.g.control('POST', `/sk/${x.id}/decommission`)
-        if (r.status !== 200) { c.note(`decommission ${x.id}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}; asked again in a minute`); await c.sleep(60); r = await c.g.control('POST', `/sk/${x.id}/decommission`) }
-        c.note(`decommission ${x.id}: ${r.status} ${JSON.stringify(r.json).slice(0, 200)}`)
-        if (r.status !== 200) throw new Error(`decommission ${x.id} was refused: not forced; the way on is by hand`)
-      }
-      const oldIds = new Set(old.map((x) => x.id))
-      let fresh: { id: number; node: string }[] = []
-      for (let k = 0; k < 200; k++) {
-        fresh = (await c.safekeepers()).filter((x) => !oldIds.has(x.id))
-        if (fresh.length >= 3 && (await c.waitReady(c.g.names.namespace, 'app=safekeeper', 3))) break
-        await c.sleep(3)
-      }
-      if (fresh.length < 3) throw new Error(`the control layer made ${fresh.length} new members in 10 minutes`)
+      const fresh = await retireLost(c, old)
       c.record('the new members made and registered (s after the loss)', String(Math.round((c.g.now() - t0) / 1000)), fresh.map((x) => `${x.id} on ${x.node}`).join(', '))
       // each database, under its own name: the dry call, the call, the same string, the same rows, a write
-      const recover = async (n: string, dry: boolean) => {
-        const r = await c.g.control('POST', `/db/${n}/recover${dry ? '?dry=1' : ''}`)
-        c.note(`recover ${n}${dry ? ' (dry)' : ''}: ${r.status} ${JSON.stringify(r.json).slice(0, 600)}`)
-        if (r.status !== 200) throw new Error(`recover ${n}${dry ? ' (dry)' : ''}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}`)
-      }
+      const recover = recoverUnderName.bind(null, c)
       await recover(DB, true); await recover(DB, false)
       const afterDb = await c.sqlRetry(DB, mine('rec_rows'), 300)
       const bulkAfter = await c.sqlRetry(DB, sum('alerts_bulk'), 60)
