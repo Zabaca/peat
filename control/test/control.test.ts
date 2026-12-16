@@ -159,7 +159,7 @@ describe('what the control layer makes, and what its account must be granted', (
   test('the objects it makes carry only its own labels: a label copied from elsewhere could make another tool prune them', () => {
     const keys = [...control.matchAll(/labels: \{([^}]*)\}/g)].flatMap((m) => [...m[1]!.matchAll(/(?:'([^']+)'|\b([a-z][\w-]*))\s*:/g)].map((k) => k[1] ?? k[2]!))
     expect(keys.length).toBeGreaterThan(8)
-    for (const k of keys) expect(['app', 'compute', 'tenant', 'peat-port', 'peat-record', 'peat-compute-spec', 'peat-lfc-state', 'peat-compute-deploy', 'peat-pg', 'peat-db-cert', 'peat-route', 'peat-sk', 'peat-sk-lost', 'peat-sk-open', 'peat-sk-keeper-tried', 'peat-recovered', 'peat-sk-replacement', 'peat-held', 'peat-superseded', 'peat-pooled'], k).toContain(k)
+    for (const k of keys) expect(['app', 'compute', 'tenant', 'peat-port', 'peat-record', 'peat-compute-spec', 'peat-lfc-state', 'peat-compute-deploy', 'peat-pg', 'peat-db-cert', 'peat-route', 'peat-sk', 'peat-sk-lost', 'peat-sk-nodegone', 'peat-sk-open', 'peat-sk-keeper-tried', 'peat-recovered', 'peat-sk-replacement', 'peat-held', 'peat-superseded', 'peat-pooled'], k).toContain(k)
   })
 
   // What the account needs, per namespace, read from the program's calls: the operator's Roles grant exactly this (judged with them).
@@ -690,7 +690,7 @@ describe('the safekeepers: closing, seeding, moving, deciding', () => {
     expect(loop).toContain('const busy = await replacementOpen()')
     expect(loop).toContain('const busy = await replacementOpen()')
     expect(control).toContain('databaseAction(o, all, { replacementOpen: busy, records })')
-    expect(control.match(/'peat-sk-open': 'true'/g)?.length).toBe(2) // the lost mark and the replacement mark
+    expect(control.match(/'peat-sk-open': 'true'/g)?.length).toBe(3) // the lost mark (a refused empty disk, a machine whose Node is gone) and the replacement mark
   })
 
   test('decommissioning a safekeeper is an operator route: no caller class lists it, and a member that answers is refused', () => {
@@ -734,7 +734,7 @@ describe('the safekeepers belong to the control layer: when it replaces one, ont
     expect(control).toContain('sk_replacement_blocked')
   })
   test('a lost disk (the empty-disk guard\'s mark) is replaced at once, with no bound, and the replacement of an absent machine is not hurried by it', () => {
-    expect(control).toContain('replaceSafekeeper(id, list.json as any[], true)')
+    expect(control).toContain('replaceSafekeeper(id, list.json as any[], true, undefined, m.why)')
     const i = control.indexOf('sk-replace: safekeeper ${id} refused to start on an empty disk')
     expect(control.slice(i - 200, i + 200)).not.toContain('SK_GONE_S')
   })

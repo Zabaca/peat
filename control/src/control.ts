@@ -214,13 +214,16 @@ const server = Bun.serve({
         }
         // the closing count is read only when it can decide (it is slow at many databases): not for a member that answers, nor when nobody does
         const count = answersItself || othersAnswering === 0 ? null : await readTimelines(id, sk.host, Math.max(...(list.json as any[]).map((x) => x.id as number)), true).then((c) => ({ todo: c.todo.length, unknown: c.unknown, close: c.close })).catch(() => null)
-        const verdict = decommissionDecision({ answers: answersItself, othersAnswering, lossEvidenced, count, force: url.searchParams.get('force') === '1' })
+        // a member only known to have lost its Node (`sk-nodegone-<id>`) may have its disk: that is never evidence of a loss (`decommissionDecision`)
+        const nodeGone = await kube('GET', `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${id}`)
+        const verdict = decommissionDecision({ answers: answersItself, othersAnswering, lossEvidenced, count, force: url.searchParams.get('force') === '1', goneMachine: nodeGone.status === 200 ? String(nodeGone.json?.data?.machine ?? 'its machine') : undefined })
         if (!verdict.allow) return json({ error: `safekeeper ${id} is not decommissioned: ${verdict.why}`, ...(count ?? {}) }, 409)
         console.log(`sk-decommission: safekeeper ${id}: ${verdict.why}`)
         ok(await storcon('POST', `/control/v1/safekeeper/${id}/scheduling_policy`, { scheduling_policy: 'Decomissioned' }), 'decommission')
         await kube('DELETE', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${id}`)
         await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${id}`)
         await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-lost-${id}`)
+        await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${id}`)
         await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-keeper-tried-${id}`)
         console.log(`sk-decommission: safekeeper ${id} decommissioned by an operator`)
         return json({ decommissioned: id })

@@ -105,8 +105,10 @@ moved either way, and reloads its databases cold from the store on the new machi
 coming back soon. Label the machine that is to take its place (`kubectl label node <machine> peat.zabaca.com/machine=true`, or name it in
 `pageservers.machines`); a machine that is already labelled and has room needs nothing. For the pageserver and the storage controller
 nothing is edited by hand: not the placements, not a node selector, not the Platform's kind. (The safekeepers are the control layer's: a
-member on the machine that is gone stays pinned to it, and is replaced as any lost safekeeper is, which this does not change.
-With `spread none` every member was on that machine.)
+member pinned to the machine that is gone is marked a minute after its Node is gone, and replaced on an allowed machine as any
+lost safekeeper is, with no edit of its selectors. Its disk is not taken to be lost: retiring it, `POST /sk/<id>/decommission`,
+needs `force=1` unless the members that answer hold all its timelines. With `spread none` every member was on that machine: the
+three are replaced, retired with `force=1` and `recover` run, accepting the loss of what was not uploaded.)
 
 What the next pass does for a pageserver whose Node is gone: it chooses the pageserver's machine again by the rules of a first choice
 (`spread none`: the first labelled machine; `spread machines`: a labelled machine with no other pageserver, and not the controller's),
@@ -294,6 +296,12 @@ The way on:
 1. The control layer's replacement job makes a new member for each lost one (it does so before anything else, one job at a time, a
    few seconds each), so three new members usually exist by the time a person looks; it then keeps the lost members and says
    "done with unknowns": it never accepts a total loss by itself. A job that ended that way holds back no other member's job.
+   A member pinned to a machine whose Node was deleted is marked (`sk-nodegone-<id>`, apart from the lost-disk mark) a minute after
+   the Node is gone, and replaced on an allowed machine the same way, with no edit of its selectors; a machine that is only
+   unreachable or rebooting, or whose label was removed with the Node still there, is never treated so, and a Node that comes back
+   before a replacement began clears the mark. A deleted Node is not evidence that the disk is lost: it may be whole and hold the
+   newest writes. So retiring such a member (step 3) is refused, saying so, unless a closing count shows its timelines are all held
+   by members that answer, or `force=1` is added to accept losing what was not uploaded.
 2. A person checks that the loss is real before retiring anything: every lost member's machine has its data disk mounted where the
    Platform's safekeeper `hostPath` points (on Talos, `talosctl -n <machine> mounts` or `talosctl -n <machine> get mountstatus`;
    elsewhere `findmnt <path>` or `df <path>` on the machine). A member that restarted on an empty folder because its disk was not
@@ -301,8 +309,8 @@ The way on:
    by the control layer, its timelines moved to the new member, as for any lost member that answers again).
 3. The person retires each lost member, `POST /sk/<id>/decommission`, in any order and at any moment, also while a replacement job
    runs: a job whose member was retired stops and keeps what it made, and whatever the retirements leave short of the Platform's
-   number of members (the three, or five) the control layer makes itself, on machines that hold none, within a pass (5 s) and once no
-   replacement is running (`sk-topup:` in its log). A timeline no member answers about counts as answered when
+   number of members (the three, or five) the control layer makes itself, on machines that hold none, on its next pass (every 5 s, once no
+   replacement is running; each new member then takes some seconds to start) (`sk-topup:` in its log). A timeline no member answers about counts as answered when
    every member its set lists carries a lost-disk mark or is already retired; one member alive, or only silent with no mark, keeps
    it unknown and refuses (`force=1` retires anyway). A retirement removes the member's StatefulSet and marks it retired in the
    storage controller; its folder on the disk stays, but no command brings that member back.
