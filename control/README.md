@@ -218,21 +218,25 @@ its route by the control layer's next pass.
 When every safekeeper is lost (every member's disk, so no member holds a timeline's write-ahead log), no database can start: what
 each one wrote and the pageservers uploaded to the store is kept; what was written and not yet uploaded is gone. The way on:
 
-1. The control layer's replacement job makes a new member for each lost one (it does so before anything else), so three new members
-   usually exist by the time a person looks; it then keeps the lost members and says "done with unknowns": it never accepts a total
-   loss by itself.
+1. The control layer's replacement job makes a new member for each lost one (it does so before anything else, one job at a time, a
+   few seconds each), so three new members usually exist by the time a person looks; it then keeps the lost members and says
+   "done with unknowns": it never accepts a total loss by itself. A job that ended that way holds back no other member's job.
 2. A person checks that the loss is real before retiring anything: every lost member's machine has its data disk mounted where the
    Platform's safekeeper `hostPath` points (on Talos, `talosctl -n <machine> mounts` or `talosctl -n <machine> get mountstatus`;
    elsewhere `findmnt <path>` or `df <path>` on the machine). A member that restarted on an empty folder because its disk was not
    mounted is not lost: mount the disk and restart its pod, and it starts on its data (the replacement made meanwhile is then finished
    by the control layer, its timelines moved to the new member, as for any lost member that answers again).
-3. The person retires each lost member, `POST /sk/<id>/decommission`. A timeline no member answers about counts as answered when
+3. The person retires each lost member, `POST /sk/<id>/decommission`, in any order and at any moment, also while a replacement job
+   runs: a job whose member was retired stops and keeps what it made, and whatever the retirements leave short of the Platform's
+   number of members (the three, or five) the control layer makes itself, on machines that hold none, within a pass (5 s) and once no
+   replacement is running (`sk-topup:` in its log). A timeline no member answers about counts as answered when
    every member its set lists carries a lost-disk mark or is already retired; one member alive, or only silent with no mark, keeps
    it unknown and refuses (`force=1` retires anyway). A retirement removes the member's StatefulSet and marks it retired in the
    storage controller; its folder on the disk stays, but no command brings that member back.
-4. If every listed member is retired and no new one exists, the control layer seeds three.
+4. If every listed member is retired and no safekeeper StatefulSet exists, the control layer seeds three.
 5. Each database is recovered under its own name, `POST /db/<name>/recover` (`?dry=1` first says what it would do): a new timeline
-   from the store's last upload, the same name, address and login.
+   from the store's last upload, the same name, address and login. Asked before three Active members answer, or while a lost member
+   is not retired, it refuses and says what it waits for ("Waiting for: safekeeper 1, 2 do not answer and are not retired: ...").
 
 ### The warm rollover
 

@@ -373,6 +373,36 @@ export function seedCompletion(group: SeedMember[], statefulsetNames: string[], 
   return group.filter((m) => !statefulsetNames.includes(`safekeeper-w${m.id}`) && !listedIds.includes(m.id))
 }
 
+/**
+ * The members the control layer makes to bring the set back to its size (`topUpSafekeepers`): the members the platform should have (`target`) less those it has (every listed member that is not decommissioned, and every
+ * StatefulSet the controller does not list yet: it is a member being made). That is what is left after a person retires lost members in any order and at any moment: a replacement job that had not begun, or that
+ * stopped when its member was retired, leaves the set short, and no seeding runs while a StatefulSet exists. Each new member is on a machine that holds no other member (`free`, in the order to use them: `spreadNone` lets
+ * them share), the last on the keeper machine when one is ready and no member is on one (two on the platform's machines, one off them, as a seeding makes the set); ids follow the highest ever used. `short` is how many could not be placed.
+ */
+export function topUpPlan(o: { target: number; have: number; topId: number; free: readonly string[]; keeper: string | null; spreadNone: boolean }): { make: SeedMember[]; short: number } {
+  const need = Math.max(0, o.target - o.have)
+  const nodes: string[] = []
+  for (let i = 0; i < need; i++) {
+    if (o.keeper && i === need - 1) nodes.push(o.keeper)
+    else if (o.spreadNone) { if (o.free.length) nodes.push(o.free[i % o.free.length]!) }
+    else if (i < o.free.length) nodes.push(o.free[i]!)
+  }
+  return { make: nodes.map((node, i) => ({ id: o.topId + 1 + i, node })), short: need - nodes.length }
+}
+/**
+ * What `POST /db/<name>/recover` is waiting for, in words: the members that are lost and not yet retired (a person retires them, `POST /sk/<id>/decommission`, once their disks are checked), the members being made that are not
+ * Ready or not registered yet, and otherwise the control layer's next pass (it makes the missing members itself).
+ */
+export function recoveryWaitingFor(o: { target: number; members: { id: number; active: boolean; answers: boolean; lostMark: boolean }[]; starting: number[] }): string {
+  const lost = o.members.filter((m) => !m.answers).map((m) => m.id)
+  const parts: string[] = []
+  if (lost.length) parts.push(`safekeeper ${lost.join(', ')} ${lost.length === 1 ? 'does' : 'do'} not answer${o.members.some((m) => !m.answers && m.lostMark) ? ' (a lost disk is marked)' : ''} and ${lost.length === 1 ? 'is' : 'are'} not retired: when each one's disk is checked to be gone, retire it with POST /sk/<id>/decommission, in any order`)
+  if (o.starting.length) parts.push(`safekeeper ${o.starting.join(', ')} ${o.starting.length === 1 ? 'is' : 'are'} being made and ${o.starting.length === 1 ? 'is' : 'are'} not Ready and registered yet`)
+  const answering = o.members.filter((m) => m.answers && m.active).length
+  if (answering + o.starting.length < o.target && !lost.length && !o.starting.length) parts.push(`the control layer makes the missing members itself (${answering} of ${o.target} exist), within about a minute`)
+  return parts.join('; ') || 'nothing is known to be missing: ask again'
+}
+
 /** What an operator's decommission asks about each OTHER member when nothing answers: a lost-disk mark (its pod refused to start empty), whether its pod is Running on a Ready node, and whether it was still silent after a minute. */
 export interface MemberEvidence { lostMark: boolean; podRunningOnReadyNode: boolean; silentAfterWait: boolean }
 /** Silence is not evidence: a box reboot, or a blip on the control pod, silences every member. A total loss is shown only when each other member carries a lost-disk mark, or its pod is Running on a Ready node and is still silent after a minute. */
@@ -460,16 +490,20 @@ export function membersOffBox(members: MemberAt[], keeperMachines: readonly stri
   return members.filter((m) => !/^decom/i.test(String(m.scheduling_policy)) && m.machine !== null && keeperMachines.includes(m.machine)).length
 }
 
-/** An open replacement mark (`sk-replacement-<id>`, label `peat-sk-open`): the member it is for, when it was made (ms), and the machine a move was asked to put its replacement on (empty for a replacement of a lost member). */
-export interface ReplacementMark { id: number; at: number; moveTo: string }
 /**
- * The member whose replacement is open and must finish before `forId` may start or rerun one, or null. A job (a replacement or a move) starts only when no OTHER member's replacement is open anywhere in the cluster, not only
+ * An open replacement mark (`sk-replacement-<id>`, label `peat-sk-open`): the member it is for, when it was made (ms), the machine a move was asked to put its replacement on (empty for a replacement of a lost member), and whether it is
+ * `settled`: its job ended with its new member made and registered and nothing left to move except timelines nobody could be asked about (a total loss: nothing is on any member to move), so the mark stays only until a person retires the
+ * lost member and no longer holds back another member's replacement.
+ */
+export interface ReplacementMark { id: number; at: number; moveTo: string; settled?: boolean }
+/**
+ * The member whose replacement is open and must finish before `forId` may start or rerun one, or null (a settled mark finished its job and holds nobody back). A job (a replacement or a move) starts only when no OTHER member's replacement is open anywhere in the cluster, not only
  * on this pod: `skJob` is in memory, one per control layer pod, and two jobs that each computed the next id from a list read before the other registered would share one new member and could close one timeline on two
  * members (found in review). A member that already has its own mark is a RERUN: only an OLDER other mark blocks it (the oldest proceeds; the lowest id on a tie), so two leftover marks cannot block each other for ever.
  */
 export function otherReplacementOpen(marks: ReplacementMark[], forId: number): number | null {
   const mine = marks.find((m) => m.id === forId)
-  const blockers = marks.filter((m) => m.id !== forId && (!mine || m.at < mine.at || (m.at === mine.at && m.id < forId)))
+  const blockers = marks.filter((m) => m.id !== forId && !m.settled && (!mine || m.at < mine.at || (m.at === mine.at && m.id < forId)))
   return blockers.length ? blockers[0]!.id : null
 }
 
@@ -488,15 +522,15 @@ export const RECOVER_MIN_MEMBERS = 3
  * Whether a database may be recovered: only when it is a primary, every member that is not decommissioned answered and none knows its timeline (a member that knows it means the database can start as it is, and a member that
  * is silent may hold it), at least three Active members answered, and no replacement is open (the storage controller could choose a dead Active member for the new timeline). It refuses when it is not needed.
  */
-export function recoverDecision(o: { mode: string; probes: MemberProbe[]; replacementOpen: string | null }): { allow: boolean; why: string } {
+export function recoverDecision(o: { mode: string; probes: MemberProbe[]; replacementOpen: string | null; waitingFor?: string }): { allow: boolean; why: string } {
   if (o.mode !== 'primary') return { allow: false, why: 'it is a replica: recover its primary, and the replica follows' }
   const knows = o.probes.filter((p) => p.probe === 'knows').map((p) => p.id)
   if (knows.length) return { allow: false, why: `safekeeper ${knows.join(', ')} still knows its timeline: nothing to recover (a start of the database retries on its own)` }
   const silent = o.probes.filter((p) => p.probe === 'silent').map((p) => p.id)
-  if (silent.length) return { allow: false, why: `safekeeper ${silent.join(', ')} does not answer: it may hold the timeline, so it is not known to be lost` }
+  if (silent.length) return { allow: false, why: `safekeeper ${silent.join(', ')} does not answer: it may hold the timeline, so it is not known to be lost${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}` }
   const active = o.probes.filter((p) => p.active).length
-  if (active < RECOVER_MIN_MEMBERS) return { allow: false, why: `${active} Active safekeepers answer and a new timeline needs ${RECOVER_MIN_MEMBERS} (a total loss is followed by the control layer's seeding: wait for it)` }
-  if (o.replacementOpen) return { allow: false, why: `a safekeeper replacement is open: ${o.replacementOpen}` }
+  if (active < RECOVER_MIN_MEMBERS) return { allow: false, why: `${active} Active safekeepers answer and a new timeline needs ${RECOVER_MIN_MEMBERS} (the control layer makes the missing members)${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}` }
+  if (o.replacementOpen) return { allow: false, why: `a safekeeper replacement is open: ${o.replacementOpen}${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}` }
   return { allow: true, why: 'no safekeeper knows its timeline and three Active ones answer' }
 }
 
