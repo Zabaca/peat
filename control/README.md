@@ -166,7 +166,7 @@ outside the cluster. Three disasters, each with a checklist below (each command 
 | Disaster | Checklist | Seen in the lab (kind, the default two pageservers and three keepers on separate machines, two databases) |
 |---|---|---|
 | The disks of the pageserver and the safekeepers are gone, the machine is back | [Disks lost](#disks-lost) | 39 s from the wipe to the first acknowledged write, under a steady writer (a one-machine platform, an earlier run) |
-| A machine is gone for good | [A machine lost](#a-machine-lost) | 3 min 12 s from the machine's loss to the platform reading Ready again; writes stalled 26 s and lost no row (the machine held a pageserver, a control pod and one keeper) |
+| A machine is gone for good | [A machine lost](#a-machine-lost) | 2 min 29 s from the machine's loss to the platform reading Ready again (3 min 12 s before the operator changes of PR 170); writes stalled 37 s and lost no row (the machine held a pageserver, a control pod and one keeper) |
 | The whole cluster is gone, the store and what was kept outside remain | [The whole cluster lost](#the-whole-cluster-lost) | 2 min 1 s from the first command to the first answered query, steps pasted as written (88 s to the last `recover`, the rest the name reaching the new cluster's DNS) |
 
 What `recover` answers about the loss, before you start: it says the **amount is unknown**, and gives the moment the recovered data reaches (`reachesAt`, the last commit the store
