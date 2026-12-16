@@ -22,6 +22,12 @@ export const REMOTE_TIMEOUT = '20m'
 export const REMOTE_TIMEOUT_SECONDS = 1200
 /** How many writes each pageserver and each safekeeper has in flight at once unless the Platform says otherwise (`objectStore.uploads.concurrency`). */
 export const DEFAULT_UPLOAD_CONCURRENCY = 4
+/**
+ * How long a write may sit only in a pageserver's memory and the safekeepers' log before the pageserver uploads it (the tenant's `checkpoint_timeout`), for a database made now: a tenant is made with it, and
+ * `POST /db/<name>/history?checkpoint=` changes it for one database (10 to 600 s). Neon's own default is 600 s. When every safekeeper is lost the writes since the last upload are gone, so this is the most a total loss
+ * of the safekeepers costs (measured, README "When every safekeeper is lost"); 60 s uploads about as many bytes as the database writes, where the safekeepers' own partial-segment upload for the same bound costs about 35 times that.
+ */
+export const DEFAULT_CHECKPOINT_S = 60
 /** The largest layer a pageserver is expected to write: the size compaction aims at for an image layer (`compaction_target_size`, 128 MiB). The newest layers can reach 256 MiB when the memory limit is raised. */
 export const LAYER_BYTES = 128 * 1024 * 1024
 

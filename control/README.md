@@ -276,7 +276,20 @@ restore or a replica of a replica is refused, naming the primary to make it from
 its route by the control layer's next pass.
 
 When every safekeeper is lost (every member's disk, so no member holds a timeline's write-ahead log), no database can start: what
-each one wrote and the pageservers uploaded to the store is kept; what was written and not yet uploaded is gone. The way on:
+each one wrote and the pageservers uploaded to the store is kept; what was written and not yet uploaded is gone.
+
+**What that costs.** The writes since the pageserver's last upload, at most the tenant's `checkpoint_timeout`. A database made now has
+60 s (Neon's own default is 600 s; an existing database keeps what it has, and `POST /db/<name>/history?days=<d>&checkpoint=<s>` sets it
+for one, from 10 to 600). A recovery keeps the tenant, so keeps its setting. Measured on kind with a writer of 43 small commits a second (13 KB/s of
+log): at 600 s the acknowledged writes lost were 265 s on average and up to 597 s; at 60 s, 42 s on average and up to 60 s. The upload
+cost of 60 s is about what the database writes (5.2 MB in 330 s for 13 KB/s of log), so a busy database uploads its writes once either
+way and a quiet one a small file a minute. At a high write rate (0.3 MB/s on average) the pageserver also flushes at 48 MiB of log, so 600 s
+lost 30 s on average and up to 109 s. The safekeepers' own copy of the log in the store is not a cheaper way to the same bound: a short
+`partial-backup-timeout` (60 s) bounded the loss to about 60 s too, but each of the three members re-uploaded the unfinished 16 MiB segment
+from its start each time, 0.55 MiB/s for one database writing 13 KB/s, about 35 times the pageserver's upload. The recovery does not
+replay the stored log; it branches at the pageserver's last upload.
+
+The way on:
 
 1. The control layer's replacement job makes a new member for each lost one (it does so before anything else, one job at a time, a
    few seconds each), so three new members usually exist by the time a person looks; it then keeps the lost members and says
