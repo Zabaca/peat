@@ -268,6 +268,47 @@ describe('a given authority, and an issuer', () => {
     await reconcile(k)
     expect(k.get('v1', 'configmaps', 'peat-db', 'peat-ca').data['ca.crt']).toBe(ca.certPem)
   })
+  const caSecret = (cert: string, key: string, name = 'my-ca') => k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name, namespace: 'peat' }, data: { 'tls.crt': Buffer.from(cert).toString('base64'), 'tls.key': Buffer.from(key).toString('base64') } })
+  test('an authority of any name or key kind is taken: it signs, and peat-ca carries its certificate', async () => {
+    const { newCa } = await import('../src/operator/keys')
+    for (const shape of [{ commonName: 'Example Corp Root', organization: 'Example Corp' }, { key: 'rsa' as const }, { commonName: 'Example P-384 CA', key: 'p384' as const }]) {
+      const ca = newCa(new Date(), 3650, shape)
+      caSecret(ca.certPem, ca.keyPem)
+      k.put(platform({ keys: { caSecret: 'my-ca' } }))
+      const r = await reconcile(k)
+      expect(r.message).not.toContain('keys.caSecret')
+      expect(k.get('v1', 'configmaps', 'peat-db', 'peat-ca').data['ca.crt']).toBe(ca.certPem)
+    }
+  })
+  test('an authority that cannot sign is refused with keys.caSecret in the message, never a Ready platform; nothing is kept from it', async () => {
+    const { newCa } = await import('../src/operator/keys')
+    const { generateKeyPairSync } = await import('node:crypto')
+    const good = newCa(new Date('2026-01-01T00:00:00Z'))
+    const leaf = (await import('../src/operator/keys')).newLeaf(good, ['orders.peat-db.svc'])
+    const edKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }) as string
+    const refusals: [string, string, string, string][] = [
+      ['a key that is not its certificate\'s', good.certPem, newCa().keyPem, 'tls.key is not the key of tls.crt'],
+      ['a certificate that is not an authority', leaf.certPem, leaf.keyPem, 'is not a certificate authority'],
+      ['an expired authority', newCa(new Date('2020-01-01T00:00:00Z'), 30).certPem, newCa().keyPem, 'tls.crt has expired'],
+      ['a key kind that cannot sign here', good.certPem, edKey, 'ed25519'],
+      ['text that is no certificate', 'junk', good.keyPem, 'tls.crt is not a certificate'],
+    ]
+    k.put(platform({ keys: { caSecret: 'my-ca' } }))
+    for (const [what, cert, key, said] of refusals) {
+      caSecret(cert, key)
+      const r = await reconcile(k)
+      expect([what, r.phase]).toEqual([what, 'Failed'])
+      expect(r.message).toContain('keys.caSecret')
+      expect(r.message).toContain(said)
+      expect(statusOf().phase).toBe('Failed')
+    }
+    expect(k.get('v1', 'secrets', 'peat', KEYS_SECRET)).toBeUndefined()
+    // no Secret at all, or one without the pair: said in the status, as a failed pass says it
+    k.objects.delete([...k.objects.keys()].find((x) => x.includes('secrets') && x.endsWith('my-ca'))!)
+    expect((await reconcile(k)).message).toContain('keys.caSecret: peat/my-ca does not exist')
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'my-ca', namespace: 'peat' }, data: { 'tls.crt': Buffer.from(good.certPem).toString('base64') } })
+    expect((await reconcile(k)).message).toContain('keys.caSecret: peat/my-ca holds no tls.crt and tls.key')
+  })
   test('with an issuer and no authority named, no peat-ca is published (the platform\'s own would sign nothing)', async () => {
     k.put(platform({ certificates: { issuer: { name: 'corp-ca', kind: 'ClusterIssuer' } } }))
     await reconcile(k)

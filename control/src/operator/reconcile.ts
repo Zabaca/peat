@@ -9,7 +9,7 @@
 import { API_VERSION, GROUP, type Platform, type PlatformSpec } from '../api/v1alpha1'
 import { ok, pathOf, serverApply, serverApplyPreview, type Kube } from '../kube'
 import { NONCE_ANNOTATION, Owned } from './owned'
-import { issuerCaFindings, keyProblems, makeMissing, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
+import { issuerCaFindings, keyProblems, makeMissing, suppliedCaProblems, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
 import { issuerProblems, podReasons, secretProblems, storeProblems, type StoreProbe } from './prereqs'
 import { ACTING_LABEL } from '../names'
 import { choosePlacements, imagesOf, resolve, sameStore, specOf, storeIdentity, withRecordedStore, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved, type StoreIdentity } from './platform'
@@ -138,9 +138,11 @@ async function readPlacements(k: Kube, ns: string): Promise<{ record?: Partial<P
 
 /**
  * The keys as kept, with any the install gives in place of the operator's own; and, with an issuer, the issuer's certificate alone
- * (`issuer`: issuerCaFindings, keys.ts), which is published and never kept; a Secret that holds the issuer's key fails the pass.
+ * (`issuer`: issuerCaFindings, keys.ts), which is published and never kept; a Secret that holds the issuer's key fails the pass. An authority
+ * given to sign with (`keys.caSecret`, no issuer) that cannot sign is `refused` (suppliedCaProblems, keys.ts): the pass fails with that, never
+ * a Ready platform whose certificates no client accepts.
  */
-async function readKeys(k: Kube, r: Resolved): Promise<{ kept: Record<string, string>; issuer?: ReturnType<typeof issuerCaFindings> }> {
+async function readKeys(k: Kube, r: Resolved): Promise<{ kept: Record<string, string>; issuer?: ReturnType<typeof issuerCaFindings>; refused?: string[] }> {
   const n = r.names
   const secretData = async (ns: string, name: string, what: string): Promise<Record<string, string> | null> => {
     const s = await k.request('GET', `/api/v1/namespaces/${ns}/secrets/${name}`)
@@ -161,9 +163,11 @@ async function readKeys(k: Kube, r: Resolved): Promise<{ kept: Record<string, st
   }
   if (r.spec.keys.caSecret) {
     const given = await secretData(n.namespace, r.spec.keys.caSecret, `read ${r.spec.keys.caSecret}`)
-    if (!given?.['tls.crt'] || !given?.['tls.key']) throw new Error(`keys.caSecret: ${n.namespace}/${r.spec.keys.caSecret} holds no tls.crt and tls.key`)
+    if (!given?.['tls.crt'] || !given?.['tls.key']) return { kept, refused: [`keys.caSecret: ${n.namespace}/${r.spec.keys.caSecret} ${given ? 'holds no tls.crt and tls.key' : 'does not exist'}`] }
     kept[CA_CERT] = given['tls.crt']
     kept[CA_KEY] = given['tls.key']
+    const refused = suppliedCaProblems({ cert: given['tls.crt'], key: given['tls.key'] })
+    if (refused.length) return { kept, refused }
   }
   return { kept }
 }
@@ -521,6 +525,8 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   if (outside.length) return failed(outside.join('; '), r.names.computeNamespace)
 
   const read = await readKeys(k, r)
+  // an authority that cannot sign is refused before anything is made or kept from it
+  if (read.refused?.length) return failed(`the keys: ${read.refused.join('; ')}`, r.names.computeNamespace)
   let keys = read.kept
   const missing = makeMissing(keys)
   if (Object.keys(missing).length) {

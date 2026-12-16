@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { X509Certificate, createPrivateKey, createPublicKey } from 'node:crypto'
+import { X509Certificate, createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { connect, createServer } from 'node:tls'
-import { AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY, ENTRIES, TOKENS, issuerCaFindings, keyProblems, makeMissing, mintToken, newCa, newLeaf, plan, verifiedScope } from '../src/operator/keys'
+import { AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY, ENTRIES, TOKENS, issuerCaFindings, keyProblems, makeMissing, mintToken, newCa, newLeaf, plan, suppliedCaProblems, verifiedScope } from '../src/operator/keys'
 
 describe('the keys an install gives none of', () => {
   test('made whole from nothing: the pair, seven tokens each of its scope, the authority; and nothing is left to make', () => {
@@ -68,6 +68,82 @@ describe('certificates', () => {
     expect(await talk('orders.db.example.com')).toBe('ok')
     await expect(talk('other.db.example.com')).rejects.toThrow()
     server.close()
+  })
+})
+
+// A client verifies a database's certificate against the authority's certificate alone (sslmode=verify-full): the leaf must say who issued it as the
+// authority's own certificate writes itself, carry its key identifier and be signed as its key signs. A fixed name and a P-256 signature only worked for
+// the authority this operator makes.
+describe('a database certificate under an authority a person gave', () => {
+  const shapes = {
+    'a name of its own': { commonName: 'Example Corp Root' },
+    'a name with an organization': { commonName: 'Example Corp Root', organization: 'Example Corp' },
+    'the name the operator gives its own, with RSA': { key: 'rsa' as const },
+    'a name of its own, with RSA': { commonName: 'Example RSA CA', key: 'rsa' as const },
+    'P-384': { commonName: 'Example P-384 CA', key: 'p384' as const },
+    'P-521': { commonName: 'Example P-521 CA', key: 'p521' as const },
+  }
+  const talk = (ca: { certPem: string }, leaf: { certPem: string; keyPem: string }, servername: string) => new Promise<string>((resolve, reject) => {
+    const server = createServer({ cert: leaf.certPem, key: leaf.keyPem }, (s) => s.end('ok'))
+    server.listen(0, '127.0.0.1', () => {
+      const s = connect({ host: '127.0.0.1', port: (server.address() as { port: number }).port, servername, ca: ca.certPem, rejectUnauthorized: true }, () => {})
+      let got = ''
+      s.on('data', (d) => { got += d })
+      s.on('end', () => { server.close(); resolve(got) })
+      s.on('error', (e) => { server.close(); reject(e) })
+    })
+  })
+  for (const [what, shape] of Object.entries(shapes)) {
+    test(`${what}: the certificate is issued by its subject, names its key, and a verify-full client accepts it`, async () => {
+      const ca = newCa(new Date(), 3650, shape)
+      const authority = new X509Certificate(ca.certPem)
+      expect(suppliedCaProblems({ cert: ca.certPem, key: ca.keyPem })).toEqual([])
+      const leaf = newLeaf(ca, ['orders.peat-db.svc'])
+      const c = new X509Certificate(leaf.certPem)
+      expect(c.issuer).toBe(authority.subject)
+      expect(c.checkIssued(authority)).toBeTruthy()
+      expect(c.verify(authority.publicKey)).toBe(true)
+      expect(await talk(ca, leaf, 'orders.peat-db.svc')).toBe('ok')
+    })
+  }
+  test('the operator\'s own authority gives the certificate it always did: issued by CN=Peat platform CA, ECDSA with SHA-256, the authority\'s own key identifier', () => {
+    const ca = newCa()
+    const c = new X509Certificate(newLeaf(ca, ['orders.peat-db.svc']).certPem)
+    expect(c.issuer).toBe('CN=Peat platform CA')
+    expect(c.checkIssued(new X509Certificate(ca.certPem))).toBeTruthy()
+    const hex = (x: X509Certificate) => x.raw.toString('hex')
+    // the authority's subject key identifier (extension 2.5.29.14) is the leaf's authority key identifier (2.5.29.35), byte for byte
+    const keyId = /0603551d0e04160414([0-9a-f]{40})/.exec(hex(new X509Certificate(ca.certPem)))![1]
+    expect(hex(c)).toContain(`0603551d23041830168014${keyId}`)
+    expect(hex(c)).toContain('06082a8648ce3d040302') // ecdsa-with-SHA256, the signature algorithm the leaf has always had
+  })
+  test('a key that cannot sign here is refused before it signs anything, and says so', () => {
+    const { privateKey } = generateKeyPairSync('ed25519')
+    const key = privateKey.export({ format: 'pem', type: 'pkcs8' }) as string
+    const ca = newCa()
+    expect(() => newLeaf({ certPem: ca.certPem, keyPem: key }, ['orders.peat-db.svc'])).toThrow('ed25519')
+    expect(suppliedCaProblems({ cert: ca.certPem, key })[0]).toContain('keys.caSecret: tls.key is a ed25519 key')
+  })
+})
+
+describe('an authority a person gave, checked before anything is signed', () => {
+  const now = new Date('2027-01-01T00:00:00Z')
+  const ca = newCa(new Date('2026-12-01T00:00:00Z'))
+  const given = (cert: string, key: string) => suppliedCaProblems({ cert, key }, now)
+  test('a good one has no problem, whatever its name', () => {
+    expect(given(ca.certPem, ca.keyPem)).toEqual([])
+    const other = newCa(new Date('2026-12-01T00:00:00Z'), 3650, { commonName: 'Example Corp Root', organization: 'Example Corp', key: 'p384' })
+    expect(given(other.certPem, other.keyPem)).toEqual([])
+  })
+  test('refused, naming keys.caSecret: not a certificate, not a key, a key that is not its key, not an authority, not valid yet, expired', () => {
+    expect(given('junk', ca.keyPem)).toEqual(['keys.caSecret: tls.crt is not a certificate'])
+    expect(given(ca.certPem, 'junk')).toEqual(['keys.caSecret: tls.key is not a private key'])
+    const other = newCa(new Date('2026-12-01T00:00:00Z'))
+    expect(given(ca.certPem, other.keyPem)).toEqual(['keys.caSecret: tls.key is not the key of tls.crt'])
+    const leaf = newLeaf(ca, ['orders.peat-db.svc'], new Date('2026-12-01T00:00:00Z'))
+    expect(given(leaf.certPem, leaf.keyPem)).toEqual(['keys.caSecret: tls.crt is not a certificate authority (basicConstraints CA is not set)'])
+    expect(suppliedCaProblems({ cert: ca.certPem, key: ca.keyPem }, new Date('2026-01-01T00:00:00Z'))[0]).toContain('tls.crt is not valid until')
+    expect(suppliedCaProblems({ cert: ca.certPem, key: ca.keyPem }, new Date(new X509Certificate(ca.certPem).validToDate.getTime() + 1000))).toEqual(['keys.caSecret: tls.crt has expired'])
   })
 })
 
