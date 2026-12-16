@@ -314,6 +314,11 @@ The way on:
    every member its set lists carries a lost-disk mark or is already retired; one member alive, or only silent with no mark, keeps
    it unknown and refuses (`force=1` retires anyway). A retirement removes the member's StatefulSet and marks it retired in the
    storage controller; its folder on the disk stays, but no command brings that member back.
+   A member that is only Node-gone (step 1) is refused, whatever else answers, until the person has decided the machine is not coming
+   back: `POST /sk/<id>/decommission?force=1` for each (on `spread: none` all three), accepting the loss of what was not uploaded
+   (`unuploadedBytes` in the `recover` answer says how much was not). If the machine comes back instead (a Node of its name, and its
+   platform label, which a returned Node does not have), its members start on their disks, answer again, and the control layer
+   finishes the replacements it made, moving each timeline to the new members: nothing is lost and no retirement is needed.
 4. If every listed member is retired and no safekeeper StatefulSet exists, the control layer seeds three.
 5. Each database is recovered under its own name, `POST /db/<name>/recover` (`?dry=1` first says what it would do): a new timeline
    from the store's last upload, the same name, address and login. Asked before three Active members answer, or while a lost member
