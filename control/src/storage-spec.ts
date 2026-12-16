@@ -580,17 +580,81 @@ export function lsnValue(t: string | null | undefined): bigint | null {
 export interface PageserverTimeline { remote_consistent_lsn?: string; remote_consistent_lsn_visible?: string; last_record_lsn?: string; ancestor_lsn?: string | null }
 /**
  * Where the new timeline branches off the old: the pageserver's last UPLOADED record (`remote_consistent_lsn_visible`, which has no gap on an idle timeline; else `remote_consistent_lsn`), never `last_record_lsn`: what the
- * pageserver holds only in memory is lost if it restarts, and the safekeepers that would replay it are gone. `unuploadedBytes` is how far the pageserver's last record is ahead of it (what a wait for the pageserver's own
- * flush, up to the checkpoint timeout, would still save); the position must not be behind the timeline's own branch point (the pageserver refuses a branch there).
+ * pageserver holds only in memory is lost if it restarts, and the safekeepers that would replay it are gone. `heldBytes` is how far the pageserver's last record is ahead of it: a real number, and only a floor for the loss (a
+ * wait for the pageserver's own flush, up to the checkpoint timeout, would still save it). It is 0 on a pageserver that was just attached from the store, which holds nothing past the upload because it lost whatever it had, not
+ * because nothing was written: 0 never means nothing was lost (`recoveryLoss`). The position must not be behind the timeline's own branch point (the pageserver refuses a branch there).
  */
-export function recoveryPoint(info: PageserverTimeline): { ok: true; lsn: string; unuploadedBytes: number } | { ok: false; why: string } {
+export function recoveryPoint(info: PageserverTimeline): { ok: true; lsn: string; heldBytes: number } | { ok: false; why: string } {
   const usable = [info.remote_consistent_lsn_visible, info.remote_consistent_lsn].find((x) => { const v = lsnValue(x); return v !== null && v > 0n })
   if (!usable) return { ok: false, why: 'the pageserver reports no uploaded position for the timeline (remote_consistent_lsn is 0/0 or missing)' }
   const at = lsnValue(usable)!
   const branch = lsnValue(info.ancestor_lsn)
   if (branch !== null && at < branch) return { ok: false, why: `the uploaded position ${usable} is behind the timeline's branch point ${info.ancestor_lsn}` }
   const last = lsnValue(info.last_record_lsn)
-  return { ok: true, lsn: usable, unuploadedBytes: last !== null && last > at ? Number(last - at) : 0 }
+  return { ok: true, lsn: usable, heldBytes: last !== null && last > at ? Number(last - at) : 0 }
+}
+
+/** The moment the pageserver's `get_timestamp_of_lsn` names (a JSON string in RFC 3339), or null when it names none (a 412 for a position before the first commit, an error, a timeout, anything that is not a date). */
+export function readReachesAt(answer: unknown): string | null {
+  if (typeof answer !== 'string' || answer === '' || Number.isNaN(Date.parse(answer))) return null
+  return answer
+}
+
+/**
+ * What a recovery tells about what it loses. The recovered data is the pageserver's last upload to the store; everything written after it is gone, and how much that was can never be known here: the pageserver that lost
+ * its disk does not know what it held, and the safekeepers that would are gone. So the amount is never given as a number that could read as "nothing" (the answer once said `unuploadedBytes: 0` while 31 to 46 s of
+ * acknowledged writes were lost). `atLeastBytes` is given only when the pageserver still held something past its upload (a real number, and a floor); `reachesAt` is the last commit's moment when the store can tell it.
+ */
+export interface RecoveryLoss { amount: 'unknown'; atLeastBytes?: number; note: string }
+/** How far the pageserver's last record is ahead of `at` (a position the recovery branches at), 0 when it is not. */
+export function bytesPast(last: string | null | undefined, at: string): number {
+  const l = lsnValue(last), a = lsnValue(at)
+  return l !== null && a !== null && l > a ? Number(l - a) : 0
+}
+/** `saveable`: a dry answer for a recovery that has not begun, where the position is still the pageserver's last upload and a later upload would move it. A recovery that resumes from its mark has its position fixed. */
+export function recoveryLoss(point: { lsn: string; heldBytes: number }, reachesAt: string | null, saveable: boolean): RecoveryLoss {
+  const to = reachesAt ? `the last commit at ${reachesAt} (log position ${point.lsn})` : `log position ${point.lsn} (the store could not tell the moment of it)`
+  const held = point.heldBytes > 0
+    ? ` At least ${point.heldBytes} bytes were still held in the pageserver's memory past it${saveable ? `; asking again after the pageserver's next upload (within the checkpoint timeout) would save them` : ''}.`
+    : ''
+  return {
+    amount: 'unknown',
+    ...(held ? { atLeastBytes: point.heldBytes } : {}),
+    note: `The recovered data reaches ${to}. Everything written after that is lost, and how much that is cannot be known: a pageserver that lost its disk does not know what it held, and the safekeepers that would are gone.${held}`,
+  }
+}
+
+/** How long a call that needs the storage controller is asked again when it did not answer. */
+export const CONTROLLER_ASK_AGAIN_S = 30
+/** How long a call waits for the storage controller's list before it refuses (a controller that is down hangs the ask for the full minute of `storcon`). */
+export const CONTROLLER_ASK_MS = 5000
+/** The refusal of a call that reads the storage controller's list of safekeepers first, when the list did not come (no answer, or an answer that is not a list): it changes nothing, says what it waits for, and when to ask again. */
+export function controllerWait(answer: { status: number; json: unknown } | null): { allow: true; list: any[] } | { allow: false; why: string; waitingFor: string; retryAfterS: number } {
+  if (answer && answer.status === 200 && Array.isArray(answer.json)) return { allow: true, list: answer.json }
+  const seen = answer ? `it answered ${answer.status}` : `it gave no answer: the connection was refused, or nothing came within ${CONTROLLER_ASK_MS / 1000} s`
+  return { allow: false, waitingFor: 'the storage controller to answer', retryAfterS: CONTROLLER_ASK_AGAIN_S, why: `the storage controller is not back (${seen}); nothing was changed. Waiting for: the storage controller to answer. Ask again in about ${CONTROLLER_ASK_AGAIN_S} s` }
+}
+
+/** What `pickNode` says when no machine can take a replacement: the retirement's refusal tells the person to label one. */
+export const NO_REPLACEMENT_MACHINE = 'no machine without another member of the set is alive'
+/**
+ * Whether a member whose machine is gone may be retired now. Retiring it before its replacement runs leaves, with the last member of a set, no StatefulSet, and then the control layer SEEDS three new members on the
+ * machines its own settings (`SAFEKEEPER_SEED`) still name, which is the one that is gone: they stay Pending, and the operator's step that would correct the settings waits for every piece to be ready. So a member whose
+ * Node is gone (read now, or marked `sk-nodegone-<id>`) is refused, with or without `force=1`, until the replacement made for it is Ready, and the refusal says what it waits for. It never refuses a member that answers
+ * (a machine that came back), one whose Node exists (a disk that died: `sk-lost`), or one with no pod (a lost cluster's old members, which have no StatefulSet and must be retired before any new member exists).
+ */
+export function retirementWait(o: { id: number; machineGone: boolean; replacement: { newId: number; ready: boolean } | null; lastJobNote?: string }): { allow: true } | { allow: false; why: string; waitingFor: string; retryAfterS: number } {
+  if (!o.machineGone || o.replacement?.ready) return { allow: true }
+  const noMachine = !o.replacement && (o.lastJobNote ?? '').includes(NO_REPLACEMENT_MACHINE)
+  const waitingFor = o.replacement
+    ? `the replacement of safekeeper ${o.id}, member ${o.replacement.newId}, to be Ready`
+    : noMachine
+      ? 'a machine that can take the replacement: label one that holds no other member (kubectl label node <machine> peat.zabaca.com/machine=true)'
+      : `the control layer to make the replacement of safekeeper ${o.id} (it starts about a minute after the machine's Node is gone, one member at a time)`
+  return {
+    allow: false, waitingFor, retryAfterS: CONTROLLER_ASK_AGAIN_S,
+    why: `its machine is gone and its replacement does not run yet; retiring it now would leave the control layer to seed new members on the gone machine, where they stay Pending, and nothing was changed. Waiting for: ${waitingFor}. Ask again in about ${CONTROLLER_ASK_AGAIN_S} s`,
+  }
 }
 
 /** A database's record as far as the recovery reads it. */

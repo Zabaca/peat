@@ -14,7 +14,7 @@
 // namespace. Run by Bun from the control image, under the account `peat-control`.
 // The program is this file, which answers the calls and starts the loops, and the files of src/control/, one per part of the work.
 import { dryRefusal, restoreCopy } from './records-copy'
-import { callerVerdict, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
+import { callerVerdict, CONTROLLER_ASK_MS, controllerWait, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
 import { copyRecords, type Db, DB_API, dbObjectPath, HELD_SELECTOR, purgeHeld } from './records'
 import { DB_NAME, DRILL, NEW_DB_NAME } from './databases'
 import { GROUP } from './names'
@@ -26,7 +26,7 @@ import { makeLookups, poolerLogin, pooledCert, readyForPooling } from './control
 import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
 import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts, witnessStates } from './control/watch'
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
-import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
+import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, retirementGate, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
 import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, leaderTick, leaseHeld, leaseSeen, ME, releaseOnTerm } from './control/leader'
 import { notDeleting, reconcileNames, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
@@ -185,13 +185,22 @@ const server = Bun.serve({
       const decom = path.match(/^\/sk\/(\d+)\/decommission$/)
       if (req.method === 'POST' && decom) {
         const id = Number(decom[1])
-        const list = await storcon('GET', '/control/v1/safekeeper')
-        const sk = Array.isArray(list.json) ? (list.json as any[]).find((x) => x.id === id) : undefined
+        // a controller that is not back is a quick refusal that says what it waits for (the ask would hang a minute and answer 500); nothing is changed
+        const back = controllerWait(await storcon('GET', '/control/v1/safekeeper', undefined, CONTROLLER_ASK_MS).catch(() => null))
+        if (!back.allow) return json({ error: `safekeeper ${id} is not decommissioned: ${back.why}`, waitingFor: back.waitingFor, retryAfterS: back.retryAfterS }, 409)
+        const list = back.list
+        const sk = list.find((x) => x.id === id)
         if (!sk) return json({ error: `no safekeeper ${id}` }, 404)
+        const highestId = Math.max(...list.map((x) => x.id as number))
         const answers = (h: any) => fetch(`http://${h.host}:${h.http_port}/v1/status`, { headers: scoped('safekeeperdata'), signal: AbortSignal.timeout(3000) }).then((r) => r.ok).catch(() => false)
-        const live = (list.json as any[]).filter((x) => x.id !== id && !/^decom/i.test(String(x.scheduling_policy)))
+        const live = list.filter((x) => x.id !== id && !/^decom/i.test(String(x.scheduling_policy)))
         let othersAnswering = (await Promise.all(live.map(answers))).filter(Boolean).length
         const answersItself = await answers(sk)
+        // a member whose machine is gone is retired only once its replacement runs (`retirementWait`): the other way the control layer seeds its new members on the machine that is gone. A member that answers, one whose Node is there and one with no pod are never held here.
+        if (!answersItself) {
+          const wait = await retirementGate(id)
+          if (!wait.allow) return json({ error: `safekeeper ${id} is not decommissioned: ${wait.why}`, waitingFor: wait.waitingFor, retryAfterS: wait.retryAfterS }, 409)
+        }
         // Nobody answering is not evidence of a total loss (a box reboot or a blip on this pod silences every member): each other member must carry a lost-disk mark, or have its pod Running on a Ready node and still be silent after a minute
         let lossEvidenced = false
         if (!answersItself && othersAnswering === 0) {
@@ -213,7 +222,7 @@ const server = Bun.serve({
           }
         }
         // the closing count is read only when it can decide (it is slow at many databases): not for a member that answers, nor when nobody does
-        const count = answersItself || othersAnswering === 0 ? null : await readTimelines(id, sk.host, Math.max(...(list.json as any[]).map((x) => x.id as number)), true).then((c) => ({ todo: c.todo.length, unknown: c.unknown, close: c.close })).catch(() => null)
+        const count = answersItself || othersAnswering === 0 ? null : await readTimelines(id, sk.host, highestId, true).then((c) => ({ todo: c.todo.length, unknown: c.unknown, close: c.close })).catch(() => null)
         // a member only known to have lost its Node (`sk-nodegone-<id>`) may have its disk: that is never evidence of a loss (`decommissionDecision`)
         const nodeGone = await kube('GET', `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${id}`)
         const verdict = decommissionDecision({ answers: answersItself, othersAnswering, lossEvidenced, count, force: url.searchParams.get('force') === '1', goneMachine: nodeGone.status === 200 ? String(nodeGone.json?.data?.machine ?? 'its machine') : undefined })

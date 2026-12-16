@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): the safekeepers: owned, replaced and seeded by this layer.
-import { closeDecision, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, machineGone, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, staleNewMember, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
+import { NO_REPLACEMENT_MACHINE, closeDecision, retirementWait, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, machineGone, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, staleNewMember, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
 import { GROUP } from '../names'
 import { CONTROL_URL, KEEPER, KEEPER_LABEL, KEEPER_MACHINES, KEEPER_PLACEMENT, NS, PLACEMENT, S3_PREFIX, SK_RESOURCES, SK_SECRETS, SK_SUFFIX, SK_VOLUME, SK_VOLUME_CREATE, SK_ZONE_LABEL, SPREAD } from './config'
 import { kube, ok, scoped, storcon } from './cluster'
@@ -47,10 +47,10 @@ export const skStatefulSet = (id: number, node: string) => {
   return o
 }
 /** The machine a member is pinned to: its pod's (placed or waiting), else its StatefulSet's template (a pod the cluster removed with its machine is made again from it), or null. */
-async function memberMachine(id: number): Promise<string | null> {
-  const m = await skMachine(id)
+export async function memberMachine(id: number, k: typeof kube = kube): Promise<string | null> {
+  const m = await skMachine(id, k)
   if (m) return m
-  const s = await kube('GET', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${id}`)
+  const s = await k('GET', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${id}`)
   return s.status === 200 ? ((s.json?.spec?.template?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? null) as string | null) : null
 }
 /**
@@ -87,9 +87,25 @@ async function markMembersOnGoneMachines(list: any[]) {
     if (made.status < 300) console.log(`sk-replace: safekeeper ${sk.id} is pinned to ${machine}, whose Node is gone: its replacement is started (its disk is not taken to be lost)`)
   }
 }
+/**
+ * Whether a member that does not answer may be retired now (`retirementWait`, with `force=1` too): its machine is read from its pod, else from its StatefulSet's selector (`memberMachine`: between the cluster
+ * removing the pod of a deleted Node and the StatefulSet making the next one there is no pod, and the machine must not read as none), and is gone when its `sk-nodegone-<id>` mark is there or its Node is absent now.
+ * A member with neither a pod nor a StatefulSet (the old members of a rebuilt cluster) has no machine, and is never held.
+ */
+export async function retirementGate(id: number, k: typeof kube = kube) {
+  const machine = await memberMachine(id, k)
+  const marked = (await k('GET', `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${id}`)).status === 200
+  const absent = machine ? (await k('GET', `/api/v1/nodes/${encodeURIComponent(machine)}`)).status === 404 : false
+  const memo = await k('GET', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${id}`)
+  const newId = memo.status === 200 ? Number(memo.json?.data?.newId) : NaN
+  const newPod = Number.isInteger(newId) ? await k('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${newId}-0`) : null
+  const ready = Boolean(newPod && newPod.status === 200 && (newPod.json?.status?.conditions ?? []).some((c: any) => c.type === 'Ready' && c.status === 'True'))
+  const lastJobNote = [...skJobHistory, ...(skJob ? [skJob] : [])].filter((j) => j.lost === id).pop()?.note
+  return retirementWait({ id, machineGone: marked || absent, replacement: Number.isInteger(newId) ? { newId, ready } : null, lastJobNote })
+}
 /** The machine a safekeeper's pod is on (or pinned to while it waits), or null when it has no pod. */
-export async function skMachine(id: number): Promise<string | null> {
-  const p = await kube('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${id}-0`)
+export async function skMachine(id: number, k: typeof kube = kube): Promise<string | null> {
+  const p = await k('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${id}-0`)
   if (p.status !== 200) return null
   return (p.json?.spec?.nodeName ?? p.json?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? null) as string | null
 }
@@ -341,7 +357,7 @@ async function replacementMachinesNow(lost: number, all: any[]): Promise<string[
 }
 async function pickNode(lost: number, all: any[]): Promise<string> {
   const where = await replacementMachinesNow(lost, all)
-  if (!where.length) throw new Error('no machine without another member of the set is alive: waiting')
+  if (!where.length) throw new Error(`${NO_REPLACEMENT_MACHINE}: waiting`)
   return where[0]!
 }
 /**

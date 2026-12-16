@@ -5,7 +5,7 @@ import { MOVE_TARGET_LABEL, type MoveStatus } from '../move'
 import { rolloverOwns } from '../rollover'
 import { autoscaleOf, desiredMemory, growNow, scaledRequest, liveResize, mi, quantityBytes, resizeMissing, resizeNote, type ScaleState, scaleStep } from '../usage'
 import { cacheCeilingMb, type HeldState, heldNeed, heldSample, markOf, ownWithStep, readBytes, readsCounted, scaleBounds, stepFloor, stepIndexOf, stepRequest, wholeHeld } from '../steps'
-import { type MemberProbe, ownMemberProbe, refusedForMemory, recoverDecision, recoverStep, type RecoveryMark, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
+import { bytesPast, CONTROLLER_ASK_MS, controllerWait, type MemberProbe, ownMemberProbe, readReachesAt, refusedForMemory, recoverDecision, recoverStep, type RecoveryMark, recoveryLoss, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
 import { CACHE_RULE, CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE, STEP_SETTINGS } from './config'
 import { apply, hex32, kube, kubeletSummary, ok, scoped, storcon } from './cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordObjects, recordOf, RECORDS, saveDb } from './db-records'
@@ -170,9 +170,10 @@ export async function recoverDatabase(name: string, dry: boolean): Promise<{ sta
       console.log(`recover: finished ${half.mark.name} for ${d.name}: ${half.names.join(', ')} repointed to ${half.mark.to}`)
       return { status: 200, body: { finished: half.mark.name, to: half.mark.to, repointed: half.names, compute: 'left asleep: the first client wakes it' } }
     }
-    const list = await storcon('GET', '/control/v1/safekeeper')
-    if (list.status !== 200 || !Array.isArray(list.json)) return refuse(503, 'the storage controller did not answer')
-    const members = (list.json as any[]).filter((x) => !/^decom/i.test(String(x.scheduling_policy)))
+    const list = await storcon('GET', '/control/v1/safekeeper', undefined, CONTROLLER_ASK_MS).catch(() => null)
+    const back = controllerWait(list)
+    if (!back.allow) return refuse(409, `${name} is not recovered: ${back.why}`, { waitingFor: back.waitingFor, retryAfterS: back.retryAfterS })
+    const members = (list!.json as any[]).filter((x) => !/^decom/i.test(String(x.scheduling_policy)))
     const probes: MemberProbe[] = await Promise.all(members.map(async (x) => {
       const r = await fetch(`http://${x.host}:${x.http_port}/v1/tenant/${d.tenant}/timeline/${d.timeline}`, { headers: scoped('safekeeperdata'), signal: AbortSignal.timeout(3000) }).catch(() => null)
       return { id: x.id as number, active: x.scheduling_policy === 'Active', probe: r?.ok ? 'knows' as const : r?.status === 404 ? 'unknown' as const : 'silent' as const }
@@ -192,7 +193,7 @@ export async function recoverDatabase(name: string, dry: boolean): Promise<{ sta
     const markName = `recovered-${d.timeline}`
     const mark = await kube('GET', `/api/v1/namespaces/${NS}/configmaps/${markName}`)
     const api = await attachedPageserverApi(d.tenant)
-    const psGet = (tl: string) => fetch(`${api}/v1/tenant/${d.tenant}/timeline/${tl}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(10_000) })
+    const psGet = (tl: string, more = '') => fetch(`${api}/v1/tenant/${d.tenant}/timeline/${tl}${more}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(10_000) })
     const oldInfo = await psGet(d.timeline)
     if (!oldInfo.ok) return refuse(502, `the attached pageserver does not give the timeline: ${oldInfo.status} ${(await oldInfo.text()).slice(0, 200)}`)
     const info = (await oldInfo.json()) as any
@@ -200,8 +201,13 @@ export async function recoverDatabase(name: string, dry: boolean): Promise<{ sta
     if (!point.ok) return refuse(409, `${name} is not recovered: ${point.why}`)
     let lsn = mark.status === 200 ? String(mark.json.data.lsn) : point.lsn
     let newTimeline = mark.status === 200 ? String(mark.json.data.to) : hex32()
-    const preview = { database: name, from: d.timeline, to: newTimeline, lsn, unuploadedBytes: point.unuploadedBytes, repoint: scope.repoint, othersOfTheTenant: scope.others, resumed: mark.status === 200 }
-    if (dry) return { status: 200, body: { dry: true, ...preview, note: 'unuploadedBytes is what the pageserver holds past the uploaded record: it is lost unless the pageserver uploads it first (its own flush, within the checkpoint timeout) and this is asked again' } }
+    // the moment of the position the data reaches, when the pageserver can tell it (the commit times in its copy of the timeline); never an error: a recovery is not held up by it
+    const reachesAt = await psGet(d.timeline, `/get_timestamp_of_lsn?lsn=${encodeURIComponent(lsn)}`).then(async (r) => (r.ok ? readReachesAt(await r.json().catch(() => null)) : null)).catch(() => null)
+    // a recovery that resumes from its mark has its position fixed there: what the pageserver holds past THAT position is what could be lost, and a later upload would not move it
+    const heldBytes = mark.status === 200 ? bytesPast(info.last_record_lsn, lsn) : point.heldBytes
+    const loss = recoveryLoss({ lsn, heldBytes }, reachesAt, dry && mark.status !== 200)
+    const preview = { database: name, from: d.timeline, to: newTimeline, lsn, reachesAt, loss, repoint: scope.repoint, othersOfTheTenant: scope.others, resumed: mark.status === 200 }
+    if (dry) return { status: 200, body: { dry: true, ...preview } }
     const dep = await kube('GET', depPath(name))
     const awake = dep.status === 200 && dep.json.spec.replicas === 1
     for (const n of scope.repoint) await stopCompute(n, true) // a compute on the old timeline cannot be used again, and its spec must be written afresh
@@ -221,7 +227,7 @@ export async function recoverDatabase(name: string, dry: boolean): Promise<{ sta
     for (const n of scope.repoint) { const r = all.find((x) => x.name === n); if (r) await saveDb({ ...r, timeline: newTimeline }) }
     await kube('PATCH', `/api/v1/namespaces/${NS}/configmaps/${markName}`, { data: { state: 'done' } }, 'application/merge-patch+json')
     bump('db_recoveries_total')
-    console.log(`recover: ${name} (tenant ${d.tenant}) timeline ${d.timeline} -> ${newTimeline} at ${lsn} (${point.unuploadedBytes} bytes past it were not uploaded); ${scope.repoint.join(', ')} repointed`)
+    console.log(`recover: ${name} (tenant ${d.tenant}) timeline ${d.timeline} -> ${newTimeline} at ${lsn} (${reachesAt ? `the last commit at ${reachesAt}` : 'no moment known'}; everything after it is lost, how much is unknown${heldBytes > 0 ? `, at least ${heldBytes} bytes` : ''}); ${scope.repoint.join(', ')} repointed`)
     let ready = false
     if (awake) {
       await startCompute({ ...d, timeline: newTimeline })

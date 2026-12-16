@@ -6202,3 +6202,44 @@ describe('the cache\'s hot set across a sleep', () => {
     })
   })
 })
+
+describe('the retirement gate reads the cluster', () => {
+  type Reply = { status: number; json?: any }
+  /** A cluster of what the gate reads: pods by name, StatefulSets by name, the Nodes there are, ConfigMaps by name. */
+  const cluster = (o: { pods?: Record<string, any>; sts?: Record<string, any>; nodes?: string[]; maps?: Record<string, any> }) => (async (_m: string, path: string): Promise<Reply> => {
+    const take = (table: Record<string, any> | undefined, key: string): Reply => (table && key in table ? { status: 200, json: table[key] } : { status: 404 })
+    let m: RegExpMatchArray | null
+    if ((m = path.match(/\/pods\/(.+)$/))) return take(o.pods, m[1]!)
+    if ((m = path.match(/\/statefulsets\/(.+)$/))) return take(o.sts, m[1]!)
+    if ((m = path.match(/\/nodes\/(.+)$/))) return (o.nodes ?? []).includes(decodeURIComponent(m[1]!)) ? { status: 200, json: {} } : { status: 404 }
+    if ((m = path.match(/\/configmaps\/(.+)$/))) return take(o.maps, m[1]!)
+    return { status: 404 }
+  }) as any
+  const gate = async (id: number, k: any) => (await import('../src/control/safekeepers')).retirementGate(id, k)
+  const pending = (machine: string) => ({ spec: { nodeSelector: { 'kubernetes.io/hostname': machine } } })
+  const stsOf = (machine: string) => ({ spec: { template: { spec: { nodeSelector: { 'kubernetes.io/hostname': machine } } } } })
+
+  test('the gap after the cluster removed the pod of a deleted Node and before the next pod exists: the StatefulSet says where it was, so a forced retirement is held', async () => {
+    const gap = await gate(4, cluster({ sts: { 'safekeeper-w4': stsOf('lost-machine') }, nodes: ['other'] }))
+    expect(gap.allow).toBe(false)
+    // the same gap with the machine read from the pod only (what it was) is not seen
+    const podOnly = await gate(4, cluster({ pods: { 'safekeeper-w4-0': pending('lost-machine') }, nodes: ['other'] }))
+    expect(podOnly.allow).toBe(false)
+  })
+
+  test('a member with neither a pod nor a StatefulSet (the old members of a rebuilt cluster) is allowed, as is one whose Node is there', async () => {
+    expect(await gate(1, cluster({ nodes: ['other'] }))).toEqual({ allow: true })
+    expect(await gate(1, cluster({ pods: { 'safekeeper-w1-0': pending('here') }, nodes: ['here'] }))).toEqual({ allow: true })
+    expect(await gate(1, cluster({ sts: { 'safekeeper-w1': stsOf('here') }, nodes: ['here'] }))).toEqual({ allow: true })
+  })
+
+  test('with the replacement Ready it is allowed, and with the mark alone it is held', async () => {
+    const maps = { 'sk-replacement-4': { data: { newId: '7' } } }
+    const ready = { 'safekeeper-w7-0': { status: { conditions: [{ type: 'Ready', status: 'True' }] } } }
+    const notReady = { 'safekeeper-w7-0': { status: { conditions: [{ type: 'Ready', status: 'False' }] } } }
+    expect(await gate(4, cluster({ sts: { 'safekeeper-w4': stsOf('gone') }, nodes: [], maps, pods: ready }))).toEqual({ allow: true })
+    const waiting = await gate(4, cluster({ sts: { 'safekeeper-w4': stsOf('gone') }, nodes: [], maps, pods: notReady }))
+    expect(!waiting.allow && waiting.waitingFor).toContain('member 7')
+    expect((await gate(4, cluster({ maps: { 'sk-nodegone-4': { data: {} } } }))).allow).toBe(false)
+  })
+})
