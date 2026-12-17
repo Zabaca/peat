@@ -54,7 +54,7 @@ a share of them:
 
 A 1 GiB compute asks its machine for 2 GiB and may use up to 2 GiB for its cache and 4 GiB in its data volume at once; one that may
 use 8 GiB and starts at 1 GiB asks for 2 GiB and may use 16 GiB and 4 GiB. The kubelet ends a compute (cuts its connections, loses
-its cache) when a volume passes its limit: the event on the pod says which. With the limits of `release-2026-12-13` (a cache volume
+its cache) when a volume passes its limit: the event on the pod says which. With the limits before `release-2026-12-17` (a cache volume
 a tenth over the cache, 1127 MiB for 1 GiB, and a data volume of 2 GiB) a 1 GiB compute was ended that way by a 2.8 GB and a 3.8 GB
 load, twice for its cache volume and once for its data volume. What fills the data volume is the log as well as temporary files: a
 primary key on 25 million rows (a table of 3 GB) left 0.5 GB of temporary files when measured, so a table's temporary files are a
