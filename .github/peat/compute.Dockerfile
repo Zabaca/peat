@@ -35,6 +35,7 @@ COPY pg/v${PG_MAJOR}/share /usr/local/share
 # the extensions this image alone carries (package-images.sh): pgvector, in the Postgres 19 image
 COPY ext/v${PG_MAJOR}/lib /usr/local/lib
 COPY ext/v${PG_MAJOR}/share /usr/local/share
+COPY ext/v${PG_MAJOR}/doc /usr/share/doc
 COPY bin/compute_ctl /usr/local/bin/compute_ctl
 COPY LICENSE NOTICE PROVENANCE /usr/share/doc/peat/
 RUN ldconfig \

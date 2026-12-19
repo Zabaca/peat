@@ -6,8 +6,9 @@
 #                                     gateways run it (the operator's install file is made from the checkout too)
 #   lab.sh run <local image> <db>     load that image under $IMAGE's name, make a database, check pgvector, put the database to sleep
 #                                     (its compute's pod ends), wake it by a connection, check again
-#   lab.sh shm <local image> <db> [shm]  make a database (with spec.shm when given), print the compute's /dev/shm, and build a parallel HNSW
-#                                     index of 100000 rows with maintenance_work_mem 256MB: what the container's 64 MiB /dev/shm failed
+#   lab.sh shm <local image> <db> [shm]  make a database (with spec.shm when given, and an autoscale range from AUTOSCALE_MIN to 8Gi when
+#                                     that is set), print the compute's /dev/shm, and build a parallel HNSW index of 100000 rows with
+#                                     maintenance_work_mem $MWM (256MB) over ROWS rows (100000): what the container's 64 MiB /dev/shm failed
 #   lab.sh down                       delete the cluster
 # Needs docker, kind, kubectl, bun, psql. Settings: RELEASE, CLUSTER, IMAGE (the name the platform's compute image has), CONTROL_IMAGE.
 set -euo pipefail
@@ -122,14 +123,15 @@ shm() {
   load "$local_image"
   peat make "$db" --pg 19
   [ -z "$setting" ] || k patch database "$db" --type merge -p "{\"spec\":{\"shm\":\"$setting\"}}"
+  [ -z "${AUTOSCALE_MIN:-}" ] || k patch database "$db" --type merge -p "{\"spec\":{\"autoscale\":{\"min\":\"$AUTOSCALE_MIN\",\"max\":\"8Gi\"}}}"
   connect "$db"
   say "$db (spec.shm ${setting:-unset}): pod's /dev/shm $(k -n peat-compute exec "deploy/compute-$db" -- df -m /dev/shm | tail -1 | tr -s ' ')"
   say "volume in the pod: $(k -n peat-compute get pod -l compute="$db" -o jsonpath='{.items[0].spec.volumes[?(@.name=="shm")].emptyDir}')"
-  psqlx -Atq <<'SQL' 2>&1 | grep -E 'RESULT|ERROR|Time|psql:' || true
+  psqlx -Atq <<SQL 2>&1 | grep -E 'RESULT|ERROR|Time|psql:|FATAL|terminated' || true
 create extension if not exists vector;
 select setseed(0.9);
-create table items_big as select g id, (select array_agg(random()::real) from generate_series(1, 32) where g > 0)::vector(32) v from generate_series(1, 100000) g;
-set maintenance_work_mem = '256MB';
+create table items_big as select g id, (select array_agg(random()::real) from generate_series(1, 32) where g > 0)::vector(32) v from generate_series(1, ${ROWS:-100000}) g;
+set maintenance_work_mem = '${MWM:-256MB}';
 set max_parallel_maintenance_workers = 2;
 \timing on
 create index items_big_hnsw on items_big using hnsw (v vector_l2_ops) with (m = 16, ef_construction = 64);

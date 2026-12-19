@@ -908,7 +908,7 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     for (const n of ['plain', 'fixed', 'small', 'big']) expect(disk(n).resources.limits, n).toEqual({ memory: expect.any(String) })
   })
 
-  test('a compute\'s /dev/shm is a memory-backed volume of half its limit, the Database\'s own setting wins, and the container mounts it', async () => {
+  test('a compute\'s /dev/shm is a memory-backed volume of half its limit (less, where the limit has little room after the buffer), the Database\'s own setting wins, and the container mounts it', async () => {
     database('plain', {}, undefined)
     database('fixed', {}, { limit: '3Gi' })
     database('small', {}, undefined, { spec: { autoscale: { min: '256Mi', max: '8Gi' } } })
@@ -921,7 +921,7 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     }
     expect(shm('plain')).toEqual({ volume: { name: 'shm', emptyDir: { medium: 'Memory', sizeLimit: '512Mi' } }, mount: { name: 'shm', mountPath: '/dev/shm' } })
     expect(shm('fixed').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '1536Mi' })
-    expect(shm('small').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '128Mi' })
+    expect(shm('small').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '16Mi' }) // 256Mi: no room beside the buffer, the least
     expect(shm('own').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '300Mi' })
     expect(shm('pct').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '512Mi' })
     // the pod's memory is what the volume's pages are charged to: the pod asks for no more memory because of it

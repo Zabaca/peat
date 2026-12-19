@@ -32,6 +32,10 @@ patch -p1 < "$patch_file"
 make -j"$(nproc)" PG_CONFIG="$pg/bin/pg_config" OPTFLAGS=""
 make PG_CONFIG="$pg/bin/pg_config" OPTFLAGS="" install
 echo 'trusted = true' >> "$("$pg/bin/pg_config" --sharedir)/extension/vector.control"
-# the patched build must call the storage layer's hooks, or the patch did not take effect
-nm -D "$("$pg/bin/pg_config" --pkglibdir)/vector.so" | grep -q smgr_start_unlogged_build \
+# pgvector's licence (the PostgreSQL licence) goes with the install, where package-images.sh finds it and puts it in the compute image
+install -D -m 644 LICENSE "$pg/share/doc/pgvector/LICENSE"
+# the patched build must call the storage layer's hooks, or the patch did not take effect (the symbol list is read into a file first:
+# grep -q closing the pipe early would fail nm under pipefail)
+nm -D "$("$pg/bin/pg_config" --pkglibdir)/vector.so" > "$work/symbols.txt"
+grep -q smgr_start_unlogged_build "$work/symbols.txt" \
   || { echo "vector.so does not call smgr_start_unlogged_build: the build was not patched for Neon's storage" >&2; exit 1; }

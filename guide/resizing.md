@@ -71,19 +71,27 @@ tripwire is set for that, and the reading is what says whether twice is enough.
 Postgres keeps what the workers of a parallel query or a parallel index build share (the graph of an HNSW build in pgvector, a
 parallel hash join) in shared memory that lives under `/dev/shm`. A container's own `/dev/shm` is 64 MiB whatever its memory, so a
 parallel build with `maintenance_work_mem` above that failed with `could not resize shared memory segment ... No space left on
-device`. A compute therefore mounts a memory-backed volume there, half the size of its memory limit (never under 64 MiB, never over the
-limit): 512 MiB for a 1 GiB database, 2 GiB for a 4 GiB one.
+device`. A compute therefore mounts a memory-backed volume there, half the size of its memory limit, but no more than the limit leaves
+after the compute's buffer (`shared_buffers`) and 128 MiB for its sessions and the machine's page cache: 512 MiB for a 1 GiB database,
+2 GiB for a 4 GiB one, 256 MiB for one of 512 MiB. It is at least 64 MiB where that leaves room for it, and 16 MiB where it does not (a
+256 MiB database, whose buffer is half its memory, gets 16 MiB).
 
-- **It is memory, not disk.** The pages of the volume are charged to the compute's memory limit, like the buffer and the sessions. Half
-  leaves the other half for those, and makes a build that asks for too much fail with the error above, for that one statement, instead
-  of the kubelet ending the whole compute for memory. Nothing is asked of the machine in advance: the compute's memory request does not
+- **It is memory, not disk.** The pages of the volume are charged to the compute's memory limit, like the buffer and the sessions. The
+  size leaves the rest for those, and makes a build that asks for too much fail with the error above, for that one statement, instead
+  of the kubelet ending the whole compute for memory. (Half of a 256 MiB database's memory would be 128 MiB, which with its 128 MB buffer
+  leaves nothing: a build that filled it would get the whole compute killed. So a small database gets a small volume, and a larger
+  build there fails and is not run in parallel.) Nothing is asked of the machine in advance: the compute's memory request does not
   change, and the volume holds only what is written to it.
 - **It is fixed when the compute starts, from the limit it starts with.** Kubernetes sets the size of a memory-backed volume when the
   pod starts and does not change it when the running pod is resized (read on Kubernetes 1.34). So a new step, a wake from sleep and a
   [warm rollover](rollover.md) give the volume their own limit's half, but a [resize](#what-more-memory-gives) or an autoscale growth
   of a running compute does not grow it: it keeps the size of its start until the next one. A database that
-  grows by autoscale and runs a parallel build that needs more than half of the memory it started with can ask for a rollover
-  (`requests.rollover`, or `peat rollover <name>`) or set a larger `shm`.
+  grows by autoscale and runs a parallel build that needs more than its start gave can ask for a rollover
+  (`requests.rollover`, or `peat rollover <name>`) or set a larger `shm`. The other way holds too: **a shrink does not shrink the
+  volume.** A compute that autoscale or a resize makes smaller keeps the volume of its start, which can then be more than the limit
+  leaves room for, until its next start (a wake from sleep or a warm rollover) sizes it again from the limit it starts with.
+  A database that is shrunk below a few hundred MiB while a large parallel build runs can be killed for memory; keep
+  `maintenance_work_mem` and `max_parallel_maintenance_workers` for that database in proportion to its smallest size.
 - **Keep `maintenance_work_mem` under it.** A parallel build asks for about `maintenance_work_mem` of this volume. In a 1 GiB database
   the default 64MB is far inside it, and 256MB is too; a build that must not run in parallel can set
   `max_parallel_maintenance_workers = 0` for the session.
@@ -99,7 +107,8 @@ spec:
   shm: 1Gi          # this database only: a quantity, cut to its limit
 ```
 
-A percentage is of the memory limit, 1% to 100%; a quantity is that size, and either is cut to the limit. A change to the Platform's
+A percentage is of the memory limit, 1% to 100%; a quantity is that size, and either is cut to the limit but not to the room the
+buffer leaves (a value you set is used as it is). A change to the Platform's
 `shm` makes the computes stale, so they are rolled as for any changed setting; a change to a Database's reaches it at its next start.
 
 ## Memory steps

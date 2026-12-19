@@ -39,6 +39,8 @@ check_compute "$compute19" 19 '19\.0'
 # pgvector (with Neon's patch, built by pgvector.sh) is in the 19 compute image and marked trusted, so a database owner can create it.
 run --entrypoint /bin/sh "$compute19" -c 'test -f /usr/local/lib/postgresql/vector.so && grep -q "^trusted = true" /usr/local/share/postgresql/extension/vector.control' || { echo "pgvector is not in the 19 compute image"; exit 1; }
 echo "compute 19: pgvector is installed and trusted"
+run --entrypoint /bin/sh "$compute19" -c 'test -s /usr/share/doc/pgvector/LICENSE && grep -q "^pgvector: " /usr/share/doc/peat/PROVENANCE' || { echo "pgvector's licence or its line of PROVENANCE is missing in the 19 compute image"; exit 1; }
+echo "compute 19: pgvector's licence and its provenance line are there"
 # The test extension neon_test_utils (trusted, and able to crash a compute) is in no image:
 # each of its paths is tested on its own (one `ls` of several patterns succeeds when
 # only some are missing).

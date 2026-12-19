@@ -17,11 +17,13 @@ for v in v18 v19; do
   rm -f "$stage/pg/$v"/lib/*.a
   # pgvector (pgvector.sh installs it into pg_install/v19 only) is the compute image's alone: it is moved to ext/$v, which
   # compute.Dockerfile copies over the install and storage.Dockerfile does not (the storage image has no use for an extension).
-  mkdir -p "$stage/ext/$v/lib/postgresql" "$stage/ext/$v/share/postgresql/extension"
+  mkdir -p "$stage/ext/$v/lib/postgresql" "$stage/ext/$v/share/postgresql/extension" "$stage/ext/$v/doc"
   for f in "$stage/pg/$v"/lib/postgresql/vector.so "$stage/pg/$v"/share/postgresql/extension/vector.control "$stage/pg/$v"/share/postgresql/extension/vector--*.sql; do
     [ -e "$f" ] || continue
     mv "$f" "$stage/ext/$v/${f#"$stage/pg/$v/"}"
   done
+  # its licence, where the compute image's /usr/share/doc has it (the PostgreSQL licence asks for the notice to travel with the software)
+  if [ -d "$stage/pg/$v/share/doc/pgvector" ]; then mv "$stage/pg/$v/share/doc/pgvector" "$stage/ext/$v/doc/pgvector"; fi
   # neon_test_utils is a test extension marked trusted: a database owner could create it and
   # crash or stall the compute (trigger_panic, test_consume_memory and others). The suite's
   # build keeps it; the images leave it out.
@@ -37,6 +39,11 @@ cp LICENSE NOTICE "$stage/"
   echo "commit: $(git rev-parse HEAD)"
   echo "postgres: $("$stage/pg/v18/bin/postgres" --version)"
   echo "postgres: $("$stage/pg/v19/bin/postgres" --version)"
+  # an extension the compute image carries, and which version (its control file's default_version; the patch is Neon's, ported for 1.0.0)
+  for v in v18 v19; do
+    [ -f "$stage/ext/$v/share/postgresql/extension/vector.control" ] \
+      && echo "pgvector: $(sed -n "s/^default_version = '\(.*\)'/\1/p" "$stage/ext/$v/share/postgresql/extension/vector.control") with Neon's patch, in the compute image of Postgres ${v#v}"
+  done
   echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ) on $(uname -m)"
 } > "$stage/PROVENANCE"
 tar -C "$stage" -cf - . | zstd -T0 -10 -q -o "$out"

@@ -188,7 +188,7 @@ export function planStart(i: PlanInput): StartPlan {
     bottom: mi(step.bottom), top: mi(step.top), sharedBuffers: buffers, maxConnections: connections,
     cache: cacheMb > 0 ? `${cacheMb}Mi` : 'off', request: memory.request, because: becauseFull, at: new Date(i.now).toISOString(),
   }
-  return { memory, autoscaled: Boolean(scale), sharedBuffers: buffers, maxConnections: connections, cacheMb, shmMi: shmMi(quantityBytes(memory.limit), [i.spec?.shm, i.shm].find((x) => typeof x === 'string' && SHM_SETTING.test(x))), step: { ...start, maxConnections: connections }, mark: { at: record.at, bottom: floor, requestFloor: start.requestFloor, top: step.top }, record }
+  return { memory, autoscaled: Boolean(scale), sharedBuffers: buffers, maxConnections: connections, cacheMb, shmMi: shmMi(quantityBytes(memory.limit), [i.spec?.shm, i.shm].find((x) => typeof x === 'string' && SHM_SETTING.test(x)), Number.parseInt(buffers, 10) || undefined), step: { ...start, maxConnections: connections }, mark: { at: record.at, bottom: floor, requestFloor: start.requestFloor, top: step.top }, record }
 }
 
 // ---- what a database held, for the step its next start takes
