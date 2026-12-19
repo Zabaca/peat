@@ -68,8 +68,11 @@ connect() {
   k get configmap peat-ca -o jsonpath='{.data.ca\.crt}' > "$ca_file"
   pass=$(k get secret "$db-login" -o jsonpath='{.data.password}' | base64 -d)
   host=$(k get secret "$db-login" -o jsonpath='{.data.host}' | base64 -d)
-  ( while :; do k -n peat-gateway port-forward svc/pg-front 15432:5432 >/dev/null 2>&1 || true; sleep 1; done ) >/dev/null 2>&1 &
+  # the loop that keeps the tunnel up ends with this script (it checks that the script's own process is there), and the traps end it at once
+  local me=$$
+  ( while kill -0 "$me" 2>/dev/null; do k -n peat-gateway port-forward svc/pg-front 15432:5432 >/dev/null 2>&1 || true; sleep 1; done ) >/dev/null 2>&1 &
   PF=$!
+  trap 'disconnect' EXIT INT TERM
   psqlx() { PGPASSWORD="$pass" psql "host=$host hostaddr=127.0.0.1 port=15432 user=app dbname=app sslmode=verify-full sslrootcert=$ca_file connect_timeout=120" -X -v ON_ERROR_STOP=1 "$@"; }
   local t0; t0=$(date +%s)
   until psqlx -Atqc 'select 1' >/dev/null 2>&1; do
@@ -77,7 +80,7 @@ connect() {
     sleep 3
   done
 }
-disconnect() { pkill -P "$PF" 2>/dev/null || true; kill "$PF" 2>/dev/null || true; }
+disconnect() { [ -z "${PF:-}" ] || { pkill -P "$PF" 2>/dev/null || true; kill "$PF" 2>/dev/null || true; PF=; }; }
 
 load() { docker tag "$1" "$IMAGE"; kind load docker-image "$IMAGE" --name "$CLUSTER"; }
 
@@ -88,7 +91,6 @@ run() {
   say "a database ($db, Postgres 19)"
   peat make "$db" --pg 19
   connect "$db"
-  trap disconnect RETURN
   local t0
   say "compute up: $(psqlx -Atqc 'select version()')"
   say "its /dev/shm: $(k -n peat-compute exec "deploy/compute-$db" -- df -m /dev/shm | tail -1 | tr -s ' ')"
@@ -121,7 +123,6 @@ shm() {
   peat make "$db" --pg 19
   [ -z "$setting" ] || k patch database "$db" --type merge -p "{\"spec\":{\"shm\":\"$setting\"}}"
   connect "$db"
-  trap disconnect RETURN
   say "$db (spec.shm ${setting:-unset}): pod's /dev/shm $(k -n peat-compute exec "deploy/compute-$db" -- df -m /dev/shm | tail -1 | tr -s ' ')"
   say "volume in the pod: $(k -n peat-compute get pod -l compute="$db" -o jsonpath='{.items[0].spec.volumes[?(@.name=="shm")].emptyDir}')"
   psqlx -Atq <<'SQL' 2>&1 | grep -E 'RESULT|ERROR|Time|psql:' || true
