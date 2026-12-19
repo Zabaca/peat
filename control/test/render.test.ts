@@ -6,7 +6,7 @@ import { AUTH_PRIVATE, makeMissing } from '../src/operator/keys'
 import { storageOf } from '../src/operator/storage'
 import { pageserverTuning, uploadLimitsProblem } from '../src/storage-spec'
 import { choosePlacements, resolve, specOf, type Resolved } from '../src/operator/platform'
-import { COMPUTE_POLICY, CONTROL_ACCOUNT, EXEC_SHAPE_POLICY, NODE_POLICY, SECRETS, SERVICE_POLICY, STATEFULSET_POLICY, controlEnv, moveExecGrant, pageserver, render, type Manifest } from '../src/operator/render'
+import { COMPUTE_POLICY, CONTROL_ACCOUNT, EXEC_SHAPE_POLICY, NODE_POLICY, SECRETS, SERVICE_POLICY, STATEFULSET_POLICY, controlEnv, moveExecGrant, pageserver, render, safekeeperPlacement, type Manifest } from '../src/operator/render'
 
 // What the operator renders for a platform: where each pod runs, what it mounts and reads, what each account may do, what may reach each
 // pod, and the admission rules that hold the control layer's account. Read from the objects, as the API server would receive them.
@@ -847,5 +847,82 @@ describe('the upgrade\'s storage check', () => {
     const stale = await storageOf(r, KEPT[AUTH_PRIVATE]!, answers({ slug: 'attached', generation: 2 }) as typeof fetch).problems([1])
     expect(stale).toHaveLength(1)
     expect(stale[0]).toContain('has an error that is not a leftover (node 1 itself lists it as attached at generation 2, not attached at generation 3)')
+  })
+})
+
+describe('a machine that is lost from sight or not ready (machines.unreachablePatience)', () => {
+  const KEYS = ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable']
+  const lost = (pod: any) => ((pod.tolerations ?? []) as any[]).filter((t) => KEYS.includes(t.key) && t.effect === 'NoExecute' && t.operator === 'Exists')
+  const patience = (pod: any) => lost(pod).map((t) => [t.key, 'tolerationSeconds' in t ? t.tolerationSeconds : 'unlimited']).sort()
+  const both = (x: number | 'unlimited') => KEYS.map((k) => [k, x])
+  const cpToleration = { key: 'node-role.example.com/control-plane', operator: 'Exists', effect: 'NoSchedule' }
+  const pods = (ms: Manifest[]) => Object.fromEntries(workloads(ms).map((m) => [m.metadata.name, podOf(m)]))
+
+  test('a one-machine install (spread none) is unlimited by default: every pod it renders keeps its place when its machine is lost from sight', () => {
+    expect(trial.spec.machines.unreachablePatience).toBe('unlimited')
+    expect(trial.names.unreachablePatience).toBe('unlimited')
+    const all1 = pods(trialAll)
+    expect(Object.keys(all1).sort()).toEqual(['pageserver-w1', 'peat-control', 'peat-gateway', 'storage-broker', 'storage-controller'])
+    for (const [name, pod] of Object.entries(all1)) expect([name, patience(pod)]).toEqual([name, both('unlimited')])
+  })
+  test('an install of several machines keeps today\'s patience: the pods that are made again elsewhere leave after 5 s, the pinned ones carry the default Kubernetes adds', () => {
+    expect(r.spec.machines.unreachablePatience).toBe('short')
+    const all2 = pods(all)
+    for (const name of ['peat-control', 'peat-gateway']) expect([name, patience(all2[name])]).toEqual([name, both(5)])
+    for (const name of ['storage-controller', 'storage-broker', 'pageserver-w1', 'pageserver-w2']) expect([name, patience(all2[name])]).toEqual([name, []])
+  })
+  test('a platform that stays short is rendered as it was before the setting: the same tolerations in the same order and no new environment value, so the install file\'s operator restarts no piece of it', () => {
+    const forEnv = (ms: Manifest[]) => workloads(ms).flatMap((m) => containersOf(m).flatMap((c) => (c.env ?? []).map((e: any) => `${m.metadata.name}/${e.name}`)))
+    expect(forEnv(all).filter((x) => x.endsWith('/UNREACHABLE_PATIENCE'))).toEqual([])
+    expect(controlEnv(r).map((e) => e.name)).not.toContain('UNREACHABLE_PATIENCE')
+    const five = [{ key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 }, { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 }]
+    for (const name of ['peat-control', 'peat-gateway']) expect(podOf(named(all, 'Deployment', name)).tolerations).toEqual(five)
+    for (const name of ['storage-controller', 'storage-broker']) expect(podOf(named(all, 'Deployment', name)).tolerations).toEqual([])
+    // the same under an explicit short on a platform that would default to unlimited
+    const short1 = render(resolved({ spread: 'none', pageservers: { count: 1 }, gateways: { count: 1 }, control: { replicas: 1 }, machines: { label: { key: 'peat.zabaca.com/machine', value: 'true' }, unreachablePatience: 'short' } }, ['machine-1']), KEPT)
+    expect(forEnv(short1).filter((x) => x.endsWith('/UNREACHABLE_PATIENCE'))).toEqual([])
+    expect(podOf(named(short1, 'Deployment', 'peat-gateway')).tolerations).toEqual(five)
+  })
+  test('it is a setting: short on a one-machine install gives today\'s, unlimited on several machines gives unlimited everywhere', () => {
+    const short1 = pods(render(resolved({ spread: 'none', pageservers: { count: 1 }, gateways: { count: 1 }, control: { replicas: 1 }, machines: { label: { key: 'peat.zabaca.com/machine', value: 'true' }, unreachablePatience: 'short' } }, ['machine-1']), KEPT))
+    for (const name of ['peat-control', 'peat-gateway']) expect([name, patience(short1[name])]).toEqual([name, both(5)])
+    for (const name of ['storage-controller', 'storage-broker', 'pageserver-w1']) expect([name, patience(short1[name])]).toEqual([name, []])
+    const many = resolved({ machines: { label: { key: 'peat.zabaca.com/machine', value: 'true' }, unreachablePatience: 'unlimited' } })
+    for (const [name, pod] of Object.entries(pods(render(many, KEPT)))) expect([name, patience(pod)]).toEqual([name, both('unlimited')])
+  })
+  test('no pod carries a toleration of these taints twice, and the machines\' taint is still tolerated beside them', () => {
+    const tt = resolved({ spread: 'none', pageservers: { count: 1 }, gateways: { count: 1 }, control: { replicas: 1 }, machines: { label: { key: 'peat.zabaca.com/machine', value: 'true' }, taint: { key: 'example.com/dedicated', value: 'peat', effect: 'NoSchedule' } } }, ['machine-1'])
+    for (const [name, pod] of Object.entries(pods(render(tt, KEPT)))) {
+      expect([name, lost(pod).length]).toEqual([name, 2])
+      expect([name, pod.tolerations.some((t: any) => t.key === 'example.com/dedicated')]).toEqual([name, true])
+    }
+  })
+  test('the value is one of the two words: anything else is refused', () => {
+    const bad = specOf({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-a', objectStore: { endpoint: 'https://s3.example.com', bucket: 'b', credentialsSecret: 's' }, machines: { unreachablePatience: '30s' } } } as unknown as Platform)
+    expect('errors' in bad && bad.errors.join(' ')).toContain('unreachablePatience')
+  })
+  test('the pieces that are placed by a machine\'s name outside the platform\'s (the controller and the broker, the control layer, the keeper\'s prep) follow it too', () => {
+    const out = resolved({ spread: 'none', pageservers: { count: 1 }, gateways: { count: 1 }, control: { replicas: 2, outside: { machines: ['cp-1', 'vm-1'], tolerations: [cpToleration] } }, controller: { outside: { machine: 'cp-2', tolerations: [cpToleration] } }, safekeepers: { outside: { machines: ['keeper-1'], tolerations: [cpToleration] } } }, ['machine-1'])
+    const o = pods(render(out, KEPT))
+    for (const name of ['storage-controller', 'storage-broker', 'peat-control', 'keeper-prep']) {
+      expect([name, patience(o[name])]).toEqual([name, both('unlimited')])
+      expect([name, o[name].tolerations.some((t: any) => t.key === cpToleration.key)]).toEqual([name, true])
+    }
+    const shorter = pods(render(resolved({ control: { outside: { machines: ['cp-1', 'vm-1'] } }, controller: { outside: { machine: 'cp-2' } }, safekeepers: { outside: { machines: ['keeper-1'] } } }, ['machine-1', 'machine-2']), KEPT))
+    expect(patience(shorter['peat-control'])).toEqual(both(5))
+    for (const name of ['storage-controller', 'storage-broker', 'keeper-prep']) expect([name, patience(shorter[name])]).toEqual([name, []])
+  })
+  test('the safekeepers the control layer makes, and the operator compares them against, carry it on a platform machine and on a keeper machine', () => {
+    const out = resolved({ spread: 'none', pageservers: { count: 1 }, safekeepers: { outside: { machines: ['keeper-1'], tolerations: [cpToleration] } } }, ['machine-1'])
+    for (const node of ['machine-1', 'keeper-1']) expect([node, patience({ tolerations: safekeeperPlacement(out, node).tolerations })]).toEqual([node, both('unlimited')])
+    expect(safekeeperPlacement(out, 'keeper-1').tolerations).toContainEqual(cpToleration)
+    for (const node of ['machine-1', 'machine-2']) expect([node, patience({ tolerations: safekeeperPlacement(r, node).tolerations })]).toEqual([node, []])
+  })
+  test('every piece of the control layer is told it, so the computes and the safekeepers it makes carry what the operator renders', () => {
+    const env = (rr: Resolved) => controlEnv(rr).find((e) => e.name === 'UNREACHABLE_PATIENCE')?.value
+    expect(env(trial)).toBe('unlimited')
+    expect(env(r)).toBeUndefined()
+    const gw = podOf(named(trialAll, 'Deployment', 'peat-gateway', 'peat-gateway')).containers[0].env.find((e: any) => e.name === 'UNREACHABLE_PATIENCE')
+    expect(gw?.value).toBe('unlimited')
   })
 })

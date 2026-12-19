@@ -59,6 +59,14 @@ member, so the platform runs on the two that are left until the machine returns.
 
 A one-machine trial (`spread: none`) runs everything on one node. It works fully, and its status says it survives no machine's loss.
 
+**When the machine is lost from sight.** Kubernetes marks a machine `unreachable` or `not ready` when the link to it drops for about 45 seconds, and removes
+the pods that do not tolerate that mark. On one machine the removal buys nothing (there is nowhere else to run) and costs everything: the machine never
+stopped, but when the link returns its kubelet ends every pod that was removed and starts it cold, every database's compute included. So with one machine
+(`spread: none`) every piece tolerates the mark with no time limit and a lost link removes nothing; `machines.unreachablePatience` says it
+([Every setting](settings.md)). With several machines the default is `short`: the computes, the gateways and the control layer leave a lost machine after 5 seconds
+and are made again on another, and the pieces pinned to a machine keep the 300 seconds Kubernetes gives every pod. `unlimited` on several machines is
+allowed, and then only the control layer's own replacement of a machine it declares dead moves the computes and the pieces that are made again.
+
 ## The control layer on machines of its own
 
 By default the two control layer pods run on two of the platform's machines, and one of them acts. That is the machines a drain, a

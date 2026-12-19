@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): its settings: the install's names and what the pod's environment says.
-import { controlUrl, fromEnv, frontDoor, GROUP, parseLabel, placement } from '../names'
+import { controlUrl, fromEnv, frontDoor, GROUP, parseLabel, patienceSettings, placement, stayOnLostMachine } from '../names'
 import { SAFEKEEPER_RESOURCES } from '../storage-spec'
 import { parseWindows } from '../quiet-hours'
 import { dataVolumeMi, quantityBytes } from '../usage'
@@ -27,7 +27,7 @@ export const PLACEMENT = placement(NAMES)
 // `key=value`) and its pod tolerates what that machine carries (KEEPER_TOLERATIONS, a JSON list). KEEPER_MACHINES names the machines.
 export const KEEPER = parseLabel(process.env['KEEPER_LABEL'] || `${GROUP}/keeper=true`)
 export const KEEPER_LABEL = KEEPER.key
-export const KEEPER_PLACEMENT = { nodeSelector: { [KEEPER.key]: KEEPER.value }, tolerations: JSON.parse(process.env['KEEPER_TOLERATIONS'] || '[]') as Record<string, unknown>[] }
+export const KEEPER_PLACEMENT = { nodeSelector: { [KEEPER.key]: KEEPER.value }, tolerations: [...(JSON.parse(process.env['KEEPER_TOLERATIONS'] || '[]') as Record<string, unknown>[]), ...stayOnLostMachine(NAMES)] }
 export const KEEPER_MACHINES = (process.env['KEEPER_MACHINES'] ?? '').split(',').filter(Boolean)
 // The controller's machine when it is outside the platform's (CONTROLLER_OUTSIDE_MACHINE, a node name; none otherwise). With the keeper machines it
 // is a witness: probed with the platform's machines and counted in the rule that nothing is declared dead when half or more fail at once, never
@@ -116,6 +116,7 @@ export const ROLLOVER: RolloverSettings = rolloverSettingsOf(process.env)
 export const QUIET_HOURS = parseWindows(process.env['QUIET_HOURS'])
 // The cache's hot set across a sleep (lfc.ts): the Platform's `computes.cacheState`. Not in the settings stamp below: it changes what a compute is told when it starts, never the pod, so no awake compute is rolled for it.
 export const LFC_STATE: LfcSettings = lfcSettingsOf(process.env)
+// `lostMachine` is there only under `unlimited` (names.ts: patienceSettings): the pod's tolerations of a machine lost from sight are a setting of the pod that a warm rollover replaces, and a platform that stays short has the stamp it had.
 // `disk` names the shape of the pod's disk (the cache volume's factor, the log's room in the data volume, the ephemeral-storage request: usage.ts): a compute made before they were what they are now is stale, as the
 // eviction that moved them is a risk of an awake compute too. Change it when one of them changes.
-export const COMPUTE_SETTINGS_STAMP = settingsStamp({ steps: STEP_SETTINGS, cache: CACHE_RULE, scratch: dataVolumeMi(PGDATA_LIMIT), disk: 'cache-2x, log-room, disk-request' })
+export const COMPUTE_SETTINGS_STAMP = settingsStamp({ steps: STEP_SETTINGS, cache: CACHE_RULE, scratch: dataVolumeMi(PGDATA_LIMIT), disk: 'cache-2x, log-room, disk-request', ...patienceSettings(NAMES) })

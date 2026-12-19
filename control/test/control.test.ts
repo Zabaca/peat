@@ -3,7 +3,8 @@ import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DEFAULT_NAMES, GROUP, fromEnv, frontDoor, placement, toEnv } from '../src/names'
+import { DEFAULT_NAMES, GROUP, computePlacement, fromEnv, frontDoor, patienceSettings, placement, stayOnLostMachine, toEnv } from '../src/names'
+import { settingsStamp } from '../src/rollover'
 import {
   DEFAULT_PG_VERSION,
   SAFEKEEPER_RESOURCES,
@@ -112,6 +113,45 @@ describe('the names and settings the program reads', () => {
     expect(placement(DEFAULT_NAMES).tolerations).toEqual([])
     expect(() => fromEnv({ MACHINE_LABEL: 'no-equals' })).toThrow(/key=value/)
     expect(() => fromEnv({ MACHINE_TAINT: 'a=b' })).toThrow(/key=value:Effect/)
+  })
+
+  test('the patience for a machine that is lost from sight: from the environment, short unless it says unlimited, a word it does not know refused, and round-tripped', () => {
+    expect(DEFAULT_NAMES.unreachablePatience).toBe('short')
+    const unlimited = { ...DEFAULT_NAMES, unreachablePatience: 'unlimited' as const }
+    expect(fromEnv(Object.fromEntries(toEnv(unlimited).map((e) => [e.name, e.value])))).toEqual(unlimited)
+    expect(fromEnv({ UNREACHABLE_PATIENCE: '' })).toEqual(DEFAULT_NAMES)
+    // short is the default and is not written, so a platform that stays short hands its pieces the environment it always did
+    expect(toEnv(DEFAULT_NAMES).map((e) => e.name)).not.toContain('UNREACHABLE_PATIENCE')
+    expect(toEnv(unlimited).find((e) => e.name === 'UNREACHABLE_PATIENCE')?.value).toBe('unlimited')
+    expect(() => fromEnv({ UNREACHABLE_PATIENCE: '30s' })).toThrow(/unlimited or short/)
+  })
+  test('unlimited: the pods of the platform\'s machines tolerate an unreachable or not-ready machine with no seconds, once each; short adds nothing there and the compute leaves after 5 s', () => {
+    const unlimited = { ...DEFAULT_NAMES, unreachablePatience: 'unlimited' as const }
+    const pair = (seconds?: number): any[] => ['node.kubernetes.io/unreachable', 'node.kubernetes.io/not-ready'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute', ...(seconds === undefined ? {} : { tolerationSeconds: seconds }) }))
+    expect(placement(unlimited).tolerations).toEqual(pair())
+    expect(placement(DEFAULT_NAMES).tolerations).toEqual([])
+    const tainted = { ...unlimited, machineTaint: { key: 'example.com/dedicated', value: 'peat', effect: 'NoSchedule' as const } }
+    expect(placement(tainted).tolerations).toEqual([{ key: 'example.com/dedicated', operator: 'Equal', value: 'peat', effect: 'NoSchedule' }, ...pair()])
+    expect(computePlacement(unlimited).tolerations).toEqual(pair())
+    expect(computePlacement(DEFAULT_NAMES).tolerations).toEqual(pair(5))
+    expect(computePlacement(tainted).tolerations).toEqual(placement(tainted).tolerations)
+    expect(stayOnLostMachine(DEFAULT_NAMES)).toEqual([])
+  })
+  test('a compute whose pod was made before the patience was unlimited is stale (it is rolled warm, as for any setting); a platform that stays short has the stamp it had', () => {
+    const stamp = (n: typeof DEFAULT_NAMES) => settingsStamp({ steps: 'a', ...patienceSettings(n) })
+    expect(patienceSettings(DEFAULT_NAMES)).toEqual({})
+    expect(stamp({ ...DEFAULT_NAMES, unreachablePatience: 'unlimited' })).not.toBe(stamp(DEFAULT_NAMES))
+    expect(stamp(DEFAULT_NAMES)).toBe(settingsStamp({ steps: 'a' }))
+  })
+  test('a template made before the patience was unlimited no longer carries the placement of now: the upgrade patches it and restarts the pod once', () => {
+    const before = placement(DEFAULT_NAMES)
+    const now = placement({ ...DEFAULT_NAMES, unreachablePatience: 'unlimited' })
+    const made = safekeeperStatefulSet({ ...baseOptions, placement: before }).spec.template.spec
+    expect(placementDiffers(made, now)).toBe(true)
+    expect(placementPatch(made, now, 'machine-2').find((o: any) => o.path === '/spec/template/spec/tolerations')).toMatchObject({ value: now.tolerations })
+    expect(placementDiffers(safekeeperStatefulSet({ ...baseOptions, placement: now }).spec.template.spec, now)).toBe(false)
+    // 5 s is not unlimited, and the API server's way of giving a toleration back changes neither
+    expect(placementDiffers({ nodeSelector: now.nodeSelector, tolerations: placement(DEFAULT_NAMES).tolerations.concat([{ key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 }, { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 }]) }, now)).toBe(true)
   })
 
   test('the machine label is compared with its value, never with a literal true, wherever the program reads or selects machines', () => {
