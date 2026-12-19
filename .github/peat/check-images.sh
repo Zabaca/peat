@@ -5,7 +5,7 @@
 # image, the storage image's initdb makes a cluster the way
 # the pageserver runs it for each version (as its own user, its library path set, locale
 # C.UTF-8, the builtin provider), each compute image carries Neon's extension, and no image
-# carries its test extension neon_test_utils. Prints each image's size.
+# carries its test extension neon_test_utils, and pgvector is in the 19 compute image and no other. Prints each image's size.
 # Usage: check-images.sh <storage image> <compute image, Postgres 18> <compute image, Postgres 19>
 set -euo pipefail
 storage=$1; compute=$2; compute19=$3
@@ -57,4 +57,17 @@ echo "compute: no neon_test_utils"
 no_test_utils "$storage" /usr/local/v18 || { echo "neon_test_utils is in the storage image (18)"; exit 1; }
 no_test_utils "$storage" /usr/local/v19 || { echo "neon_test_utils is in the storage image (19)"; exit 1; }
 echo "storage: no neon_test_utils"
+# pgvector is in the 19 compute image alone (each path on its own, as above)
+no_pgvector() {   # <image> <Postgres prefix>
+  run --entrypoint /bin/sh "$1" -c '
+    found=0
+    for f in "$0"/lib/postgresql/vector.so "$0"/share/postgresql/extension/vector.control "$0"/share/postgresql/extension/vector--*.sql; do
+      if [ -e "$f" ]; then echo "found $f"; found=1; fi
+    done
+    exit $found' "$2"
+}
+no_pgvector "$compute" /usr/local || { echo "pgvector is in the 18 compute image"; exit 1; }
+no_pgvector "$storage" /usr/local/v18 || { echo "pgvector is in the storage image (18)"; exit 1; }
+no_pgvector "$storage" /usr/local/v19 || { echo "pgvector is in the storage image (19)"; exit 1; }
+echo "pgvector: in the 19 compute image only"
 docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E "^(${storage}|${compute}|${compute19})( |$)" || true

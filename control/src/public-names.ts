@@ -63,6 +63,7 @@ export const THIRD_PARTY_DOMAINS: Record<string, string> = {
 export const GITHUB_OWNERS: Record<string, string> = {
   zabaca: 'the maintainer: this repository, peat-postgres and the published images',
   neondatabase: 'Neon: the code Peat is forked from',
+  pgvector: 'pgvector: the extension the Postgres 19 compute image carries (.github/peat/pgvector.sh)',
   'jclab-oss': 'the community fork Peat was forked at',
   'kubernetes-sigs': 'kind, the throwaway cluster of the install test',
   'etcd-io': "etcd: the release whose etcdctl and etcdutl the storage controller's etcd restore test runs",

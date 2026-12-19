@@ -2,7 +2,7 @@
 # CI: pack the build context of Peat's images from a release build made with the default
 # features (not the regression suite's `--features testing`, which turns on the pageserver's
 # test-only HTTP API and other test-only code): the four storage programs, the storage controller's copy tool, the storage scrubber, compute_ctl, and the
-# installs of Postgres 18 and 19 without their headers and static libraries, with debug
+# installs of Postgres 18 and 19 without their headers and static libraries (and, for the compute image alone, the extensions in ext/), with debug
 # information stripped (symbol names stay, so a backtrace still names its functions). Usage: package-images.sh <out.tar.zst>
 set -euo pipefail
 out=$1
@@ -15,6 +15,13 @@ for v in v18 v19; do
   cp -a "pg_install/$v" "$stage/pg/$v"
   rm -rf "$stage/pg/$v/include"
   rm -f "$stage/pg/$v"/lib/*.a
+  # pgvector (pgvector.sh installs it into pg_install/v19 only) is the compute image's alone: it is moved to ext/$v, which
+  # compute.Dockerfile copies over the install and storage.Dockerfile does not (the storage image has no use for an extension).
+  mkdir -p "$stage/ext/$v/lib/postgresql" "$stage/ext/$v/share/postgresql/extension"
+  for f in "$stage/pg/$v"/lib/postgresql/vector.so "$stage/pg/$v"/share/postgresql/extension/vector.control "$stage/pg/$v"/share/postgresql/extension/vector--*.sql; do
+    [ -e "$f" ] || continue
+    mv "$f" "$stage/ext/$v/${f#"$stage/pg/$v/"}"
+  done
   # neon_test_utils is a test extension marked trusted: a database owner could create it and
   # crash or stall the compute (trigger_panic, test_consume_memory and others). The suite's
   # build keeps it; the images leave it out.
