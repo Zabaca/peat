@@ -419,7 +419,7 @@ test('an autoscaled database\'s /dev/shm is half of the limit it starts with, wh
   const Gi = 2 ** 30
   const small = plan({ autoscale: { min: '256Mi', max: '8Gi' } })
   expect(small.memory.limit).toBe('256Mi')
-  expect(small.shmMi).toBe(16) // 256Mi: the buffer (128MB) and the headroom leave no room, so the least
+  expect(small.shmMi).toBe(64) // 256Mi: the buffer (128MB) and the headroom leave no room, so the container's own 64
   const held = plan({ autoscale: { min: '1Gi', max: '16Gi' } }, { held: 5 * Gi })
   const limitMi = Number(held.memory.limit.replace('Mi', ''))
   expect(held.shmMi).toBe(Math.floor(limitMi / 2))
@@ -429,12 +429,12 @@ test('an autoscaled database\'s /dev/shm is half of the limit it starts with, wh
   expect(plan({ autoscale: { min: '1Gi', max: '16Gi' }, shm: '512Mi' }, { held: 5 * Gi }).shmMi).toBe(512)
 })
 
-test('a small start has a /dev/shm that leaves room for its buffer: the volume is never larger than what the limit has after the buffer and a headroom', () => {
-  // autoscale min 256Mi: half of 256Mi would be 128Mi, but the buffer is 128MB: a build that filled it would get the compute killed for memory
+test('a small start has a /dev/shm of at least the container\'s own 64Mi, and above that no larger than what the limit has after the buffer and a headroom', () => {
+  // autoscale min 256Mi: half of 256Mi would be 128Mi, but the buffer is 128MB: it gets the container's own 64Mi, as it always had
   const p = plan({ autoscale: { min: '256Mi', max: '8Gi' } })
   expect(p.memory.limit).toBe('256Mi')
   expect(p.sharedBuffers).toBe('128MB')
-  expect(p.shmMi).toBe(16)
+  expect(p.shmMi).toBe(64)
   // 512Mi: half is the room
   expect(plan({ autoscale: { min: '512Mi', max: '8Gi' } }).shmMi).toBe(256)
   // a fixed 384Mi: the room (128) is under half (192)

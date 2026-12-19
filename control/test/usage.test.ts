@@ -299,13 +299,14 @@ test('a compute\'s /dev/shm is half of the memory limit it starts with, and no m
   expect(shmMi(512 * Mi)).toBe(256) // half is 256, the room 256
   expect(shmMi(768 * Mi)).toBe(384) // half is 384, the room 512
   expect(shmMi(384 * Mi)).toBe(128) // half is 192, the room 128
-  // a limit that leaves under the container's 64 MiB of room gets the room, never under 16 MiB, and never past the limit
-  expect(shmMi(256 * Mi)).toBe(16) // no room at all: the buffer and the headroom are the whole limit
-  expect(shmMi(300 * Mi)).toBe(44) // 300 - 128 - 128
-  expect(shmMi(100 * Mi)).toBe(16)
-  expect(shmMi(10 * Mi)).toBe(10)
-  // the floor of 64 holds where the room fits it, though half is less
+  // never under the container's own 64 MiB, which every compute has always had: a small one is no worse off than before
+  expect(shmMi(256 * Mi)).toBe(64) // no room at all beside the buffer and the headroom
+  expect(shmMi(300 * Mi)).toBe(64)
   expect(shmMi(320 * Mi)).toBe(64) // half is 160, the room 64
+  expect(shmMi(100 * Mi)).toBe(64)
+  // but never past the limit
+  expect(shmMi(48 * Mi)).toBe(48)
+  expect(shmMi(10 * Mi)).toBe(10)
   // a larger buffer takes room: a 1 GiB compute with a 512 MB buffer
   expect(shmMi(Gi, undefined, 512)).toBe(384)
   // a buffer under the 128 MB floor is read as the floor
@@ -337,7 +338,7 @@ test('the setting for /dev/shm is a percentage of the limit or a quantity, cut t
   expect(shmMi(Gi, '2Gi')).toBe(1024) // past the limit: cut to it
   expect(shmMi(Gi, '1G')).toBe(954) // decimal, whole MiB below it
   expect(shmMi(Gi, '1.5Gi')).toBe(1024)
-  // the owner's choice is not cut to the room (a 256 MiB compute's default is 16, a chosen 128Mi is 128)
+  // the owner's choice is not cut to the room (a 256 MiB compute's default is 64, a chosen 128Mi is 128)
   expect(shmMi(256 * Mi, '128Mi')).toBe(128)
   // not a setting: the default is taken, never a volume of nothing
   for (const bad of ['0%', '101%', '-5%', '12.5%', 'half', '1GB', '', '50 %']) expect(shmMi(Gi, bad), bad).toBe(512)

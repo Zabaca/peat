@@ -73,14 +73,14 @@ parallel hash join) in shared memory that lives under `/dev/shm`. A container's 
 parallel build with `maintenance_work_mem` above that failed with `could not resize shared memory segment ... No space left on
 device`. A compute therefore mounts a memory-backed volume there, half the size of its memory limit, but no more than the limit leaves
 after the compute's buffer (`shared_buffers`) and 128 MiB for its sessions and the machine's page cache: 512 MiB for a 1 GiB database,
-2 GiB for a 4 GiB one, 256 MiB for one of 512 MiB. It is at least 64 MiB where that leaves room for it, and 16 MiB where it does not (a
-256 MiB database, whose buffer is half its memory, gets 16 MiB).
+2 GiB for a 4 GiB one, 256 MiB for one of 512 MiB. It is never under 64 MiB, the container's own, whatever the memory: a 256 MiB
+database, whose buffer is half its memory, gets 64 MiB, as it always had.
 
 - **It is memory, not disk.** The pages of the volume are charged to the compute's memory limit, like the buffer and the sessions. The
   size leaves the rest for those, and makes a build that asks for too much fail with the error above, for that one statement, instead
   of the kubelet ending the whole compute for memory. (Half of a 256 MiB database's memory would be 128 MiB, which with its 128 MB buffer
-  leaves nothing: a build that filled it would get the whole compute killed. So a small database gets a small volume, and a larger
-  build there fails and is not run in parallel.) Nothing is asked of the machine in advance: the compute's memory request does not
+  leaves nothing, so a small database keeps the 64 MiB it always had, and a larger parallel build there fails with the error above:
+  lower `maintenance_work_mem` or set a larger `shm` if you choose to risk the memory.) Nothing is asked of the machine in advance: the compute's memory request does not
   change, and the volume holds only what is written to it.
 - **It is fixed when the compute starts, from the limit it starts with.** Kubernetes sets the size of a memory-backed volume when the
   pod starts and does not change it when the running pod is resized (read on Kubernetes 1.34). So a new step, a wake from sleep and a

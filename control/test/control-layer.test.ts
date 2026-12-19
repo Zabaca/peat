@@ -921,7 +921,7 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     }
     expect(shm('plain')).toEqual({ volume: { name: 'shm', emptyDir: { medium: 'Memory', sizeLimit: '512Mi' } }, mount: { name: 'shm', mountPath: '/dev/shm' } })
     expect(shm('fixed').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '1536Mi' })
-    expect(shm('small').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '16Mi' }) // 256Mi: no room beside the buffer, the least
+    expect(shm('small').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '64Mi' }) // 256Mi: no room beside the buffer, the container's own 64Mi
     expect(shm('own').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '300Mi' })
     expect(shm('pct').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '512Mi' })
     // the pod's memory is what the volume's pages are charged to: the pod asks for no more memory because of it
