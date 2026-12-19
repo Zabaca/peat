@@ -908,12 +908,32 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     for (const n of ['plain', 'fixed', 'small', 'big']) expect(disk(n).resources.limits, n).toEqual({ memory: expect.any(String) })
   })
 
+  test('a compute\'s /dev/shm is a memory-backed volume of half its limit, the Database\'s own setting wins, and the container mounts it', async () => {
+    database('plain', {}, undefined)
+    database('fixed', {}, { limit: '3Gi' })
+    database('small', {}, undefined, { spec: { autoscale: { min: '256Mi', max: '8Gi' } } })
+    database('own', {}, { limit: '2Gi' }, { spec: { shm: '300Mi' } })
+    database('pct', {}, { limit: '2Gi' }, { spec: { shm: '25%' } })
+    for (const n of ['plain', 'fixed', 'small', 'own', 'pct']) await start(n)
+    const shm = (n: string) => {
+      const s = podSpec(n).spec
+      return { volume: s.volumes.find((v: any) => v.name === 'shm'), mount: s.containers[0].volumeMounts.find((m: any) => m.name === 'shm') }
+    }
+    expect(shm('plain')).toEqual({ volume: { name: 'shm', emptyDir: { medium: 'Memory', sizeLimit: '512Mi' } }, mount: { name: 'shm', mountPath: '/dev/shm' } })
+    expect(shm('fixed').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '1536Mi' })
+    expect(shm('small').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '128Mi' })
+    expect(shm('own').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '300Mi' })
+    expect(shm('pct').volume.emptyDir).toEqual({ medium: 'Memory', sizeLimit: '512Mi' })
+    // the pod's memory is what the volume's pages are charged to: the pod asks for no more memory because of it
+    expect(podSpec('plain').spec.containers[0].resources).toMatchObject({ requests: { memory: '512Mi' }, limits: { memory: '1Gi' } })
+  })
+
   test('a compute started with no cache has no cache volume and asks the log\'s share of disk alone', async () => {
     database('plain', {}, undefined)
     const { getDb } = await import('../src/control/db-records')
     const { computePodTemplate } = await import('../src/control/compute')
     const d = (await getDb('plain'))!
-    const template = computePodTemplate(d, { memory: { request: '512Mi', limit: '1Gi' }, autoscaled: false, cacheMb: 0, mark: { at: 'x', bottom: 0, top: 2 ** 30, requestFloor: 0 } as any })
+    const template = computePodTemplate(d, { memory: { request: '512Mi', limit: '1Gi' }, autoscaled: false, cacheMb: 0, shmMi: 512, mark: { at: 'x', bottom: 0, top: 2 ** 30, requestFloor: 0 } as any })
     const volumes: any[] = template.spec.volumes
     expect(volumes.map((v) => v.name)).not.toContain('cache')
     expect(volumes.find((v) => v.name === 'pgdata')?.emptyDir.sizeLimit).toBe('4096Mi')

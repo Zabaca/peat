@@ -162,6 +162,10 @@ describe('volumes', () => {
     expect(envOf({ cache: '1Gi' })['COMPUTE_CACHE']).toBeUndefined()
     expect(envOf({ cache: '8Gi' })['COMPUTE_CACHE']).toBeUndefined()
     expect(envOf({ cacheMax: '16Gi' })['COMPUTE_CACHE_MAX']).toBe('16Gi')
+    // /dev/shm: nothing is handed over unless the Platform sets it (the compute then takes half of its limit)
+    expect(envOf({})['COMPUTE_SHM']).toBeUndefined()
+    expect(envOf({ shm: '25%' })['COMPUTE_SHM']).toBe('25%')
+    expect(envOf({ shm: '512Mi' })['COMPUTE_SHM']).toBe('512Mi')
     // a bound of 0 reaches the control layer as it is, where it turns the cache off (cacheRuleOf), as `computes.cache` 0 does
     expect(envOf({ cacheMax: '0' })['COMPUTE_CACHE_MAX']).toBe('0')
     const e = envOf({ steps: { width: 2, bufferShare: 0.125, connectionsPerGiB: 50, maxConnections: 1000, requestBuffers: 3 } })

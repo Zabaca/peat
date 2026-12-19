@@ -425,6 +425,7 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'COMPUTE_MEMORY_REQUEST', value: s.computes.memory.request },
     { name: 'COMPUTE_MEMORY_LIMIT', value: s.computes.memory.limit },
     { name: 'PGDATA_LIMIT', value: s.computes.scratch },
+    ...(s.computes.shm !== undefined ? [{ name: 'COMPUTE_SHM', value: s.computes.shm }] : []),
     { name: 'STATS_ACCOUNT', value: STATS_ACCOUNT },
     // the cache is read at 0 only (off); the ceiling is each database's own most, within the optional bound (steps.ts)
     ...(quantityBytes(s.computes.cache) === 0 ? [{ name: 'COMPUTE_CACHE', value: '0' }] : []),

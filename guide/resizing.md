@@ -66,6 +66,42 @@ To read what a compute really uses, ask the machine's kubelet for its pod's volu
 The cache volume's used bytes can be above the cache's size (the kubelet counts the blocks the file system gave the file); the
 tripwire is set for that, and the reading is what says whether twice is enough.
 
+## Shared memory for parallel work (`/dev/shm`)
+
+Postgres keeps what the workers of a parallel query or a parallel index build share (the graph of an HNSW build in pgvector, a
+parallel hash join) in shared memory that lives under `/dev/shm`. A container's own `/dev/shm` is 64 MiB whatever its memory, so a
+parallel build with `maintenance_work_mem` above that failed with `could not resize shared memory segment ... No space left on
+device`. A compute therefore mounts a memory-backed volume there, half the size of its memory limit (never under 64 MiB, never over the
+limit): 512 MiB for a 1 GiB database, 2 GiB for a 4 GiB one.
+
+- **It is memory, not disk.** The pages of the volume are charged to the compute's memory limit, like the buffer and the sessions. Half
+  leaves the other half for those, and makes a build that asks for too much fail with the error above, for that one statement, instead
+  of the kubelet ending the whole compute for memory. Nothing is asked of the machine in advance: the compute's memory request does not
+  change, and the volume holds only what is written to it.
+- **It is fixed when the compute starts, from the limit it starts with.** Kubernetes sets the size of a memory-backed volume when the
+  pod starts and does not change it when the running pod is resized (read on Kubernetes 1.34). So a new step, a wake from sleep and a
+  [warm rollover](rollover.md) give the volume their own limit's half, but a [resize](#what-more-memory-gives) or an autoscale growth
+  of a running compute does not grow it: it keeps the size of its start until the next one. A database that
+  grows by autoscale and runs a parallel build that needs more than half of the memory it started with can ask for a rollover
+  (`requests.rollover`, or `peat rollover <name>`) or set a larger `shm`.
+- **Keep `maintenance_work_mem` under it.** A parallel build asks for about `maintenance_work_mem` of this volume. In a 1 GiB database
+  the default 64MB is far inside it, and 256MB is too; a build that must not run in parallel can set
+  `max_parallel_maintenance_workers = 0` for the session.
+
+To choose another size, set `shm` on the Platform's `computes` (for every database) or on a Database (its own, which wins):
+
+```yaml
+spec:
+  computes:
+    shm: 25%        # a quarter of each compute's limit (a percentage follows the limit it starts with)
+---
+spec:
+  shm: 1Gi          # this database only: a quantity, cut to its limit
+```
+
+A percentage is of the memory limit, 1% to 100%; a quantity is that size, and either is cut to the limit. A change to the Platform's
+`shm` makes the computes stale, so they are rolled as for any changed setting; a change to a Database's reaches it at its next start.
+
 ## Memory steps
 
 Some of what Postgres is told at start depends on how much memory the database may have: its buffer (`shared_buffers`) and its number

@@ -2,7 +2,7 @@
 import { controlUrl, fromEnv, frontDoor, GROUP, parseLabel, patienceSettings, placement, stayOnLostMachine } from '../names'
 import { SAFEKEEPER_RESOURCES } from '../storage-spec'
 import { parseWindows } from '../quiet-hours'
-import { dataVolumeMi, quantityBytes } from '../usage'
+import { dataVolumeMi, quantityBytes, SHM_RULE } from '../usage'
 import { type CacheRule, cacheRuleOf, DEFAULT_STEP_SETTINGS, type StepSettings } from '../steps'
 import { type RolloverSettings, rolloverSettingsOf, settingsStamp } from '../rollover'
 import { type LfcSettings, lfcSettingsOf } from '../lfc'
@@ -68,6 +68,8 @@ export const PORT_BASE = 15010
 export const COMPUTE_MEMORY_REQUEST = process.env['COMPUTE_MEMORY_REQUEST'] ?? '512Mi'
 export const COMPUTE_MEMORY_LIMIT = process.env['COMPUTE_MEMORY_LIMIT'] ?? '1Gi'
 export const PGDATA_LIMIT = process.env['PGDATA_LIMIT'] ?? '2Gi'
+// The Platform's `computes.shm` (usage.ts: shmMi): the size of a compute's /dev/shm as a percentage of its memory limit or a quantity; none (the default): half of the limit. A Database's own `shm` wins.
+export const COMPUTE_SHM = process.env['COMPUTE_SHM'] || undefined
 // The compute's local cache (Neon's local file cache: a file, on a volume of its own, holding pages read from storage). Its ceiling is the database's own most
 // memory (steps.ts: cacheCeilingMb), so the Platform's `computes.cache` is read only at 0, which turns the cache off: every Platform made before the ceiling
 // was the database's holds a stored 1Gi (or 8Gi) that cannot be told from an operator's choice, and any other value in it is not read. `computes.cacheMax`
@@ -119,4 +121,4 @@ export const LFC_STATE: LfcSettings = lfcSettingsOf(process.env)
 // `lostMachine` is there only under `unlimited` (names.ts: patienceSettings): the pod's tolerations of a machine lost from sight are a setting of the pod that a warm rollover replaces, and a platform that stays short has the stamp it had.
 // `disk` names the shape of the pod's disk (the cache volume's factor, the log's room in the data volume, the ephemeral-storage request: usage.ts): a compute made before they were what they are now is stale, as the
 // eviction that moved them is a risk of an awake compute too. Change it when one of them changes.
-export const COMPUTE_SETTINGS_STAMP = settingsStamp({ steps: STEP_SETTINGS, cache: CACHE_RULE, scratch: dataVolumeMi(PGDATA_LIMIT), disk: 'cache-2x, log-room, disk-request', ...patienceSettings(NAMES) })
+export const COMPUTE_SETTINGS_STAMP = settingsStamp({ steps: STEP_SETTINGS, cache: CACHE_RULE, scratch: dataVolumeMi(PGDATA_LIMIT), disk: 'cache-2x, log-room, disk-request', shm: `${SHM_RULE}; ${COMPUTE_SHM ?? 'default'}`, ...patienceSettings(NAMES) })

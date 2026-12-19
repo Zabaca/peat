@@ -287,3 +287,74 @@ test('a compute started by this release that is at its largest cache shrinks wit
   expect(cacheFollowStep(running('512Mi', '2Gi'), cachedConf(1024, 512))).toEqual({ from: 512, to: 1024 })
   expect(cacheFollowStep(running('512Mi', '1Gi'), cachedConf(1024, 1024))).toBeNull()
 })
+
+test('a compute\'s /dev/shm is half of the memory limit it starts with, at least the container\'s own 64 MiB and never past the limit', async () => {
+  const { shmMi } = await import('../src/usage')
+  const Mi = 2 ** 20, Gi = 2 ** 30
+  // the platform's own 1 GiB compute: 512 MiB where the container's 64 MiB failed a parallel HNSW build with maintenance_work_mem over 64 MB
+  expect(shmMi(Gi)).toBe(512)
+  expect(shmMi(512 * Mi)).toBe(256)
+  expect(shmMi(4 * Gi)).toBe(2048)
+  expect(shmMi(64 * Gi)).toBe(32768)
+  // never under the container's own, but never past the limit either (the kubelet cuts it there)
+  expect(shmMi(100 * Mi)).toBe(64)
+  expect(shmMi(128 * Mi)).toBe(64)
+  expect(shmMi(48 * Mi)).toBe(48)
+  // a limit that cannot be read gives the container's own
+  expect(shmMi(undefined)).toBe(64)
+  expect(shmMi(0)).toBe(64)
+})
+
+test('a compute\'s /dev/shm follows the limit it starts with, so every memory step and every autoscaled start has its own', async () => {
+  const { shmMi } = await import('../src/usage')
+  const Gi = 2 ** 30
+  const steps = [1, 2, 4, 8, 16].map((g) => shmMi(g * Gi))
+  expect(steps).toEqual([512, 1024, 2048, 4096, 8192])
+  // a larger limit never gives a smaller volume
+  for (let i = 1; i < steps.length; i++) expect(steps[i]).toBeGreaterThan(steps[i - 1]!)
+})
+
+test('the setting for /dev/shm is a percentage of the limit or a quantity, cut to the limit, and anything else is not read', async () => {
+  const { shmMi } = await import('../src/usage')
+  const Gi = 2 ** 30
+  expect(shmMi(Gi, '25%')).toBe(256)
+  expect(shmMi(Gi, '100%')).toBe(1024)
+  expect(shmMi(Gi, '1%')).toBe(10)
+  expect(shmMi(4 * Gi, '25%')).toBe(1024) // a percentage follows the limit
+  expect(shmMi(Gi, '256Mi')).toBe(256)
+  expect(shmMi(4 * Gi, '256Mi')).toBe(256) // a quantity does not
+  expect(shmMi(Gi, '1Gi')).toBe(1024)
+  expect(shmMi(Gi, '2Gi')).toBe(1024) // past the limit: cut to it
+  expect(shmMi(Gi, '1G')).toBe(954) // decimal, whole MiB below it
+  expect(shmMi(Gi, '1.5Gi')).toBe(1024)
+  // not a setting: the default (half) is taken, never a volume of nothing
+  for (const bad of ['0%', '101%', '-5%', '12.5%', 'half', '1GB', '', '50 %', '25']) expect(shmMi(Gi, bad), bad).toBe(bad === '25' ? 1 : 512)
+})
+
+test('what the Platform and a Database may say for /dev/shm is exactly what shmMi reads', async () => {
+  const { platformSpec, databaseSpec } = await import('../src/api/v1alpha1')
+  const { SHM_SETTING } = await import('../src/usage')
+  const platform = platformSpec.properties!.computes!.properties!['shm']!
+  const database = databaseSpec.properties!['shm']!
+  expect(platform.pattern).toBe(database.pattern)
+  const re = new RegExp(platform.pattern!)
+  const samples = ['25%', '100%', '1%', '0%', '101%', '12.5%', '256Mi', '1Gi', '1.5Gi', '2G', '0', '1GB', '', 'half', '-1Gi', '50 %', '512m']
+  for (const x of samples) expect(re.test(x), x).toBe(SHM_SETTING.test(x))
+  // no default in either: left out, the compute takes half of its limit
+  expect(platform.default).toBeUndefined()
+  expect(database.default).toBeUndefined()
+})
+
+test('a compute mounts a memory-backed volume at /dev/shm sized from the plan, and the setting reaches it from the Platform and the Database', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const src = (f: string) => readFileSync(join(import.meta.dir, '../src', f), 'utf8')
+  const compute = src('control/compute.ts')
+  expect(compute).toContain("{ name: 'shm', mountPath: '/dev/shm' }")
+  expect(compute).toContain("{ name: 'shm', emptyDir: { medium: 'Memory', sizeLimit: `${shmMi}Mi` } }")
+  // the Platform's setting is handed to the plan, where the Database's own wins (steps.ts)
+  expect(compute).toContain('cache: CACHE_RULE, shm: COMPUTE_SHM,')
+  expect(src('steps.ts')).toContain('shmMi: shmMi(quantityBytes(memory.limit), [i.spec?.shm, i.shm].find(')
+  // a compute made before the volume, or under another setting of it, is stale
+  expect(src('control/config.ts')).toContain('shm: `${SHM_RULE}; ${COMPUTE_SHM ?? \'default\'}`')
+})

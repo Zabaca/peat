@@ -1,7 +1,7 @@
 // Memory steps: the settings Postgres fixes at start (the buffer, the connection limit) and the cache's ceiling, taken from the step a database's
 // memory sits in, inside the least and most its owner set. Pure: the control layer reads what it needs from the objects and the pods and writes what
 // this says.
-import { autoscaleOf, desiredMemory, type Memory, mi, quantityBytes, scaledRequest } from './usage'
+import { autoscaleOf, desiredMemory, type Memory, mi, quantityBytes, scaledRequest, SHM_SETTING, shmMi } from './usage'
 
 const MI = 2 ** 20
 const GI = 2 ** 30
@@ -110,6 +110,8 @@ export interface StartPlan {
   maxConnections: number
   /** The cache's ceiling in MiB; 0 when the cache is off. */
   cacheMb: number
+  /** The size in MiB of the compute's /dev/shm (usage.ts: shmMi), from the limit it starts with and the database's `shm`, else the platform's. */
+  shmMi: number
   step: StepStart
   mark: StepMark
   /** The record for the Database's status. */
@@ -125,6 +127,8 @@ export interface PlanInput {
   held?: number
   settings: StepSettings
   cache: CacheRule
+  /** The platform's `computes.shm`; none: half of the memory limit. A database's own `shm` wins over it. */
+  shm?: string
   /** A drill's own buffer (`128MB` to `16384MB`), which replaces the step's, 128MB too. */
   drillBuffers?: string
   /** A replica's primary's connection limit: a standby with a lower `max_connections` than its primary can overrun its lock table, so it takes at least this. */
@@ -184,7 +188,7 @@ export function planStart(i: PlanInput): StartPlan {
     bottom: mi(step.bottom), top: mi(step.top), sharedBuffers: buffers, maxConnections: connections,
     cache: cacheMb > 0 ? `${cacheMb}Mi` : 'off', request: memory.request, because: becauseFull, at: new Date(i.now).toISOString(),
   }
-  return { memory, autoscaled: Boolean(scale), sharedBuffers: buffers, maxConnections: connections, cacheMb, step: { ...start, maxConnections: connections }, mark: { at: record.at, bottom: floor, requestFloor: start.requestFloor, top: step.top }, record }
+  return { memory, autoscaled: Boolean(scale), sharedBuffers: buffers, maxConnections: connections, cacheMb, shmMi: shmMi(quantityBytes(memory.limit), [i.spec?.shm, i.shm].find((x) => typeof x === 'string' && SHM_SETTING.test(x))), step: { ...start, maxConnections: connections }, mark: { at: record.at, bottom: floor, requestFloor: start.requestFloor, top: step.top }, record }
 }
 
 // ---- what a database held, for the step its next start takes
