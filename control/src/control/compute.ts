@@ -3,8 +3,9 @@ import { createHash, createHmac, createPrivateKey, generateKeyPairSync, pbkdf2Sy
 import { type Db, dbObjectPath } from '../records'
 import { READY_ASLEEP, sharedBuffersOf } from '../databases'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
+import { computePlacement } from '../names'
 import { computeImageFor, placementPatch } from '../storage-spec'
-import { CACHE_RULE, CNS, COMPUTE_IMAGES, CONTROL_URL, LFC_STATE, COMPUTE_SETTINGS_STAMP, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, PLACEMENT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
+import { CACHE_RULE, CNS, COMPUTE_IMAGES, CONTROL_URL, LFC_STATE, COMPUTE_SETTINGS_STAMP, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
 import { apply, kube, observedNode, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
@@ -401,17 +402,10 @@ export async function replicaCatchup(d: Db, lsn: string | null): Promise<void> {
 
 /**
  * Where a compute may run: only the platform's machines (the nodeSelector and the toleration of the platform's taint; admission rule 10
- * refuses a compute without the selector), and off a dead machine in 5 s: Kubernetes adds a 300 s toleration of an unreachable or
- * not-ready machine to every pod, which would keep a compute on a dead machine for five minutes before it is replaced.
+ * refuses a compute without the selector), and its patience for a machine that is lost from sight (`computePlacement`, names.ts): off it in 5 s, or
+ * for good under `unlimited`.
  */
-export const COMPUTE_PLACEMENT = {
-  nodeSelector: PLACEMENT.nodeSelector,
-  tolerations: [
-    ...PLACEMENT.tolerations,
-    { key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
-    { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
-  ],
-}
+export const COMPUTE_PLACEMENT = computePlacement(NAMES)
 /**
  * The patch that gives a compute's Deployment the placement of now, none when it has it. A Deployment made before the machines' label or
  * taint changed keeps the old placement, and a pod it makes again cannot be placed; it is brought current whenever its pod is made again.

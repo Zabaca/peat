@@ -110,6 +110,8 @@ export function specOf(p: Platform): { spec: PlatformSpec } | { errors: string[]
   // would share its directory, and the second's start refuses the first's identity)
   if (spec.pageservers.count === undefined) spec.pageservers.count = spec.spread === 'none' ? 1 : 2
   if (spec.spread === 'none' && spec.pageservers.count > 1) return { errors: [`pageservers.count: spread none runs one pageserver, not ${spec.pageservers.count} (two would share one machine and its directory)`] }
+  // the patience for a machine lost from sight is the operator's to default: unlimited where a piece has no other machine to run on (spread none), short where it has
+  if (spec.machines.unreachablePatience === undefined) spec.machines.unreachablePatience = spec.spread === 'none' ? 'unlimited' : 'short'
   const store = spec.objectStore
   const missing: string[] = []
   for (const piece of ['pageservers', 'safekeepers', 'records'] as const) if (!store[piece] && !(store.bucket && store.credentialsSecret)) missing.push(piece)
@@ -144,6 +146,7 @@ export function namesOf(spec: PlatformSpec): Names {
     machineLabel: spec.machines.label,
     machineTaint: toTaint(spec.machines.taint),
     deadTaint: toTaint(spec.machines.deadTaint) ?? DEFAULT_NAMES.deadTaint,
+    unreachablePatience: spec.machines.unreachablePatience ?? DEFAULT_NAMES.unreachablePatience,
   }
 }
 

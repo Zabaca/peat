@@ -26,7 +26,7 @@ const platform = {
   apiVersion: API_VERSION, kind: 'Platform', metadata: { name: 'peat' },
   spec: {
     release: 'release-a', objectStore: { endpoint: 'https://s3.example.com', bucket: 'b', credentialsSecret: 's' },
-    machines: { label: { key: 'example.com/pool', value: 'db' }, taint },
+    machines: { label: { key: 'example.com/pool', value: 'db' }, taint, unreachablePatience: 'unlimited' },
     safekeepers: { outside: { machines: ['outside-1'], label: { key: 'example.com/keeper', value: 'true' }, tolerations: [keeperToleration] } },
     controller: { outside: { machine: 'control-plane-1' } },
   },
@@ -56,6 +56,18 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
+describe('a compute made by the control layer, from what the operator hands it', () => {
+  test('it tolerates a lost machine as the platform says: no seconds under unlimited, and the placement of its Deployment is the one it is patched to', async () => {
+    const c = await import('../src/control/compute')
+    const forever: any[] = ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute' }))
+    expect(c.COMPUTE_PLACEMENT.tolerations).toEqual([{ key: taint.key, operator: 'Equal', value: taint.value, effect: taint.effect }, ...forever])
+    // a Deployment made while the platform was short (5 s) is brought to it by the patch the control layer gives it at its next start
+    const before = { nodeSelector: c.COMPUTE_PLACEMENT.nodeSelector, tolerations: [{ key: taint.key, operator: 'Equal', value: taint.value, effect: taint.effect }, ...forever.map((t) => ({ ...t, tolerationSeconds: 5 }))] }
+    expect(c.computePlacementOps({ spec: { template: { spec: before } } })).toHaveLength(2)
+    expect(c.computePlacementOps({ spec: { template: { spec: { nodeSelector: c.COMPUTE_PLACEMENT.nodeSelector, tolerations: c.COMPUTE_PLACEMENT.tolerations } } } })).toEqual([])
+  })
+})
+
 describe('the safekeeper placement rule, as the operator renders it and as the control layer builds it from what the operator hands it', () => {
   test('the pod the control layer makes carries, on a platform machine and on a keeper machine, the placement the operator compares it against: no pass patches what the control layer just made', async () => {
     const { skStatefulSet } = await import('../src/control/safekeepers')
@@ -67,8 +79,10 @@ describe('the safekeeper placement rule, as the operator renders it and as the c
     // the rule is not vacuous: the two machines' placements are not each other's, and the platform machine's is the platform's label and taint
     expect(placementDiffers(skStatefulSet(7, 'machine-1').spec.template.spec, safekeeperPlacement(r, 'outside-1'))).toBe(true)
     expect(skStatefulSet(7, 'machine-1').spec.template.spec.nodeSelector).toEqual({ 'example.com/pool': 'db', 'kubernetes.io/hostname': 'machine-1' })
-    expect(skStatefulSet(7, 'machine-1').spec.template.spec.tolerations).toEqual([{ key: taint.key, operator: 'Equal', value: taint.value, effect: taint.effect }])
-    expect(skStatefulSet(7, 'outside-1').spec.template.spec.tolerations).toEqual([keeperToleration])
+    // this platform's patience for a lost machine is unlimited: the safekeeper's pod carries the two tolerations with no seconds, on either kind of machine
+    const forever: any[] = ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute' }))
+    expect(skStatefulSet(7, 'machine-1').spec.template.spec.tolerations).toEqual([{ key: taint.key, operator: 'Equal', value: taint.value, effect: taint.effect }, ...forever])
+    expect(skStatefulSet(7, 'outside-1').spec.template.spec.tolerations).toEqual([keeperToleration, ...forever])
   })
   test('the pod the control layer makes carries the upload limits the operator compares it against, and the operator reads no difference in it', async () => {
     const { skStatefulSet } = await import('../src/control/safekeepers')

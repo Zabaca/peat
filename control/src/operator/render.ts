@@ -14,7 +14,7 @@
 // Nothing rendered copies a label of the Platform object (a tool that applies the Platform by label and prunes what carries its label
 // would otherwise take the pieces with it). Each object carries the operator's own two labels and nothing of the Platform's.
 import { durationMs } from '../api/schema'
-import { ACTING_LABEL, GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
+import { ACTING_LABEL, GROUP, LEAVE_AFTER_S, controlUser, frontDoor, leaveLostMachine, lostMachine, placement, stayOnLostMachine, toEnv, type Names } from '../names'
 import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, REMOTE_TIMEOUT, uploadLimits, type Placement } from '../storage-spec'
 import { quantityBytes } from '../usage'
 import { poolerOffered } from '../pooling'
@@ -115,7 +115,7 @@ const pinTo = (node: string) => ({ 'kubernetes.io/hostname': node })
 function controllerPod(r: Resolved, extra: Record<string, any>, apiAccess = false) {
   const outside = r.spec.controller.outside
   if (!outside) return platformPod(r.names, extra, apiAccess)
-  return { automountServiceAccountToken: apiAccess, enableServiceLinks: false, ...extra, tolerations: outside.tolerations ?? [] }
+  return { automountServiceAccountToken: apiAccess, enableServiceLinks: false, ...extra, tolerations: [...(outside.tolerations ?? []), ...stayOnLostMachine(r.names)] }
 }
 /**
  * The pod of the control layer. By default a platform pod, and with spread `machines` no two on one machine. With `control.outside`, pods on
@@ -126,7 +126,7 @@ function controllerPod(r: Resolved, extra: Record<string, any>, apiAccess = fals
  */
 function controlPod(r: Resolved, labels: Record<string, string>, extra: Record<string, any>) {
   const outside = r.spec.control.outside
-  if (!outside) return platformPod(r.names, { ...extra, ...twoMachines(r.spec.spread, labels), tolerations: LEAVE_A_DEAD_MACHINE }, true)
+  if (!outside) return platformPod(r.names, { ...extra, ...twoMachines(r.spec.spread, labels), tolerations: leaveLostMachine(r.names) }, true)
   // one term for each machine: a field selector of `In` takes exactly one value (the API server refuses more), and the terms are alternatives
   const named = (machine: string) => ({ matchFields: [{ key: 'metadata.name', operator: 'In', values: [machine] }] })
   return {
@@ -138,7 +138,7 @@ function controlPod(r: Resolved, labels: Record<string, string>, extra: Record<s
       },
       ...apart(labels),
     },
-    tolerations: [...LEAVE_A_DEAD_MACHINE, ...(outside.tolerations ?? [])],
+    tolerations: [...stayOnLostMachine(r.names), ...leaveLostMachine(r.names), ...(outside.tolerations ?? [])],
   }
 }
 /**
@@ -147,14 +147,15 @@ function controlPod(r: Resolved, labels: Record<string, string>, extra: Record<s
  */
 export function safekeeperPlacement(r: Resolved, node: string): Placement {
   const outside = r.spec.safekeepers.outside
-  const keeper = { nodeSelector: outside ? { [outside.label.key]: outside.label.value } : {}, tolerations: outside?.tolerations ?? [] }
+  const keeper = { nodeSelector: outside ? { [outside.label.key]: outside.label.value } : {}, tolerations: [...(outside?.tolerations ?? []), ...stayOnLostMachine(r.names)] }
   return placementFor(node, { keeperMachines: outside?.machines ?? [], platform: placement(r.names), keeper })
 }
-/** Kubernetes adds a 300 s toleration of an unreachable or not-ready machine to every pod: a pod of ours on a dead machine leaves it after 5. */
-export const LEAVE_A_DEAD_MACHINE = [
-  { key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
-  { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
-]
+/**
+ * Kubernetes adds a 300 s toleration of an unreachable or not-ready machine to every pod: a pod of ours that is made again on another machine leaves a dead one after 5.
+ * The install file's operator carries it always (it is no piece of a Platform and can run on any machine); the Platform's pieces carry it under `short` patience
+ * (`leaveLostMachine`) and, under `unlimited`, the same two with no seconds (`stayOnLostMachine`, part of every platform pod's placement).
+ */
+export const LEAVE_A_DEAD_MACHINE = lostMachine(LEAVE_AFTER_S)
 const RESTRICTED_CONTAINER = { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } }
 const RESTRICTED_POD = { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: 'RuntimeDefault' } }
 const apart = (labels: Record<string, string>) => ({ podAntiAffinity: { requiredDuringSchedulingIgnoredDuringExecution: [{ labelSelector: { matchLabels: labels }, topologyKey: 'kubernetes.io/hostname' }] } })
@@ -613,7 +614,7 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
         replicas: r.halted.gateways ? 0 : r.spec.gateways.count, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }, selector: { matchLabels: labels },
         template: { metadata: { labels: { ...labels, 'peat-ha': 'true' } }, spec: platformPod(n, {
           ...twoMachines(r.spec.spread, labels),
-          tolerations: LEAVE_A_DEAD_MACHINE,
+          tolerations: leaveLostMachine(n),
           terminationGracePeriodSeconds: 10,
           securityContext: RESTRICTED_POD,
           containers: [{
@@ -649,7 +650,7 @@ export function keeperPrep(r: Resolved, image = r.images.storage): Manifest[] {
     apiVersion: 'batch/v1', kind: 'Job', metadata: meta(r, KEEPER_PREP_JOB, r.names.namespace),
     spec: { backoffLimit: 3, template: { metadata: { labels: { app: KEEPER_PREP_JOB } }, spec: {
       restartPolicy: 'OnFailure', automountServiceAccountToken: false, enableServiceLinks: false,
-      nodeSelector: { [outside.label.key]: outside.label.value }, tolerations: outside.tolerations ?? [],
+      nodeSelector: { [outside.label.key]: outside.label.value }, tolerations: [...(outside.tolerations ?? []), ...stayOnLostMachine(r.names)],
       containers: [{ name: 'mkdir', image, securityContext: { runAsUser: 0 }, command: ['/bin/sh', '-c', `set -eu; mkdir -p /vol/${dir}; chown 1000:1000 /vol/${dir}`], resources: { requests: { cpu: '10m', memory: '16Mi' }, limits: { memory: '64Mi' } }, volumeMounts: [{ name: 'parent', mountPath: '/vol' }] }],
       volumes: [{ name: 'parent', hostPath: { path: parent, type: 'Directory' } }],
     } } },

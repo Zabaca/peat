@@ -91,6 +91,16 @@ An upgrade from a release made before the [memory steps](resizing.md#memory-step
 step, so none is rolled for a step whatever size its owner gave it, and each is replaced, warm, like any stale compute: as soon as the platform sees it stale, one at a time, or in the restart hours or after
 `computes.rollover.staleAfter` when you set them (`24h` waits a day, which is what it was before the default was `0s`).
 
+**A one-machine platform (`spread: none`) is restarted once more by the release that brought `machines.unreachablePatience`.** The setting defaults to `unlimited`
+there, so that a link to the machine that drops for a while (the machine marked unreachable) removes no pod: the pieces keep running where they are, and the machine's
+kubelet no longer ends and cold-starts every database when the link returns. The pods that were made before it carry the old tolerations (5 seconds on the computes,
+the gateways and the control layer, the 300 seconds Kubernetes adds on the others), and a pod's tolerations cannot be changed in place, so the upgrade brings every piece
+to the new ones: the storage controller and the broker, the pageserver and the safekeepers, the gateways and the control layer in its [usual order](#what-happens) (the pieces
+the release changes are restarted by it anyway), and each awake database's compute by a [warm rollover](rollover.md) as soon as the platform sees it stale (inside `upgrades.restartHours`
+when you set them, never inside `upgrades.quietHours`, one at a time). **That rollover ends the sessions open at the switch on the direct address, as any rollover does**; a database that
+is asleep takes the new tolerations when it wakes. A platform of several machines keeps `short` and has no new restart from this. To keep a one-machine platform as it was, set
+`machines.unreachablePatience: short` once the install file is applied (the older definition drops the field) and before you patch the release. The keeper-prep Job of a platform with `safekeepers.outside` is made again once (its template cannot change), which only repeats its `mkdir`.
+
 Draining a machine (`kubectl drain`) does not cut an awake database either: each awake compute has a disruption budget, the compute rolls
 to another machine, and the drain goes on once it has (after `computes.rollover.drainWait`, 10 minutes, it goes on anyway). The budget
 needs the permission the new install file carries, so apply it first, as step 1 says; see [Drains](rollover.md#drains).
