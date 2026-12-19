@@ -59,7 +59,7 @@ afterAll(() => {
 describe('a compute made by the control layer, from what the operator hands it', () => {
   test('it tolerates a lost machine as the platform says: no seconds under unlimited, and the placement of its Deployment is the one it is patched to', async () => {
     const c = await import('../src/control/compute')
-    const forever: any[] = ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute' }))
+    const forever: any[] = ['node.kubernetes.io/unreachable', 'node.kubernetes.io/not-ready'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute' }))
     expect(c.COMPUTE_PLACEMENT.tolerations).toEqual([{ key: taint.key, operator: 'Equal', value: taint.value, effect: taint.effect }, ...forever])
     // a Deployment made while the platform was short (5 s) is brought to it by the patch the control layer gives it at its next start
     const before = { nodeSelector: c.COMPUTE_PLACEMENT.nodeSelector, tolerations: [{ key: taint.key, operator: 'Equal', value: taint.value, effect: taint.effect }, ...forever.map((t) => ({ ...t, tolerationSeconds: 5 }))] }
@@ -80,7 +80,7 @@ describe('the safekeeper placement rule, as the operator renders it and as the c
     expect(placementDiffers(skStatefulSet(7, 'machine-1').spec.template.spec, safekeeperPlacement(r, 'outside-1'))).toBe(true)
     expect(skStatefulSet(7, 'machine-1').spec.template.spec.nodeSelector).toEqual({ 'example.com/pool': 'db', 'kubernetes.io/hostname': 'machine-1' })
     // this platform's patience for a lost machine is unlimited: the safekeeper's pod carries the two tolerations with no seconds, on either kind of machine
-    const forever: any[] = ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute' }))
+    const forever: any[] = ['node.kubernetes.io/unreachable', 'node.kubernetes.io/not-ready'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute' }))
     expect(skStatefulSet(7, 'machine-1').spec.template.spec.tolerations).toEqual([{ key: taint.key, operator: 'Equal', value: taint.value, effect: taint.effect }, ...forever])
     expect(skStatefulSet(7, 'outside-1').spec.template.spec.tolerations).toEqual([keeperToleration, ...forever])
   })

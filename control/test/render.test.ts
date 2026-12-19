@@ -871,6 +871,18 @@ describe('a machine that is lost from sight or not ready (machines.unreachablePa
     for (const name of ['peat-control', 'peat-gateway']) expect([name, patience(all2[name])]).toEqual([name, both(5)])
     for (const name of ['storage-controller', 'storage-broker', 'pageserver-w1', 'pageserver-w2']) expect([name, patience(all2[name])]).toEqual([name, []])
   })
+  test('a platform that stays short is rendered as it was before the setting: the same tolerations in the same order and no new environment value, so the install file\'s operator restarts no piece of it', () => {
+    const forEnv = (ms: Manifest[]) => workloads(ms).flatMap((m) => containersOf(m).flatMap((c) => (c.env ?? []).map((e: any) => `${m.metadata.name}/${e.name}`)))
+    expect(forEnv(all).filter((x) => x.endsWith('/UNREACHABLE_PATIENCE'))).toEqual([])
+    expect(controlEnv(r).map((e) => e.name)).not.toContain('UNREACHABLE_PATIENCE')
+    const five = [{ key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 }, { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 }]
+    for (const name of ['peat-control', 'peat-gateway']) expect(podOf(named(all, 'Deployment', name)).tolerations).toEqual(five)
+    for (const name of ['storage-controller', 'storage-broker']) expect(podOf(named(all, 'Deployment', name)).tolerations).toEqual([])
+    // the same under an explicit short on a platform that would default to unlimited
+    const short1 = render(resolved({ spread: 'none', pageservers: { count: 1 }, gateways: { count: 1 }, control: { replicas: 1 }, machines: { label: { key: 'peat.zabaca.com/machine', value: 'true' }, unreachablePatience: 'short' } }, ['machine-1']), KEPT)
+    expect(forEnv(short1).filter((x) => x.endsWith('/UNREACHABLE_PATIENCE'))).toEqual([])
+    expect(podOf(named(short1, 'Deployment', 'peat-gateway')).tolerations).toEqual(five)
+  })
   test('it is a setting: short on a one-machine install gives today\'s, unlimited on several machines gives unlimited everywhere', () => {
     const short1 = pods(render(resolved({ spread: 'none', pageservers: { count: 1 }, gateways: { count: 1 }, control: { replicas: 1 }, machines: { label: { key: 'peat.zabaca.com/machine', value: 'true' }, unreachablePatience: 'short' } }, ['machine-1']), KEPT))
     for (const name of ['peat-control', 'peat-gateway']) expect([name, patience(short1[name])]).toEqual([name, both(5)])
@@ -909,7 +921,7 @@ describe('a machine that is lost from sight or not ready (machines.unreachablePa
   test('every piece of the control layer is told it, so the computes and the safekeepers it makes carry what the operator renders', () => {
     const env = (rr: Resolved) => controlEnv(rr).find((e) => e.name === 'UNREACHABLE_PATIENCE')?.value
     expect(env(trial)).toBe('unlimited')
-    expect(env(r)).toBe('short')
+    expect(env(r)).toBeUndefined()
     const gw = podOf(named(trialAll, 'Deployment', 'peat-gateway', 'peat-gateway')).containers[0].env.find((e: any) => e.name === 'UNREACHABLE_PATIENCE')
     expect(gw?.value).toBe('unlimited')
   })

@@ -103,12 +103,13 @@ export function toEnv(n: Names): { name: string; value: string }[] {
     { name: 'MACHINE_LABEL', value: formatLabel(n.machineLabel) },
     { name: 'MACHINE_TAINT', value: formatTaint(n.machineTaint) },
     { name: 'DEAD_TAINT', value: formatTaint(n.deadTaint) },
-    { name: 'UNREACHABLE_PATIENCE', value: n.unreachablePatience },
+    // written only under unlimited: short is what an unset value reads, and a platform that stays short hands its pieces the environment it always did (no template of it changes)
+    ...(n.unreachablePatience === 'unlimited' ? [{ name: 'UNREACHABLE_PATIENCE', value: n.unreachablePatience }] : []),
   ]
 }
 
 /** The two NoExecute tolerations of a machine Kubernetes cannot see or that is not ready: for `seconds`, or with none for as long as the taint lasts. */
-export const lostMachine = (seconds?: number): Toleration[] => ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute', ...(seconds === undefined ? {} : { tolerationSeconds: seconds }) }))
+export const lostMachine = (seconds?: number): Toleration[] => ['node.kubernetes.io/unreachable', 'node.kubernetes.io/not-ready'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute', ...(seconds === undefined ? {} : { tolerationSeconds: seconds }) }))
 /** How long a pod that is made again on another machine waits for a lost one when the patience is short. */
 export const LEAVE_AFTER_S = 5
 /** What a pod keeps its place for under `unlimited` and carries by nothing else: the two tolerations with no seconds. Nothing under `short`. Every pod placed on the platform's machines or by name outside them carries it. */

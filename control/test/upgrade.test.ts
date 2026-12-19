@@ -74,6 +74,23 @@ describe('the decisions', () => {
     expect(decide({ release: 'b', images: img('b'), state: mid, steps, quietHours: q, now: NOW }).kind).toBe('continue')
     expect(decide({ release: 'b', images: img('b'), running: { release: 'a', images: img('a') }, steps, quietHours: q, now: NOW }).kind).toBe('pause')
   })
+  test('a change of settings that a newer operator finds on its first pass (a template that differs, the release kept) starts at once, or waits at the boundary in an open quiet window; a release patched meanwhile ends it and starts the upgrade that moves each piece once', () => {
+    const running = { release: 'a', images: img('a') }
+    const changed = ['controller', 'pageserver-w1', 'gateways', 'control']
+    // no hold: its first step starts on that very pass, and a release patched a minute later finds the controller already restarted (it is restarted again by the release's own step)
+    expect(decide({ release: 'a', images: img('a'), running, steps, changed, quietHours: [], now: NOW })).toMatchObject({ kind: 'continue', state: { from: 'a', to: 'a', step: 'controller', phase: 'precheck' } })
+    // held by a window that is always open (00:00 to 00:00 runs past midnight, every day): the same pass starts it and pauses it before any step, so nothing restarts
+    const always = [{ start: '00:00', end: '00:00' }]
+    const held = decide({ release: 'a', images: img('a'), running, steps, changed, quietHours: always, now: NOW }) as any
+    expect(held.kind).toBe('pause')
+    expect(held.state.step).toBeUndefined()
+    // the release patched and the window removed in one change: the held change of settings finishes at its boundary ...
+    const ended = decide({ release: 'b', images: img('b'), running, state: held.state, steps, changed, quietHours: [], now: NOW }) as any
+    expect(ended.kind).toBe('finish')
+    expect(ended.state.moved).toEqual([])
+    // ... and the next pass starts the release upgrade, every piece in order, at the first step
+    expect(decide({ release: 'b', images: img('b'), running, state: ended.state, steps, changed: [], quietHours: [], now: NOW })).toMatchObject({ kind: 'continue', state: { from: 'a', to: 'b', step: 'controller', moved: [], steps } })
+  })
   test('the comparison reads only what the operator sets: defaults the API server filled are no difference', () => {
     const want = { spec: { replicas: 1, template: { spec: { containers: [{ name: 'x', image: 'i:2' }] } } }, metadata: { name: 'a', labels: { mine: 'yes' } } }
     const live = { spec: { replicas: 1, revisionHistoryLimit: 10, template: { spec: { containers: [{ name: 'x', image: 'i:1', imagePullPolicy: 'IfNotPresent' }] } } }, metadata: { name: 'a' } }

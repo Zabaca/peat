@@ -120,11 +120,14 @@ describe('the names and settings the program reads', () => {
     const unlimited = { ...DEFAULT_NAMES, unreachablePatience: 'unlimited' as const }
     expect(fromEnv(Object.fromEntries(toEnv(unlimited).map((e) => [e.name, e.value])))).toEqual(unlimited)
     expect(fromEnv({ UNREACHABLE_PATIENCE: '' })).toEqual(DEFAULT_NAMES)
+    // short is the default and is not written, so a platform that stays short hands its pieces the environment it always did
+    expect(toEnv(DEFAULT_NAMES).map((e) => e.name)).not.toContain('UNREACHABLE_PATIENCE')
+    expect(toEnv(unlimited).find((e) => e.name === 'UNREACHABLE_PATIENCE')?.value).toBe('unlimited')
     expect(() => fromEnv({ UNREACHABLE_PATIENCE: '30s' })).toThrow(/unlimited or short/)
   })
   test('unlimited: the pods of the platform\'s machines tolerate an unreachable or not-ready machine with no seconds, once each; short adds nothing there and the compute leaves after 5 s', () => {
     const unlimited = { ...DEFAULT_NAMES, unreachablePatience: 'unlimited' as const }
-    const pair = (seconds?: number): any[] => ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute', ...(seconds === undefined ? {} : { tolerationSeconds: seconds }) }))
+    const pair = (seconds?: number): any[] => ['node.kubernetes.io/unreachable', 'node.kubernetes.io/not-ready'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute', ...(seconds === undefined ? {} : { tolerationSeconds: seconds }) }))
     expect(placement(unlimited).tolerations).toEqual(pair())
     expect(placement(DEFAULT_NAMES).tolerations).toEqual([])
     const tainted = { ...unlimited, machineTaint: { key: 'example.com/dedicated', value: 'peat', effect: 'NoSchedule' as const } }

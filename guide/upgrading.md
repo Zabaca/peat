@@ -91,15 +91,36 @@ An upgrade from a release made before the [memory steps](resizing.md#memory-step
 step, so none is rolled for a step whatever size its owner gave it, and each is replaced, warm, like any stale compute: as soon as the platform sees it stale, one at a time, or in the restart hours or after
 `computes.rollover.staleAfter` when you set them (`24h` waits a day, which is what it was before the default was `0s`).
 
-**A one-machine platform (`spread: none`) is restarted once more by the release that brought `machines.unreachablePatience`.** The setting defaults to `unlimited`
-there, so that a link to the machine that drops for a while (the machine marked unreachable) removes no pod: the pieces keep running where they are, and the machine's
-kubelet no longer ends and cold-starts every database when the link returns. The pods that were made before it carry the old tolerations (5 seconds on the computes,
-the gateways and the control layer, the 300 seconds Kubernetes adds on the others), and a pod's tolerations cannot be changed in place, so the upgrade brings every piece
-to the new ones: the storage controller and the broker, the pageserver and the safekeepers, the gateways and the control layer in its [usual order](#what-happens) (the pieces
-the release changes are restarted by it anyway), and each awake database's compute by a [warm rollover](rollover.md) as soon as the platform sees it stale (inside `upgrades.restartHours`
-when you set them, never inside `upgrades.quietHours`, one at a time). **That rollover ends the sessions open at the switch on the direct address, as any rollover does**; a database that
-is asleep takes the new tolerations when it wakes. A platform of several machines keeps `short` and has no new restart from this. To keep a one-machine platform as it was, set
-`machines.unreachablePatience: short` once the install file is applied (the older definition drops the field) and before you patch the release. The keeper-prep Job of a platform with `safekeepers.outside` is made again once (its template cannot change), which only repeats its `mkdir`.
+**A one-machine platform (`spread: none`): the release that brought `machines.unreachablePatience` restarts every piece, and each database, once; do the two steps in the order below or some restart twice.**
+The setting defaults to `unlimited` on `spread: none`, so a link to the machine that drops for a while (the machine marked unreachable) removes no pod: the pieces keep running where they
+are, and the machine's kubelet no longer ends and cold-starts every database when the link returns. The pods made before carry the old tolerations (5 seconds on the computes, the gateways
+and the control layer, the 300 seconds Kubernetes adds on the others), and a pod's tolerations cannot be changed in place, so every piece is made again: the storage controller and the broker,
+the pageserver and the safekeepers, the gateways and the control layer in the [usual order](#what-happens), and each awake database's compute by a [warm rollover](rollover.md) as soon as the platform
+sees it stale (inside `upgrades.restartHours` when you set them, never inside `upgrades.quietHours`, one at a time). **That rollover ends the sessions open at the switch on the direct address**, as
+any rollover does; a pooled client is not cut. A database that is asleep takes the new tolerations when it wakes. A platform of several machines keeps `short` and its pods are rendered as before:
+no piece of it restarts for this.
+
+*Why the order matters.* The new operator starts as soon as the install file is applied, and on its first pass it finds that the one-machine pieces' templates differ (the tolerations) while `release`
+still names the old one. That is a change of settings, and it starts at once: the storage controller and the broker restart on that pass. A release patched a minute later ends it at its next step
+boundary (the step under way finishes) and starts the upgrade, which moves each piece again: the controller and the broker restart twice, and when the release patch is slow, every piece does, and the
+awake computes are rolled twice (once for the settings, once for the new release). Nothing makes the install file and the release one step, but an open quiet window holds the operator's first pass:
+
+1. Before the install file, open a window that never closes (`00:00` to `00:00` runs past midnight, on every day):
+   `kubectl patch platform peat --type merge -p '{"spec":{"upgrades":{"quietHours":[{"start":"00:00","end":"00:00"}]}}}'`.
+   Its own change of settings (the control layer's environment) is held the same way, so nothing restarts. The Platform reads `Paused` ("the change of settings ... waits for the quiet hours"); that is the held pass.
+2. Apply the install file (step 1 above). The new operator starts (its own pod restarts) and its first pass is held at the boundary before any step: no pod of the platform restarts, and the Platform still reads `Paused`.
+3. To keep the old behaviour, set `machines.unreachablePatience: short` now. It can be set only now: the field is in the new definition, and the older definition drops it (or kubectl refuses it), so
+   there is no earlier moment, and without the window it is too late once the operator has made its first pass.
+4. Patch the release and remove the window in one change:
+   `kubectl patch platform peat --type merge -p '{"spec":{"release":"<new release>","upgrades":{"quietHours":null}}}'`.
+   The held change of settings ends at its boundary and the upgrade of the release starts: each piece restarts once, in the order above, and the computes follow by warm rollover once the control layer
+   runs the new release. Leave the window in place instead if you want the rollovers to wait for it to end: they start only outside quiet hours. A window left in the Platform changes the control layer's
+   environment when it is removed later, which restarts the control layer once more; removing it with the release patch costs nothing.
+
+This order was read in the code (and the decisions are pinned by a test, `upgrade.test.ts`), not run on a cluster. A `short` entry can also come back through your own tolerations: Kubernetes keeps the
+shortest matching toleration of a taint, so a toleration of `node.kubernetes.io/unreachable` or `not-ready` with `tolerationSeconds` in `controller.outside.tolerations`,
+`control.outside.tolerations` or `safekeepers.outside.tolerations` still makes that piece leave after those seconds. A keeper-prep Job of a platform with `safekeepers.outside` is made again once (its
+template cannot change), which only repeats its `mkdir`.
 
 Draining a machine (`kubectl drain`) does not cut an awake database either: each awake compute has a disruption budget, the compute rolls
 to another machine, and the drain goes on once it has (after `computes.rollover.drainWait`, 10 minutes, it goes on anyway). The budget
