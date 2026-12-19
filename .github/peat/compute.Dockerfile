@@ -4,7 +4,8 @@
 # as the entrypoint, built with the default features. Only what the lab's control layer
 # and tests use: compute_ctl starts and configures Postgres from a spec, and the lab's
 # readiness probe runs psql. Left out of Neon's compute image: the third-party extensions
-# (PostGIS, pgvector and dozens more), pgbouncer, local_proxy, fast_import, the metrics
+# (PostGIS and dozens more; pgvector is in the Postgres 19 image only, built into pg_install/v19
+# by pgvector.sh before the build context is packed), pgbouncer, local_proxy, fast_import, the metrics
 # exporters, rsyslog and debugging tools. On the Ubuntu the hosted runner built them on,
 # pinned by digest. The build context is the unpacked peat-images artifact.
 FROM ubuntu:24.04@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8

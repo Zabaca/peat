@@ -1,0 +1,47 @@
+--- a/src/hnswbuild.c
++++ b/src/hnswbuild.c
+@@ -892,8 +892,16 @@
+ 	/* Prepare to track buffer usage during parallel execution */
+ 	InstrStartParallelQuery();
+ 
++#ifdef NEON_SMGR
++	smgr_start_unlogged_build(RelationGetSmgr(indexRel));
++#endif
++
+ 	/* Perform inserts */
+ 	HnswParallelScanAndInsert(heapRel, indexRel, hnswshared, hnswarea, false);
++
++#ifdef NEON_SMGR
++	smgr_finish_unlogged_build_phase_1(RelationGetSmgr(indexRel));
++#endif
+ 
+ 	/* Report WAL/buffer usage during parallel execution */
+ 	bufferusage = shm_toc_lookup(toc, PARALLEL_KEY_BUFFER_USAGE, false);
+@@ -1195,15 +1203,27 @@
+ {
+ #ifdef HNSW_MEMORY
+ 	pg_prng_seed(&pg_global_prng_state, 42);
++#endif
++
++#ifdef NEON_SMGR
++	smgr_start_unlogged_build(RelationGetSmgr(index));
+ #endif
+ 
+ 	InitBuildState(buildstate, heap, index, indexInfo, forkNum);
+ 
+ 	BuildGraph(buildstate);
+ 
++#ifdef NEON_SMGR
++	smgr_finish_unlogged_build_phase_1(RelationGetSmgr(index));
++#endif
++
+ 	if (RelationNeedsWAL(index) || forkNum == INIT_FORKNUM)
+ 		log_newpage_range(index, forkNum, 0, RelationGetNumberOfBlocksInFork(index, forkNum), true);
+ 
++#ifdef NEON_SMGR
++	smgr_end_unlogged_build(RelationGetSmgr(index));
++#endif
++
+ 	if (buildstate->typeInfo->useFsm && forkNum == MAIN_FORKNUM)
+ 		RecordFreeSpace(index, buildstate->m);
+ 
