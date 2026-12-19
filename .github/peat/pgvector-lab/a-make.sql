@@ -39,10 +39,12 @@ end $$;
 select 'RESULT precheck truth rows', count(*) from truth;
 create index items_hnsw on items using hnsw (v vector_l2_ops) with (m = 16, ef_construction = 64);
 create index items_ivf_idx on items_ivf using ivfflat (v vector_l2_ops) with (lists = 50);
--- a table big enough for a parallel HNSW build (the patched HnswParallelBuildMain path); the compute's /dev/shm is 64MB, so the build runs on the default maintenance_work_mem (64MB), not more
+-- a table big enough for a parallel HNSW build (the patched HnswParallelBuildMain path), with maintenance_work_mem 256MB: the container's own 64 MiB /dev/shm failed this, a compute's memory-backed one (half its limit) does not
 select setseed(0.9);
 create table items_big as select g id, (select array_agg(random()::real) from generate_series(1, 32) where g > 0)::vector(32) v from generate_series(1, 100000) g;
 alter table items_big add primary key (id);
+set maintenance_work_mem = '256MB';
+set max_parallel_maintenance_workers = 2;
 set client_min_messages = debug1;
 create index items_big_hnsw on items_big using hnsw (v vector_l2_ops) with (m = 16, ef_construction = 64);
 reset client_min_messages;
