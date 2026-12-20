@@ -287,3 +287,74 @@ test('a compute started by this release that is at its largest cache shrinks wit
   expect(cacheFollowStep(running('512Mi', '2Gi'), cachedConf(1024, 512))).toEqual({ from: 512, to: 1024 })
   expect(cacheFollowStep(running('512Mi', '1Gi'), cachedConf(1024, 1024))).toBeNull()
 })
+
+test('a compute\'s /dev/shm is half of the memory limit it starts with, and no more than the limit leaves after the buffer and a headroom', async () => {
+  const { shmMi } = await import('../src/usage')
+  const Mi = 2 ** 20, Gi = 2 ** 30
+  // the platform's own 1 GiB compute (buffer 128MB): 512 MiB where the container's 64 MiB failed a parallel HNSW build with maintenance_work_mem over 64 MB
+  expect(shmMi(Gi)).toBe(512)
+  expect(shmMi(4 * Gi, undefined, 512)).toBe(2048)
+  expect(shmMi(64 * Gi, undefined, 8192)).toBe(32768)
+  // the middle of the table: the room (the limit less the buffer and 128 MiB) is the smaller of the two
+  expect(shmMi(512 * Mi)).toBe(256) // half is 256, the room 256
+  expect(shmMi(768 * Mi)).toBe(384) // half is 384, the room 512
+  expect(shmMi(384 * Mi)).toBe(128) // half is 192, the room 128
+  // never under the container's own 64 MiB, which every compute has always had: a small one is no worse off than before
+  expect(shmMi(256 * Mi)).toBe(64) // no room at all beside the buffer and the headroom
+  expect(shmMi(300 * Mi)).toBe(64)
+  expect(shmMi(320 * Mi)).toBe(64) // half is 160, the room 64
+  expect(shmMi(100 * Mi)).toBe(64)
+  // but never past the limit
+  expect(shmMi(48 * Mi)).toBe(48)
+  expect(shmMi(10 * Mi)).toBe(10)
+  // a larger buffer takes room: a 1 GiB compute with a 512 MB buffer
+  expect(shmMi(Gi, undefined, 512)).toBe(384)
+  // a buffer under the 128 MB floor is read as the floor
+  expect(shmMi(Gi, undefined, 16)).toBe(512)
+  // a limit that cannot be read gives the container's own
+  expect(shmMi(undefined)).toBe(64)
+  expect(shmMi(0)).toBe(64)
+})
+
+test('a compute\'s /dev/shm follows the limit it starts with, so every memory step and every autoscaled start has its own', async () => {
+  const { shmMi } = await import('../src/usage')
+  const Gi = 2 ** 30
+  // each step's own buffer (a quarter of its bottom, 128MB at least): 1, 2, 4, 8, 16 GiB limits
+  const steps = [[1, 128], [2, 256], [4, 512], [8, 1024], [16, 2048]].map(([g, b]) => shmMi(g! * Gi, undefined, b))
+  expect(steps).toEqual([512, 1024, 2048, 4096, 8192])
+  for (let i = 1; i < steps.length; i++) expect(steps[i]).toBeGreaterThan(steps[i - 1]!)
+})
+
+test('the setting for /dev/shm is a percentage of the limit or a quantity, cut to the limit and not to the room, and anything else is not read', async () => {
+  const { shmMi } = await import('../src/usage')
+  const Gi = 2 ** 30, Mi = 2 ** 20
+  expect(shmMi(Gi, '25%')).toBe(256)
+  expect(shmMi(Gi, '100%')).toBe(1024)
+  expect(shmMi(Gi, '1%')).toBe(10)
+  expect(shmMi(4 * Gi, '25%')).toBe(1024) // a percentage follows the limit
+  expect(shmMi(Gi, '256Mi')).toBe(256)
+  expect(shmMi(4 * Gi, '256Mi')).toBe(256) // a quantity does not
+  expect(shmMi(Gi, '1Gi')).toBe(1024)
+  expect(shmMi(Gi, '2Gi')).toBe(1024) // past the limit: cut to it
+  expect(shmMi(Gi, '1G')).toBe(954) // decimal, whole MiB below it
+  expect(shmMi(Gi, '1.5Gi')).toBe(1024)
+  // the owner's choice is not cut to the room (a 256 MiB compute's default is 64, a chosen 128Mi is 128)
+  expect(shmMi(256 * Mi, '128Mi')).toBe(128)
+  // not a setting: the default is taken, never a volume of nothing
+  for (const bad of ['0%', '101%', '-5%', '12.5%', 'half', '1GB', '', '50 %']) expect(shmMi(Gi, bad), bad).toBe(512)
+  expect(shmMi(Gi, '25')).toBe(1) // a bare number is bytes, a quantity: a volume of one MiB
+})
+
+test('what the Platform and a Database may say for /dev/shm is exactly what shmMi reads', async () => {
+  const { platformSpec, databaseSpec } = await import('../src/api/v1alpha1')
+  const { SHM_SETTING } = await import('../src/usage')
+  const platform = platformSpec.properties!.computes!.properties!['shm']!
+  const database = databaseSpec.properties!['shm']!
+  expect(platform.pattern).toBe(database.pattern)
+  const re = new RegExp(platform.pattern!)
+  const samples = ['25%', '100%', '1%', '0%', '101%', '12.5%', '256Mi', '1Gi', '1.5Gi', '2G', '0', '1GB', '', 'half', '-1Gi', '50 %', '512m']
+  for (const x of samples) expect(re.test(x), x).toBe(SHM_SETTING.test(x))
+  // no default in either: left out, the compute takes half of its limit
+  expect(platform.default).toBeUndefined()
+  expect(database.default).toBeUndefined()
+})

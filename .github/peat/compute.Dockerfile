@@ -4,7 +4,8 @@
 # as the entrypoint, built with the default features. Only what the lab's control layer
 # and tests use: compute_ctl starts and configures Postgres from a spec, and the lab's
 # readiness probe runs psql. Left out of Neon's compute image: the third-party extensions
-# (PostGIS, pgvector and dozens more), pgbouncer, local_proxy, fast_import, the metrics
+# (PostGIS and dozens more; pgvector is in the Postgres 19 image only, built by pgvector.sh
+# and carried in the build context's ext/ folder), pgbouncer, local_proxy, fast_import, the metrics
 # exporters, rsyslog and debugging tools. On the Ubuntu the hosted runner built them on,
 # pinned by digest. The build context is the unpacked peat-images artifact.
 FROM ubuntu:24.04@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
@@ -31,6 +32,10 @@ RUN n=0; until apt-get update; do n=$((n+1)); [ "$n" -lt 6 ] || exit 1; sleep 30
 COPY pg/v${PG_MAJOR}/bin /usr/local/bin
 COPY pg/v${PG_MAJOR}/lib /usr/local/lib
 COPY pg/v${PG_MAJOR}/share /usr/local/share
+# the extensions this image alone carries (package-images.sh): pgvector, in the Postgres 19 image
+COPY ext/v${PG_MAJOR}/lib /usr/local/lib
+COPY ext/v${PG_MAJOR}/share /usr/local/share
+COPY ext/v${PG_MAJOR}/doc /usr/share/doc
 COPY bin/compute_ctl /usr/local/bin/compute_ctl
 COPY LICENSE NOTICE PROVENANCE /usr/share/doc/peat/
 RUN ldconfig \

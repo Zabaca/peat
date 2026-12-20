@@ -401,3 +401,46 @@ test('a standby never starts with less memory than the compute it replaces holds
   expect(plan(spec, { settings: two, held: 1280 * Mi, atLeast: 1536 * Mi }).memory.request).toBe(base.memory.request)
   expect(plan({ memory: { limit: '2Gi' } }, { settings: two, atLeast: 3 * Gi }).memory.limit).toBe('2Gi')
 })
+
+// ---- the size of /dev/shm
+test('a start sizes /dev/shm from the limit it starts with: half by default, the platform\'s setting over that, the database\'s own over both', () => {
+  expect(plan(undefined).shmMi).toBe(512) // the platform's 1 GiB
+  expect(plan({ memory: { limit: '3Gi' } }).shmMi).toBe(1536)
+  expect(plan({ memory: { limit: '3Gi' } }, { shm: '25%' }).shmMi).toBe(768)
+  expect(plan({ memory: { limit: '3Gi' } }, { shm: '256Mi' }).shmMi).toBe(256)
+  expect(plan({ memory: { limit: '3Gi' }, shm: '1Gi' }, { shm: '256Mi' }).shmMi).toBe(1024)
+  expect(plan({ memory: { limit: '3Gi' }, shm: '50%' }, { shm: '256Mi' }).shmMi).toBe(1536)
+  // a setting that is no setting is not read: the platform's, then half
+  expect(plan({ shm: 'lots' }, { shm: '25%' }).shmMi).toBe(256)
+  expect(plan({ memory: { limit: '2Gi' }, shm: 'lots' }).shmMi).toBe(1024)
+})
+
+test('an autoscaled database\'s /dev/shm is half of the limit it starts with, which a start takes from the memory it held, inside its step', () => {
+  const Gi = 2 ** 30
+  const small = plan({ autoscale: { min: '256Mi', max: '8Gi' } })
+  expect(small.memory.limit).toBe('256Mi')
+  expect(small.shmMi).toBe(64) // 256Mi: the buffer (128MB) and the headroom leave no room, so the container's own 64
+  const held = plan({ autoscale: { min: '1Gi', max: '16Gi' } }, { held: 5 * Gi })
+  const limitMi = Number(held.memory.limit.replace('Mi', ''))
+  expect(held.shmMi).toBe(Math.floor(limitMi / 2))
+  expect(held.shmMi).toBeGreaterThan(plan({ autoscale: { min: '1Gi', max: '16Gi' } }).shmMi)
+  // a percentage follows whatever limit the start gives; a quantity stays, up to the limit
+  expect(plan({ autoscale: { min: '1Gi', max: '16Gi' }, shm: '25%' }, { held: 5 * Gi }).shmMi).toBe(Math.floor(limitMi / 4))
+  expect(plan({ autoscale: { min: '1Gi', max: '16Gi' }, shm: '512Mi' }, { held: 5 * Gi }).shmMi).toBe(512)
+})
+
+test('a small start has a /dev/shm of at least the container\'s own 64Mi, and above that no larger than what the limit has after the buffer and a headroom', () => {
+  // autoscale min 256Mi: half of 256Mi would be 128Mi, but the buffer is 128MB: it gets the container's own 64Mi, as it always had
+  const p = plan({ autoscale: { min: '256Mi', max: '8Gi' } })
+  expect(p.memory.limit).toBe('256Mi')
+  expect(p.sharedBuffers).toBe('128MB')
+  expect(p.shmMi).toBe(64)
+  // 512Mi: half is the room
+  expect(plan({ autoscale: { min: '512Mi', max: '8Gi' } }).shmMi).toBe(256)
+  // a fixed 384Mi: the room (128) is under half (192)
+  expect(plan({ memory: { request: '256Mi', limit: '384Mi' } }).shmMi).toBe(128)
+  // the owner's own setting is kept whatever the room
+  expect(plan({ autoscale: { min: '256Mi', max: '8Gi' }, shm: '128Mi' }).shmMi).toBe(128)
+  // a drill's own buffer takes room too
+  expect(plan({ memory: { limit: '1Gi' } }, { drillBuffers: '512MB' }).shmMi).toBe(384)
+})

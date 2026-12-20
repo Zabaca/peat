@@ -58,6 +58,44 @@ export const dataVolumeMi = (scratch: unknown): number => Math.ceil((quantityByt
  */
 export const diskRequestMi = (inUseMb: number): number => Math.ceil(inUseMb) + 1024
 
+// ---- a compute's /dev/shm
+// Postgres keeps what parallel queries (a parallel hash join, say) and parallel index builds share in dynamic shared memory, files under /dev/shm; a container's own /dev/shm is a fixed 64 MiB whatever the
+// compute's memory, so a parallel HNSW build of pgvector with `maintenance_work_mem` above that failed with "could not resize shared memory segment ... No space left on device" (measured 2026-12-19). A compute
+// therefore mounts a memory-backed volume there. The pages of a memory-backed volume are the container's own memory (charged to its limit), so the default is the smaller of half the limit and the limit less
+// the step's buffer (`shared_buffers`, 128 MB at least) and a headroom for the backends and the page cache; and never under the container's own 64 MiB, which every compute has had, so no compute is worse
+// off than before (a lab on a 256Mi compute did not show a larger volume getting it killed). A full volume fails the one statement ("No space left on device").
+// The kubelet fixes a memory-backed volume's size when the pod starts, as the smaller of the volume's `sizeLimit` and the pod's memory limit at that moment, and a resize of the running pod does not
+// change it (read on Kubernetes 1.34, 2026-12-19): so the size follows the limit a compute STARTS with (a wake, a warm rollover's standby, a step change), not an autoscale growth or a resize after, and a
+// shrink does not shrink it.
+/** What a compute's /dev/shm is made from when nobody says: this part of its memory limit, and no more than what is left of it after the buffer and the headroom. */
+export const SHM_DEFAULT_PERCENT = 50
+/** The container's own /dev/shm: a default is never under it (cut to the limit, as the kubelet cuts any size). */
+export const SHM_FLOOR_MI = 64
+/** What the compute's backends, its session memory and the machine's page cache need beside the buffer, in MiB. */
+export const SHM_HEADROOM_MI = 128
+/** The least a compute's `shared_buffers` is (steps.ts: 128MB), which the default assumes when the plan does not say. */
+export const SHM_BUFFER_MI = 128
+/** The rule's name in the settings stamp: a compute made under another rule is stale. Change it when the default or the way the size is read changes. */
+export const SHM_RULE = 'memory-backed, least 64MiB, else the less of half the start limit and the limit less buffer and headroom'
+/** What `computes.shm` and a Database's `shm` may hold: a percentage of the memory limit (1% to 100%) or a Kubernetes quantity. */
+export const SHM_SETTING = /^(?:(?:100|[1-9][0-9]?)%|[0-9]+(?:\.[0-9]+)?(?:Ki|Mi|Gi|Ti|k|M|G|T)?)$/
+/**
+ * The size in MiB of a compute's /dev/shm for a compute that starts with `limitBytes` of memory and `bufferMb` of buffer, and the setting in force (the database's own, else the platform's; none: the default).
+ * The default is the larger of 64 MiB and the smaller of half the limit and what the limit leaves after the buffer and the headroom, cut to the limit. A setting is the owner's own choice and is not cut to
+ * the room: a percentage is of the limit, a quantity is its size, either cut to the limit (the kubelet cuts it there too) and at least 1 MiB. A limit that cannot be read gives the container's 64 MiB.
+ */
+export function shmMi(limitBytes: number | undefined, setting?: string, bufferMb: number = SHM_BUFFER_MI): number {
+  const limitMi = limitBytes && limitBytes > 0 ? Math.floor(limitBytes / 2 ** 20) : undefined
+  if (limitMi === undefined) return SHM_FLOOR_MI
+  const s = setting !== undefined && SHM_SETTING.test(setting) ? setting : undefined
+  if (s === undefined) {
+    const room = limitMi - Math.max(SHM_BUFFER_MI, Math.floor(bufferMb)) - SHM_HEADROOM_MI
+    return Math.max(1, Math.min(limitMi, Math.max(SHM_FLOOR_MI, Math.min(Math.floor(limitMi * SHM_DEFAULT_PERCENT / 100), room))))
+  }
+  const asked = s.endsWith('%') ? Math.floor(limitMi * Number(s.slice(0, -1)) / 100) : Math.ceil((quantityBytes(s) ?? 0) / 2 ** 20)
+  return Math.max(1, Math.min(limitMi, asked))
+}
+
 // ---- the local cache follows a compute's memory
 // A compute starts with the cache's largest size (`neon.max_file_cache_size`, read by Postgres only at start) at its database's ceiling (the most of its range, or a fixed size's step top; within the Platform's `computes.cacheMax`, steps.ts: `cacheCeilingMb`; it also sizes the cache's volume) and the size in use
 // (`neon.file_cache_size_limit`, changed by a reload) at the memory it has: a compute given more memory, in place or by autoscale, gets a larger cache in use by a reload, with no restart. The cache is a file on disk

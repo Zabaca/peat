@@ -5,7 +5,7 @@ import { READY_ASLEEP, sharedBuffersOf } from '../databases'
 import { MOVE_SCRIPT_CONFIG_MAP, MOVE_TARGET_LABEL } from '../move'
 import { computePlacement } from '../names'
 import { computeImageFor, placementPatch } from '../storage-spec'
-import { CACHE_RULE, CNS, COMPUTE_IMAGES, CONTROL_URL, LFC_STATE, COMPUTE_SETTINGS_STAMP, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
+import { CACHE_RULE, CNS, COMPUTE_IMAGES, COMPUTE_SHM, CONTROL_URL, LFC_STATE, COMPUTE_SETTINGS_STAMP, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
 import { apply, kube, observedNode, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
 import { dbObjects, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
@@ -157,7 +157,7 @@ export async function sizeFor(d: { namespace: string; name: string }, opts: { ma
   const primaryConnections = primary?.status === 200 ? Number(primary.json?.status?.step?.maxConnections) : NaN
   return planStart({
     spec: obj?.spec, platform: { request: COMPUTE_MEMORY_REQUEST, limit: COMPUTE_MEMORY_LIMIT }, held: quantityBytes(obj?.status?.step?.held),
-    settings: STEP_SETTINGS, cache: CACHE_RULE, drillBuffers: sharedBuffersOf(obj), minConnections: highestOf(Number.isFinite(primaryConnections) ? primaryConnections : undefined, opts.minConnections),
+    settings: STEP_SETTINGS, cache: CACHE_RULE, shm: COMPUTE_SHM, drillBuffers: sharedBuffersOf(obj), minConnections: highestOf(Number.isFinite(primaryConnections) ? primaryConnections : undefined, opts.minConnections),
     maxStep: lowestOf(opts.maxStep, Number.isInteger(obj?.status?.step?.cap) ? Number(obj.status.step.cap) : undefined), placeable: await placeableBytes(), atLeast: opts.atLeast, measured: opts.measured, now: Date.now(),
   })
 }
@@ -419,8 +419,8 @@ export const computePlacementOps = (dep: any): object[] => placementPatch(dep?.s
  */
 const standbyPrelude = () => `cfg=config.json; until a=$(timeout 3 bash -c 'exec 3<>/dev/tcp/peat-control.${NS}.svc/8080 && printf "GET /compute/standby?name=%s&roll=%s HTTP/1.0\\r\\nHost: peat-control\\r\\n\\r\\n" "$0" "$1" >&3 && cat <&3' "$COMPUTE_NAME" "$ROLL" 2>/dev/null | grep -o '"as":"[a-z]*"'); [ -n "$a" ] && [ "$a" != '"as":"hold"' ]; do [ -n "$term" ] && exit 0; sleep 1; done; [ "$a" = '"as":"standby"' ] && cfg=standby-$ROLL.json; `
 /** A compute's pod. A move's target (`moveTarget`) carries the label its network rule selects and mounts the move's script at /move. */
-export const computePodTemplate = (d: Db, plan: Pick<StartPlan, 'memory' | 'autoscaled' | 'cacheMb' | 'mark'>, moveTarget = false, roll?: string) => {
-  const { memory, cacheMb } = plan, watch = plan.autoscaled
+export const computePodTemplate = (d: Db, plan: Pick<StartPlan, 'memory' | 'autoscaled' | 'cacheMb' | 'shmMi' | 'mark'>, moveTarget = false, roll?: string) => {
+  const { memory, cacheMb, shmMi } = plan, watch = plan.autoscaled
   const labels = { app: 'peat-compute', compute: d.name, tenant: d.tenant, ...(moveTarget ? { [MOVE_TARGET_LABEL]: 'target' } : {}), ...(roll ? { [ROLL_LABEL]: roll } : {}) }
   return {
     // the step the compute starts in: what a running compute's loops read of it (the memory it never goes below, the request it asks for at least)
@@ -451,13 +451,15 @@ export const computePodTemplate = (d: Db, plan: Pick<StartPlan, 'memory' | 'auto
         // Ready means the login works: compute_ctl starts Postgres first and creates the spec's role and database a little later (longer under load), and a pod that is only listening answers a client with
         // "password authentication failed" (found 2026-11-17, making databases in batches of ten); so the probe asks Postgres whether the role and database exist (an exec probe judges only the exit code, so the answer is piped to grep: the first version of it passed on an empty answer). A tcp probe on 5432 was the first version.
         readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d, !!roll)] }, periodSeconds: 1, timeoutSeconds: 3 },
-        volumeMounts: [{ name: 'config', mountPath: '/config' }, { name: 'pgdata', mountPath: '/var/db/postgres' }, ...(cacheMb > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : []), { name: 'tls', mountPath: '/tls', readOnly: true }, { name: 'hba', mountPath: '/hba', readOnly: true }, ...(moveTarget ? [{ name: 'move', mountPath: '/move', readOnly: true }] : [])],
+        volumeMounts: [{ name: 'config', mountPath: '/config' }, { name: 'pgdata', mountPath: '/var/db/postgres' }, { name: 'shm', mountPath: '/dev/shm' }, ...(cacheMb > 0 ? [{ name: 'cache', mountPath: CACHE_DIR }] : []), { name: 'tls', mountPath: '/tls', readOnly: true }, { name: 'hba', mountPath: '/hba', readOnly: true }, ...(moveTarget ? [{ name: 'move', mountPath: '/move', readOnly: true }] : [])],
       }],
       volumes: [
         { name: 'config', secret: { secretName: `compute-${d.name}` } },
         ...(cacheMb > 0 ? [{ name: 'cache', emptyDir: { sizeLimit: `${cacheVolumeMi(cacheMb)}Mi` } }] : []),
         // a tenant's temporary files must not fill the machine's 30 GiB system disk (the pod is evicted at the limit); the limit is the room for them (`computes.scratch`) and for the write-ahead log, which lives here too (dataVolumeMi)
         { name: 'pgdata', emptyDir: { sizeLimit: `${dataVolumeMi(PGDATA_LIMIT)}Mi` } },
+        // /dev/shm, in memory and sized from the limit the compute starts with (usage.ts: shmMi): the container's own is a fixed 64 MiB, which a parallel index build's shared memory outgrows
+        { name: 'shm', emptyDir: { medium: 'Memory', sizeLimit: `${shmMi}Mi` } },
         { name: 'tls', secret: { secretName: tlsSecret(d.name), defaultMode: 0o440 } },
         { name: 'hba', configMap: { name: 'peat-pg-hba' } },
         ...(moveTarget ? [{ name: 'move', configMap: { name: MOVE_SCRIPT_CONFIG_MAP } }] : []),

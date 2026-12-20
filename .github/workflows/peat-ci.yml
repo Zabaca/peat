@@ -317,6 +317,13 @@ jobs:
           path: /home/runner/.cache/sccache
           key: sccache-${{ matrix.arch }}-${{ steps.sccache.outputs.sources }}
 
+      # pgvector with Neon's patch, built against Postgres 19 and installed into pg_install/v19; the next step
+      # moves it to the compute image's own folder (the storage image does not carry it). After the regression suite's pack above, so that suite's
+      # install is the one Neon tests; not built for 18 (not tried there).
+      - name: pgvector for the images (Postgres 19)
+        if: github.event_name != 'pull_request'
+        run: .github/peat/pgvector.sh pg_install/v19 1.0.0
+
       - name: Pack the images' build context
         if: github.event_name != 'pull_request'
         run: .github/peat/package-images.sh "$RUNNER_TEMP/peat-images-${{ matrix.arch }}.tar.zst"
