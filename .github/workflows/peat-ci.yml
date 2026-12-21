@@ -60,6 +60,8 @@ jobs:
   # that names a release changes; not LICENSE or NOTICE, which the images hold), has all four,
   # the release is made from those (the promote job)
   # and nothing is built or run a second time. The control job still runs on the tag.
+  # `assertions` says whether the assertions job runs: `code`, except that a pull request which
+  # touches none of what Postgres's assertions can see skips it (the step below lists what).
   changes:
     name: what changed
     runs-on: ubuntu-24.04
@@ -103,7 +105,7 @@ jobs:
           # rules, the Python tests, the CI itself. Every push to main runs it. In doubt it runs.
           assertions=$code
           if [[ "$EVENT" == pull_request && "$code" == true && -n "${changed:-}" ]]; then
-            near=$(grep -cE '^(pgxn/|vendor/|libs/postgres_ffi/|libs/walproposer/|libs/wal_decoder/|pageserver/src/walredo|compute_tools/|test_runner/|Makefile$|postgres\.mk$|\.gitmodules$|\.github/)' <<<"$changed" || true)
+            near=$(grep -cE '^(pgxn/|vendor/|libs/postgres_ffi/|libs/walproposer/|libs/wal_decoder/|pageserver/src/walredo|pageserver/src/walingest|compute_tools/|test_runner/|Makefile$|postgres\.mk$|\.gitmodules$|\.github/)' <<<"$changed" || true)
             echo "$near of $count files are where the assertion build looks"
             if (( count > 0 && count < 300 && near == 0 )); then assertions=false; fi
           fi
@@ -639,10 +641,11 @@ jobs:
   # amd64 only: what it checks is C code that does not differ by architecture here, and a pair
   # of runners would double the flakes of a job that is read by a person.
   # Not a dependency of any other job: the publish job does not wait for it. It runs on every
-  # push to main and manual run that builds, and on a pull request that touches what the
+  # push to main and manual run that builds (not one that changes prose only), and on a pull request that touches what the
   # assertions can see (the changes job's `assertions`), in parallel with the build job. On a
-  # warm cache it takes about as long as the build job; on a cold one (a pull request before
-  # main has written this job's Rust cache) 40 minutes, against the build job's 24.
+  # warm cache it is expected to take about as long as the build job (not yet measured); on a
+  # cold one (a pull request before main has written this job's Rust cache) 31 minutes, against
+  # the build job's 21 on the same run.
   assertions:
     name: assertion build and tests (Postgres 19, amd64)
     needs: [ changes ]

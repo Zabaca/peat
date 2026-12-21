@@ -5,7 +5,8 @@ A failed Assert() aborts the process that hit it, and the process's parent usual
 another (the pageserver restarts the walredo process, a postmaster its backends), so a test
 can pass over one. Usage: find_traps.py <allowed.txt> <directory>...
 Prints one line per (test, assertion), and exits 1 if there is one; 0 when every one found is
-allowed, and when there are none. The allowed file (assertion-allowed.txt) says which are.
+allowed, and when there are none. The allowed file (assertion-allowed.txt) says which are: the condition's text, exactly, in a test whose directory
+name matches.
 """
 import re
 import sys
@@ -22,8 +23,10 @@ def allowed_entries(path):
         line = raw.strip()
         if not line or line.startswith('#'):
             continue
-        test, cond, _reason = (part.strip() for part in line.split(' :: ', 2))
-        entries.append((re.compile(test), cond))
+        parts = [part.strip() for part in line.split(' :: ', 2)]
+        if len(parts) != 3 or not all(parts):
+            raise SystemExit(f'{path}: an entry is <test regex> :: <condition> :: <reason>, each non-empty: {raw!r}')
+        entries.append((re.compile(parts[0]), parts[1]))
     return entries
 
 
@@ -45,12 +48,16 @@ def find(allowed, roots):
                 continue
             if 'TRAP: ' not in text:
                 continue
-            for m in TRAP.finditer(text):
+            matches = list(TRAP.finditer(text))
+            for m in matches:
                 where = f"{m['file'].split('vendor/')[-1]}:{m['line']}"
                 found[(test_name(root, log), m['cond'], where)].add(str(log))
+            # a TRAP line of another shape (ExceptionalCondition's "bad arguments") is never allowed
+            if text.count('TRAP: ') > len(matches):
+                found[(test_name(root, log), '<a TRAP line this script cannot read>', str(log))].add(str(log))
     unexpected = {
         key: logs for key, logs in found.items()
-        if not any(t.search(key[0]) and cond in key[1] for t, cond in allowed)
+        if not any(t.search(key[0]) and cond == key[1] for t, cond in allowed)
     }
     return found, unexpected
 

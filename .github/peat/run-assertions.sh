@@ -27,6 +27,7 @@ ulimit -c unlimited
 "$POSTGRES_DISTRIB_DIR/v$pg/bin/pg_config" --configure | grep -q -- '--enable-cassert' \
   || { echo "::error::pg_install/v$pg was not built with --enable-cassert"; exit 1; }
 mapfile -t files < <(grep -vE '^\s*(#|$)' "$(dirname "$0")/assertion-tests.txt")
+[ "${#files[@]}" -gt 0 ] || { echo "::error::assertion-tests.txt lists no test"; exit 1; }
 export PEAT_RERUNS=${PEAT_RERUNS:-${RUNNER_TEMP:-/tmp}/reruns.jsonl}
 export PYTHONPATH=$PWD/.github/peat${PYTHONPATH:+:$PYTHONPATH}
 export PEAT_RERUN_LOGS=${PEAT_RERUN_LOGS:-${RUNNER_TEMP:-/tmp}/rerun-first-attempts}
