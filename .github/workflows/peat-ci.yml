@@ -47,20 +47,37 @@ env:
 jobs:
   # Whether this run changes anything the build could see. A pull request or a push to main
   # that touches only prose (Markdown files at the root and under control/, docs/, LICENSE,
-  # NOTICE; not Markdown elsewhere, since a Rust test reads storage_controller's) skips the build and
+  # NOTICE, the guide, and control/examples, which no image holds and only the control job's
+  # tests read; not Markdown elsewhere, since a Rust test reads storage_controller's) skips the build and
   # everything that needs it: the regression suites, the images and the install tests. The
-  # control job still runs, since its public-names check reads prose too. A release tag and
-  # a manual run always build. In doubt (no list of files, or 300 or more of them, where the
-  # API's list is cut short) it builds.
+  # control job still runs, since its public-names check reads prose too. A manual run always
+  # builds. In doubt (no list of files, or 300 or more of them, where the API's list is cut
+  # short) it builds.
+  # A release tag builds too, unless its images are already published: a commit of main gets
+  # its images under its own hash only after every suite and the install test passed on them,
+  # so when the tagged commit, or one of the nine listed before it that differs from it only in
+  # what no image and no suite reads (prose, the guide, the examples, which is what the commit
+  # that names a release changes; not LICENSE or NOTICE, which the images hold), has all four,
+  # the release is made from those (the promote job)
+  # and nothing is built or run a second time. The control job still runs on the tag.
   changes:
     name: what changed
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+      packages: read
     outputs:
       code: ${{ steps.files.outputs.code }}
+      source: ${{ steps.files.outputs.source }}
     steps:
+      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/release-')
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: List the changed files
         id: files
         env:
@@ -71,14 +88,34 @@ jobs:
         run: |
           code=true
           if [[ "$EVENT" == pull_request || ( "$EVENT" == push && "$GITHUB_REF" == refs/heads/main ) ]]; then
-            if files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[].filename'); then
+            if files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[] | .filename, (.previous_filename // empty)'); then
               count=$(grep -c . <<<"$files" || true)
-              other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^LICENSE$|^NOTICE$)' <<<"$files" || true)
+              other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^LICENSE$|^NOTICE$|^guide/|^control/examples/)' <<<"$files" || true)
               echo "$count files changed, $other of them not prose"
               if (( count > 0 && count < 300 && other == 0 )); then code=false; fi
             fi
           fi
+          source=
+          if [[ "$EVENT" == push && "$GITHUB_REF" == refs/tags/release-* ]]; then
+            registry=$(echo "ghcr.io/$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+            for c in $(gh api "repos/$GITHUB_REPOSITORY/commits?sha=$GITHUB_SHA&per_page=10" --jq '.[].sha' || true); do
+              if [[ "$c" != "$GITHUB_SHA" ]]; then
+                files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$c...$GITHUB_SHA" --jq '.files[] | .filename, (.previous_filename // empty)') || continue
+                count=$(grep -c . <<<"$files" || true)
+                # not LICENSE or NOTICE, which the storage and compute images hold
+                other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^guide/|^control/examples/)' <<<"$files" || true)
+                if (( count >= 300 || ( count > 0 && other > 0 ) )); then continue; fi
+              fi
+              whole=true
+              for name in storage compute-pg18 compute-pg19 control; do
+                docker buildx imagetools inspect --raw "$registry/$name:$c" > /dev/null 2> "$RUNNER_TEMP/inspect.err" || { whole=false; echo "$c: no $name image ($(head -1 "$RUNNER_TEMP/inspect.err"))"; break; }
+              done
+              if [[ $whole == true ]]; then source=$c; code=false; break; fi
+            done
+            if [[ -n "$source" ]]; then echo "the release is made from the published images of $source"; else echo "no commit with published images matches this tag: building"; fi
+          fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
 
   build:
     name: build and Rust tests (${{ matrix.arch }}, release)
@@ -266,7 +303,7 @@ jobs:
       # After the pack above, since this overwrites target/release's copies of these programs.
       - name: Build the images' programs (default features)
         if: github.event_name != 'pull_request'
-        run: mold -run cargo build --locked --release --bin storage_broker --bin storage_controller --bin storcon_records --bin safekeeper --bin pageserver --bin compute_ctl
+        run: mold -run cargo build --locked --release --bin storage_broker --bin storage_controller --bin storcon_records --bin storage_scrubber --bin safekeeper --bin pageserver --bin compute_ctl
 
       # What the compiler's cache did for this run, and its save: from a push to main only,
       # and only when this run's sources had no cache of their own yet.
@@ -279,6 +316,13 @@ jobs:
         with:
           path: /home/runner/.cache/sccache
           key: sccache-${{ matrix.arch }}-${{ steps.sccache.outputs.sources }}
+
+      # pgvector with Neon's patch, built against Postgres 19 and installed into pg_install/v19; the next step
+      # moves it to the compute image's own folder (the storage image does not carry it). After the regression suite's pack above, so that suite's
+      # install is the one Neon tests; not built for 18 (not tried there).
+      - name: pgvector for the images (Postgres 19)
+        if: github.event_name != 'pull_request'
+        run: .github/peat/pgvector.sh pg_install/v19 1.0.0
 
       - name: Pack the images' build context
         if: github.event_name != 'pull_request'
@@ -331,11 +375,12 @@ jobs:
 
       - name: Install the test suite's dependencies
         run: |
-          sudo apt-get update -q
+          .github/peat/apt-update.sh
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
             libreadline8 libicu74 libseccomp2 libpq5 zstd lsof
           python -m pip install --quiet --require-hashes --no-deps -r .github/peat/poetry-requirements.txt
           ./scripts/pysync
+          .github/peat/install-sql-exporter.sh
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -427,11 +472,12 @@ jobs:
 
       - name: Install the test suite's dependencies
         run: |
-          sudo apt-get update -q
+          .github/peat/apt-update.sh
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
             libreadline8 libicu74 libseccomp2 libpq5 zstd lsof
           python -m pip install --quiet --require-hashes --no-deps -r .github/peat/poetry-requirements.txt
           ./scripts/pysync
+          .github/peat/install-sql-exporter.sh
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -511,7 +557,7 @@ jobs:
 
       - name: Install the test suite's dependencies
         run: |
-          sudo apt-get update -q
+          .github/peat/apt-update.sh
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
             libreadline8 libicu74 libseccomp2 libpq5 zstd lsof
           python -m pip install --quiet --require-hashes --no-deps -r .github/peat/poetry-requirements.txt
@@ -596,8 +642,8 @@ jobs:
       - name: Tests (the public-names check among them)
         run: bun test
 
-      # The peat command as one file per platform (Bun compiles the program with its runtime), kept with the run and attached to a
-      # release tag (command-release, below). Not on pull requests: each target downloads a runtime of its own; the install test
+      # The peat command as one file per platform (Bun compiles the program with its runtime), kept with the run (30 days; control/examples/edge.sh
+      # downloads it for an unreleased build of main) and attached to a release tag (command-release, below). Not on pull requests: each target downloads a runtime of its own; the install test
       # compiles the command for its own runner and drives that file, on pull requests too.
       - name: The peat command, one file per platform
         if: github.event_name != 'pull_request'
@@ -613,7 +659,61 @@ jobs:
         with:
           name: peat-command
           path: ${{ runner.temp }}/peat-command
-          retention-days: 7
+          retention-days: 30
+
+  # A release whose images are already published (the changes job's source): those images are put under the release's tag by
+  # .github/peat/promote-images.sh, each index the same two images, and the image map and install file are made from them as the
+  # publish job makes them. Runs in place of the build, the suites and the publish job, never beside them, and waits for the
+  # control job and the publish script's own test.
+  promote-images:
+    name: publish the release from the images of main
+    needs: [ changes, control, test-push-images ]
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/release-') &&
+      needs.changes.outputs.source != '' && vars.PUBLISH_IMAGES == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # A release tag on a commit main never took would publish an unreviewed tree.
+      - name: The commit is on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_SHA is not on main; not publishing"; exit 1; }
+
+      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+
+      - name: The source's images under the release's tag, the image map and the install file
+        env:
+          REPO: ghcr.io/${{ github.repository }}
+          SOURCE: ${{ needs.changes.outputs.source }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          lowercase_repo=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
+          export PEAT_DIGESTS="$RUNNER_TEMP/digests.txt"
+          .github/peat/promote-images.sh "$lowercase_repo" "$SOURCE" "$TAG"
+          .github/peat/image-map.sh "$lowercase_repo" "$TAG" "$RUNNER_TEMP/digests.txt" "$RUNNER_TEMP/peat-install"
+          { echo "### The image map"; echo; echo '```json'; cat "$RUNNER_TEMP/peat-install/images.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: peat-install
+          path: ${{ runner.temp }}/peat-install
+          if-no-files-found: error
 
   # A release tag gets the peat command's four files and their SHA256SUMS on its GitHub release (made if there is none). The only
   # job with write access to the repository's contents, and only on a pushed release-* tag (which only admins create) after the
@@ -621,8 +721,11 @@ jobs:
   # exists yet.)
   command-release:
     name: the peat command on the release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/release-')
-    needs: [ control, publish-images ]
+    if: >-
+      always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/release-') &&
+      needs.control.result == 'success' &&
+      (needs.publish-images.result == 'success' || needs.promote-images.result == 'success')
+    needs: [ control, publish-images, promote-images ]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -716,6 +819,71 @@ jobs:
           SHA: ${{ steps.published.outputs.newest }}
         run: .github/peat/install-test.sh "ghcr.io/zabaca/peat/storage:$SHA" "ghcr.io/zabaca/peat/compute-pg18:$SHA" "ghcr.io/zabaca/peat/compute-pg19:$SHA" peat-control:ci
 
+  # The install on a platform whose certificates come from an issuer (cert-manager, a ClusterIssuer of a throwaway authority; ISSUER=1 in
+  # the script): fresh, ending once the first database has been used on its direct and its pooled address, each with sslmode=verify-full
+  # against the issuer's certificate.
+  install-test-pr-issuer:
+    name: install test (pull request, certificates from an issuer)
+    needs: [ changes ]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+      - name: kind and psql
+        run: .github/peat/install-test-tools.sh
+      - name: The newest published images of main
+        id: published
+        run: .github/peat/published-releases.sh "$(git merge-base HEAD origin/main)" >> "$GITHUB_OUTPUT"
+      - name: The control image of this change
+        run: docker build -f .github/peat/control.Dockerfile -t peat-control:ci control
+      - name: Install a platform with an issuer and use both of a database's addresses
+        env:
+          SHA: ${{ steps.published.outputs.newest }}
+          ISSUER: '1'
+        run: .github/peat/install-test.sh "ghcr.io/zabaca/peat/storage:$SHA" "ghcr.io/zabaca/peat/compute-pg18:$SHA" "ghcr.io/zabaca/peat/compute-pg19:$SHA" peat-control:ci
+
+  # The install with the control layer on machines outside the platform's (control.outside; CONTROL_OUTSIDE=1 in the script): a kind cluster
+  # of a control-plane node and two workers, the platform on one worker and the control layer on the other two nodes. It tests, on a real API
+  # server, that the operator may write the control layer's Role (patch on pods), and that one pod acts, is the Service's only endpoint and
+  # hands over to the other.
+  install-test-pr-control-outside:
+    name: install test (pull request, control layer on machines outside the platform's)
+    needs: [ changes ]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+      - name: kind and psql
+        run: .github/peat/install-test-tools.sh
+      - name: The newest published images of main
+        id: published
+        run: .github/peat/published-releases.sh "$(git merge-base HEAD origin/main)" >> "$GITHUB_OUTPUT"
+      - name: The control image of this change
+        run: docker build -f .github/peat/control.Dockerfile -t peat-control:ci control
+      - name: Install a platform with its control layer outside and hand the lease over
+        env:
+          SHA: ${{ steps.published.outputs.newest }}
+          CONTROL_OUTSIDE: '1'
+        run: .github/peat/install-test.sh "ghcr.io/zabaca/peat/storage:$SHA" "ghcr.io/zabaca/peat/compute-pg18:$SHA" "ghcr.io/zabaca/peat/compute-pg19:$SHA" peat-control:ci
+
   install-test:
     name: install test (this run's images)
     needs: [ images ]
@@ -769,6 +937,12 @@ jobs:
         with:
           bun-version: 1.3.14
 
+      # The runner image carries a Docker Hub login in ~/.docker/config.json that Docker Hub has
+      # refused (unauthorized, then toomanyrequests for the address); a pull that sends it fails,
+      # one without it is anonymous and works. The login is of no use here: nothing needs more.
+      - name: Pull from Docker Hub anonymously
+        run: docker logout
+
       - name: Run the cases
         run: .github/peat/test-push-images.sh
 
@@ -809,6 +983,12 @@ jobs:
         with:
           name: peat-images-${{ matrix.arch }}
           path: ${{ runner.temp }}
+
+      # The runner image carries a Docker Hub login in ~/.docker/config.json that Docker Hub has
+      # refused (unauthorized, then toomanyrequests for the address); a pull that sends it fails,
+      # one without it is anonymous and works. The login is of no use here: nothing needs more.
+      - name: Pull from Docker Hub anonymously
+        run: docker logout
 
       - name: Unpack the build context
         run: |

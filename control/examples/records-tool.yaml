@@ -1,0 +1,33 @@
+# The pod the storage controller's records tool runs in (README, "The whole cluster lost", step 3). It is made of the storage image under the storage
+# controller's account, with the controller's label so that the controller's network policy lets it reach the store, and it mounts the key of each store it reads:
+# the pageservers' (@PS_SECRET@) at /ps and the copy of the records' (@RC_SECRET@) at /rc, the same Secret when the Platform gives the pieces one bucket and one key.
+# The tool's storage settings are not here, they go on its command line (the README gives them), and the key is read inside the pod, never typed on a command line.
+#
+# A store with a private authority (the Platform's `ca` setting of its store): its ConfigMap is mounted too and the tool is told to trust it. Those lines are written out below with `#CA#`
+# in front; take that marker off (the README's `sed` does) and name @CA_CONFIGMAP@ and @CA_KEY@. Without it leave them marked: the lines stay comments.
+#
+# It sleeps for an hour; delete it when the restore is done (`kubectl -n peat delete pod records-tool`). Change `namespace` if the platform namespace is not `peat`.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: records-tool
+  namespace: peat
+  labels: { app: storage-controller }
+spec:
+  serviceAccountName: storage-controller
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: tool
+      image: "@IMAGE@"
+      command: [sleep, "3600"]
+      volumeMounts:
+        - { name: ps-key, mountPath: /ps, readOnly: true }
+        - { name: rc-key, mountPath: /rc, readOnly: true }
+#CA#        - { name: store-ca, mountPath: /store-ca, readOnly: true }
+#CA#      env:
+#CA#        - { name: SSL_CERT_FILE, value: "/store-ca/@CA_KEY@" }
+  volumes:
+    - { name: ps-key, secret: { secretName: "@PS_SECRET@" } }
+    - { name: rc-key, secret: { secretName: "@RC_SECRET@" } }
+#CA#    - { name: store-ca, configMap: { name: "@CA_CONFIGMAP@", items: [{ key: "@CA_KEY@", path: "@CA_KEY@" }] } }

@@ -6,9 +6,9 @@ made a setting, and the operator that installs and keeps a whole platform from o
 
 | Part | What it is | Where |
 |---|---|---|
-| The control layer | Turns "a database" into Neon's terms (tenant, timeline, compute); starts and stops computes; replaces a compute or a safekeeper that is lost; repoints computes when the storage controller moves a tenant; trims old WAL from the store. Two pods, one acting at a time. | `src/control.ts`, with its pure decisions in `src/storage-spec.ts` |
+| The control layer | Turns "a database" into Neon's terms (tenant, timeline, compute); starts and stops computes; replaces a compute or a safekeeper that is lost; repoints computes when the storage controller moves a tenant; trims old WAL from the store. Two pods, one acting at a time, on two of the platform's machines or, with `control.outside`, on machines named for it ([the guide](../guide/how-it-works.md#the-control-layer-on-machines-of-its-own)). | `src/control.ts`, with its pure decisions in `src/storage-spec.ts` |
 | The gateways | The one front door: a client connects to `<database>.<domain>`, the gateway reads the name from TLS (without decrypting), wakes the database if it sleeps, and passes the bytes through. Puts a database to sleep after its idle time. | `src/gateway/` |
-| The drills | Failure drills runnable against an install: pods cut, disks wiped, machines cut (by a command the installer supplies), the store unreachable, the controller's records restored. Every cutting step goes through one guard. | `src/drills/` |
+| The drills | Failure drills runnable against an install: pods cut, disks wiped, machines cut (by a command the installer supplies), the store unreachable, the controller's records restored. Every cutting step goes through one guard. A platform with one pageserver (`spread: none`) holds no secondary copy of a tenant, and its known-good-state check says so and passes; the one drill that measures a failover to a secondary (`ps-hold`) refuses to start there, and the rest run, the restore drills among them. | `src/drills/` |
 | The operator | Reads the one Platform object and makes every piece of it: the namespaces, the keys and a certificate authority when none are given, the storage (pinned to machines by the spread rules), the control layer, the gateways and the admission rules that hold the control layer's account. Keeps each as declared, removes what it made and no longer renders, never touches what it did not make, and reports each piece and its release in the Platform's status. | `src/operator/` |
 | The install file | The kinds, the operator's namespace and account, and its Deployment. | `src/install/install.ts` |
 | The object kinds | `Platform` and `Database` in `peat.zabaca.com/v1alpha1`. | `src/api/v1alpha1.ts`, examples in `examples/` |
@@ -37,16 +37,445 @@ restarts one a person cancelled, until `upgrades.checkTimeout` halts it.
 No step starts inside `upgrades.quietHours`: an upgrade under way waits at the next step boundary. A compute takes the new image at its
 next start, or, awake, inside `upgrades.restartHours`, one at a time. The state is in `status.upgrade`, so a restarted operator goes on.
 
-**A change of settings goes the same way.** A piece's pod is only ever changed in that piece's own step. Once the platform has been Ready,
-a change that would restart a piece with the release kept (its memory, where it may run, what a newer operator renders for it) is not
-applied at once: the pieces it changes take it one at a time, in the order above, each checked before and after, a pageserver drained
-first and its pod made again, and no step starts inside `upgrades.quietHours`. The status reads `Upgrading` with "a change of settings",
-and `status.upgrade` has the one release at both ends. An upgrade carries such a change too: each piece takes its new image and its new
-settings together, in its step. There is no way back of its own: the pieces still to change are read again between steps, so settings
-set back end it there (a piece already changed goes back in a step of its own), and a release set meanwhile ends it at the next step
-boundary and starts the upgrade, which carries what is left. A halt waits for `peat retry`. What does not restart a piece (a count of
-gateways, a Service, a network rule, a ConfigMap) is applied at once, as before; so is everything on a platform that has never been Ready.
-A safekeeper's own settings are the control layer's to apply, not part of this.
+**A change of settings goes the same way.** A piece's pod is only ever changed in that piece's own step (but for a safekeeper that serves
+nothing, below). Once the platform has been Ready, a change that would restart a piece with the release kept (its memory, where it may run,
+what a newer operator renders for it) is not applied at once: the pieces it changes take it one at a time, in the order above, each checked
+before and after, a pageserver drained first and its pod made again, and no step starts inside `upgrades.quietHours`. The status reads
+`Upgrading` with "a change of settings", and `status.upgrade` has the one release at both ends. An upgrade carries such a change too: each
+piece takes its new image and its new settings together, in its step. There is no way back of its own: the pieces still to change are read
+again between steps, so settings set back end it there (a piece already changed goes back in a step of its own), and a release set meanwhile
+ends it at the next step boundary and starts the upgrade, which carries what is left. A halt waits for `peat retry`. What does not restart a
+piece (a count of gateways, a Service, a network rule, a ConfigMap) is applied at once, as before; so is everything on a platform that has
+never been Ready. A safekeeper's own settings are the control layer's to apply, not part of this; where it may run is the Platform's (the
+`machines` label and taint, or the keeper's in `safekeepers.outside`), and a change to it reaches each safekeeper in its own step, as for
+the other pieces (one whose pod could not be placed serves nothing, and takes it at once, its pod made again; so does one whose pod is not
+Ready on a first install, which serves nothing yet). A safekeeper whose pod is Ready is never given it outside its own step, whatever the
+status says. On a platform that serves but has never read Ready (a piece of it not ready since its install) there is no step, as a change of
+settings starts only once a platform has been Ready: a safekeeper that is running keeps the placement it has until the platform reads Ready,
+and then takes it in its own step; a release upgrade carries it in each safekeeper's step; and one whose pod is made again and cannot be
+placed is mended at once. A Platform restored without its status over a running platform reads as a first install: its Ready safekeepers are
+left for their steps, and the pieces the operator renders itself are applied at once (a first install's rule). Its step first reads the
+machine the safekeeper is pinned to: one that lacks a label the new placement selects (a keeper machine removed from `safekeepers.outside`,
+or a changed label not yet put on the machine) would leave the pod Pending with its member down, so the step restarts nothing and waits,
+naming the machine and the label, and halts at `upgrades.checkTimeout` like any wait; label the machine (taints are not read), then
+`peat retry`. A compute takes it whenever its pod is made again: at a wake from sleep, or when the control layer replaces its pod, which
+brings its Deployment current only if that pod is the Deployment's sole pod (an ended or terminating leftover, or a pod no Deployment owns,
+is only deleted: the pod its Deployment has already made would be restarted a second time by the patch); a pod the scheduler says it cannot
+place, of a compute that has the old placement, is replaced at once, not after the 120 s a stuck pod waits (the default; `STUCK_S` sets it). A pod is stuck when it has been not Ready for that long in a row, counted from when its Ready condition last turned (from when it was made, if it never was Ready): a compute that serves and misses its readiness query for a few seconds is kept, since replacing it ends every session it holds.
+If its Deployment cannot be given the placement (the patch is refused, or another pod of it is one its Deployment runs), the pod is kept and
+the at-once replacement is not tried again for it, so it waits for the stuck check as before: a refused patch costs one attempt per pod, not
+one every few seconds. So a taint of effect `NoSchedule` disturbs nothing running, and one of effect `NoExecute` restarts every awake
+database once, when the machines are tainted: each is away from the eviction until its new pod is ready, which takes the control layer's
+next look and a compute's start (longer where the machine must pull the compute image).
+
+## Moving the store
+
+`spec.stopped` stops the platform as a whole and starts it again; [the guide](../guide/moving-the-store.md) says how to use it to move the
+store. The operator does all of it, in `src/operator/stop.ts`, one phase a pass, each left when what it stopped is gone: `door` (the
+gateways), `control` (the control layer: nothing wakes, trims, replaces a keeper or rolls a database over from here), `computes` (every
+compute's Deployment to zero and its pod deleted, as a sleep does it, then every Database marked asleep), `controller` (the storage
+controller and the broker), `pageservers` (SIGTERM, with `terminationGracePeriodSeconds` 300 so that each flushes and uploads), `keepers` (the
+safekeepers' StatefulSets, which are the control layer's and not rendered, scaled to zero), then `stopped`. A stop waits while an upgrade or a
+change of settings is under way, and an upgrade does not start while a stop is active.
+
+A start asks the store, when it changed, for each piece's bucket with its own key (the platform stays `Stopped` with the store's own error until
+every one answers), rebuilds each safekeeper's StatefulSet from `safekeeperStatefulSet` with the settings the Platform now says (a keeper
+carries the store in its command, and the operator's walk does not otherwise touch a keeper's template), scales it to one, and lets every
+other piece start from the render (`Resolved.halted` is what a phase holds at zero). The gateways stay at zero through `starting` and open when
+every piece is ready and `Storage.problems()` is empty.
+
+The store is held two ways. The status's `store` records the identity of the store (the endpoint, region, buckets, Secrets and authority) the pieces
+run on; a Platform that has been Ready whose spec names another is rendered with the recorded one, and the status says so, until it is
+`Stopped`. And the Platform kind has a rule over the whole object (`platformRules` in `src/api/v1alpha1.ts`) that refuses a change to any of
+those fields on a Platform that has been Ready unless `spec.stopped` is true in the same object or the status already reads `Stopped`. The record is written by the stop's own pass before any piece of a start begins (with the state `starting`), so that a stop asked meanwhile, or a pass that fails part way, finds every piece on one store; a stop that was called off before it reached `Stopped` starts on the recorded store, and the change asked with it stays held. A Platform made before that record existed
+takes its spec at the first pass as the record.
+
+The `ca` of `objectStore` (a ConfigMap in the platform namespace) is for a store whose certificate a private authority signed. The Rust pieces read their
+roots from the one file `SSL_CERT_FILE` names, so each makes a bundle of the image's roots and the authority (`/tmp/store-ca-bundle.pem`) before
+it starts; the Bun pieces take it through `NODE_EXTRA_CA_CERTS` (the control layer) or the `ca` option of `fetch`'s `tls` (the operator's bucket check, since
+`S3Client` takes no per-client authority). The `concurrency` of `objectStore` is Neon's `concurrency_limit` (default 100) on each piece's remote storage.
+
+## A machine that is lost
+
+The operator keeps each pinned piece on the machine it chose (a pageserver's and a safekeeper's data is there). A machine that is lost
+for good is told to the operator one way: **delete its Node** (`kubectl delete node <machine>`, or the cloud does it when it removes the
+machine). The operator cannot tell a machine that is lost from one whose Node was deleted and made again (a cloud's controller that
+removes a Node of a machine that is only stopped, a machine that rejoins under its name): a pageserver on a Node that is deleted is
+moved either way, and reloads its databases cold from the store on the new machine, so delete a Node only for a machine that is not
+coming back soon. Label the machine that is to take its place (`kubectl label node <machine> peat.zabaca.com/machine=true`, or name it in
+`pageservers.machines`); a machine that is already labelled and has room needs nothing. For the pageserver and the storage controller
+nothing is edited by hand: not the placements, not a node selector, not the Platform's kind. (The safekeepers are the control layer's: a
+member pinned to the machine that is gone is marked a minute after its Node is gone, and replaced on an allowed machine as any
+lost safekeeper is, with no edit of its selectors. Its disk is not taken to be lost: retiring it, `POST /sk/<id>/decommission`,
+needs `force=1` unless the members that answer hold all its timelines. With `spread none` every member was on that machine: the
+three are replaced, retired with `force=1` and `recover` run, accepting the loss of what was not uploaded.)
+
+What the next pass does for a pageserver whose Node is gone: it chooses the pageserver's machine again by the rules of a first choice
+(`spread none`: the first labelled machine; `spread machines`: a labelled machine with no other pageserver, and not the controller's),
+keeps the id and the **zone** it registers with the storage controller under (below), gives its StatefulSet the new machine **at once**
+(not in a walk of settings, whose check before its first step waits for every piece to be ready, and these cannot be until they are moved),
+and deletes its pod, bound to the machine that is gone, so that the StatefulSet makes it again there. The storage controller's pieces
+(the controller and the broker, pinned to the controller's machine) move the same way when their machine is the one that is gone. The new
+pageserver starts with an empty directory, registers (the storage controller takes it for the same node), re-attaches its tenants at new
+generations and reads their layers from the store; the platform reads Ready when every piece does, and the event `MovedOffLostMachine`
+on the Platform says what was moved. Only what had been uploaded to the store comes back (a pageserver uploads each tenant at its
+checkpoint, `checkpoint_timeout`; the safekeepers' log is the control layer's, [the guide](../guide/troubleshooting.md#a-machine-is-lost)).
+
+**What does not move a pageserver.** A machine that is unreachable, rebooting or `NotReady` is still a Node and still labelled: nothing
+moves, and the pods wait for it (the cluster's own eviction applies to what it evicts, and a StatefulSet's pod of a machine that never
+answers waits for it). A machine whose label is taken off but whose Node is there is refused, as before (a pageserver may still run
+there); the status says to delete the Node if the machine is lost. Two pageservers of one identity is the danger, and the only thing that
+moves one is the cluster no longer having the machine.
+
+**A machine that comes back after its Node was deleted** is a new Node (its kubelet registers it again) with no pageserver on it: the
+placement was written down, so nothing is pinned to it, and its kubelet removes the containers of the pod the API no longer has. If a
+process of the old pageserver outlived that (a machine cut off from the cluster but still running), it is fenced by the storage layer's
+generations: the new pageserver's attach raised each tenant's generation, so the old one's uploads carry a number no reader takes, and its
+deletions are refused when it asks the storage controller to validate them. Its directory stays on that machine (`identity.toml` names the
+pageserver it was). A pageserver is placed there again only by a later move that chooses it (with `spread none`, the first labelled machine
+by name: a machine that returns still labelled, from its machine configuration, can be that one), and then the pageserver starts on the old
+directory of its own id. That is safe: at startup the storage controller's answer decides which tenants the pageserver holds (a tenant it
+does not list is detached and its directory purged, `pageserver/src/tenant/mgr.rs`, init), and each is attached at the generation the
+controller gives. Each timeline's local layers are then reconciled with the store's current index (`init::reconcile`,
+`tenant/timeline/init.rs`): a layer the index does not name is deleted, one of another size is deleted, one past the index's
+`disk_consistent_lsn` is deleted, and only one with the same name and size is kept as it is (a layer's name is its key and LSN range, and
+the local copy's generation suffix is not compared). The rest is read from the store as needed.
+
+**The zone.** A pageserver registers with the storage controller under an availability zone, and the controller refuses a node id that
+registers again under another one (`Node is already registered with different address`). The zone used to be the machine's name, so a
+pageserver could not change machines. It is now the pageserver's own, kept in its placement (`peat-placements`): `pageserver-<id>` for a
+pageserver placed by this release, and `pageservers.zones` for a platform made again over a store whose records are restored (the zones
+its pageservers were registered under; for an install made before, the names of their machines). A platform that was running with no zone
+recorded changes nothing when the operator is updated: its pod template is the same, and the zone is written down when its pageserver
+first moves, as the name of the machine it left. A zone is never changed once a placement has one.
+
+The record of placements (`peat-placements`) is what keeps a pageserver on its machine and its zone: the operator reads it each pass,
+stops the pass on any answer but 200 or 404 and on a record that does not parse, and never chooses again over a missing one on a
+platform that has run (it has been Ready, or a pageserver StatefulSet exists): the status says to put the record back, with the command.
+Only a platform with neither is a first install.
+
+A pod of a pageserver that is Pending with the template of before (made again when its machine went, from the template of that day, and
+never replaced by the StatefulSet's `OnDelete`) is deleted at once, as a safekeeper's is.
+
+## When something is lost
+
+What survives is what reached the store: every database's data up to the pageserver's last upload (`checkpoint_timeout`, 60 s for a database made now), and a copy of the
+control layer's records and the storage controller's. What does not is anything written after that upload, and the keys and certificate authority unless they were kept
+outside the cluster. Three disasters, each with a checklist below (each command is the one to paste; `kubectl` points at the platform's cluster, and `peat` is the platform's namespace):
+
+| Disaster | Checklist | Seen in the lab (kind, the default two pageservers and three keepers on separate machines, two databases) |
+|---|---|---|
+| The disks of the pageserver and the safekeepers are gone, the machine is back | [Disks lost](#disks-lost) | 39 s from the wipe to the first acknowledged write, under a steady writer (a one-machine platform, an earlier run) |
+| A machine is gone for good | [A machine lost](#a-machine-lost) | 2 min 29 s from the machine's loss to the platform reading Ready again (3 min 12 s before the operator changes of PR 170); writes stalled 37 s and lost no row (the machine held a pageserver, a control pod and one keeper) |
+| The whole cluster is gone, the store and what was kept outside remain | [The whole cluster lost](#the-whole-cluster-lost) | 2 min 1 s from the first command to the first answered query, steps pasted as written (88 s to the last `recover`, the rest the name reaching the new cluster's DNS) |
+
+On a platform in single mode (`spread: none`: all three keepers and the pageserver on one machine) the rehearsal of these checklists on kind took, each to the first write: disks lost 53 s, machine lost 245 s, cluster lost 104 s (42 s of it making the lab's new cluster).
+
+The Platform's status speaks of Peat's pieces, not of each database. After the disks died it read Ready again at 23 s, while no database took a write until `recover`: after any of these, the proof is a
+write to each database, not the status. And while the operator's own machine is down the status stays as last written; only `checkedAt` in it (`kubectl get platform peat -o jsonpath='{.status.checkedAt}'`) shows that nothing has refreshed it.
+
+What `recover` answers about the loss, before you start: it says the **amount is unknown**, and gives the moment the recovered data reaches (`reachesAt`, the last commit the store
+holds) when the pageserver can tell it; **everything written after that moment is lost**. A pageserver that lost its disk cannot know what it held, so the answer never gives a
+count that could read as "nothing lost". `loss.atLeastBytes` appears only when the pageserver still held records past its upload (a real number, and a floor). On the first `?dry=1` ask it adds that waiting for the
+pageserver's next upload and asking again would save them; a recovery already begun (its mark exists, so the position is fixed) does not say that, since a later upload would not move it.
+
+### Reaching the control layer's own routes
+
+`POST /sk/<id>/decommission`, `POST /db/<name>/recover`, `GET /records-copy` and the other operator routes are held to the control pod's own loopback: no caller, inside the cluster or
+out, reaches them but a process in that pod. The image has no `curl`; it has Bun. A function that asks the acting pod (the pod that holds the lease `peat-control-leader`, with or
+without `control.outside`; `kubectl -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}'` names it):
+
+```sh
+peatctl() {
+  until pod=$(kubectl -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}' 2>/dev/null) && [ -n "$pod" ]; do sleep 2; done
+  kubectl -n peat exec "$pod" -c control -- bun -e 'const r = await fetch("http://localhost:8080" + process.argv[2], { method: process.argv[1] }); console.log(r.status, await r.text())' "$@"
+}
+peatctl GET /records-copy
+```
+
+It prints the status and the answer's body. The pod to ask is the acting one, since each call reads what only that pod holds in memory (a replacement's progress, the one-call guard of a recovery): `recover`
+(a real one), `move` and `records-copy/restore` refuse on the other pod with a 409 that names the holder; `decommission` and `records/copy` do not check, and are answered from whichever pod is asked, so ask the acting one.
+With `control.outside` the acting pod also carries the label `peat.zabaca.com/acting=true` (`kubectl -n peat get pods -l peat.zabaca.com/acting=true`), which the control layer's Service selects by; without it
+no pod carries the label, and the lease is the way to tell. A refusal that waits for the platform's own work (the storage controller not back, a retired member's pod not gone yet, a
+replacement open, a machine's replacement not running) is a 409 with `retryAfterS` and a sentence that names what it waits for (`waitingFor`): it changed nothing, and is asked again after that many seconds.
+
+### Keeping the keys
+
+The databases' logins are sealed in the control layer's records copy under a key derived from the platform's auth private key, and clients verify the certificates against the
+platform's certificate authority. Both are made anew by the operator unless the Platform names Secrets that hold kept ones, and then the old logins cannot be opened and every
+`verify-full` client is refused. So make them yourself before the platform is first applied, keep the files outside the cluster (where the store's key is kept), and name the Secrets.
+
+**Where the files are made.** A secret is never typed on a command line (it would stay in the shell's history and show in the process list): the files are made in a folder of your own, with a umask
+that lets nobody else read them, and the store's key is read from the keyboard into its two files. The folder is a working place only; the last step below moves it to where the keys are kept and removes it. The block is in parentheses, a subshell, so that the umask does not stay set in your shell.
+
+```sh
+(
+  umask 077; mkdir -p "$HOME/peat-work" && cd "$HOME/peat-work" || exit 1
+  openssl genpkey -algorithm ed25519 -out auth_private_key.pem
+  openssl pkey -in auth_private_key.pem -pubout -out auth_public_key.pem
+  openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out tls.key
+  openssl req -x509 -new -key tls.key -sha256 -days 3650 -subj '/CN=Peat platform CA' \
+    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -out tls.crt
+  printf 'access key id: ';     read -rs v; echo; printf %s "$v" > AWS_ACCESS_KEY_ID
+  printf 'secret access key: '; read -rs v; echo; printf %s "$v" > AWS_SECRET_ACCESS_KEY; unset v
+  for f in auth_private_key.pem auth_public_key.pem tls.key tls.crt AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do [ -s "$f" ] || { echo "$f is empty: nothing was made"; exit 1; }; done
+  kubectl -n peat create secret generic peat-store     --from-file=AWS_ACCESS_KEY_ID --from-file=AWS_SECRET_ACCESS_KEY
+  kubectl -n peat create secret generic peat-kept-auth --from-file=auth_private_key.pem --from-file=auth_public_key.pem
+  kubectl -n peat create secret generic peat-kept-ca   --from-file=tls.crt --from-file=tls.key
+)
+```
+
+The first two commands make the key pair the storage's tokens are signed with (the same two as `docs/authentication.md`, "CLI"); the next two make the authority, a P-256 key (any subject will do, this is one); the two `read` lines take the store's key from the keyboard, showing nothing and leaving nothing in the history; the loop stops the recipe, before anything reaches the cluster, if any file came out empty. The blocks here carry no comments, so that they paste safely into an interactive zsh (macOS's default), where a comment is not a comment and an apostrophe in one swallows the lines after it, as into bash.
+
+In the Platform `objectStore: { credentialsSecret: peat-store, ... }` and `keys: { authSecret: peat-kept-auth, caSecret: peat-kept-ca }`. (`openssl` is OpenSSL 3 here; the LibreSSL that macOS ships does not take `-addext`;
+`brew install openssl` does. A store given a key of its own for each piece (`objectStore.pageservers`, `safekeepers`, `records`) has a Secret for each: make the same two files for each, with other names.)
+**Any subject name will do** for the authority, with an ECDSA key (P-256, P-384 or P-521) or an RSA key of at least 2048 bits; an authority of your own that is an intermediate goes with its chain in
+`tls.crt` (this certificate first, each issuer after it up to the root), which is what clients verify against. A certificate that is not an authority, one that has expired, a key that is not its own, and an
+intermediate with nothing above it fail the Platform with the reason in its status, and nothing is signed.
+
+**A platform that is running and made its own** keeps them in the Secret `peat-keys` of the platform namespace (entries `auth_private_key.pem`, `auth_public_key.pem`, `ca.crt`, `ca.key`).
+Copy them out into the same four files, in the same kind of folder, and keep those outside the cluster; in a lost cluster, make the two Secrets above from them and name them in the new Platform:
+
+```sh
+(
+  umask 077; mkdir -p "$HOME/peat-work" && cd "$HOME/peat-work"
+  kubectl -n peat get secret peat-keys -o go-template='{{index .data "auth_private_key.pem"}}' | base64 -d > auth_private_key.pem
+  kubectl -n peat get secret peat-keys -o go-template='{{index .data "auth_public_key.pem"}}' | base64 -d > auth_public_key.pem
+  kubectl -n peat get secret peat-keys -o go-template='{{index .data "ca.crt"}}' | base64 -d > tls.crt
+  kubectl -n peat get secret peat-keys -o go-template='{{index .data "ca.key"}}' | base64 -d > tls.key
+)
+```
+
+(Run on a platform whose keys came from kept Secrets, the four files are identical to the kept ones. The authority the operator makes is a self-signed P-256 authority that may sign certificates, so it
+meets the rule above; using one in `keys.caSecret` of a new platform was not run.) Also keep outside the cluster: the Platform file, the Database files, the store's credentials, and each
+application's password. The tokens in `peat-keys` are not kept: the new platform makes them again from the key pair.
+
+**Then move them and remove the copies.** Put the folder's files where they are kept (a password manager, an encrypted volume), check you can read them back from there, and remove the working folder; the same
+for the folder of the lost-cluster steps below:
+
+```sh
+cd "$HOME" && rm -r "$HOME/peat-work"
+```
+
+(On a disk with wear levelling a removed file is not wiped; the copies in the cluster's Secrets are the platform's own and stay.)
+
+### Disks lost
+
+The machine is back (or never left), its pageserver and safekeeper disks are empty, and the platform's pods are running. The store holds everything up to the pageserver's last upload.
+
+1. Check the loss is real: the safekeepers' data disk is mounted on the machine where the Platform's safekeeper `hostPath` points (on Talos `talosctl -n <machine> get mountstatus`, elsewhere
+   `findmnt -T <path>`, whose TARGET column must be the mount you expect for that folder, not `/`: plain `findmnt <path>` prints nothing when the folder is not a mount of its own, which says nothing about the disk). A member that started empty only because its disk was not mounted is not lost: mount it and delete its pod.
+2. See which members the control layer found empty (each has a mark), and wait for its replacements to start:
+   ```sh
+   kubectl -n peat get cm -o name | grep 'sk-lost-'
+   kubectl -n peat get pods -l app=safekeeper
+   ```
+   Expect one `configmap/sk-lost-<id>` per empty member, and new pods `safekeeper-w<n>-0` (new ids) running 1/1; the control layer says "done with unknowns" in its log when it has made them and kept the lost ones.
+3. Retire each lost member (ids from step 2), with the `peatctl` above:
+   ```sh
+   for id in 4 5 6; do peatctl POST "/sk/$id/decommission"; done
+   ```
+   (Here the lost members were 4, 5 and 6.) Expect `200 {"decommissioned":4}` and so on. A 409 with `retryAfterS` is a wait (the storage controller not back, a replacement running): ask again after that many seconds.
+4. Recover each database, dry first:
+   ```sh
+   peatctl POST '/db/<name>/recover?dry=1'
+   peatctl POST '/db/<name>/recover'
+   ```
+   The first answers 409 with `retryAfterS` (30) while a retired member's pod is being removed; ask again. The 200 carries `reachesAt` and the `loss`: read them, and tell whoever needs to know that everything written after `reachesAt` is gone.
+5. Check: a client connects with its old connection string and reads its rows (the compute starts on the first connection). The first connection to a sleeping database right after `recover` can drop once; try again.
+
+### A machine lost
+
+The machine is gone for good (with `spread: none` that is every piece; otherwise the pieces that were on it: a pageserver, the controller or the control layer, and perhaps one safekeeper).
+
+1. Tell the cluster the machine is gone, and name the machine that takes its place. The new machine must be one that holds no safekeeper of the platform (a safekeeper's replacement never goes beside another member), so with three
+   safekeepers on three machines it is a fourth:
+   ```sh
+   kubectl delete node <lost-machine>
+   kubectl label node <new-machine> peat.zabaca.com/machine=true
+   ```
+   If the cluster has not noticed the machine yet (a `NotReady` Node is not moved, whatever its state), delete its Node anyway: a Node that is deleted is moved at once.
+2. Wait for the operator to place the pageserver, the storage controller and the control layer that were on the lost machine on the new one (a minute or two in the lab; up to 150 s when the operator's pod was
+   on the lost machine too, most of it the cluster's own wait before it evicts a pod of a machine that is gone):
+   ```sh
+   kubectl -n peat get pods -o wide
+   kubectl get events --field-selector reason=MovedOffLostMachine
+   ```
+   Expect every pod Running 1/1, none on the lost machine, and the event on the Platform. Until then `peatctl` may fail ("pods ... not found"): the lease can still name a control pod that was on the lost machine, and
+   the call is made when the acting pod is on a machine that is there.
+3. Wait for the control layer's replacements. It marks each safekeeper whose Node is gone (`sk-nodegone-<id>`, up to a minute or two after the Node was deleted) and makes a new member for each on the new machine, one at a
+   time. **Retire the old members only after the new ones run.** The retirement says so itself: for a member whose machine is gone, `decommission` answers 409 (with `force=1` too) until its replacement is Ready, and names what
+   it waits for. Retiring early is what it keeps you from: with no member left to replace, the control layer seeds three new ones on the machines its own settings name, which still name the lost one until the operator has moved
+   them (a step that waits for every piece to be ready), and they stay Pending.
+   ```sh
+   kubectl -n peat get pods -l app=safekeeper -o wide
+   ```
+   Expect a new pod (a new id) Running 1/1 on the new machine for each old member of the lost one, beside the old, Pending (about a minute and a half in the lab for one member; three more minutes for three).
+4. Retire each old member of the lost machine (the Pending pods' ids; the Zone column of `kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com` names the machine each was on) with `force=1`: its disk is not known to be
+   lost, so a retirement without it is refused, saying so; `force=1` accepts the loss of what was not uploaded:
+   ```sh
+   peatctl POST '/sk/<id>/decommission?force=1'
+   ```
+   Expect `200 {"decommissioned":<id>}`. A 409 with `retryAfterS` is a wait: ask again after that many seconds. Its `waitingFor` is one of:
+   - `the control layer to make the replacement ...`: the control layer has not made it yet (it starts a minute or so after the Node was deleted);
+   - `the replacement of safekeeper <id>, member <new id>, to be Ready`: it is being made;
+   - `a machine that can take the replacement: label one ...`: **no machine can take it** (every labelled machine already holds a member, or is gone): label one with `kubectl label node <machine> peat.zabaca.com/machine=true`
+     and the control layer makes the replacement within a minute.
+   It never holds back a member whose machine is there (a disk that died: [Disks lost](#disks-lost); a machine that came back), nor the old members of a lost cluster, which have no pod.
+5. Wait for the platform, and recover only what the answer says is lost:
+   ```sh
+   kubectl wait --for=jsonpath='{.status.phase}'=Ready platform/peat --timeout=900s
+   peatctl POST '/db/<name>/recover?dry=1'
+   ```
+   With the default three keepers on three machines a machine holds one of them, so two still know each database's timeline: the answer is a 409 "nothing to recover" and the database is whole (the lab: both databases
+   kept every row). Recover as in [Disks lost](#disks-lost), step 4, when the lost machine held a majority of the keepers (with `spread: none`, all of them), and check as in its step 5.
+
+The machine coming back instead (a Node of its name, with the label) needs none of this: see "A machine that comes back" above.
+
+**Already retired too early (a release before the refusal)?** The signs: new safekeeper pods that stay Pending with no node (`kubectl -n peat get pods -l app=safekeeper -o wide`), and the Platform reading `Upgrading` ("precheck: the platform is
+not settled: safekeeper-w<id> is not ready"), `Halted` after ten minutes of it, or `Failed` for want of machines. The new members never started, so they hold nothing. The cause is the control layer's settings, which still name
+the lost machine for the members it seeds, and the operator's step that would correct them waits for every piece to be ready. What does **not** get out of it: deleting the Pending member's StatefulSet (tried: the control layer makes it again, on the machine it recorded,
+"finishing a seeding that stopped half way"), `stopped: true` (tried: a stop waits for the settings change to end, and sat there fifteen minutes), and retiring the member (it was never registered with the storage controller, so
+`decommission` has nothing to retire; by the code, not tried). What does, tried in the lab (the whole block as written, on the code with PR 170: Ready a minute after the patch on a platform with no databases; about three and a half minutes with two databases, before PR 170), is one edit to the Pending member's StatefulSet, to a live machine that holds no other member:
+When no labelled machine without a member is left (the Platform reads `Failed` for want of one), first label one:
+```sh
+kubectl label node <machine> peat.zabaca.com/machine=true
+```
+Then the patch, which stops unless the member never started (its pod is Pending) and the storage controller does not list it: a member that ran, or is listed, holds or is named by timelines, and is not to be moved by a selector:
+```sh
+(
+  set -e
+  id=<id>; machine=<machine>
+  [ "$(kubectl -n peat get pod safekeeper-w$id-0 -o jsonpath='{.status.phase}')" = Pending ] || { echo "safekeeper $id is not Pending: not patched"; exit 1; }
+  if kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com safekeeper-$id >/dev/null 2>&1; then echo "safekeeper $id is listed by the storage controller: not patched"; exit 1; fi
+  kubectl -n peat patch sts safekeeper-w$id --type merge -p "{\"spec\":{\"template\":{\"spec\":{\"nodeSelector\":{\"kubernetes.io/hostname\":\"$machine\"}}}}}"
+)
+kubectl wait --for=jsonpath='{.status.phase}'=Ready platform/peat --timeout=900s
+```
+Do it for each Pending member, each on a machine of its own. The pod starts there, the control layer registers it, the check passes and the operator writes the settings with the machines that are there now. A platform that had already
+reached `Halted` (ten minutes of the check failing) needs the halted step asked for again once the member runs: `kubectl patch platform peat --type merge -p "{\"spec\":{\"requests\":{\"retry\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}}"` (what `peat retry` writes).
+
+### The whole cluster lost
+
+The store, and what was kept outside the cluster (the Platform file, the Database files, the store's credentials, the keys of [Keeping the keys](#keeping-the-keys)) remain. Everything else is
+rebuilt from the store. **Node names:** the new cluster's machines need not carry the old names. A pageserver registers with the storage controller under a zone, which is `pageserver-<id>` for a pageserver
+the operator placed with a release that records zones (the `zone` in the ConfigMap `peat-placements`; `kubectl -n peat get cm peat-placements -o jsonpath='{.data}'` on the old platform shows it), and the
+restored records carry that zone, so a new cluster under other node names registers the same one with no edit (the lab rebuilt under other names with none). A platform whose pageservers were
+registered under their machines' names (a placement with no `zone`, made before zones were recorded, never moved) needs `pageservers.zones` in the new Platform naming those zones (the old machines' names)
+before the Platform is first applied, since a zone is never changed once placed: read them from the old platform's `peat-placements` or from the copy (`storcon_records dump`, below, `availabilityZoneId`
+of each pageserver). That second case follows from the code (`choosePlacements`, `render.ts`) and was not run.
+
+1. **A new cluster, the same Platform, applied stopped.** Install the operator, label every machine the platform is to run on (at least as many as its keepers, three by default), put the kept Secrets in the platform namespace,
+   and apply the Platform with the same `objectStore` and `keys` and **`spec.stopped: true`**: the operator makes every piece and starts none, so the pageservers and the controller never wait for records that are not there
+   yet (a pageserver started before the restore sits in a retry loop that ignores a stop for the whole of its five-minute grace period, which is what this order spares; it needs a release that has `spec.stopped`, this one does). Do not apply any Database object. `peat.yaml` is the install file of the Platform's release; the files are in the working folder of [Keeping the keys](#keeping-the-keys) (`cd "$HOME/peat-work"`, a private folder,
+   made with `umask 077`; the store's key is in its two `AWS_` files, so nothing secret is typed here):
+   ```sh
+   cd "$HOME/peat-work"
+   kubectl apply --server-side -f peat.yaml
+   kubectl label node <machine> peat.zabaca.com/machine=true
+   kubectl -n peat create secret generic peat-store     --from-file=AWS_ACCESS_KEY_ID --from-file=AWS_SECRET_ACCESS_KEY
+   kubectl -n peat create secret generic peat-kept-auth --from-file=auth_private_key.pem --from-file=auth_public_key.pem
+   kubectl -n peat create secret generic peat-kept-ca   --from-file=tls.crt --from-file=tls.key
+   kubectl patch --local -f platform.yaml --type merge -p '{"spec":{"stopped":true}}' -o yaml | kubectl apply -f -
+   kubectl wait --for=jsonpath='{.status.phase}'=Stopped platform/peat --timeout=600s
+   ```
+   (`peat-store` and the others are the names your Platform gives; with a store of its own for each piece, one Secret for each, made the same way.) Expect `platform.peat.zabaca.com/peat condition met` after a minute or two:
+   the Deployments and StatefulSets exist at no replicas, and `kubectl -n peat get pods` lists none.
+2. **The tool's settings.** `storcon_records` takes the store as a `remote_storage` setting: `remote_storage={ endpoint='<objectStore.endpoint>', bucket_name='<bucket>', bucket_region='<region>', prefix_in_bucket='<folder>' }`,
+   with the folder `pageserver` for the pageservers' store and `storage-controller` for the copy of the records (the defaults; with a store of its own per piece, that piece's bucket). The platform's own pieces carry exactly the settings
+   they run with, so read them from there, with the Secret that holds each store's key and the private authority, if the store has one:
+   ```sh
+   PS=$(kubectl -n peat get sts pageserver-w1 -o jsonpath='{.spec.template.spec.initContainers[1].args[0]}' | grep '^remote_storage=')
+   RC=$(kubectl -n peat get deploy storage-controller -o jsonpath='{.spec.template.spec.containers[0].command}' | grep -o 'remote_storage=[^"]*')
+   field() { kubectl get platform peat -o jsonpath="{.spec.objectStore$1}"; }
+   PS_SECRET=$(field .pageservers.credentialsSecret); PS_SECRET=${PS_SECRET:-$(field .credentialsSecret)}
+   RC_SECRET=$(field .records.credentialsSecret);     RC_SECRET=${RC_SECRET:-$(field .credentialsSecret)}
+   CA_CONFIGMAP=$(field .ca.configMap); CA_KEY=$(field .ca.key); CA_KEY=${CA_KEY:-ca.crt}; CA_MARK=${CA_CONFIGMAP:+'#CA#'}
+   echo "$PS"; echo "$RC"; echo "$PS_SECRET $RC_SECRET ${CA_CONFIGMAP:-no private authority}"
+   ```
+   Expect two lines starting `remote_storage={ endpoint=`, then the Secrets' names. (`pageserver-w1` is the first pageserver; every pageserver has the same store.)
+3. **The tool's pod, and the storage controller's records.** A pod made of the storage image, under the storage controller's account and with its label (its network policy lets it reach the store), from
+   [`examples/records-tool.yaml`](examples/records-tool.yaml), run from this folder (`control/` of a checkout of this repository). It mounts each store's Secret, and the private authority's ConfigMap when there is one (`CA_MARK` is `#CA#` only then, and the `sed` takes it off those lines), and the key is read inside the pod:
+   ```sh
+   cd <this folder>
+   IMAGE=$(kubectl -n peat get deploy storage-controller -o jsonpath='{.spec.template.spec.containers[0].image}')
+   sed -e "s|@IMAGE@|$IMAGE|g" -e "s|@PS_SECRET@|$PS_SECRET|g" -e "s|@RC_SECRET@|$RC_SECRET|g" -e "s|@CA_CONFIGMAP@|$CA_CONFIGMAP|g" -e "s|@CA_KEY@|$CA_KEY|g" \
+     -e "s|^$CA_MARK||" examples/records-tool.yaml | kubectl apply -f -
+   kubectl -n peat wait --for=condition=Ready pod/records-tool --timeout=180s
+   kubectl -n peat exec records-tool -- sh -c 'AWS_ACCESS_KEY_ID=$(cat /ps/AWS_ACCESS_KEY_ID) AWS_SECRET_ACCESS_KEY=$(cat /ps/AWS_SECRET_ACCESS_KEY) storcon_records scan-generations --pageserver-storage "$1" --output /tmp/generations.json' sh "$PS"
+   kubectl -n peat exec records-tool -- sh -c 'AWS_ACCESS_KEY_ID=$(cat /rc/AWS_ACCESS_KEY_ID) AWS_SECRET_ACCESS_KEY=$(cat /rc/AWS_SECRET_ACCESS_KEY) storcon_records restore --to kubernetes --records-copy-storage "$1" --generations /tmp/generations.json --assume-stopped --accept-silent-safekeepers' sh "$RC"
+   kubectl -n peat delete pod records-tool
+   ```
+   Expect the scan to print `N tenant shards ... found` (N is every database's shards) and the restore to end with `restored and compared: equal`. The two last flags say what
+   the cluster's loss means: the old controller's pod address is gone (`--assume-stopped`: nothing runs, since step 1 started nothing) and so is every safekeeper's disk (`--accept-silent-safekeepers`). The flags and what they check
+   are in [the tool's page](../storage_controller/kubernetes/README.md#the-copy-tool).
+4. **Start the platform; the controller and the pageservers start, and the pageservers attach from the store.** Only now, and only after step 3 printed `restored and compared: equal`: a controller started before the records are
+   back refuses to run, and a pageserver started before it sits in a retry loop that ignores a stop for the whole of its five-minute grace period. Then wait until every Deployment and StatefulSet has all the replicas it wants
+   ready (read from the objects, so no count is assumed):
+   ```sh
+   kubectl patch platform peat --type merge -p '{"spec":{"stopped":false}}'
+   kubectl wait --for=jsonpath='{.status.phase}'=Starting platform/peat --timeout=300s
+   settled() { kubectl -n peat get deploy,sts --no-headers -o custom-columns=W:.spec.replicas,R:.status.readyReplicas | awk '$1 > 0 { n++ } $1 != ($2 + 0) { bad = 1 } END { exit !(n > 0 && !bad) }'; }
+   for i in $(seq 1 200); do settled && break; sleep 3; done; settled && echo ready || echo "not ready after 10 minutes"
+   ```
+   Expect `ready` about 20 s after the platform reads `Starting`, whatever the number of pageservers and control pods. (The safekeepers are not made yet: they wait for the next step, and the Platform
+   reads `Starting: waiting for safekeepers` until they are.)
+5. **The old safekeepers.** The restored records still name the lost members, and no StatefulSet exists for them, so the seeding of new ones waits until each is retired. Retire every member that is not already
+   `decomissioned` (the list reads each one's scheduling policy; a copy written after earlier losses has some retired already), with the `peatctl` of ["Reaching the control layer's own routes"](#reaching-the-control-layers-own-routes):
+   ```sh
+   for name in $(kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com --no-headers | awk '$NF != "decomissioned" {print $1}'); do peatctl POST "/sk/${name#safekeeper-}/decommission?force=1"; done
+   kubectl wait --for=jsonpath='{.status.phase}'=Ready platform/peat --timeout=900s
+   ```
+   Expect `200 {"decommissioned":<id>}` for each (with no member left to retire, no output), and then the platform reads `Ready` within a minute or two: the control layer has made new members (`kubectl -n peat get pods -l app=safekeeper`).
+   `force=1` is needed because nobody answers; without it the call is 409 and says so. A 409 with `retryAfterS` and "Waiting for: the storage controller to answer" is the controller not being back: ask again. These
+   old members have no pod and no machine, so the refusal of [A machine lost](#a-machine-lost) never holds them.
+6. **The control layer's records.** On the acting control pod:
+   ```sh
+   peatctl POST '/records-copy/restore?dry=1'
+   peatctl POST /records-copy/restore
+   ```
+   The dry answer gives the copy's time, the records by kind, and `loginsToSupply`; the second writes them. It refuses, and writes nothing, when the cluster already holds any record or login, when the bucket holds no copy and when the copy cannot be
+   read; a write that fails part way takes back what it wrote, so it can be asked again. The cluster becomes the copy's origin, so the same copy goes on being kept. With the same keys every login opens (`loginsToSupply` is `[]`). With keys made anew, each of
+   those databases is back with no login and does not start until one exists: put the password the application holds in a file in the working folder (typed as in [Keeping the keys](#keeping-the-keys): `read -rs`), then
+   `kubectl -n peat create secret generic db-<name>-login --from-file=password=<file>` and `kubectl -n peat annotate secret db-<name>-login peat.zabaca.com/tenant=<the tenant the answer shows>`.
+7. **The Database objects.** Make the namespaces the databases lived in (a record names its namespace), then either apply your Database files, or have the control layer make one for each record (with the default settings):
+   ```sh
+   kubectl create namespace <the database's namespace>
+   peatctl POST /records/copy
+   ```
+   Expect `"copied":["<name>"...]`. A Database object whose record is there attaches to the same data.
+8. **Each database, under its own name.**
+   ```sh
+   peatctl POST '/db/<name>/recover?dry=1'
+   peatctl POST '/db/<name>/recover'
+   ```
+   A 404 `no database <name>` just after the previous step, or a 409 with `retryAfterS`, is asked again after that many seconds. The 200 gives `reachesAt` and the `loss` (everything after `reachesAt` is gone). A restore to a moment before an earlier recovery
+   works, since the recovery marks came back with the records.
+9. **Check.** Give the operator half a minute to publish the database's name in its namespace (`kubectl -n peat-db get svc` lists it). A client connects with its old connection string, host and password, and verifies against the
+   same authority (`peat-ca`, the kept one): its rows are those up to `reachesAt`. Clients keep their connection string, once the name leads to the new cluster's gateways.
+10. **Put the keys away.** Move the working folder to where the keys are kept and remove it, as at the end of [Keeping the keys](#keeping-the-keys) (`cd "$HOME" && rm -r "$HOME/peat-work"`).
+
+### Rehearsing with the drills
+
+The drills (`src/drills/`) rehearse these recoveries on a platform, and are the way to find out before a disaster that the steps above still work. Run from this folder, with the platform's own kubeconfig named
+(the shell's `KUBECONFIG` is never used, and the API server is printed first):
+
+```sh
+bun src/drills/run.ts list
+bun src/drills/run.ts plan restore-store
+bun src/drills/run.ts run setup --kubeconfig <file> --yes
+bun src/drills/run.ts run restore-store --kubeconfig <file> --yes
+bun src/drills/run.ts run recover-name --kubeconfig <file> --yes
+```
+
+`plan` prints every step against a fake world and changes nothing. `setup` makes the drills' database, `drill-par200` (about 8 minutes), and every other drill expects it: without it a run stops at "the platform is not in a known
+good state" and changes nothing. `restore-store` wipes every pageserver volume and then every safekeeper volume and recovers the database from the store; `recover-name` loses every safekeeper's copy and recovers each database under its
+own name. Both pass on a platform with one pageserver, `spread: none` (a rerun on kind took 372 s and 347 s). A run that was killed or could not undo is cleaned up with `bun src/drills/run.ts recover --kubeconfig <file>`;
+the record of each run is kept under `$XDG_STATE_HOME/peat-drills` (`~/.local/state/peat-drills`). The header of `src/drills/run.ts` lists the rest (the settings a drill takes from the environment, the machine command for the drills that cut a machine).
+
+**They are for a platform with no real databases.** `restore-store` and the other drills that wipe volumes refuse to start while the control layer lists any database whose name does not begin with `drill`: they would lose what had not
+reached the store, of every database. `recover-name` refuses unless every database matches `PEAT_DRILL_RECREATABLE` (a pattern; names beginning `drill` always do). So rehearse on a platform made for it, or one whose databases are all
+drills' own, not on the platform that holds real data.
 
 ## Deleting a Platform
 
@@ -91,6 +520,66 @@ branches to be deleted first, and the name can be used again at once. The contro
 (an install whose records are the control layer's older ConfigMaps, or a cluster whose objects were lost) and compares the two
 (`?dry=1` compares only); `?held=<name>` first brings a deleted database back from its held data while the hold lasts.
 
+`spec.requests.reset` resets a child to its parent's current head, while `spec.requests.restore` restores an existing database from
+its own history to a timestamp or LSN. Both use a durable replacement-timeline mark, leave the old timeline active until the new one
+exists, and preserve the Database name, route, port and login. Descendants,
+replicas (for restore) and root databases (for reset) are refused. An in-place restore takes the database's own history, or a copy one of
+its own restores kept (below); any other source is refused.
+How it goes is `src/control/repoint-run.ts` (`runRepoint`), decided in `src/databases.ts`:
+
+- **The door is shut only for the switch.** While the replacement is made the phase is unchanged and the database serves; the phase
+  `Resetting` or `Restoring` (read as closed: no start, no rollover) is set just before the compute is stopped, and a failure before the
+  record names the new timeline opens the door again. The stop is a close's and a move's (`stopCompute`, waited for until the pods are
+  gone), not the stop through a door: that one joins a stop another pod began and stops nothing itself, so after a control layer that
+  ended in the middle the record would be switched under a compute still running on the old timeline. A pod still there when the
+  stop's wait is over is an error, said: the record is not switched under it. A pod told to go on a machine the control layer has
+  found dead (`nodeStates`, the watch's) counts as gone, for every stop that waits: nothing will ever say it went.
+- **The compute is looked at after the switch** (`startOnNew`). A wake that read the database before the door was shut can write its
+  compute's spec and bring it up after the stop, and a start that finds the Deployment up keeps that spec. Whatever is up must be told
+  the new timeline: one that is not is stopped and started once more; found a second time, the operation fails with the door shut and
+  is tried again. A start is also refused a record whose timeline the database has left since it was read (`StaleDb`), and reads the
+  database once more when its compute is up (`stillTheTimeline`): a slow start that outlived a whole reset, or one of a database that
+  was asleep (which the reset does not start, so has nothing to look at), finds the timeline changed, stops the compute it made and
+  is refused; one that only kept a spec already naming the new timeline leaves the compute alone.
+- **A mark is its request's own.** An operation under way is settled before another request is read (`settleRepoint`), and nothing
+  but its own request goes on with a mark: a newer request, or a status written again from the record (`settleRebuilt`), ends it by
+  what the record names. On the old timeline it is given up and its unused timeline removed, however far the mark says it got; on the
+  new one its end is carried out. A mark left over is never the timeline a later request switches to (it was made when the mark was,
+  and every write since would be dropped).
+- **Two control layers and one mark.** The mark is written and removed only on the version it was read at. A give-up claims it
+  first (`givenUp`, before anything is removed, so one that stopped half way is finished and never gone on with), and the switch
+  writes it once more just before the record (`switchAt`): of a control layer that lost the lead in the middle of its switch and the
+  one that took over and gave the operation up, only one goes on.
+- **The stored record and the status are two writes** (`saveDb`: the ConfigMap, then the status, which is the one read). A switch
+  whose second write failed is put back to one at once, and again at a give-up (`mendRecord`): left apart, a status written again
+  from the stored record would put the database on the replacement.
+- **A replacement still being made is waited for.** The storage controller answers 409 for every refusal a pageserver gives it (429
+  still making the timeline, 406 a point the history does not hold, 409 a timeline that exists), so on a 409 the pageserver is asked
+  whether the timeline is there: there, it is the one made; not there and still being made, the next pass asks again for the same
+  one; not there with a pageserver's refusal in the text, it is a refusal; not there with none (the controller's own conflict, a
+  shard split under way), it is asked again. A refusal removes a replacement an earlier try may have made.
+- **A reset takes the parent's version.** The record's `pg` becomes the source's, and the compute's Deployment is removed so the next
+  start makes it for that version (as a move does); a child whose spec names another version is refused.
+- **A warm rollover ends first.** The switch waits for a rollover that is under way, and `rollable` leaves a database with a reset or
+  restore under way alone.
+- **The timeline left behind.** A reset's is held for `databases.deleteHold`. A restore's is the new timeline's ancestor: on a root it
+  is not held (it goes with the database; held, it and the deleted root's data would each wait for the other), and a mark
+  `restored-<new timeline>` (label `peat-recovered`, the shape of a recovery's) lets a later restore find a moment before it.
+- **A restore can keep what it replaces** (`requests.restore.preserveAs`). The name is checked in `databaseAction` before anything
+  changes (`preserveAsRefusal`: not the database's own, a valid new name, free across namespaces and records), and read into the mark
+  once. At the step the timeline would be held, `keepAsBranch` makes it a Database of that name instead, as a move makes its old copy
+  (`makeCopyObject`'s shape): the object first with `COPYING` and `PRESERVED` (`peat.zabaca.com/preserved-by: <database>`, `spec.parent`
+  the database), then its record on the replaced timeline (the root's login, a port claim of its own, asleep), then the mark taken
+  off. Every step is safe to repeat; a failure after the switch is tried again like any other. A name taken since is `NameTaken`: the
+  timeline is held as a reset's is and the status says so, never an operation that keeps the database shut. The copy has no delete
+  time: the platform never deletes it. It is not a descendant for the database's next reset or restore (`isBackupOf`), but it is for its
+  deletion, which waits for it. **The way back** is a restore whose `source` is such a copy: `databaseAction` allows it (and then `at`
+  is optional: none branches from the copy's head), the rest is `runRepoint` as for a reset from a parent (`createBranchTimeline` on the
+  source). No restore mark (`restored-<new timeline>`) is written for a branch at a head, as no position is known, so a moment before
+  it on the history the database had before is looked up on the copy.
+- A database deleted meanwhile takes its unfinished operation with it (`dropRepoint`), and a status written again from the record
+  counts a restore request as answered by its id.
+
 ### Read replicas
 
 A replica (`spec.replicaOf: <primary>`, or `peat replica <primary> <name>`, or `POST /replica`) is a second compute on its primary's
@@ -109,23 +598,136 @@ restore or a replica of a replica is refused, naming the primary to make it from
 its route by the control layer's next pass.
 
 When every safekeeper is lost (every member's disk, so no member holds a timeline's write-ahead log), no database can start: what
-each one wrote and the pageservers uploaded to the store is kept; what was written and not yet uploaded is gone. The way on:
+each one wrote and the pageservers uploaded to the store is kept; what was written and not yet uploaded is gone.
 
-1. The control layer's replacement job makes a new member for each lost one (it does so before anything else), so three new members
-   usually exist by the time a person looks; it then keeps the lost members and says "done with unknowns": it never accepts a total
-   loss by itself.
+**What that costs.** The writes since the pageserver's last upload, at most the tenant's `checkpoint_timeout`. A database made now has
+60 s (Neon's own default is 600 s; an existing database keeps what it has, and `POST /db/<name>/history?days=<d>&checkpoint=<s>` sets it
+for one, from 10 to 600). A recovery keeps the tenant, so keeps its setting. Measured on kind with a writer of 43 small commits a second (13 KB/s of
+log): at 600 s the acknowledged writes lost were 265 s on average and up to 597 s; at 60 s, 42 s on average and up to 60 s. The upload
+cost of 60 s is about what the database writes (5.2 MB in 330 s for 13 KB/s of log), so a busy database uploads its writes once either
+way and a quiet one a small file a minute. At a high write rate (0.3 MB/s on average) the pageserver also flushes at 48 MiB of log, so 600 s
+lost 30 s on average and up to 109 s. The safekeepers' own copy of the log in the store is not a cheaper way to the same bound: a short
+`partial-backup-timeout` (60 s) bounded the loss to about 60 s too, but each of the three members re-uploaded the unfinished 16 MiB segment
+from its start each time, 0.55 MiB/s for one database writing 13 KB/s, about 35 times the pageserver's upload. The recovery does not
+replay the stored log; it branches at the pageserver's last upload.
+
+The way on:
+
+1. The control layer's replacement job makes a new member for each lost one (it does so before anything else, one job at a time, a
+   few seconds each), so three new members usually exist by the time a person looks; it then keeps the lost members and says
+   "done with unknowns": it never accepts a total loss by itself. A job that ended that way holds back no other member's job.
+   A member pinned to a machine whose Node was deleted is marked (`sk-nodegone-<id>`, apart from the lost-disk mark) a minute after
+   the Node is gone, and replaced on an allowed machine the same way, with no edit of its selectors; a machine that is only
+   unreachable or rebooting, or whose label was removed with the Node still there, is never treated so, and a Node that comes back
+   before a replacement began clears the mark. A deleted Node is not evidence that the disk is lost: it may be whole and hold the
+   newest writes. So retiring such a member (step 3) is refused, saying so, unless a closing count shows its timelines are all held
+   by members that answer, or `force=1` is added to accept losing what was not uploaded.
 2. A person checks that the loss is real before retiring anything: every lost member's machine has its data disk mounted where the
    Platform's safekeeper `hostPath` points (on Talos, `talosctl -n <machine> mounts` or `talosctl -n <machine> get mountstatus`;
-   elsewhere `findmnt <path>` or `df <path>` on the machine). A member that restarted on an empty folder because its disk was not
+   elsewhere `findmnt -T <path>` or `df <path>` on the machine; read the TARGET or the Mounted-on column). A member that restarted on an empty folder because its disk was not
    mounted is not lost: mount the disk and restart its pod, and it starts on its data (the replacement made meanwhile is then finished
    by the control layer, its timelines moved to the new member, as for any lost member that answers again).
-3. The person retires each lost member, `POST /sk/<id>/decommission`. A timeline no member answers about counts as answered when
+3. The person retires each lost member, `POST /sk/<id>/decommission`, in any order and at any moment, also while a replacement job
+   runs: a job whose member was retired stops and keeps what it made, and whatever the retirements leave short of the Platform's
+   number of members (the three, or five) the control layer makes itself, on machines that hold none, on its next pass (every 5 s, once no
+   replacement is running; each new member then takes some seconds to start) (`sk-topup:` in its log). A timeline no member answers about counts as answered when
    every member its set lists carries a lost-disk mark or is already retired; one member alive, or only silent with no mark, keeps
    it unknown and refuses (`force=1` retires anyway). A retirement removes the member's StatefulSet and marks it retired in the
    storage controller; its folder on the disk stays, but no command brings that member back.
-4. If every listed member is retired and no new one exists, the control layer seeds three.
+   A member that is only Node-gone (step 1) is refused, whatever else answers, until the person has decided the machine is not coming
+   back: `POST /sk/<id>/decommission?force=1` for each (on `spread: none` all three), accepting the loss of what was not uploaded
+   (the `recover` answer says the amount is unknown, and the moment the recovered data reaches: [When something is lost](#when-something-is-lost)). If the machine comes back instead (a Node of its name, and its
+   platform label, which a returned Node does not have), its members start on their disks, answer again, and the control layer
+   finishes the replacements it made, moving each timeline to the new members: nothing is lost and no retirement is needed.
+4. If every listed member is retired and no safekeeper StatefulSet exists, the control layer seeds three.
 5. Each database is recovered under its own name, `POST /db/<name>/recover` (`?dry=1` first says what it would do): a new timeline
-   from the store's last upload, the same name, address and login.
+   from the store's last upload, the same name, address and login. Asked before three Active members answer, or while a lost member
+   is not retired, it refuses and says what it waits for ("Waiting for: safekeeper 1, 2 do not answer and are not retired: ..."). Asked just after the retirements, while a retired member's pod is still being removed (a minute at most), or while the control layer is still making a missing member, the 409 carries `retryAfterS` (30) and says to ask again: that is a wait, not a refusal, and the drills ask again a bounded number of times (six) before they fail. A member that may still hold the timeline (not retired, silent) never carries one.
+
+### The warm rollover
+
+An awake compute is replaced without a cold start by `src/control/rollover.ts` (the loop; the decisions and shapes are in `src/rollover.ts`, with no cluster). The user's account
+is `guide/rollover.md`; this is how it keeps one writer.
+
+- **The pod.** The compute's own Deployment is patched: its template gets the label `peat.zabaca.com/roll=<id>`, `ROLL=<id>` in the environment and a readiness probe that also
+  asks `not pg_is_in_recovery()`, and its strategy `maxSurge 1, maxUnavailable 0`, so the Deployment controller makes a second pod beside the old one and takes the old one away only
+  once the second is Ready. The template before is kept in the compute's Secret (`before-<id>.json`) for the way back.
+- **The standby** is a Replica-mode spec on the primary's timeline (it streams from the safekeepers), in its own key of the Secret (`standby-<id>.json`): the hooks and the cache
+  follower write only `config.json`, so a primary is never handed it. A pod of a `ROLL` template asks `GET /compute/standby?name=&roll=` before it starts compute_ctl and is
+  answered `standby` (its own file), `primary` (only when `status.rollover.completed` is its id) or `hold` (it waits): a restarted standby never becomes a primary by itself.
+- **The switch.** It waits for a quiet moment (no transaction older than `computes.rollover.longTransaction`, the standby within 8 MiB of the old compute's log; a stale compute's rollover also
+  is put off, with its standby removed, when quiet hours begin), then shuts the door (`computeAddrs` gives no address for the database, the hooks answer 503 and `/compute/current` says no to the old pod), waits the settle, and
+  measures the standby's lag again (at most 10 s to come within 8 MiB, else the rollover is put off with the old compute untouched). Then it writes `status.rollover.terminateAskedAt`, and asks the
+  old compute_ctl to `/terminate` (Postgres shuts down fast, then the safekeepers elect at a higher term, which fences it for good, and the flushed position is returned). **Only a 200 or 201 that
+  carries that position lets the standby be promoted** (`/promote` at that position); anything else takes the cold way below. compute_ctl's promotion ends in a reconfigure step that has
+  panicked in every build tried (it blocks on the runtime it runs in) after Postgres has been promoted and elected: the standby is then asked whether it is a writable primary, and when it is,
+  the spec is applied with `/configure`. The new compute is the database's once it is Ready; `config.json` then holds its spec. Every step is behind `leading()`: a pod that lost the lease stops
+  there and writes nothing; the acting pod goes on from the status.
+- **Failure.** Before `terminateAskedAt` the template and strategy are put back, the standby deleted, the old compute serves (a lost old pod or a Deployment stopped meanwhile ends it the same way,
+  so no replica is made from the rollover's template with no writer). From it, the cold way: the Deployment is scaled to none, every pod of the database (the old, the standby, promoted or not) is
+  deleted, the template and strategy are put back, and `startCompute` makes the next compute at once from a fresh spec, as any wake does: nothing waits for the pods to be gone (a wake meanwhile starts the
+  same compute, and the start of a primary settles the log with the safekeepers at a higher term, which fences any writer left), and `status.awake` is true. Only a failure of the switch (the door was shut,
+  `status.rollover.switchFailedAt` for an automatic one) counts against the platform; a standby that never ran in `ROLLOVER_STANDBY_WAIT_MS` (`StandbyNeverRan`, a put-off that is counted) counts toward the database's own `failures` and never `switchFailedAt`; a check that fails, no room, a long transaction are put-offs that count nothing. A failure raises an event on the Database (`RolloverFailed`; `RolloverStopped` when its
+  automatic rollovers stop). What fails after the status says `done` is logged, never undone. A control layer
+  that restarts reads `status.rollover`: `preparing` is put back; `switching` without `terminateAskedAt` is put back; with it, a Ready standby (writable primary) has its spec applied by `/configure`
+  and is finished, else the cold way. The standby that the scheduler cannot place for 30 s (`ROLLOVER_UNPLACED_MS`) puts the rollover off with no failure; the size loop's step down skips it.
+- **Guards** are one pure function, `rolloverVerdict`: the setting, a person's request, the owner's opt-out (`spec.rollover.automatic: false`), the stop (three failures in a day, kept in
+  `stoppedAt` until a rollover of it ends well, told once by `stopTold`; `platformStop`: `switchFailedAt` within the last day on three databases and since the Platform's `computes.rollover.resumeAfter` (the operator's way to clear it sooner), shown in the Platform's `status.rollover`, and told by the operator as an event on the Platform when it trips), the put-off, one
+  automatic rollover an hour, the quiet hours (a stale compute's alone), one rollover per machine (the standby's machine is in the status as soon as the scheduler names it), and the release
+  trigger's wait, and last, for a rollover the platform starts by itself (a stale compute's, a growth's step; never the owner's larger size, a resize its machine cannot hold, a person's request or a drain) that would otherwise start, the platform's concurrency (`computes.rollover.concurrency`, 1: `rolloversUnderWay` counts the other rollovers whose status says so and the runs this layer started in this pass, so databases that fall due together start one after another; a wait, not a put-off). A standby's pod template prefers (a weight, never a requirement) the machine of its own database's pods (`computePodTemplate`). The step trigger has two sources, both judged against the step the pod's mark says it started in (`startedTop`), as a start would take the step (a step no machine can place, or one a start was capped below, is
+  not a target): the owner's floor (`stepUp`: a larger size, a higher least, goes at once as a person's resize) and growth (`stepGrowth`, `growthWhy`: the size loop's `status.step.held`, which only a compute's own period writes (`heldAt` is its
+  mark's `at`), above the mark's top, for a database with a range; the platform's own doing, so it waits out the quiet hours as a release does, counts toward `stepUps`/`stepUpsSince` (at most `computes.rollover.stepUpsPerDay` a day,
+  a person's request is not held by it), and is switched by `computes.rollover.stepUp` except for a database named `drill*`). The standby is planned with `atLeast` the old compute's limit (its memory is never less) and `minConnections` the old compute's connection limit (`status.step.maxConnections`, which the status still holds until the rollover ends: a rollover may take a smaller step, with a smaller buffer and less memory, but never gives a running database a lower connection limit than its old compute had; a wake from sleep may still go lower), and its step is the one holding `held` when the old compute measured it (`carriesHeld`: `heldAt` is its own mark's `at`; `measured` in `planStart`), so that a spike that grew the limit does not lift it into a step it does not use; only when it has measured none (a compute of the earlier release, or awake for less than 15 minutes) is it the one holding the larger of the limit and `held` (never above the owner's most). The status text says which decided. `status.rollover.growth` and `carriesHeld` are written when it starts, so a layer that takes the rollover over ends it with the same count and carry. A rollover that ends carries `held` to the new compute (`recordStep`
+  `heldAt`), so a sleep soon after takes the step it grew into. A rollover that a layer other than the one that began it finishes (`resumeRollover`) records the step under the standby's own mark time (the `at` of its pod's mark), not the time of its own plan: the size loop ties what a compute held to the status by that time, and with another one the compute's need would go unmeasured, and the growth trigger and the `next` field of `status.step` off, for the rest of the awake period. `stepNote` writes the `next` field of `status.step`, what an owner reads in `peat show`: that it needs more than its step's top, and what becomes of it or why not. A compute with no mark is never rolled for a step. A database with unlogged tables that hold rows is left to a sleep, the restart hours or a person (`peat rollover --unlogged`).
+- **Drains.** `watchDrain` (in the loop) keeps, per awake database that a rollover handles (rollovers on for the platform, a primary that is Ready and not moving, closed, stopping or being reset or restored in place; or one with a rollover under way), a `PodDisruptionBudget` `compute-<db>` (`minAvailable: 1`, selector `app=peat-compute,compute=<db>`, label `peat-compute-budget`); an eviction of the only
+  ready pod is refused (429), which is what makes `kubectl drain` wait. The default `IfHealthyBudget` policy is kept on purpose: a compute that is not Ready (the old one, between its terminate and the standby's promotion) is not evictable
+  either until the standby serves. A machine is being emptied (`drainReason`: cordoned, or a removal tool's `NoSchedule` taint, `REMOVAL_TAINTS`) for a compute that sits on it: the first time is kept in `status.rollover.drainSince`, the trigger is
+  `drain` (not held by the opt-out, the quiet hours, the stops or the hour between automatic rollovers; held only by a put-off a drain's own rollover left, one rollover a machine and a long transaction), a rollover put off for a drain is tried again after
+  `DRAIN_RETRY_MS` (a minute while the wait lasts, the normal put-off after it for a drain nothing forces: each try makes a standby), and after `computes.rollover.drainWait` it also ignores a long transaction and unlogged rows (`forced`) **only when a removal tool marked the machine** (`drainIsRemoval`: the autoscaler's or Karpenter's taint; a cordon is also the taint `node.kubernetes.io/unschedulable`, and an eviction cannot be seen coming, so a cordon is never forced); what was forced is told as `DrainForced`. The budget is lifted (deleted, an event `DrainGoesOn`) at `drainSince + drainWait` once no rollover of
+  that database is active, and at twice the wait whatever; it is not made again while the wait is over, and made again when the drain is. A budget of a database that is gone, or of one the rollover no longer handles, is deleted by the loop; it is owned by the compute's Deployment; and the operator (`liftBudgetsOfAbsentControl`) deletes them all when the Lease `peat-control-leader`'s resourceVersion has not changed for `CONTROL_DOWN_MS` (3 minutes) on the operator's own clock (never by its `renewTime`, which another machine's clock wrote). The trigger `resize` is a pod whose
+  `PodResizePending` condition says `Infeasible`: the standby is made at the size now asked for, on a machine that can hold it. The control layer's namespace Role holds `poddisruptionbudgets` (get, list, create, delete) and the operator's install ClusterRole holds it so
+  that it can be granted (and, with update and patch, to make the gateways' own budget).
+- **The start path** reads where the tenant is attached from the pageservers (`observedNode`: every node the controller names, asked at once; the intended node's answer is the answer when it serves, so a secondary's machine that is off is not waited for, and the others are waited for only when it does not; a node counts as serving only when the pageserver says the tenant is
+  Active and attached), not the storage controller's intent, which differs while a storage migration is in flight.
+- **Drills** may inject a fault into a rollover of their own database: the control layer's own environment variable `ROLLOVER_DRILL_FAULT` (`<database>=<fault>`, set on its Deployment by the drills'
+  guard and put back by its undo log; `standby-stuck`, `promote`, `crash-preparing`, `crash-after-terminate`), honoured only for a database named `drill*`. Nothing in a Database object turns a fault on.
+
+### The control layer's records, copied into the store
+
+The control layer's own records are Kubernetes objects of the platform namespace: a ConfigMap `db-<name>` for each database (its tenant, timeline,
+port and the database it was made from), `port-<n>` (a gateway port claimed), `held-<name>-<timeline>` (a deleted database's data kept for its hold),
+`recovered-<timeline>` and `restored-<timeline>` (where a recovered or restored timeline begins: a restore to a moment before a recovery reads them)
+and the login Secrets `db-<name>-login`. A cluster lost with its etcd would lose them, and with them the names, ports and logins of every database whose data
+is safe in the store. So the acting control layer keeps a copy of them in the store, in the safekeepers' bucket and folder under `control-records/records.json`, one
+document written again within about ten seconds of a change (and every ten minutes whether or not one came), whole.
+
+- **A failed copy is seen, never felt.** The copy is its own loop; a store that does not answer, a refusal or an unreadable cluster is a state (`GET /records-copy`
+  on the control pod's loopback: `state`, `message`, `lastWrittenAt`, `failures`) and the metrics `peat_control_records_copy_ok` (0 when the last pass
+  did not write or find the copy current), `peat_control_records_copy_blocked` (1 for the three states below that wait for a person),
+  `peat_control_records_copy_failures_total`, `peat_control_records_copy_age_seconds` (-1 before the first write) and `peat_control_records_copy_logins_left_out`,
+  from the acting pod. No database operation waits for it or fails with it.
+- **Logins are not in it in plain.** A password is sealed with AES-256-GCM under a key derived (HKDF-SHA256) from the platform's auth private key, the one the control layer
+  signs with, and is bound to the login's name and tenant. Whoever reads the bucket alone reads no password and no key. The key survives the cluster only if it is
+  kept: name a Secret in `keys.authSecret` (and one in `keys.caSecret`, so that clients' `peat-ca` stays valid) from the day the platform is made, and keep their content
+  outside the cluster, where the store's own credentials are. A platform whose keys were made anew by the operator cannot open the old logins: its restore brings back
+  every record and lists the logins to supply (below). A control layer that cannot read its key writes no login at all and says how many it left out.
+- **Whose copy it is.** The cluster has an origin, a random id in the ConfigMap `peat-records-origin` made by the first pass of a control layer on it, and the copy names the origin that
+  wrote it. The writer never overwrites a copy of another origin that holds records: a new, empty platform on an old bucket writes nothing, and says
+  `foreign` (`peat_control_records_copy_blocked 1`). It does not write a copy with no records over one that holds some either, until it has seen records in the cluster itself
+  (`held-back`: a cluster whose objects were all lost, or a pod started before a restore), and it never writes over a copy it cannot read (`unreadable`). The way on from
+  each is the restore below, or, for a copy that is meant to go, `POST /records-copy/take-over?replace=<n>` with the count of records and logins the state shows
+  (a wrong count changes nothing; the old copy is kept under `control-records/replaced/`, five of them for a week, and a take-over has no `dry`). A pod that restarts on a
+  platform that was emptied on purpose is not `held-back`: the pass that saw the records go marks the origin (`emptied`), and the mark is cleared when records come back.
+- **A mistaken delete.** The copy is a mirror, so deleting a database's record or its login by mistake reaches the bucket within ten seconds. A write that takes a record or a
+  login out of the copy keeps the copy it replaces under `control-records/previous/<time>.json`: at most ten, none older than 48 hours, so a database deleted on purpose does not
+  leave its sealed password in the bucket for ever. To get back what was deleted, read the key names (`aws s3 ls` on the bucket's `control-records/previous/`, or the store's own
+  listing), pick the last one from before the mistake, and on the acting control pod ask what would come back and then do it:
+  `POST /records-copy/restore?from=previous/<time>.json&missing=1&dry=1`, then the same without `dry`. `missing=1` writes only the records and logins the cluster lacks (what
+  it holds is left as it is) and only from a copy this cluster wrote; without it a restore refuses a cluster that holds any record. Take the kept copy before the ten
+  newer ones push it out, or the 48 hours pass.
+- **What it does not hold:** the Database objects' own settings (a Database object is made again from its record by `POST /records/copy`, with the defaults; apply your own Database objects from where you keep them), the
+  `pooler-login` master secret (made anew; the pooled lookups are made again by the control layer), the platform's keys and CA, and anything in the storage controller (its records
+  have their own copy: [the storage controller's records](../storage_controller/kubernetes/README.md#the-copy-in-the-bucket)).
 
 ## Install on a real cluster
 
@@ -149,17 +751,17 @@ The steps (a trial on one machine: `examples/trial.yaml` in place of `examples/p
 ```sh
 # 1. The install file: the operator and Peat's two object kinds (Platform and Database). Each release on
 #    https://github.com/Zabaca/peat/releases carries its own, peat.yaml:
-kubectl apply --server-side -f https://github.com/Zabaca/peat/releases/download/release-2026-11-29.2/peat.yaml
+kubectl apply --server-side -f https://github.com/Zabaca/peat/releases/download/release-2026-12-21/peat.yaml
 #    (To install a commit of main whose images are published instead, make the file from a checkout, Bun needed:
 #     bun src/install/install.ts --image ghcr.io/zabaca/peat/control:<commit> | kubectl apply --server-side -f - )
-git clone --depth 1 --branch release-2026-11-29.2 https://github.com/Zabaca/peat && cd peat/control   # for examples/ and the peat command
+git clone --depth 1 --branch release-2026-12-21 https://github.com/Zabaca/peat && cd peat/control   # for examples/ and the peat command
 
 # 2. The machines, the store's key, the platform.
 kubectl label node <node-1> <node-2> <node-3> peat.zabaca.com/machine=true
 #    Make the bucket first, then put its key in a Secret (the namespace `peat` is made by the install file), both BEFORE the
 #    Platform is applied.
 kubectl -n peat create secret generic peat-store --from-literal=AWS_ACCESS_KEY_ID=<key> --from-literal=AWS_SECRET_ACCESS_KEY=<secret>
-cp examples/platform.yaml my-platform.yaml   # set release (release-2026-11-29.2), objectStore, gateways.domain
+cp examples/platform.yaml my-platform.yaml   # set release (release-2026-12-21), objectStore, gateways.domain
 kubectl apply -f my-platform.yaml
 kubectl get platform peat -w                  # Installing, then Ready
 kubectl get platform peat -o jsonpath='{.status.message}'   # why, when it is not Ready; .status.pieces lists each piece
@@ -171,7 +773,7 @@ bun src/cli/peat.ts url orders               # where to connect; the login is th
 
 `peat` is the same program as `bun src/cli/peat.ts`; CI also builds it as one file for Linux and macOS and attaches it to each release.
 
-**If the Platform is not Ready:** `kubectl get platform peat -o wide` shows its phase, and its Message column says what it is waiting for (the same text is `.status.message`; `.status.pieces` lists each piece and the release it runs). What the platform needs from outside is checked before anything is made, and a missing one is Failed with the command to run: no machine labelled (`kubectl label node <node> peat.zabaca.com/machine=true`), the `peat-store` Secret missing or lacking a key (`kubectl -n peat create secret generic peat-store --from-literal=AWS_ACCESS_KEY_ID=<key id> --from-literal=AWS_SECRET_ACCESS_KEY=<secret key>`), and, with `certificates.issuer`, cert-manager or the issuer not there. On a first install a bucket that does not exist, or credentials the store refuses, fail the Platform with the store's own error (for example `NoSuchBucket`). A piece that is not ready says why: an image that cannot be pulled (a `release` whose images are not published), a container that cannot start, or a pod that cannot be placed. [Installing](#installing) has the rest.
+**If the Platform is not Ready:** `kubectl get platform peat -o wide` shows its phase, and its Message column says what it is waiting for (the same text is `.status.message`; `.status.pieces` lists each piece and the release it runs; a piece also reads not ready while a machine under one of its pods is not Ready, does not report or is no longer in the cluster, and a safekeeper the control layer marked lost says why; `.status.checkedAt` is when the operator last looked, to within a minute, and `peat status` says when that is more than three minutes ago: no pass has ended since, because the operator is not running, cannot reach the cluster, or its passes keep failing, and its log says which). What the platform needs from outside is checked before anything is made, and a missing one is Failed with the command to run: no machine labelled (`kubectl label node <node> peat.zabaca.com/machine=true`), the `peat-store` Secret missing or lacking a key (`kubectl -n peat create secret generic peat-store --from-literal=AWS_ACCESS_KEY_ID=<key id> --from-literal=AWS_SECRET_ACCESS_KEY=<secret key>`), and, with `certificates.issuer`, cert-manager or the issuer not there. On a first install a bucket that does not exist, or credentials the store refuses, fail the Platform with the store's own error (for example `NoSuchBucket`). A piece that is not ready says why: an image that cannot be pulled (a `release` whose images are not published), a container that cannot start, or a pod that cannot be placed. [Installing](#installing) has the rest.
 
 **Limits to know:**
 
@@ -194,6 +796,17 @@ An image the Platform pins in `images` comes first, and a Platform of another re
 map is of another release). A tag and its digest are one image: a platform already on the release by tags stays on them (no piece
 restarts) and goes to digests at its next upgrade, and an upgrade by tags under way when the install file lands goes on, never back.
 The usual order, the new release's install file first and then its `release` in the Platform, makes one upgrade, to the digests.
+
+An unreleased build of main has the same files without a release: every merge that publishes images keeps its `peat-install` (`peat.yaml`,
+`images.json`) and `peat-command` (the command, `SHA256SUMS`) artifacts, made by the same jobs as a release's, and `control/examples/edge.sh
+[<commit> | latest]` downloads them (it needs `gh`, signed in as any GitHub account); the install file is kept 90 days, the command 30.
+Releases are made weekly; use an edge build to test before one ([the guide](../guide/upgrading.md#trying-a-build-before-its-release)).
+
+A release is made from images main already published, when it can be: a commit of main gets its images under its own hash only after
+the regression suites and the install test passed on them, so a `release-*` tag whose commit has them, or differs from one of the nine
+commits listed before it that has them only in prose, the guide and `control/examples` (what the commit that names a release changes), gets
+those same images under the release's tag (`.github/peat/promote-images.sh`), with its own image map and install file, in a few minutes.
+Otherwise the tag builds and runs everything itself, about an hour. So: let main's run for the last code change finish, then tag.
 
 1. Apply the install file: `kubectl apply --server-side -f peat.yaml` with a release's own, or make one:
    `bun src/install/install.ts --image ghcr.io/zabaca/peat/control:<tag> | kubectl apply --server-side -f -` (add `--images images.json`
@@ -420,7 +1033,9 @@ with its SHA256SUMS, to each `release-*` tag), working through the user's own Ku
 permissions decide who may do what; a token, a client certificate or an exec credential plugin, and a KUBECONFIG of several files, as
 kubectl reads them), each change read back until the control layer has answered it:
 `peat list`, `peat show <db>`, `peat make <db> [--pg 18|19]`, `peat branch <from> <db>`, `peat restore <from> <db> --at <time>`,
-`peat replica <of> <db>`, `peat stop <db>`, `peat resize <db> --memory <size> [--request <size>]` (or `--min <size> --max <size>`, its size left to its use), `peat close <db>`, `peat open <db>`, `peat delete <db> --yes`, `peat url <db>`,
+`peat restore <db> --in-place --at <time> [--keep-as <name>] --yes` (and `--from <copy> [--at <time>]`, the way back to a copy `--keep-as` kept), `peat reset <db> --parent --yes` (the in-place ones discard data from the owner's view and ask
+for `--yes` as a delete does, saying what is kept),
+`peat replica <of> <db>`, `peat stop <db>`, `peat resize <db> --memory <size> [--request <size>]` (or `--min <size> --max <size>`, its size left to its use), `peat rollover <db>` (the warm rollover, above), `peat close <db>`, `peat open <db>`, `peat delete <db> --yes`, `peat url <db>`,
 `peat ca [<db>]`, and for the platform `peat status` and `peat retry [<platform>]`. A database is looked up in the kubeconfig context's
 namespace, or `-n`'s; `-A` looks in every namespace and refuses a name more than one holds. A delete and a close name the context and
 server they act on.
@@ -448,6 +1063,8 @@ bun run typecheck
 ```
 
 Peat's CI runs the same on every pull request and every merge (the `control` job of `.github/workflows/peat-ci.yml`).
+
+`bench/gateway-throughput.ts` starts the gateway and its front door in front of a local Postgres, for measuring what they cost with `pgbench` (its header says how); it is not a test.
 
 **Everything here is public.** Code, tests, comments and examples name no real person, company, host, address, bucket or record: hosts are
 `example.com` and its kind, addresses are in the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), and machines are

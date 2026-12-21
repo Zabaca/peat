@@ -13,12 +13,95 @@ import { X509Certificate } from 'node:crypto'
 // safekeepers (a replacement beside one that is there) therefore share a machine's one volume, each in a directory of its own.
 //
 // Settings: the safekeepers' partial-backup timeout and eviction residence are Neon's defaults (15 minutes each); offload with local
-// deletion is on; upload concurrency is set low (`--wal-backup-parallel-jobs`) so that the databases keep their share of a slow link to the
+// deletion is on; upload concurrency is set low (`--wal-backup-parallel-jobs`, and `objectStore.uploads` for all the requests that write) so that the databases keep their share of a slow link to the
 // store; the object store's request timeout is 20 minutes (a 16 MiB segment at 1 to 3 MB/s is a minute, a stalled request must not hold a
 // worker for Neon's default of two).
 
+/** What a request to the object store is given, as the `timeout` of a `remote_storage` setting, and in seconds. */
+export const REMOTE_TIMEOUT = '20m'
+export const REMOTE_TIMEOUT_SECONDS = 1200
+/** How many writes each pageserver and each safekeeper has in flight at once unless the Platform says otherwise (`objectStore.uploads.concurrency`). */
+export const DEFAULT_UPLOAD_CONCURRENCY = 4
+/**
+ * How long a write may sit only in a pageserver's memory and the safekeepers' log before the pageserver uploads it (the tenant's `checkpoint_timeout`), for a database made now: a tenant is made with it, and
+ * `POST /db/<name>/history?checkpoint=` changes it for one database (10 to 600 s). Neon's own default is 600 s. When every safekeeper is lost the writes since the last upload are gone, so this is the most a total loss
+ * of the safekeepers costs (measured, README "When every safekeeper is lost"); 60 s uploads about as many bytes as the database writes, where the safekeepers' own partial-segment upload for the same bound costs about 35 times that.
+ */
+export const DEFAULT_CHECKPOINT_S = 60
+/** The largest layer a pageserver is expected to write: the size compaction aims at for an image layer (`compaction_target_size`, 128 MiB). The newest layers can reach 256 MiB when the memory limit is raised. */
+export const LAYER_BYTES = 128 * 1024 * 1024
+
+/** The limits on the uploads of one pageserver or one safekeeper (`objectStore.uploads`). */
+/** `requests` is not of the uploads: the most requests of any kind a piece has in flight at once (`objectStore.concurrency`, Neon's `concurrency_limit`). It rides in the same tail of a `remote_storage` setting. */
+export interface UploadLimits { concurrency: number; maxMbit?: number; requests?: number }
+
+/**
+ * Why a pair of limits would have a layer ended by the request's timeout and sent again from its first byte, or null when it would not. The
+ * uploads of a piece share its `maxMbit`, so the last of `concurrency` layers sent together takes `concurrency` times a layer's size over
+ * the rate; past the timeout it is ended and starts again, which is the loop the limits exist to prevent.
+ */
+export function uploadLimitsProblem(u: UploadLimits): string | null {
+  if (!u.maxMbit) return null
+  const bytesPerSecond = u.maxMbit * 125_000
+  const seconds = Math.ceil((u.concurrency * LAYER_BYTES) / bytesPerSecond)
+  if (seconds <= REMOTE_TIMEOUT_SECONDS) return null
+  const mbit = Math.ceil((u.concurrency * LAYER_BYTES) / (REMOTE_TIMEOUT_SECONDS * 125_000))
+  const concurrency = Math.max(1, Math.floor((REMOTE_TIMEOUT_SECONDS * bytesPerSecond) / LAYER_BYTES))
+  return `${u.concurrency} uploads at once sharing ${u.maxMbit} Mbit a second: a layer of 128 MiB would take about ${seconds} s to send, and a request is given ${REMOTE_TIMEOUT_SECONDS} s, so it would be ended and sent again from its first byte, as the limits are meant to prevent. Raise maxMbit to ${mbit} or more, or lower concurrency to ${concurrency} or less`
+}
+
+/**
+ * The limits on what a pageserver or a safekeeper sends to the store, as the keys of its `remote_storage` setting (Peat's
+ * libs/remote_storage reads them; the platform's `objectStore.uploads` sets them): at most `concurrency` requests that write at once
+ * (reads are held to Neon's own limit), and, when `maxMbit` is given, that many megabits a second in all. A leading comma: they follow the
+ * other keys.
+ */
+export const uploadLimits = (u: UploadLimits): string =>
+  `, write_concurrency_limit=${u.concurrency}${u.maxMbit ? `, upload_bytes_per_second=${u.maxMbit * 125_000}` : ''}${u.requests ? `, concurrency_limit=${u.requests}` : ''}`
+
+/**
+ * A safekeeper's command with the upload limits the Platform says now (`uploads`): only the end of its `--remote-storage` changes, so one made
+ * before the limits existed, or under others, is given them without being made again. The command itself when it has no such end.
+ */
+export const withUploadLimits = (script: string, u: UploadLimits): string =>
+  script.replace(/(--remote-storage "\{[^}"]*?)(?:, write_concurrency_limit=\d+)?(?:, upload_bytes_per_second=\d+)?(?:, concurrency_limit=\d+)?(\}")/, (_m, a: string, b: string) => `${a}${uploadLimits(u)}${b}`)
+
 /** What a safekeeper pod asks for and may use: the platform's three at the start and every replacement the control layer makes. */
 export const SAFEKEEPER_RESOURCES = { requests: { cpu: '100m', memory: '128Mi' }, limits: { memory: '512Mi' } }
+
+// ---- the pageserver's memory settings follow its memory limit
+// Neon's defaults are sized for a pageserver with many gigabytes: a compaction of the newest layers (the L0s, each about
+// `checkpoint_distance` = 256 MiB) takes `compaction_threshold` = 10 of them in one pass, 2.5 GiB of layers (its own comment in
+// libs/pageserver_api/src/config.rs puts the pass at that size), and the first pass comes after about 10 layers (2.5 GiB) plus the
+// open one have been written, about 3 GB into a load: more than the 1.5 GiB default limit holds. The settings below derive
+// from the limit, so that one pass, and the flush backpressure that bounds how many layers wait for one, fit in a quarter of the
+// limit (down to the smallest values the pageserver takes: below a 512 MiB limit a pass may be more than a quarter). The rest stays for the page cache, the redo processes (one Postgres child for each database), the layers
+// being read and written, and the runtime. Pure; guide/settings.md says the rule.
+const MI = 2 ** 20
+const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x))
+export interface PageserverTuning {
+  /** `page_cache_size` (8 KiB pages): a sixteenth of the limit, at most Neon's default 64 MiB, at least 8 MiB. */
+  pageCachePages: number
+  /** The L0 layer size (`checkpoint_distance`, bytes): a thirty-second of the limit, in whole MiB, from 16 MiB to Neon's 256 MiB. */
+  checkpointDistance: number
+  /** `compaction_threshold`: how many layers fit in an eighth of the limit (half a pass's budget, the other half being the pass's own working copy), from 2 to Neon's 10. */
+  compactionThreshold: number
+  /** `l0_flush_delay_threshold`: twice the threshold; at that many layers waiting, flushing is slowed so that a pass is never given more. */
+  l0FlushDelayThreshold: number
+  /** What one pass may hold at most (bytes): the delay threshold times the layer size (a quarter of the limit or less, above the floors). */
+  passBytes: number
+}
+export function pageserverTuning(limitBytes: number): PageserverTuning {
+  const budget = Math.floor(limitBytes / 4)
+  const checkpointDistance = clamp(Math.floor(budget / 8 / MI) * MI, 16 * MI, 256 * MI)
+  const compactionThreshold = clamp(Math.floor(budget / (2 * checkpointDistance)), 2, 10)
+  const l0FlushDelayThreshold = 2 * compactionThreshold
+  return {
+    pageCachePages: clamp(Math.floor(limitBytes / 16 / 8192), 1024, 8192),
+    checkpointDistance, compactionThreshold, l0FlushDelayThreshold,
+    passBytes: l0FlushDelayThreshold * checkpointDistance,
+  }
+}
 
 export interface SafekeeperOptions {
   id: number
@@ -29,7 +112,7 @@ export interface SafekeeperOptions {
   /** The control layer's URL, for the empty-disk guard. */
   controlUrl: string
   /** The object store: its endpoint, bucket, region and the folder of the bucket the safekeepers write under. */
-  remote: { endpoint: string; bucket: string; region: string; prefix: string }
+  remote: { endpoint: string; bucket: string; region: string; prefix: string; uploads: UploadLimits; /** The store's own certificate authority (a ConfigMap of the namespace and its entry). */ ca?: { configMap: string; key: string } }
   /** The Secret that holds the store's key for the safekeepers (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` entries), the Secret of Neon's public key and the one of the safekeepers' own token. */
   secrets: { store: string; auth: string; tokens: string }
   /** The nodeSelector and tolerations every platform pod carries (`placement` in names.ts). The pin to the machine is added to the selector here. */
@@ -54,6 +137,9 @@ export interface SafekeeperOptions {
  */
 export const hostDir = (path: string, create = false) => ({ path, type: create ? '' : 'Directory' })
 
+/** Where the store's authority is mounted in a safekeeper, and the bundle it is made into with the image's public roots (the Rust client reads its roots from the one file SSL_CERT_FILE names). */
+export const SK_STORE_CA_MOUNT = '/store-ca'
+export const SK_STORE_CA_BUNDLE = '/tmp/store-ca-bundle.pem'
 /** The command the container runs: the guard, then the safekeeper. */
 export function safekeeperScript(o: Pick<SafekeeperOptions, 'id' | 'namespace' | 'controlUrl' | 'remote' | 'walBackupParallelJobs'>): string {
   return `set -eu
@@ -77,7 +163,7 @@ if [ -f $d/identity ] && [ "$(cat $d/identity)" != "$id" ]; then
   exit 1
 fi
 echo "$id" > $d/identity
-exec /usr/local/bin/safekeeper -D $d --id "$id" \\
+${o.remote.ca ? `{ cat /etc/ssl/certs/ca-certificates.crt; echo; cat ${SK_STORE_CA_MOUNT}/${o.remote.ca.key}; } > ${SK_STORE_CA_BUNDLE}\nexport SSL_CERT_FILE=${SK_STORE_CA_BUNDLE}\n` : ''}exec /usr/local/bin/safekeeper -D $d --id "$id" \\
   --listen-pg 0.0.0.0:5454 --listen-http 0.0.0.0:7676 \\
   --advertise-pg "safekeeper-w\${id}-0.safekeeper.${o.namespace}.svc.cluster.local:5454" \\
   --availability-zone "sk-\${id}" \\
@@ -85,7 +171,7 @@ exec /usr/local/bin/safekeeper -D $d --id "$id" \\
   --pg-auth-public-key-path /auth/auth_public_key.pem --pg-tenant-only-auth-public-key-path /auth/auth_public_key.pem --http-auth-public-key-path /auth/auth_public_key.pem \\
   --auth-token-path /tok/safekeeper_peer.jwt \\
   --enable-offload --delete-offloaded-wal --wal-backup-parallel-jobs ${o.walBackupParallelJobs} \\
-  --remote-storage "{endpoint='${o.remote.endpoint}', bucket_name='${o.remote.bucket}', bucket_region='${o.remote.region}', prefix_in_bucket='${o.remote.prefix}', timeout='20m'}"
+  --remote-storage "{endpoint='${o.remote.endpoint}', bucket_name='${o.remote.bucket}', bucket_region='${o.remote.region}', prefix_in_bucket='${o.remote.prefix}', timeout='${REMOTE_TIMEOUT}'${uploadLimits(o.remote.uploads)}}"
 `
 }
 
@@ -143,10 +229,11 @@ export function safekeeperStatefulSet(o: SafekeeperOptions): Record<string, any>
                 { name: 'volume', mountPath: '/vol' },
                 { name: 'auth', mountPath: '/auth' },
                 { name: 'tok', mountPath: '/tok' },
+                ...(o.remote.ca ? [{ name: 'store-ca', mountPath: SK_STORE_CA_MOUNT, readOnly: true }] : []),
               ],
             },
           ],
-          volumes: [volume, { name: 'auth', secret: { secretName: o.secrets.auth } }, { name: 'tok', secret: { secretName: o.secrets.tokens } }],
+          volumes: [volume, { name: 'auth', secret: { secretName: o.secrets.auth } }, { name: 'tok', secret: { secretName: o.secrets.tokens } }, ...(o.remote.ca ? [{ name: 'store-ca', configMap: { name: o.remote.ca.configMap, items: [{ key: o.remote.ca.key, path: o.remote.ca.key }] } }] : [])],
         },
       },
     },
@@ -183,7 +270,7 @@ export function replacementPool(platform: MachineRecord[], lostNode: string, kee
 }
 /**
  * The group a seeding makes (after a total loss, or at the platform's first start): the configured members, one per platform machine, except that when a keeper machine is ready its member replaces the LAST configured one
- * (the configured order puts the controller's machine last: two members on the platform's machines where the pageservers are, one on the keeper machine). With no keeper machine ready, or none configured, the group is the configured one.
+ * (the configured order puts the third slot last: where the platform has two machines of its own, or the third is gone, the slot is one the keeper machine takes, so the group is two members on the platform's machines and one on the keeper machine). With no keeper machine ready, or none configured, the group is the configured one.
  */
 export function seedGroup(configured: { id: number; node: string }[], keeperMachines: readonly string[], keeperReady: readonly string[]): { id: number; node: string }[] {
   const keeper = keeperMachines.find((m) => keeperReady.includes(m))
@@ -292,6 +379,55 @@ export function seedCompletion(group: SeedMember[], statefulsetNames: string[], 
   return group.filter((m) => !statefulsetNames.includes(`safekeeper-w${m.id}`) && !listedIds.includes(m.id))
 }
 
+/**
+ * The members the control layer makes to bring the set back to its size (`topUpSafekeepers`): the members the platform should have (`target`) less those it has (every listed member that is not decommissioned, and every
+ * StatefulSet the controller does not list yet: it is a member being made). That is what is left after a person retires lost members in any order and at any moment: a replacement job that had not begun, or that
+ * stopped when its member was retired, leaves the set short, and no seeding runs while a StatefulSet exists. Each new member is on a machine that holds no other member (`free`, in the order to use them: `spreadNone` lets
+ * them share), the last on the keeper machine when one is ready and no member is on one (two on the platform's machines, one off them, as a seeding makes the set); ids follow the highest ever used. `short` is how many could not be placed.
+ */
+export function topUpPlan(o: { target: number; have: number; topId: number; free: readonly string[]; keeper: string | null; spreadNone: boolean }): { make: SeedMember[]; short: number } {
+  const need = Math.max(0, o.target - o.have)
+  const nodes: string[] = []
+  for (let i = 0; i < need; i++) {
+    if (o.keeper && i === need - 1) nodes.push(o.keeper)
+    else if (o.spreadNone) { if (o.free.length) nodes.push(o.free[i % o.free.length]!) }
+    else if (i < o.free.length) nodes.push(o.free[i]!)
+  }
+  return { make: nodes.map((node, i) => ({ id: o.topId + 1 + i, node })), short: need - nodes.length }
+}
+/**
+ * Whether a member that was made and never registered is removed: it is not Ready and either its machine's Node is gone or it is older than the bound. It holds no timeline (only a registered member is given one), so removing it
+ * loses nothing, and it stops counting as a member (a top-up then makes another on an allowed machine). A member of a seeding is left to the seeding's own pass.
+ */
+export function staleNewMember(o: { ready: boolean; seeded: boolean; machineGone: boolean; ageS: number; boundS: number }): boolean {
+  return !o.ready && !o.seeded && (o.machineGone || o.ageS > o.boundS)
+}
+/**
+ * What `POST /db/<name>/recover` is waiting for, in words: the members that are lost and not yet retired (a person retires them, `POST /sk/<id>/decommission`, once their disks are checked), the members being made that are not
+ * Ready or not registered yet, and otherwise the control layer's next pass (it makes the missing members itself).
+ */
+export function recoveryWaitingFor(o: { target: number; members: { id: number; active: boolean; answers: boolean; lostMark: boolean; nodeGone?: string }[]; starting: number[] }): string {
+  const lost = o.members.filter((m) => !m.answers && !m.nodeGone).map((m) => m.id)
+  const parts: string[] = []
+  for (const m of o.members.filter((x) => !x.answers && x.nodeGone)) parts.push(`safekeeper ${m.id} does not answer and its machine ${m.nodeGone} has no Node: its disk may still hold the newest writes, so bring the machine back, or retire it with POST /sk/${m.id}/decommission?force=1 to accept losing what was not uploaded`)
+  if (lost.length) parts.push(`safekeeper ${lost.join(', ')} ${lost.length === 1 ? 'does' : 'do'} not answer${o.members.some((m) => !m.answers && m.lostMark) ? ' (a lost disk is marked)' : ''} and ${lost.length === 1 ? 'is' : 'are'} not retired: when each one's disk is checked to be gone, retire it with POST /sk/<id>/decommission, in any order`)
+  if (o.starting.length) parts.push(`safekeeper ${o.starting.join(', ')} ${o.starting.length === 1 ? 'is' : 'are'} being made and ${o.starting.length === 1 ? 'is' : 'are'} not Ready and registered yet`)
+  const answering = o.members.filter((m) => m.answers && m.active).length
+  if (answering + o.starting.length < o.target && !parts.length) parts.push(`the control layer makes the missing members itself on its next pass (every 5 s; each then takes some seconds to start) (${answering} of ${o.target} exist)`)
+  return parts.join('; ') || 'nothing is known to be missing: ask again'
+}
+
+/**
+ * Whether the machine a member is pinned to is gone: the cluster has no Node of that name (a 404), and has had none for `afterS` seconds (a machine that comes back registers its Node again within seconds, and a
+ * read that fails any other way says nothing). A machine that is only unreachable, rebooting or NotReady is still a Node; one whose platform label was removed is still a Node: neither is gone. The rule is the one the
+ * operator applies to a pageserver's kept machine (a deleted Node is the one way to say a machine is lost). `absentSince` is when the 404 was first seen in an unbroken run (ms), if it was.
+ */
+export function machineGone(o: { nodeStatus: number | null; absentSince?: number; now: number; afterS: number }): { gone: boolean; absentSince?: number } {
+  if (o.nodeStatus !== 404) return o.nodeStatus === null ? { gone: false, absentSince: o.absentSince } : { gone: false }
+  const since = o.absentSince ?? o.now
+  return { gone: o.now - since >= o.afterS * 1000, absentSince: since }
+}
+
 /** What an operator's decommission asks about each OTHER member when nothing answers: a lost-disk mark (its pod refused to start empty), whether its pod is Running on a Ready node, and whether it was still silent after a minute. */
 export interface MemberEvidence { lostMark: boolean; podRunningOnReadyNode: boolean; silentAfterWait: boolean }
 /** Silence is not evidence: a box reboot, or a blip on the control pod, silences every member. A total loss is shown only when each other member carries a lost-disk mark, or its pod is Running on a Ready node and is still silent after a minute. */
@@ -303,10 +439,15 @@ export function totalLossEvidence(others: MemberEvidence[]): boolean {
  * lost), or when the closing count for it says close (every timeline answered about, none lists it); otherwise refused with the counts, unless forced (which reports how many timelines still list it). A member whose machine is
  * rebooting looks lost for a minute; retiring it then would leave every timeline on two members of three with nothing to replace it.
  */
-export function decommissionDecision(o: { answers: boolean; othersAnswering: number; lossEvidenced: boolean; count: { todo: number; unknown: number; close: boolean } | null; force: boolean }): { allow: boolean; why: string } {
+export function decommissionDecision(o: { answers: boolean; othersAnswering: number; lossEvidenced: boolean; count: { todo: number; unknown: number; close: boolean } | null; force: boolean; goneMachine?: string }): { allow: boolean; why: string } {
   if (o.answers) return { allow: false, why: 'it answers' }
-  if (o.othersAnswering === 0 && o.lossEvidenced) return { allow: true, why: 'a total loss: no other member answers and each is shown lost' }
+  if (o.othersAnswering === 0 && o.lossEvidenced && !o.goneMachine) return { allow: true, why: 'a total loss: no other member answers and each is shown lost' }
   if (o.count?.close) return { allow: true, why: 'every timeline was answered about and none lists it' }
+  // a member known only to have lost its Node: its disk may be whole and hold the newest writes, which no surviving quorum is shown to hold (a closing count that says close is the way without force, and when every timeline was answered about by a surviving member the usual refusal stands: the replacement is moving them)
+  if (o.goneMachine && !(o.count && o.count.unknown === 0)) {
+    const m = `the disks on ${o.goneMachine} may still hold the newest writes: bring the machine back (its Node, and its label if it is a platform machine), or add force=1 to accept losing what was not uploaded`
+    return o.force ? { allow: true, why: `forced; ${m}` } : { allow: false, why: m }
+  }
   const c = o.othersAnswering === 0 ? 'nobody answers, which a reboot or a blip also causes, and the other members are not shown lost' : o.count ? `${o.count.todo} timelines still list it and ${o.count.unknown} were not answered about` : 'the timelines could not be read'
   if (o.force) return { allow: true, why: `forced; ${c}` }
   return { allow: false, why: `${c} (force=1 retires it anyway)` }
@@ -322,6 +463,30 @@ export interface Placement { nodeSelector: Record<string, string>; tolerations: 
 /** The placement a safekeeper on `node` carries: the keeper's (its label, that machine's taints tolerated) on a keeper machine, the platform's everywhere else. */
 export function placementFor(node: string, o: { keeperMachines: readonly string[]; platform: Placement; keeper: Placement }): Placement {
   return o.keeperMachines.includes(node) ? o.keeper : o.platform
+}
+/**
+ * Whether a pod template no longer carries the placement `want`: its nodeSelector (the pin to one machine aside) or its tolerations
+ * differ. A changed machine label or taint (the Platform's `machines`) is what makes one differ: the template made before it keeps the
+ * old one, and a pod made again from it cannot be placed on the machines. Read as the API server gives a template back: a toleration's
+ * empty value is left out, an operator left out is Equal, and the order of the tolerations is no difference.
+ */
+export function placementDiffers(spec: { nodeSelector?: Record<string, string>; tolerations?: object[] } | undefined, want: Placement): boolean {
+  const selector = (s: Record<string, string> | undefined) => JSON.stringify(Object.entries(s ?? {}).filter(([k]) => k !== 'kubernetes.io/hostname').sort(([a], [b]) => (a < b ? -1 : 1)))
+  const toleration = (t: any) => JSON.stringify([t.key ?? '', t.operator || 'Equal', t.value ?? '', t.effect ?? '', t.tolerationSeconds ?? null])
+  const tolerations = (ts: object[] | undefined) => JSON.stringify((ts ?? []).map(toleration).sort())
+  return selector(spec?.nodeSelector) !== selector(want.nodeSelector) || tolerations(spec?.tolerations) !== tolerations(want.tolerations)
+}
+/**
+ * The patch that gives a pod template the placement `want`, none when it has it (`placementDiffers`): its nodeSelector and its tolerations
+ * replaced whole, the pin to one machine kept when `pin` names it. One for the safekeepers' StatefulSets (the operator's) and the computes'
+ * Deployments (the control layer's), which are patched the same way.
+ */
+export function placementPatch(spec: { nodeSelector?: Record<string, string>; tolerations?: object[] } | undefined, want: Placement, pin?: string): object[] {
+  if (!placementDiffers(spec, want)) return []
+  return [
+    { op: 'add', path: '/spec/template/spec/nodeSelector', value: { ...want.nodeSelector, ...(pin ? { 'kubernetes.io/hostname': pin } : {}) } },
+    { op: 'add', path: '/spec/template/spec/tolerations', value: want.tolerations },
+  ]
 }
 /** A listed safekeeper with the machine its pod is on (null when it has no pod). */
 export interface MemberAt { id: number; scheduling_policy: string; machine: string | null; answers: boolean }
@@ -355,16 +520,20 @@ export function membersOffBox(members: MemberAt[], keeperMachines: readonly stri
   return members.filter((m) => !/^decom/i.test(String(m.scheduling_policy)) && m.machine !== null && keeperMachines.includes(m.machine)).length
 }
 
-/** An open replacement mark (`sk-replacement-<id>`, label `peat-sk-open`): the member it is for, when it was made (ms), and the machine a move was asked to put its replacement on (empty for a replacement of a lost member). */
-export interface ReplacementMark { id: number; at: number; moveTo: string }
 /**
- * The member whose replacement is open and must finish before `forId` may start or rerun one, or null. A job (a replacement or a move) starts only when no OTHER member's replacement is open anywhere in the cluster, not only
+ * An open replacement mark (`sk-replacement-<id>`, label `peat-sk-open`): the member it is for, when it was made (ms), the machine a move was asked to put its replacement on (empty for a replacement of a lost member), and whether it is
+ * `settled`: its job ended with its new member made and registered and nothing left to move except timelines nobody could be asked about (a total loss: nothing is on any member to move), so the mark stays only until a person retires the
+ * lost member and no longer holds back another member's replacement.
+ */
+export interface ReplacementMark { id: number; at: number; moveTo: string; settled?: boolean }
+/**
+ * The member whose replacement is open and must finish before `forId` may start or rerun one, or null (a settled mark finished its job and holds nobody back). A job (a replacement or a move) starts only when no OTHER member's replacement is open anywhere in the cluster, not only
  * on this pod: `skJob` is in memory, one per control layer pod, and two jobs that each computed the next id from a list read before the other registered would share one new member and could close one timeline on two
  * members (found in review). A member that already has its own mark is a RERUN: only an OLDER other mark blocks it (the oldest proceeds; the lowest id on a tie), so two leftover marks cannot block each other for ever.
  */
 export function otherReplacementOpen(marks: ReplacementMark[], forId: number): number | null {
   const mine = marks.find((m) => m.id === forId)
-  const blockers = marks.filter((m) => m.id !== forId && (!mine || m.at < mine.at || (m.at === mine.at && m.id < forId)))
+  const blockers = marks.filter((m) => m.id !== forId && !m.settled && (!mine || m.at < mine.at || (m.at === mine.at && m.id < forId)))
   return blockers.length ? blockers[0]!.id : null
 }
 
@@ -376,22 +545,28 @@ export function otherReplacementOpen(marks: ReplacementMark[], forId: number): n
 
 /** What one member said when asked about the timeline: it knows it (200), it answers and does not (404), or it did not answer (anything else). */
 export type TimelineProbe = 'knows' | 'unknown' | 'silent'
-export interface MemberProbe { id: number; active: boolean; probe: TimelineProbe }
+/** `retired` marks a member the timeline names itself that the storage controller no longer lists (a retirement removes its StatefulSet, so its pod goes within a minute). */
+export interface MemberProbe { id: number; active: boolean; probe: TimelineProbe; retired?: boolean }
+/** How long a refusal that waits on the control layer's own work asks the caller to wait before asking again, in seconds: a retired member's pod is removed, a missing member made, a replacement job ended, each within a pass or a few. */
+export const RECOVER_ASK_AGAIN_S = 30
 /** The storage controller picks a new timeline's members from the Active ones, three of distinct machines: fewer than this many that answer and are Active and a branch cannot be made. */
 export const RECOVER_MIN_MEMBERS = 3
 /**
  * Whether a database may be recovered: only when it is a primary, every member that is not decommissioned answered and none knows its timeline (a member that knows it means the database can start as it is, and a member that
  * is silent may hold it), at least three Active members answered, and no replacement is open (the storage controller could choose a dead Active member for the new timeline). It refuses when it is not needed.
  */
-export function recoverDecision(o: { mode: string; probes: MemberProbe[]; replacementOpen: string | null }): { allow: boolean; why: string } {
+export function recoverDecision(o: { mode: string; probes: MemberProbe[]; replacementOpen: string | null; waitingFor?: string }): { allow: boolean; why: string; retryAfterS?: number } {
   if (o.mode !== 'primary') return { allow: false, why: 'it is a replica: recover its primary, and the replica follows' }
   const knows = o.probes.filter((p) => p.probe === 'knows').map((p) => p.id)
   if (knows.length) return { allow: false, why: `safekeeper ${knows.join(', ')} still knows its timeline: nothing to recover (a start of the database retries on its own)` }
   const silent = o.probes.filter((p) => p.probe === 'silent').map((p) => p.id)
-  if (silent.length) return { allow: false, why: `safekeeper ${silent.join(', ')} does not answer: it may hold the timeline, so it is not known to be lost` }
+  // a retired member whose pod is still there is a pod being removed (the retirement removes its StatefulSet), not a member that may hold the timeline: the call is asked again in a moment
+  const going = silent.filter((id) => o.probes.find((p) => p.id === id)?.retired)
+  if (silent.length && going.length === silent.length) return { allow: false, why: `safekeeper ${going.join(', ')} was retired and its pod is not gone yet (the retirement removes it within a minute): ask again in about ${RECOVER_ASK_AGAIN_S} s`, retryAfterS: RECOVER_ASK_AGAIN_S }
+  if (silent.length) return { allow: false, why: `safekeeper ${silent.join(', ')} does not answer: it may hold the timeline, so it is not known to be lost${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}` }
   const active = o.probes.filter((p) => p.active).length
-  if (active < RECOVER_MIN_MEMBERS) return { allow: false, why: `${active} Active safekeepers answer and a new timeline needs ${RECOVER_MIN_MEMBERS} (a total loss is followed by the control layer's seeding: wait for it)` }
-  if (o.replacementOpen) return { allow: false, why: `a safekeeper replacement is open: ${o.replacementOpen}` }
+  if (active < RECOVER_MIN_MEMBERS) return { allow: false, why: `${active} Active safekeepers answer and a new timeline needs ${RECOVER_MIN_MEMBERS} (the control layer makes the missing members)${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}. Ask again in about ${RECOVER_ASK_AGAIN_S} s`, retryAfterS: RECOVER_ASK_AGAIN_S }
+  if (o.replacementOpen) return { allow: false, why: `a safekeeper replacement is open: ${o.replacementOpen}${o.waitingFor ? `. Waiting for: ${o.waitingFor}` : ''}. Ask again in about ${RECOVER_ASK_AGAIN_S} s`, retryAfterS: RECOVER_ASK_AGAIN_S }
   return { allow: true, why: 'no safekeeper knows its timeline and three Active ones answer' }
 }
 
@@ -405,17 +580,81 @@ export function lsnValue(t: string | null | undefined): bigint | null {
 export interface PageserverTimeline { remote_consistent_lsn?: string; remote_consistent_lsn_visible?: string; last_record_lsn?: string; ancestor_lsn?: string | null }
 /**
  * Where the new timeline branches off the old: the pageserver's last UPLOADED record (`remote_consistent_lsn_visible`, which has no gap on an idle timeline; else `remote_consistent_lsn`), never `last_record_lsn`: what the
- * pageserver holds only in memory is lost if it restarts, and the safekeepers that would replay it are gone. `unuploadedBytes` is how far the pageserver's last record is ahead of it (what a wait for the pageserver's own
- * flush, up to the checkpoint timeout, would still save); the position must not be behind the timeline's own branch point (the pageserver refuses a branch there).
+ * pageserver holds only in memory is lost if it restarts, and the safekeepers that would replay it are gone. `heldBytes` is how far the pageserver's last record is ahead of it: a real number, and only a floor for the loss (a
+ * wait for the pageserver's own flush, up to the checkpoint timeout, would still save it). It is 0 on a pageserver that was just attached from the store, which holds nothing past the upload because it lost whatever it had, not
+ * because nothing was written: 0 never means nothing was lost (`recoveryLoss`). The position must not be behind the timeline's own branch point (the pageserver refuses a branch there).
  */
-export function recoveryPoint(info: PageserverTimeline): { ok: true; lsn: string; unuploadedBytes: number } | { ok: false; why: string } {
+export function recoveryPoint(info: PageserverTimeline): { ok: true; lsn: string; heldBytes: number } | { ok: false; why: string } {
   const usable = [info.remote_consistent_lsn_visible, info.remote_consistent_lsn].find((x) => { const v = lsnValue(x); return v !== null && v > 0n })
   if (!usable) return { ok: false, why: 'the pageserver reports no uploaded position for the timeline (remote_consistent_lsn is 0/0 or missing)' }
   const at = lsnValue(usable)!
   const branch = lsnValue(info.ancestor_lsn)
   if (branch !== null && at < branch) return { ok: false, why: `the uploaded position ${usable} is behind the timeline's branch point ${info.ancestor_lsn}` }
   const last = lsnValue(info.last_record_lsn)
-  return { ok: true, lsn: usable, unuploadedBytes: last !== null && last > at ? Number(last - at) : 0 }
+  return { ok: true, lsn: usable, heldBytes: last !== null && last > at ? Number(last - at) : 0 }
+}
+
+/** The moment the pageserver's `get_timestamp_of_lsn` names (a JSON string in RFC 3339), or null when it names none (a 412 for a position before the first commit, an error, a timeout, anything that is not a date). */
+export function readReachesAt(answer: unknown): string | null {
+  if (typeof answer !== 'string' || answer === '' || Number.isNaN(Date.parse(answer))) return null
+  return answer
+}
+
+/**
+ * What a recovery tells about what it loses. The recovered data is the pageserver's last upload to the store; everything written after it is gone, and how much that was can never be known here: the pageserver that lost
+ * its disk does not know what it held, and the safekeepers that would are gone. So the amount is never given as a number that could read as "nothing" (the answer once said `unuploadedBytes: 0` while 31 to 46 s of
+ * acknowledged writes were lost). `atLeastBytes` is given only when the pageserver still held something past its upload (a real number, and a floor); `reachesAt` is the last commit's moment when the store can tell it.
+ */
+export interface RecoveryLoss { amount: 'unknown'; atLeastBytes?: number; note: string }
+/** How far the pageserver's last record is ahead of `at` (a position the recovery branches at), 0 when it is not. */
+export function bytesPast(last: string | null | undefined, at: string): number {
+  const l = lsnValue(last), a = lsnValue(at)
+  return l !== null && a !== null && l > a ? Number(l - a) : 0
+}
+/** `saveable`: a dry answer for a recovery that has not begun, where the position is still the pageserver's last upload and a later upload would move it. A recovery that resumes from its mark has its position fixed. */
+export function recoveryLoss(point: { lsn: string; heldBytes: number }, reachesAt: string | null, saveable: boolean): RecoveryLoss {
+  const to = reachesAt ? `the last commit at ${reachesAt} (log position ${point.lsn})` : `log position ${point.lsn} (the store could not tell the moment of it)`
+  const held = point.heldBytes > 0
+    ? ` At least ${point.heldBytes} bytes were still held in the pageserver's memory past it${saveable ? `; asking again after the pageserver's next upload (within the checkpoint timeout) would save them` : ''}.`
+    : ''
+  return {
+    amount: 'unknown',
+    ...(held ? { atLeastBytes: point.heldBytes } : {}),
+    note: `The recovered data reaches ${to}. Everything written after that is lost, and how much that is cannot be known: a pageserver that lost its disk does not know what it held, and the safekeepers that would are gone.${held}`,
+  }
+}
+
+/** How long a call that needs the storage controller is asked again when it did not answer. */
+export const CONTROLLER_ASK_AGAIN_S = 30
+/** How long a call waits for the storage controller's list before it refuses (a controller that is down hangs the ask for the full minute of `storcon`). */
+export const CONTROLLER_ASK_MS = 5000
+/** The refusal of a call that reads the storage controller's list of safekeepers first, when the list did not come (no answer, or an answer that is not a list): it changes nothing, says what it waits for, and when to ask again. */
+export function controllerWait(answer: { status: number; json: unknown } | null): { allow: true; list: any[] } | { allow: false; why: string; waitingFor: string; retryAfterS: number } {
+  if (answer && answer.status === 200 && Array.isArray(answer.json)) return { allow: true, list: answer.json }
+  const seen = answer ? `it answered ${answer.status}` : `it gave no answer: the connection was refused, or nothing came within ${CONTROLLER_ASK_MS / 1000} s`
+  return { allow: false, waitingFor: 'the storage controller to answer', retryAfterS: CONTROLLER_ASK_AGAIN_S, why: `the storage controller is not back (${seen}); nothing was changed. Waiting for: the storage controller to answer. Ask again in about ${CONTROLLER_ASK_AGAIN_S} s` }
+}
+
+/** What `pickNode` says when no machine can take a replacement: the retirement's refusal tells the person to label one. */
+export const NO_REPLACEMENT_MACHINE = 'no machine without another member of the set is alive'
+/**
+ * Whether a member whose machine is gone may be retired now. Retiring it before its replacement runs leaves, with the last member of a set, no StatefulSet, and then the control layer SEEDS three new members on the
+ * machines its own settings (`SAFEKEEPER_SEED`) still name, which is the one that is gone: they stay Pending, and the operator's step that would correct the settings waits for every piece to be ready. So a member whose
+ * Node is gone (read now, or marked `sk-nodegone-<id>`) is refused, with or without `force=1`, until the replacement made for it is Ready, and the refusal says what it waits for. It never refuses a member that answers
+ * (a machine that came back), one whose Node exists (a disk that died: `sk-lost`), or one with no pod (a lost cluster's old members, which have no StatefulSet and must be retired before any new member exists).
+ */
+export function retirementWait(o: { id: number; machineGone: boolean; replacement: { newId: number; ready: boolean } | null; lastJobNote?: string }): { allow: true } | { allow: false; why: string; waitingFor: string; retryAfterS: number } {
+  if (!o.machineGone || o.replacement?.ready) return { allow: true }
+  const noMachine = !o.replacement && (o.lastJobNote ?? '').includes(NO_REPLACEMENT_MACHINE)
+  const waitingFor = o.replacement
+    ? `the replacement of safekeeper ${o.id}, member ${o.replacement.newId}, to be Ready`
+    : noMachine
+      ? 'a machine that can take the replacement: label one that holds no other member (kubectl label node <machine> peat.zabaca.com/machine=true)'
+      : `the control layer to make the replacement of safekeeper ${o.id} (it starts about a minute after the machine's Node is gone, one member at a time)`
+  return {
+    allow: false, waitingFor, retryAfterS: CONTROLLER_ASK_AGAIN_S,
+    why: `its machine is gone and its replacement does not run yet; retiring it now would leave the control layer to seed new members on the gone machine, where they stay Pending, and nothing was changed. Waiting for: ${waitingFor}. Ask again in about ${CONTROLLER_ASK_AGAIN_S} s`,
+  }
 }
 
 /** A database's record as far as the recovery reads it. */
@@ -531,6 +770,61 @@ export function certNeedsReload(o: { notBeforeMs: number; startedAtMs: number; n
   return o.reloadedFor !== o.serial
 }
 
+// ---- the machines' probes: which platform machine is declared dead
+
+/**
+ * How many seconds beyond the lease's own this control layer pod waits before it contends for the lease: none when no machine is preferred
+ * (the default) or when this pod is on the preferred one, `waitS` on any other. So the preferred pod's contention comes first when the lease
+ * is missing or its holder has gone; a pod that holds the lease renews it at once, whoever it is, and is never handed over by this.
+ */
+export function leaseWaitS(preferred: string, own: string, waitS: number): number {
+  return preferred && own !== preferred ? waitS : 0
+}
+
+/** What a round of probes keeps of one machine: the answers in a row, and for a platform machine whether it is declared dead. */
+export interface Probed { fails: number; oks: number }
+export interface ProbedPlatform extends Probed { dead: boolean }
+/** A witness also keeps whether it is down (`DEAD_AFTER` failed rounds in a row), for the log and the metric: it is never declared dead. */
+export interface ProbedWitness extends Probed { down: boolean }
+/**
+ * One round of the kubelet probes. `answers` are each machine's answer of this round, the platform's and the witnesses' (the machines
+ * outside the platform's that the control layer also probes: a keeper's outside machine, the controller's), in the order of the lists.
+ * A platform machine is declared dead after `deadAfter` failed rounds in a row, unless half or more of the machines fail at once
+ * ("everything is down" is more likely this program's own network than every machine). That rule is read twice and either reading
+ * lets the declaration through: over the platform's machines alone (as it was before witnesses), or over all the machines probed, the
+ * witnesses too. So a witness can only help: with two platform machines and two witnesses that answer, one lost machine is declared
+ * (it is one of four, where it is half of two); a witness that is down never stops a declaration the platform's machines alone allow
+ * (three platform machines, one lost, the keeper machine off). **A failed round counts toward a declaration only in a round where one is allowed**: in a round where half or more fail together the failure counts start again, so when a total cut heals unevenly the machine that is still failing is declared after its own `deadAfter` rounds from then, not at once on the rounds counted during the cut. A witness is never declared dead and so never tainted. **A pod that is not on a platform machine** (`offPlatform`: the control layer on machines of its own, `control.outside`)
+ * counts the witnesses only while at least one platform machine answers it. A witness answers such a pod when the witness is on the pod's own
+ * side of a cut, which is exactly when every platform machine would fail from where the pod stands; so with no platform machine answering, the
+ * rule is read over the platform's machines alone and a total cut declares none. With one answering the pod is not cut off, and the witnesses
+ * count as for any pod: a platform of two machines with one lost, and the keepers' and the controller's machines answering, declares the lost one
+ * (one of four, not half of two). The witnesses are probed and told when they stop answering either way. The states are updated in
+ * place; the machines newly declared dead and the ones that answer again, and the witnesses newly down and answering again, are
+ * returned, for the log and the taint.
+ */
+export function judgeProbes<P extends ProbedPlatform, W extends ProbedWitness>(platform: P[], witnesses: W[], answers: { platform: boolean[]; witnesses: boolean[] }, deadAfter: number, offPlatform = false): { declared: P[]; recovered: P[]; witnessesDown: W[]; witnessesUp: W[] } {
+  const failingPlatform = answers.platform.filter((a) => !a).length
+  const failingAll = failingPlatform + answers.witnesses.filter((a) => !a).length
+  const witnessesCount = !offPlatform || failingPlatform < platform.length
+  const allowed = failingPlatform * 2 < platform.length || (witnessesCount && failingAll * 2 < platform.length + witnesses.length)
+  const witnessesDown: W[] = [], witnessesUp: W[] = []
+  witnesses.forEach((w, i) => {
+    if (answers.witnesses[i]) { w.fails = 0; w.oks++ } else { w.oks = 0; w.fails++ }
+    if (!w.down && w.fails >= deadAfter) { w.down = true; witnessesDown.push(w) }
+    else if (w.down && w.oks >= deadAfter) { w.down = false; witnessesUp.push(w) }
+  })
+  const declared: P[] = [], recovered: P[] = []
+  platform.forEach((s, i) => {
+    // a failure counts toward a declaration only in a round in which one is allowed: in a round that is not (the machines failing together are half or more) the count starts again, so
+    // that a cut that heals unevenly does not declare the machine that is still failing at once, on a count made while every machine failed
+    if (answers.platform[i]) { s.fails = 0; s.oks++ } else { s.oks = 0; s.fails = allowed ? s.fails + 1 : 0 }
+    if (!s.dead && s.fails >= deadAfter && allowed) { s.dead = true; declared.push(s) }
+    else if (s.dead && s.oks >= deadAfter) { s.dead = false; recovered.push(s) }
+  })
+  return { declared, recovered, witnessesDown, witnessesUp }
+}
+
 // ---- the control layer's memory (2026-11-21: every control pod grew about 10 MiB an hour until the follower was OOM-killed at 256 MiB)
 /**
  * Whether `host:port` accepts a TCP connection within `ms`: the probe of each machine's kubelet port (every `PROBE_EVERY_MS`, a few a second for the life of the pod) and of each compute's Postgres port.
@@ -574,6 +868,85 @@ export function placementVerdict(pod: any | null | undefined): PlacementVerdict 
   const c = (pod.status?.conditions ?? []).find((x: any) => x?.type === 'PodScheduled' && x?.status === 'False' && x?.reason === 'Unschedulable')
   if (!c) return { kind: 'waiting' }
   return { kind: 'refused', reason: String(c.message ?? 'the scheduler found no machine for it').replace(/\s+/g, ' ').trim().slice(0, 300) }
+}
+
+/**
+ * Whether the scheduler refused the pod for want of memory: its Unschedulable message says memory is insufficient. The same reason also covers a taint, an affinity rule or too little CPU,
+ * which a smaller memory step cannot help; only this is a reason to take a step down.
+ */
+export const refusedForMemory = (pod: any | null | undefined): boolean => {
+  const v = placementVerdict(pod)
+  return v.kind === 'refused' && /insufficient memory/i.test(v.reason)
+}
+
+/**
+ * The Deployment of a compute's pod when the pod is refused where that Deployment has an older placement than the machines now have, else null: the scheduler says it cannot place the pod, and `placementOps` (the patch
+ * that gives the Deployment the placement of now) is not empty for it. A machine taint that evicts (NoExecute) makes this of every awake compute at once, and each pod made again from the old template would be
+ * unplaceable for as long as the control layer waits before it replaces a stuck pod; replaced now, with the Deployment brought current first (`replaceInOrder`), it is made again where it can run. Only that case: a pod
+ * refused by a Deployment that has the placement of now (no room on the machines) is not, and is not replaced over and over. The Deployment is read only for a pod the scheduler has refused, since the loop that asks
+ * runs over every compute every few seconds.
+ */
+export async function deploymentWithOldPlacement(pod: any, readDeployment: () => Promise<any | null>, placementOps: (deployment: any) => object[]): Promise<any | null> {
+  if (placementVerdict(pod).kind !== 'refused') return null
+  const deployment = await readDeployment()
+  return deployment && placementOps(deployment).length > 0 ? deployment : null
+}
+
+/**
+ * Whether a compute pod's replacement may bring its Deployment's placement current: the pod is the Deployment's sole pod, the one it is
+ * running. A pod counts as one the Deployment runs when it is owned (its ReplicaSet made it), not on its way out, and not ended (phase
+ * Failed, Succeeded or Unknown, reason Evicted or lost); `podsOfCompute` is every pod of that compute, the pod itself listed or not. (This
+ * is not `livePod`'s sense, the newest pod not terminating.) Patching a Deployment's template rolls the pod its ReplicaSet has now, so when
+ * the pod being replaced is an ended leftover, one terminating on a dead machine, or a bare pod, the ReplicaSet has usually already made the
+ * pod that serves, and a patch would restart a database that is serving a second time; the pod is only deleted then, and its Deployment is
+ * left to the path that owns it (the at-once replacement or the stuck one brings it current if its own pod cannot be placed).
+ */
+export function soleDeploymentPod(pod: any, podsOfCompute: any[]): boolean {
+  const runs = (p: any) => !p?.metadata?.deletionTimestamp && Boolean(p?.metadata?.ownerReferences?.length) && !['Failed', 'Succeeded', 'Unknown'].includes(p?.status?.phase) && !['Evicted', 'NodeLost'].includes(p?.status?.reason)
+  return runs(pod) && !podsOfCompute.some((p) => p?.metadata?.uid !== pod?.metadata?.uid && runs(p))
+}
+
+/**
+ * Gives a Deployment the placement of now (`patch` with `placementOps`, none when it has it). Whether it is current: false when there is no
+ * Deployment to read, or when it has an older placement and `mayPatch` says no (asked only then: it reads the compute's pods); a refused
+ * patch throws.
+ */
+export async function givePlacement(deployment: any | null, placementOps: (deployment: any) => object[], patch: (ops: object[]) => Promise<void>, mayPatch: () => Promise<boolean> = async () => true): Promise<boolean> {
+  if (!deployment) return false
+  const ops = placementOps(deployment)
+  if (ops.length === 0) return true
+  if (!(await mayPatch())) return false
+  await patch(ops)
+  return true
+}
+
+/**
+ * A compute pod's replacement, in its order: the spec it will read refreshed, its Deployment given the placement of now (so the pod made next can be placed), the pod deleted. A step that fails is logged and the next is
+ * done, as it always was, except where `placementRequired` (the at-once replacement of a pod refused for its Deployment's placement): then a Deployment that could not be brought current ends it with the pod kept, since
+ * the pod made next would be refused as this one is. Whether the pod was deleted; `replaceAtOnce` says what a kept pod then waits for.
+ */
+export async function replaceInOrder(a: { name: string; log: (line: string) => void; placementRequired: boolean; refresh: () => Promise<void>; place: () => Promise<boolean>; remove: () => Promise<void> }): Promise<boolean> {
+  await a.refresh().catch((e) => a.log(`refresh spec ${a.name}: ${e}`))
+  const placed = await a.place().catch((e) => { a.log(`place compute-${a.name}: ${e}`); return false })
+  if (!placed && a.placementRequired) return false
+  await a.remove()
+  return true
+}
+
+/**
+ * The at-once replacement of one compute pod (reconcileComputes calls it at every look at every pod, ahead of the ordinary checks). `deleted`: the pod was refused for its Deployment's old placement and was replaced; that is its end.
+ * `kept`: it was refused so, but the Deployment could not be brought current (`replace` says it deleted nothing); the pod's uid is put in `refusedUids`. `not this case`: anything else, with nothing read for a pod that is
+ * not refused, and for a pod in `refusedUids` nothing read or patched again. A kept pod is left to the ordinary checks, so the stuck one replaces it once it is older than STUCK_S, as it did before the at-once path
+ * existed (and deletes whatever the patch does); a refused patch costs one attempt per pod, not one per look. `refusedUids` is the caller's to forget the uids of pods that are gone.
+ */
+export async function replaceAtOnce(pod: any, refusedUids: Set<string>, readDeployment: () => Promise<any | null>, placementOps: (deployment: any) => object[], replace: (deployment: any) => Promise<boolean>): Promise<'deleted' | 'kept' | 'not this case'> {
+  const uid = String(pod?.metadata?.uid ?? '')
+  if (refusedUids.has(uid)) return 'not this case'
+  const deployment = await deploymentWithOldPlacement(pod, readDeployment, placementOps)
+  if (!deployment) return 'not this case'
+  if (await replace(deployment)) return 'deleted'
+  refusedUids.add(uid)
+  return 'kept'
 }
 
 /**

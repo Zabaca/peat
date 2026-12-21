@@ -3,7 +3,7 @@
 This is the path from an empty Kubernetes cluster to a Postgres database you can connect to. It is a few minutes of typing and a wait for images to pull. To see Peat work before you give it a cluster, run the two-minute laptop trial in the [README](../README.md#quickstart)
 first.
 
-Every command below names `release-2026-11-29.2`. Newer releases are listed at
+Every command below names `release-2026-12-21`. Newer releases are listed at
 [github.com/Zabaca/peat/releases](https://github.com/Zabaca/peat/releases); use one name throughout.
 
 ## Before you start
@@ -11,7 +11,7 @@ Every command below names `release-2026-11-29.2`. Newer releases are listed at
 | You need | Detail |
 |---|---|
 | A Kubernetes cluster, 1.30 or newer | Tested on 1.30 and 1.34. amd64 or arm64. IPv6-only clusters are not supported yet. |
-| Three machines (nodes) for Peat | Each keeps data on a local directory (`/var/lib/peat` by default, which Peat makes) or on a storage class you name. Three is the fewest that survives the loss of one ([why](how-it-works.md#why-three-machines)). One machine is enough for a trial. |
+| Three machines (nodes) for Peat | Each keeps data on a local directory (`/var/lib/peat` by default, which Peat makes) or on a storage class you name. Three is the fewest that survives the loss of one ([why](how-it-works.md#why-three-machines)). One machine is enough for a trial. Two also do when a keeper and the storage controller run on machines outside them ([why](how-it-works.md#why-three-machines)). |
 | An S3-compatible bucket and a key for it | Made by you, before the install. AWS S3, Cloudflare R2, MinIO and others work. This is where the databases' data lives for good. |
 | `kubectl` with cluster-admin rights | The install file makes namespaces, object kinds and admission rules. |
 | `psql`, or any Postgres client | To connect at the end. |
@@ -24,7 +24,7 @@ its own unless you name a cert-manager issuer.
 ## 1. Install the operator
 
 ```sh
-kubectl apply --server-side -f https://github.com/Zabaca/peat/releases/download/release-2026-11-29.2/peat.yaml
+kubectl apply --server-side -f https://github.com/Zabaca/peat/releases/download/release-2026-12-21/peat.yaml
 ```
 
 This makes Peat's two object kinds, `Platform` and `Database`, four namespaces (`peat`, `peat-compute`, `peat-gateway`, `peat-db`) and the
@@ -39,7 +39,7 @@ kubectl get crd platforms.peat.zabaca.com databases.peat.zabaca.com
 `kubectl` is enough for everything here, but the `peat` command is shorter. Each release carries it as one file for Linux and macOS:
 
 ```sh
-curl -fsSL -o peat https://github.com/Zabaca/peat/releases/download/release-2026-11-29.2/peat-linux-x64
+curl -fsSL -o peat https://github.com/Zabaca/peat/releases/download/release-2026-12-21/peat-linux-x64
 chmod +x peat && sudo mv peat /usr/local/bin/
 ```
 
@@ -65,7 +65,7 @@ kubectl -n peat create secret generic peat-store \
 **For a trial without a bucket,** make a MinIO in the cluster and use its key:
 
 ```sh
-kubectl apply -f https://raw.githubusercontent.com/Zabaca/peat/release-2026-11-29.2/control/examples/minio.yaml
+kubectl apply -f https://raw.githubusercontent.com/Zabaca/peat/release-2026-12-21/control/examples/minio.yaml
 kubectl -n peat create secret generic peat-store \
   --from-literal=AWS_ACCESS_KEY_ID=peat-try --from-literal=AWS_SECRET_ACCESS_KEY=peat-try-secret
 ```
@@ -80,7 +80,7 @@ kind: Platform
 metadata:
   name: peat
 spec:
-  release: release-2026-11-29.2
+  release: release-2026-12-21
   objectStore:
     endpoint: https://s3.example.com   # your store's address
     region: us-east-1                  # its region
@@ -98,7 +98,7 @@ Leave the `gateways` block out if databases are only used from inside the cluste
 step 3:
 
 ```sh
-curl -fsSL -o platform.yaml https://raw.githubusercontent.com/Zabaca/peat/release-2026-11-29.2/control/examples/trial.yaml
+curl -fsSL -o platform.yaml https://raw.githubusercontent.com/Zabaca/peat/release-2026-12-21/control/examples/trial.yaml
 ```
 
 Apply it and watch:

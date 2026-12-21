@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DEFAULT_NAMES, GROUP, fromEnv, frontDoor, placement, toEnv } from '../src/names'
+import { DEFAULT_NAMES, GROUP, computePlacement, fromEnv, frontDoor, patienceSettings, placement, stayOnLostMachine, toEnv } from '../src/names'
+import { settingsStamp } from '../src/rollover'
 import {
   DEFAULT_PG_VERSION,
   SAFEKEEPER_RESOURCES,
@@ -11,9 +13,11 @@ import {
   certNeedsReload,
   closeDecision,
   computeImageFor,
+  deploymentWithOldPlacement,
   decommissionDecision,
   formatSeedGroup,
   isPullTimelineFailure,
+  judgeProbes,
   keeperNodeProblem,
   keeperReplacementVerdict,
   memoryGauges,
@@ -22,12 +26,18 @@ import {
   neverWritten,
   nodeDrainState,
   nodeFillState,
+  soleDeploymentPod,
   otherReplacementOpen,
   parseSeedGroup,
   pgVersionOf,
+  placementDiffers,
   placementFor,
+  placementPatch,
   placementVerdict,
+  givePlacement,
   reopenDecision,
+  replaceAtOnce,
+  replaceInOrder,
   replaceDecision,
   replacementMachines,
   replacementPool,
@@ -55,6 +65,7 @@ import {
   type ShardLocations,
 } from '../src/storage-spec'
 import { CONTROL_FILES, controlImports, controlSource } from './control-source'
+import { LFC_PATH } from '../src/lfc'
 
 // The control layer's program (src/control.ts) and its pure decisions (src/storage-spec.ts). The decisions are judged with literal rows;
 // what the program does with them runs only against a cluster, so what is pinned for it here is what its source shows: the order of its
@@ -72,7 +83,7 @@ const baseOptions: SafekeeperOptions = {
   image: 'storage:test',
   namespace: DEFAULT_NAMES.namespace,
   controlUrl: 'http://peat-control.peat.svc:8080',
-  remote: { endpoint: 'https://store.example', bucket: 'peat-safekeeper', region: 'auto', prefix: 'safekeeper' },
+  remote: { endpoint: 'https://store.example', bucket: 'peat-safekeeper', region: 'auto', prefix: 'safekeeper', uploads: { concurrency: 4 } },
   secrets: { store: 'peat-store-safekeeper', auth: 'peat-auth-public', tokens: 'peat-safekeeper-tokens' },
   placement: placement(DEFAULT_NAMES),
   volumeRoot: '/var/lib/peat/safekeeper',
@@ -102,6 +113,45 @@ describe('the names and settings the program reads', () => {
     expect(placement(DEFAULT_NAMES).tolerations).toEqual([])
     expect(() => fromEnv({ MACHINE_LABEL: 'no-equals' })).toThrow(/key=value/)
     expect(() => fromEnv({ MACHINE_TAINT: 'a=b' })).toThrow(/key=value:Effect/)
+  })
+
+  test('the patience for a machine that is lost from sight: from the environment, short unless it says unlimited, a word it does not know refused, and round-tripped', () => {
+    expect(DEFAULT_NAMES.unreachablePatience).toBe('short')
+    const unlimited = { ...DEFAULT_NAMES, unreachablePatience: 'unlimited' as const }
+    expect(fromEnv(Object.fromEntries(toEnv(unlimited).map((e) => [e.name, e.value])))).toEqual(unlimited)
+    expect(fromEnv({ UNREACHABLE_PATIENCE: '' })).toEqual(DEFAULT_NAMES)
+    // short is the default and is not written, so a platform that stays short hands its pieces the environment it always did
+    expect(toEnv(DEFAULT_NAMES).map((e) => e.name)).not.toContain('UNREACHABLE_PATIENCE')
+    expect(toEnv(unlimited).find((e) => e.name === 'UNREACHABLE_PATIENCE')?.value).toBe('unlimited')
+    expect(() => fromEnv({ UNREACHABLE_PATIENCE: '30s' })).toThrow(/unlimited or short/)
+  })
+  test('unlimited: the pods of the platform\'s machines tolerate an unreachable or not-ready machine with no seconds, once each; short adds nothing there and the compute leaves after 5 s', () => {
+    const unlimited = { ...DEFAULT_NAMES, unreachablePatience: 'unlimited' as const }
+    const pair = (seconds?: number): any[] => ['node.kubernetes.io/unreachable', 'node.kubernetes.io/not-ready'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute', ...(seconds === undefined ? {} : { tolerationSeconds: seconds }) }))
+    expect(placement(unlimited).tolerations).toEqual(pair())
+    expect(placement(DEFAULT_NAMES).tolerations).toEqual([])
+    const tainted = { ...unlimited, machineTaint: { key: 'example.com/dedicated', value: 'peat', effect: 'NoSchedule' as const } }
+    expect(placement(tainted).tolerations).toEqual([{ key: 'example.com/dedicated', operator: 'Equal', value: 'peat', effect: 'NoSchedule' }, ...pair()])
+    expect(computePlacement(unlimited).tolerations).toEqual(pair())
+    expect(computePlacement(DEFAULT_NAMES).tolerations).toEqual(pair(5))
+    expect(computePlacement(tainted).tolerations).toEqual(placement(tainted).tolerations)
+    expect(stayOnLostMachine(DEFAULT_NAMES)).toEqual([])
+  })
+  test('a compute whose pod was made before the patience was unlimited is stale (it is rolled warm, as for any setting); a platform that stays short has the stamp it had', () => {
+    const stamp = (n: typeof DEFAULT_NAMES) => settingsStamp({ steps: 'a', ...patienceSettings(n) })
+    expect(patienceSettings(DEFAULT_NAMES)).toEqual({})
+    expect(stamp({ ...DEFAULT_NAMES, unreachablePatience: 'unlimited' })).not.toBe(stamp(DEFAULT_NAMES))
+    expect(stamp(DEFAULT_NAMES)).toBe(settingsStamp({ steps: 'a' }))
+  })
+  test('a template made before the patience was unlimited no longer carries the placement of now: the upgrade patches it and restarts the pod once', () => {
+    const before = placement(DEFAULT_NAMES)
+    const now = placement({ ...DEFAULT_NAMES, unreachablePatience: 'unlimited' })
+    const made = safekeeperStatefulSet({ ...baseOptions, placement: before }).spec.template.spec
+    expect(placementDiffers(made, now)).toBe(true)
+    expect(placementPatch(made, now, 'machine-2').find((o: any) => o.path === '/spec/template/spec/tolerations')).toMatchObject({ value: now.tolerations })
+    expect(placementDiffers(safekeeperStatefulSet({ ...baseOptions, placement: now }).spec.template.spec, now)).toBe(false)
+    // 5 s is not unlimited, and the API server's way of giving a toleration back changes neither
+    expect(placementDiffers({ nodeSelector: now.nodeSelector, tolerations: placement(DEFAULT_NAMES).tolerations.concat([{ key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 }, { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 }]) }, now)).toBe(true)
   })
 
   test('the machine label is compared with its value, never with a literal true, wherever the program reads or selects machines', () => {
@@ -140,7 +190,7 @@ describe('the names and settings the program reads', () => {
       const specifiers = [...src(f).matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]!)
       // a file of src/control/ reaches the folder's shared modules one level up, and the program's other files beside it
       const own = CONTROL_FILES.filter((x) => x.startsWith('control/')).map((x) => x.slice('control/'.length, -3))
-      for (const s0 of specifiers) { const s = f.startsWith('control/') ? s0.replace(/^\.\.\//, './') : s0; if ((f.startsWith('control/') && s0.startsWith('./') && own.includes(s0.slice(2))) || (f === 'control.ts' && s0.startsWith('./control/') && own.includes(s0.slice('./control/'.length)))) continue; expect(s.startsWith('node:') || ['./storage-spec', './names', './operator/keys', './databases', './records', './quiet-hours', './move', './exec', './api/schema', './usage'].includes(s), `${f}: ${s}`).toBe(true) }
+      for (const s0 of specifiers) { const s = f.startsWith('control/') ? s0.replace(/^\.\.\//, './') : s0; if ((f.startsWith('control/') && s0.startsWith('./') && own.includes(s0.slice(2))) || (f === 'control.ts' && s0.startsWith('./control/') && own.includes(s0.slice('./control/'.length)))) continue; expect(s.startsWith('node:') || ['./storage-spec', './names', './operator/keys', './databases', './records', './quiet-hours', './move', './exec', './api/schema', './usage', './steps', './rollover', './lfc', './pooling', './records-copy'].includes(s), `${f}: ${s}`).toBe(true) }
     }
   })
 })
@@ -149,13 +199,14 @@ describe('what the control layer makes, and what its account must be granted', (
   test('the objects it makes carry only its own labels: a label copied from elsewhere could make another tool prune them', () => {
     const keys = [...control.matchAll(/labels: \{([^}]*)\}/g)].flatMap((m) => [...m[1]!.matchAll(/(?:'([^']+)'|\b([a-z][\w-]*))\s*:/g)].map((k) => k[1] ?? k[2]!))
     expect(keys.length).toBeGreaterThan(8)
-    for (const k of keys) expect(['app', 'compute', 'tenant', 'peat-port', 'peat-record', 'peat-compute-spec', 'peat-compute-deploy', 'peat-pg', 'peat-db-cert', 'peat-route', 'peat-sk', 'peat-sk-lost', 'peat-sk-open', 'peat-sk-keeper-tried', 'peat-recovered', 'peat-sk-replacement', 'peat-held', 'peat-superseded'], k).toContain(k)
+    for (const k of keys) expect(['app', 'compute', 'tenant', 'peat-port', 'peat-record', 'peat-compute-spec', 'peat-lfc-state', 'peat-compute-deploy', 'peat-pg', 'peat-db-cert', 'peat-route', 'peat-sk', 'peat-sk-lost', 'peat-sk-nodegone', 'peat-sk-open', 'peat-sk-keeper-tried', 'peat-recovered', 'peat-sk-replacement', 'peat-held', 'peat-superseded', 'peat-pooled'], k).toContain(k)
   })
 
   // What the account needs, per namespace, read from the program's calls: the operator's Roles grant exactly this (judged with them).
   const NEEDS: Record<string, { group: string; resource: string; verbs: string[] }[]> = {
     NS: [
-      { group: '', resource: 'pods', verbs: ['get', 'list', 'delete'] },
+      // patch: only with control.outside, for the acting pod's label (the operator grants it then alone: render.test.ts)
+      { group: '', resource: 'pods', verbs: ['get', 'list', 'patch', 'delete'] },
       { group: '', resource: 'secrets', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: '', resource: 'configmaps', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'apps', resource: 'statefulsets', verbs: ['get', 'list', 'create', 'update', 'delete'] },
@@ -169,6 +220,7 @@ describe('what the control layer makes, and what its account must be granted', (
       { group: '', resource: 'secrets', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'apps', resource: 'deployments', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
       { group: 'cert-manager.io', resource: 'certificates', verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
+      { group: 'policy', resource: 'poddisruptionbudgets', verbs: ['get', 'list', 'create', 'delete'] },
     ],
     DB_NS: [{ group: '', resource: 'services', verbs: ['get', 'list', 'create', 'update', 'delete'] }],
     GW_NS: [{ group: '', resource: 'pods', verbs: ['get', 'list', 'delete'] }],
@@ -208,7 +260,7 @@ describe('a read replica, reached as any database', () => {
   test('it has its own route port and name Service; the routes, the route lookup and the Clusters the gateways wake and put to sleep include it', () => {
     const replica = control.slice(control.indexOf('async function makeReplica'), control.indexOf('// A deleted database'))
     expect(replica).toContain('const port = await claimPort(RECORDS, name, parent.timeline, PORT_BASE, await usedPorts())')
-    expect(replica).toContain('await apply(`/api/v1/namespaces/${DB_NS}/services`, name, nameService(name))')
+    expect(replica).toContain('await applyNames(name, true)')
     expect(replica).not.toContain('port: 0')
     expect(control).toContain('const rows = (async () => (await listDbs()).filter((d) => d.port && !d.closed).map((d) =>')
     expect(control).toContain("return d && d.port && !d.closed ? json({ port: d.port })")
@@ -224,12 +276,12 @@ describe('a read replica, reached as any database', () => {
     expect(start.indexOf('await commitLsnOf(d)')).toBeLessThan(start.indexOf("ok(await kube('PATCH', depPath(d.name)"))
     expect(start).toContain("{ stringData: { 'wake-lsn': wake ?? '0/0' } }")
     expect(start).toContain('void replicaCatchup(d, wake)')
-    expect(control).toContain("readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d)] }")
+    expect(control).toContain("readinessProbe: { exec: { command: ['sh', '-c', readinessSql(d, !!roll)] }")
     const probe = control.slice(control.indexOf('const readinessSql'), control.indexOf('async function commitLsnOf'))
     expect(probe).toContain("lsn=$(cat /config/wake-lsn 2>/dev/null || echo 0/0)")
     expect(probe).toContain("(pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn or now() - pg_postmaster_start_time() > interval '${REPLICA_CATCHUP_S} seconds')")
     // a primary's probe is the login check alone
-    expect(probe).toContain("if (d.mode === 'primary') return `psql -h 127.0.0.1 -U cloud_admin -d postgres -Atc \"${login}\" | grep -q 1`")
+    expect(probe).toContain("if (d.mode === 'primary') return `psql -h 127.0.0.1 -U cloud_admin -d postgres -Atc \"${login}${roll ? ' and not pg_is_in_recovery()' : ''}\" | grep -q 1`")
     const catchup = control.slice(control.indexOf('async function replicaCatchup'), control.indexOf("/** A compute's pod."))
     expect(catchup).toContain('if (lsn && took >= REPLICA_CATCHUP_S) {')
   })
@@ -241,8 +293,8 @@ describe("a database's own idle time", () => {
     expect(idle).toContain("if (typeof own !== 'string' || !own) return IDLE_MINUTES")
     expect(idle).toContain('return String(Math.max(1, Math.round(durationMs(own) / 60_000)))')
     expect(control).toContain('[SLEEP_IDLE_MINUTES]: idleMinutes,')
-    expect(control).toContain('clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)))')
-    expect(control).toContain('idleMinutesFor(o), isStopping(o))')
+    expect(control).toContain('clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover)')
+    expect(control).toContain('idleMinutesFor(o), isStopping(o), o?.status?.rollover)')
   })
 })
 
@@ -260,6 +312,18 @@ describe('a stop through a door: no connection is handed to a compute that is en
     expect(behind.indexOf('await patchDbStatus(d.namespace, name, { stopping: new Date().toISOString() })')).toBeLessThan(behind.indexOf('await stopCompute(name, false, false)'))
     // a gateway's stop that meets another's door answers at once
     expect(control).toContain('await shutTheDoor(name, { waitIfJoined: false })')
+  })
+  test('the compute saves the list of pages its cache holds while the door settles, and is ended whatever the save says (the cache across a sleep, lfc.ts)', () => {
+    const behind = control.slice(control.indexOf('async function stopBehindTheDoor'), control.indexOf('// ---- the reconciler'))
+    expect(behind).toContain("const saved = saveBeforeStop(name).then((what) => console.log(`stop ${name}: the cache's list: ${what}`), () => {})")
+    expect(behind.indexOf('const saved = saveBeforeStop(name)')).toBeLessThan(behind.indexOf('setTimeout(res, STOP_SETTLE_MS)'))
+    expect(behind.indexOf('setTimeout(res, STOP_SETTLE_MS)')).toBeLessThan(behind.indexOf('await saved'))
+    expect(behind.indexOf('await saved')).toBeLessThan(behind.indexOf('await stopCompute(name, false, false)'))
+    // a deleted database's list, and an old copy's after a move, go with it
+    expect(control).toContain('await del(`/api/v1/namespaces/${CNS}/secrets/compute-${name}`)\n  await forgetLfcState(name)')
+    expect(control).toContain('await del(path)\n        await forgetLfcState(old)')
+    // and a young compute's prewarm is held to its time by the sizes' loop
+    expect(control).toContain('for (const p of pods) void limitPrewarm(p)')
   })
   test('while marked: no address, the row asleep, and a start waits for the stop to end', () => {
     expect(control).toContain('!stopping.has(p.metadata.labels.compute)) out[p.metadata.labels.compute] = p.status.podIP')
@@ -280,7 +344,7 @@ describe('a stop through a door: no connection is handed to a compute that is en
   })
   test('a person\'s stop runs in the background of the database loop, answered once the compute has ended; the gateway\'s sleep and a restart go through the door too', () => {
     expect(control).toContain('stopsRunning.set(key, run)')
-    expect(control).toContain('if (working.has(key) || movesRunning.has(key) || stopsRunning.has(key)) continue')
+    expect(control).toContain('if (working.has(key) || movesRunning.has(key) || stopsRunning.has(key) || repointsRunning.has(key)) continue') // nor while its reset or restore in place runs
     expect(control).toContain("...(woken ? { message: WOKEN_AFTER_STOP } : { awake: false, message: 'asleep: the next connection wakes it' }) })")
     expect(control).toContain("if (shut && shut !== 'joined') void stopBehindTheDoor(shut)")
     expect(control).toContain('await stopThroughDoor(d.name)\n    await startCompute(d)')
@@ -305,18 +369,26 @@ describe('who may call which route', () => {
     expect(control).toContain('server.requestIP(req)')
   })
 
-  test('a caller in no class fails closed (only /healthz and /metrics), a compute is held to the two routes it asks about itself, and only the pod\'s own loopback is not narrowed', () => {
+  test('a caller in no class fails closed (only /healthz and /metrics), a compute is held to the three routes it asks about itself, and only the pod\'s own loopback is not narrowed', () => {
     const routes = callerRoutes()
     const allowed = (cls: string, method: string, path: string) => routes[cls]!.some(([m, re]) => m === method && re.test(path))
     const handler = control.slice(control.indexOf('async fetch(req, server)'))
     const served = [...handler.matchAll(/path === '(\/[^']+)'/g)].map((m) => m[1]!).concat([...handler.matchAll(/path\.startsWith\('(\/[^']+)'\)/g)].map((m) => m[1]! + 'x'))
     expect(served.length).toBeGreaterThan(20)
-    // a compute asks two things, each about itself: whether it is still its database's compute, and (its size left to its use) for room
-    for (const p of served.filter((p) => p !== '/compute/current' && p !== '/compute/grow')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('compute', method, p), `a compute may not ${method} ${p}`).toBe(false)
+    // a compute asks three things, each about itself: whether it is still its database's compute, (made for a rollover) which spec it starts from, and (its size left to its use) for room
+    for (const p of served.filter((p) => p !== '/compute/current' && p !== '/compute/standby' && p !== '/compute/grow')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('compute', method, p), `a compute may not ${method} ${p}`).toBe(false)
     expect(allowed('compute', 'GET', '/compute/current')).toBe(true)
     expect(allowed('compute', 'POST', '/compute/current')).toBe(false)
+    expect(allowed('compute', 'GET', '/compute/standby')).toBe(true)
+    expect(allowed('compute', 'POST', '/compute/standby')).toBe(false)
     expect(allowed('compute', 'POST', '/compute/grow')).toBe(true)
     expect(allowed('compute', 'GET', '/compute/grow')).toBe(false)
+    // and (cache saved across a sleep, lfc.ts) compute_ctl's own read and write of its list: under a path of tenant, timeline and endpoint, by that pair of calls only, and the table's pattern is the program's LFC_PATH
+    const lfc = `/${'a'.repeat(32)}/${'b'.repeat(32)}/peat-orders/lfc_state`
+    for (const method of ['GET', 'PUT']) expect(allowed('compute', method, lfc), `a compute may ${method} its list`).toBe(true)
+    for (const [method, p] of [['POST', lfc], ['DELETE', lfc], ['GET', `${lfc}/x`], ['GET', `/${'a'.repeat(32)}/${'b'.repeat(32)}/other/lfc_state`], ['GET', `/../${'b'.repeat(32)}/peat-orders/lfc_state`]]) expect(allowed('compute', method!, p!), `${method} ${p}`).toBe(false)
+    for (const cls of ['gateway', 'safekeeper', 'controller', 'unknown']) for (const method of ['GET', 'PUT']) expect(allowed(cls, method, lfc), `${cls} ${method}`).toBe(false)
+    for (const p of [lfc, `${lfc}/x`, `/${'a'.repeat(32)}/${'b'.repeat(32)}/other/lfc_state`, `/${'A'.repeat(32)}/${'b'.repeat(32)}/peat-orders/lfc_state`, `/${'a'.repeat(31)}/${'b'.repeat(32)}/peat-orders/lfc_state`, `/${'a'.repeat(32)}/${'b'.repeat(32)}/peat-Orders/lfc_state`]) expect(LFC_PATH.test(p), p).toBe(allowed('compute', 'GET', p))
     // and the ask is answered only to the pod it names: its address is that pod's
     expect(control).toContain("if (!callerIp || pod.json.status?.podIP !== callerIp.replace(/^::ffff:/, '')) return { status: 403, body: { grown: false, why: 'a compute asks for itself only' } }")
     for (const p of served.filter((p) => p !== '/healthz' && p !== '/metrics')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('unknown', method, p), `an unknown caller may not ${method} ${p}`).toBe(false)
@@ -402,7 +474,7 @@ describe('the program\'s settings for the pieces it makes', () => {
     expect(SAFEKEEPER_RESOURCES).toMatchObject({ requests: { memory: '128Mi' }, limits: { memory: '512Mi' } })
     expect(control).toContain('resources: SK_RESOURCES')
     expect(control).toContain("process.env['SAFEKEEPER_MEMORY_REQUEST'] || SAFEKEEPER_RESOURCES.requests.memory")
-    expect(control).toContain('emptyDir: { sizeLimit: PGDATA_LIMIT }')
+    expect(control).toContain("emptyDir: { sizeLimit: `${dataVolumeMi(PGDATA_LIMIT)}Mi` }")
     expect(safekeeperStatefulSet(baseOptions).spec.template.spec).toMatchObject({ automountServiceAccountToken: false, enableServiceLinks: false })
     expect(control).not.toContain('COMPUTE_SERVICES')
   })
@@ -466,7 +538,7 @@ describe('the safekeepers: closing, seeding, moving, deciding', () => {
     // only a person's decommission accepts a total loss: the replacement job's own close never does (every member looking lost may be a
     // data disk not mounted), so it keeps the lost members and says so
     expect(control).toContain('const findTodo = () => readTimelines(lost, lostHost, job.newId!)\n')
-    expect(control).toContain('await readTimelines(id, sk.host, Math.max(...(list.json as any[]).map((x) => x.id as number)), true)')
+    expect(control).toContain('await readTimelines(id, sk.host, highestId, true)')
     expect(reads).toContain('/debug/v1/tenant/${t}/timeline/${tl}/locate')
     expect(reads).toContain('if (lostEverywhere(members, lostIds)) read = { answered: true, onLost: false }')
     expect(reads).toContain("labelSelector=peat-sk-lost")
@@ -658,7 +730,7 @@ describe('the safekeepers: closing, seeding, moving, deciding', () => {
     expect(loop).toContain('const busy = await replacementOpen()')
     expect(loop).toContain('const busy = await replacementOpen()')
     expect(control).toContain('databaseAction(o, all, { replacementOpen: busy, records })')
-    expect(control.match(/'peat-sk-open': 'true'/g)?.length).toBe(2) // the lost mark and the replacement mark
+    expect(control.match(/'peat-sk-open': 'true'/g)?.length).toBe(3) // the lost mark (a refused empty disk, a machine whose Node is gone) and the replacement mark
   })
 
   test('decommissioning a safekeeper is an operator route: no caller class lists it, and a member that answers is refused', () => {
@@ -702,7 +774,7 @@ describe('the safekeepers belong to the control layer: when it replaces one, ont
     expect(control).toContain('sk_replacement_blocked')
   })
   test('a lost disk (the empty-disk guard\'s mark) is replaced at once, with no bound, and the replacement of an absent machine is not hurried by it', () => {
-    expect(control).toContain('replaceSafekeeper(id, list.json as any[], true)')
+    expect(control).toContain('replaceSafekeeper(id, list.json as any[], true, undefined, m.why)')
     const i = control.indexOf('sk-replace: safekeeper ${id} refused to start on an empty disk')
     expect(control.slice(i - 200, i + 200)).not.toContain('SK_GONE_S')
   })
@@ -726,6 +798,7 @@ describe('the safekeeper\'s pod', () => {
     const script = safekeeperScript(baseOptions)
     expect(script).toContain('--enable-offload --delete-offloaded-wal --wal-backup-parallel-jobs 2')
     expect(script).toContain("timeout='20m'")
+    expect(script).toContain("timeout='20m', write_concurrency_limit=4}")
     expect(script).not.toMatch(/partial-backup-timeout|eviction-min-resident/)
     expect(script).toContain('/sk/$id/may-start-empty')
     const pod = safekeeperStatefulSet(baseOptions).spec.template.spec
@@ -733,6 +806,216 @@ describe('the safekeeper\'s pod', () => {
     expect(pod.containers[0].volumeMounts[0]).toEqual({ name: 'volume', mountPath: '/vol' })
     expect(script).toContain('d=/vol/sk-$id')
     expect(pod.nodeSelector).toEqual({ [LABEL.key]: LABEL.value, 'kubernetes.io/hostname': 'machine-3' })
+  })
+})
+
+describe('the safekeeper\'s uploads (objectStore.uploads)', () => {
+  test('a cap, when the platform sets one, is in the store setting in bytes a second beside the write limit', () => {
+    const script = safekeeperScript({ ...baseOptions, remote: { ...baseOptions.remote, uploads: { concurrency: 2, maxMbit: 20 } } })
+    expect(script).toContain("timeout='20m', write_concurrency_limit=2, upload_bytes_per_second=2500000}")
+  })
+})
+
+describe('a changed machine label or taint reaches what was made before it', () => {
+  const taint = { key: 'example.com/dedicated', value: 'peat', effect: 'NoSchedule' as const }
+  test('a template made before the machines were tainted no longer carries where it may run; the pin to its machine, the order of its tolerations and the API server\'s way of writing them are no difference', () => {
+    const before = placement(DEFAULT_NAMES)
+    const now = placement({ ...DEFAULT_NAMES, machineTaint: taint })
+    const made = safekeeperStatefulSet({ ...baseOptions, placement: before }).spec.template.spec
+    expect(placementDiffers(made, now)).toBe(true)
+    expect(placementDiffers(made, before)).toBe(false)
+    expect(placementDiffers(safekeeperStatefulSet({ ...baseOptions, placement: now }).spec.template.spec, now)).toBe(false)
+    expect(placementDiffers(made, placement({ ...DEFAULT_NAMES, machineLabel: { key: 'example.com/pool', value: 'db' } }))).toBe(true)
+    // as the API server gives a template back: a toleration's empty value left out, an operator left out read as Equal
+    const bare = placement({ ...DEFAULT_NAMES, machineTaint: { key: 'example.com/dedicated', value: '', effect: 'NoExecute' } })
+    expect(placementDiffers({ nodeSelector: bare.nodeSelector, tolerations: [{ key: 'example.com/dedicated', operator: 'Equal', effect: 'NoExecute' }] }, bare)).toBe(false)
+    expect(placementDiffers({ nodeSelector: bare.nodeSelector, tolerations: [{ key: 'example.com/dedicated', effect: 'NoExecute' }] }, bare)).toBe(false)
+    expect(placementDiffers({ nodeSelector: bare.nodeSelector, tolerations: [{ key: 'example.com/dedicated', operator: 'Exists', effect: 'NoExecute' }] }, bare)).toBe(true)
+    const two = { nodeSelector: {}, tolerations: [{ key: 'a.example/x', operator: 'Exists' }, { key: 'b.example/y', operator: 'Exists' }] }
+    expect(placementDiffers({ ...two, tolerations: [...two.tolerations].reverse() }, two)).toBe(false)
+  })
+  test('the patch that gives a template the placement: the selector and the tolerations replaced whole, the machine pin kept when named, nothing when it has it', () => {
+    const now = placement({ ...DEFAULT_NAMES, machineTaint: taint })
+    const made = safekeeperStatefulSet({ ...baseOptions, placement: placement(DEFAULT_NAMES) }).spec.template.spec
+    expect(placementPatch(made, now, 'machine-2')).toEqual([
+      { op: 'add', path: '/spec/template/spec/nodeSelector', value: { ...now.nodeSelector, 'kubernetes.io/hostname': 'machine-2' } },
+      { op: 'add', path: '/spec/template/spec/tolerations', value: now.tolerations },
+    ])
+    expect(placementPatch(made, now)[0]).toMatchObject({ value: now.nodeSelector })
+    expect(placementPatch(made, placement(DEFAULT_NAMES), 'machine-2')).toEqual([])
+    expect(placementPatch(undefined, now, 'machine-2')).toHaveLength(2)
+  })
+  test('a compute\'s Deployment is given the placement of now whenever its pod is made again: before a replacement deletes the pod, and at a start at one replica; nothing else of its template', () => {
+    const replace = control.slice(control.indexOf('async function replaceCompute'), control.indexOf('async function reconcileComputes'))
+    // the order (the spec, the placement, the delete) and what a refused patch does are replaceInOrder's, tried below; here, that it is the way a pod is replaced
+    expect(replace).toContain('place: async () => (d ? await placeCompute(name, p, refused) : true)')
+    expect(replace).toContain('placementRequired: refused !== undefined')
+    expect(replace.indexOf('replaceInOrder(')).toBeLessThan(replace.indexOf("kube('DELETE'"))
+    // the first line says what is tried: at the at-once path the pod is kept when its Deployment cannot be given the placement, and a log that said "replacing" would not have been true
+    expect(replace).toContain("${refused !== undefined ? 'trying to replace' : 'replacing'} compute pod ${p.metadata.name}")
+    const place = control.slice(control.indexOf('async function placeCompute'), control.indexOf('async function replaceCompute'))
+    expect(place).toContain("ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json')")
+    expect(place).toContain('givePlacement(dep, computePlacementOps')
+    // and only when the pod is the Deployment's sole pod, read when the Deployment has an older placement (soleDeploymentPod, tried below)
+    expect(place).toContain('soleDeploymentPod(replacing, await podsOf(name))')
+    const ops = control.slice(control.indexOf('const computePlacementOps'), control.indexOf("/** A compute's pod."))
+    expect(ops).toContain('placementPatch(dep?.spec?.template?.spec, COMPUTE_PLACEMENT)')
+    const start = control.slice(control.indexOf('async function startCompute'), control.indexOf('async function startPlaced'))
+    expect(start).toContain('...computePlacementOps(dep.json), { op: \'replace\', path: \'/spec/replicas\', value: 1 }')
+    // the template a compute is made from and the placement it is brought to are one
+    expect(control).toContain('nodeSelector: COMPUTE_PLACEMENT.nodeSelector,')
+    expect(control).toContain('tolerations: COMPUTE_PLACEMENT.tolerations,')
+  })
+  describe('an awake compute the scheduler cannot place is replaced at once when its Deployment has an older placement (a NoExecute taint evicts every awake compute, and each makes a pod from the old template)', () => {
+    const now = placement({ ...DEFAULT_NAMES, machineTaint: taint })
+    const before = placement(DEFAULT_NAMES)
+    const dep = (p: typeof now) => ({ spec: { template: { spec: { nodeSelector: p.nodeSelector, tolerations: p.tolerations } } } })
+    // the decision the program makes of a Deployment is `computePlacementOps`: placementDiffers against the placement of now
+    const ops = (d: any): object[] => (placementDiffers(d?.spec?.template?.spec, now) ? [{}] : [])
+    const unschedulable = { metadata: { name: 'p' }, status: { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable', message: '0/3 nodes are available: 3 node(s) had untolerated taint' }] } }
+    const judge = async (pod: any, d: any) => { let reads = 0; const found = await deploymentWithOldPlacement(pod, async () => { reads++; return d }, ops); return { verdict: found !== null, reads, found } }
+    test('an unschedulable pod of a Deployment made before the taint is refused for its placement, and its Deployment is read once', async () => {
+      expect(await judge(unschedulable, dep(before))).toEqual({ verdict: true, reads: 1, found: dep(before) })
+    })
+    test('an unschedulable pod of a Deployment that has the placement of now waits as before: no room on the machines is no reason to replace it every few seconds', async () => {
+      expect(await judge(unschedulable, dep(now))).toMatchObject({ verdict: false, reads: 1 })
+    })
+    test('a Deployment that cannot be read (gone, or an error) decides nothing', async () => {
+      expect(await judge(unschedulable, null)).toMatchObject({ verdict: false, reads: 1 })
+    })
+    test('no Deployment is read for a pod that is placed, not yet looked at by the scheduler, ready or on its way out: the loop runs every few seconds over every compute', async () => {
+      const placed = { metadata: {}, spec: { nodeName: 'machine-1' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } }
+      const young = { metadata: {}, status: { phase: 'Pending', conditions: [] } }
+      const other = { metadata: {}, status: { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'SchedulerError' }] } }
+      const leaving = { ...unschedulable, metadata: { name: 'p', deletionTimestamp: '2027-01-01T00:00:00Z' } }
+      for (const pod of [placed, young, other, leaving]) expect(await judge(pod, dep(before))).toMatchObject({ verdict: false, reads: 0 })
+    })
+    // the replacement as the program does it (watch.ts replaceCompute): the spec refreshed, the Deployment given the placement of now, the pod deleted
+    const replacement = async (patch: (ops: object[]) => Promise<void>, placementRequired: boolean, deployment: any = dep(before)) => {
+      const did: string[] = []
+      const deleted = await replaceInOrder({
+        name: 'orders', log: (l) => did.push(`log ${l}`), placementRequired,
+        refresh: async () => { did.push('refresh') },
+        place: () => givePlacement(deployment, ops, async (o) => { did.push('patch'); await patch(o) }),
+        remove: async () => { did.push('delete') },
+      })
+      return { deleted, did }
+    }
+    test('a replacement refreshes the spec, gives the Deployment its placement, then deletes the pod', async () => {
+      expect(await replacement(async () => {}, true)).toEqual({ deleted: true, did: ['refresh', 'patch', 'delete'] })
+    })
+    test('when the Deployment cannot be patched (an admission rule refuses it) the pod is NOT deleted on the at-once path: it waits STUCK_S as before, so the remade pod is not deleted every look', async () => {
+      const refused = async () => { throw new Error('admission webhook denied the request') }
+      const r = await replacement(refused, true)
+      expect(r.deleted).toBe(false)
+      expect(r.did).toEqual(['refresh', 'patch', expect.stringContaining('admission webhook denied')])
+      expect(r.did).not.toContain('delete')
+    })
+    test('every other replacement (a dead machine, no owner, a failed hook) still deletes the pod when the patch is refused: its behaviour is as before', async () => {
+      const r = await replacement(async () => { throw new Error('refused') }, false)
+      expect(r.deleted).toBe(true)
+      expect(r.did).toEqual(['refresh', 'patch', expect.stringContaining('refused'), 'delete'])
+    })
+    test('a Deployment already of the placement of now needs no patch and is current; one that cannot be read is not known to be', async () => {
+      expect(await replacement(async () => {}, true, dep(now))).toEqual({ deleted: true, did: ['refresh', 'delete'] })
+      expect((await replacement(async () => {}, true, null)).deleted).toBe(false)
+      expect((await replacement(async () => {}, false, null)).deleted).toBe(true)
+    })
+    describe('a replacement brings its Deployment\'s placement current only when the pod it replaces is the Deployment\'s sole pod: a patch of the template rolls the pod the ReplicaSet has made, and a serving database would restart a second time', () => {
+      const owned = [{ kind: 'ReplicaSet', name: 'compute-orders-5d9' }]
+      const pod = (uid: string, more: Record<string, unknown> = {}, status: Record<string, unknown> = { phase: 'Running' }) => ({ metadata: { uid, name: uid, ownerReferences: owned, ...more }, status })
+      const stuck = pod('old')
+      // what a caller of replaceCompute does, with the pods the compute has (watch.ts placeCompute): the Deployment given its placement unless the pod is not its only live one, then the pod deleted
+      const replaced = async (replacing: any, pods: any[], placementRequired = false) => {
+        const did: string[] = []
+        const deleted = await replaceInOrder({
+          name: 'orders', log: (l) => did.push(`log ${l}`), placementRequired,
+          refresh: async () => {},
+          place: () => givePlacement(dep(before), ops, async () => { did.push('patch') }, async () => soleDeploymentPod(replacing, pods)),
+          remove: async () => { did.push('delete') },
+        })
+        return { deleted, did }
+      }
+      test('a pod that is the sole pod: the Deployment is given its placement, then the pod is deleted (the pod made next can be placed)', async () => {
+        expect(soleDeploymentPod(stuck, [stuck])).toBe(true)
+        expect(await replaced(stuck, [stuck])).toEqual({ deleted: true, did: ['patch', 'delete'] })
+      })
+      test('a pod made after the ended one (the Deployment\'s own, usually already serving): the leftover is deleted and the Deployment is left alone', async () => {
+        const evicted = pod('evicted', {}, { phase: 'Failed', reason: 'Evicted' })
+        const made = pod('made', {}, { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] })
+        for (const ended of [evicted, pod('f', {}, { phase: 'Failed' }), pod('s', {}, { phase: 'Succeeded' }), pod('lost', {}, { phase: 'Unknown', reason: 'NodeLost' })]) {
+          expect(soleDeploymentPod(ended, [ended, made])).toBe(false)
+          expect(await replaced(ended, [ended, made])).toEqual({ deleted: true, did: ['delete'] })
+        }
+      })
+      test('a pod already terminating (on a machine that is dead), an ownerless pod and a pod beside another pod the Deployment runs are deleted, and the Deployment is left alone', async () => {
+        const made = pod('made')
+        const terminating = pod('t', { deletionTimestamp: '2027-01-01T00:00:00Z' })
+        const ownerless = pod('o', { ownerReferences: undefined })
+        const sibling = pod('s2')
+        for (const [replacing, pods] of [[terminating, [terminating, made]], [ownerless, [ownerless, made]], [stuck, [stuck, sibling]], [terminating, [terminating]], [ownerless, [ownerless]]] as [any, any[]][]) {
+          expect(soleDeploymentPod(replacing, pods)).toBe(false)
+          expect(await replaced(replacing, pods)).toEqual({ deleted: true, did: ['delete'] })
+        }
+      })
+      test('the ended, terminating or ownerless ones beside it do not count: a pod is the sole pod when every other pod of its compute is one of them', () => {
+        const others = [pod('a', {}, { phase: 'Failed', reason: 'Evicted' }), pod('b', { deletionTimestamp: '2027-01-01T00:00:00Z' }), pod('c', { ownerReferences: [] })]
+        expect(soleDeploymentPod(stuck, [stuck, ...others])).toBe(true)
+        expect(soleDeploymentPod(stuck, [...others])).toBe(true) // the list holds a pod by its uid, listed or not
+      })
+      test('at once (placementRequired: the pod is refused for its Deployment\'s old placement) beside another pod the Deployment runs: nothing is patched, and the pod is kept, as when the patch is refused', async () => {
+        const refused = pod('refused', {}, { phase: 'Pending', conditions: [{ type: 'PodScheduled', status: 'False', reason: 'Unschedulable' }] })
+        expect(await replaced(refused, [refused, pod('serving')], true)).toEqual({ deleted: false, did: [] })
+        expect(await replaced(refused, [refused], true)).toEqual({ deleted: true, did: ['patch', 'delete'] })
+      })
+    })
+    // the at-once replacement of one pod as the program drives it (watch.ts reconcileComputes): the Deployment read, the placement given, the pod deleted, and a pod whose Deployment refused the patch remembered by uid
+    const atOnce = (refusedUids: Set<string>, count: { reads: number; patches: number; deletes: number }, patch: () => Promise<void>, pod: any = { ...unschedulable, metadata: { name: 'p', uid: 'u1' } }, d: any = dep(before)) =>
+      replaceAtOnce(pod, refusedUids, async () => { count.reads++; return d }, ops, async (deployment) => replaceInOrder({
+        name: 'orders', log: () => {}, placementRequired: true,
+        refresh: async () => {},
+        place: () => givePlacement(deployment, ops, async () => { count.patches++; await patch() }),
+        remove: async () => { count.deletes++ },
+      }))
+    test('a refused patch keeps the pod, once: the second look at the same pod neither reads nor patches the Deployment again, and leaves the pod to the ordinary checks (the stuck one)', async () => {
+      const remembered = new Set<string>()
+      const count = { reads: 0, patches: 0, deletes: 0 }
+      const refused = async () => { throw new Error('admission webhook denied the request') }
+      expect(await atOnce(remembered, count, refused)).toBe('kept')
+      expect(count).toEqual({ reads: 1, patches: 1, deletes: 0 })
+      for (let look = 0; look < 5; look++) expect(await atOnce(remembered, count, refused)).toBe('not this case')
+      expect(count).toEqual({ reads: 1, patches: 1, deletes: 0 })
+      // another pod of the same database is tried: the memory is of a pod, not of a database
+      expect(await atOnce(remembered, count, refused, { ...unschedulable, metadata: { name: 'q', uid: 'u2' } })).toBe('kept')
+      expect(count).toEqual({ reads: 2, patches: 2, deletes: 0 })
+    })
+    test('a patch that is accepted deletes the pod and remembers nothing', async () => {
+      const remembered = new Set<string>()
+      const count = { reads: 0, patches: 0, deletes: 0 }
+      expect(await atOnce(remembered, count, async () => {})).toBe('deleted')
+      expect(count).toEqual({ reads: 1, patches: 1, deletes: 1 })
+      expect(remembered.size).toBe(0)
+    })
+    test('a pod that is not refused for its Deployment\'s placement is not this case, and nothing is read or remembered for it', async () => {
+      const remembered = new Set<string>()
+      const count = { reads: 0, patches: 0, deletes: 0 }
+      expect(await atOnce(remembered, count, async () => {}, { metadata: { uid: 'u3' }, spec: { nodeName: 'machine-1' }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })).toBe('not this case')
+      expect(await atOnce(remembered, count, async () => {}, undefined, dep(now))).toBe('not this case')
+      expect(count).toEqual({ reads: 1, patches: 0, deletes: 0 })
+      expect(remembered.size).toBe(0)
+    })
+    test('reconcileComputes asks it before the wait for STUCK_S, ends the look only for a pod it deleted, and forgets what it remembered of pods that are gone', () => {
+      const loop = control.slice(control.indexOf('async function reconcileComputes'), control.indexOf('// ---- a running compute\'s certificate'))
+      const asked = loop.indexOf('replaceAtOnce(p, placementRefused, ')
+      expect(asked).toBeGreaterThan(0)
+      expect(asked).toBeLessThan(loop.indexOf('notReady > STUCK_S'))
+      // only a pod it deleted ends the look: one it kept goes on to the ordinary checks below, the stuck one among them
+      expect(loop).toContain("=== 'deleted') return")
+      expect(loop).not.toContain('return await replaceAtOnce')
+      // what it remembers goes with the pod, as podFails does
+      expect(loop).toContain('for (const uid of placementRefused) if (!live.has(uid)) placementRefused.delete(uid)')
+      expect(loop).toContain('computePlacementOps, (older) => replaceCompute(p, d, "unschedulable')
+    })
   })
 })
 
@@ -951,13 +1234,175 @@ describe('a running compute reloads a renewed certificate (Postgres reads ssl_ce
     expect(fn).not.toContain('managedFields')
     expect(fn).toContain('settleMs: 300_000')
     expect(fn).toContain('certReloaded.set(p.metadata.uid, cert.serial)')
-    expect(fn).toContain(':3080/configure')
-    expect(fn).toContain('await refreshSpec(d)')
+    expect(fn).toContain('await postStoredSpec(name, p.status.podIP, (stored) =>')
     expect(fn).not.toContain('replaceCompute')
     expect(fn).not.toContain("'DELETE'")
     expect(fn).not.toContain('stopCompute')
     expect(control).toContain("void loop('reload renewed certificates', 300_000, reloadRenewedCerts)")
     expect(controlImports('./storage-spec')).toEqual(expect.arrayContaining(['certInfo', 'certNeedsReload', 'tcpUp', 'memoryGauges', 'startVerdict', 'within', 'MemberAt']))
+  })
+})
+
+describe("when the control layer declares a platform machine dead", () => {
+  const machine = () => ({ fails: 0, oks: 0, dead: false })
+  const witness = () => ({ fails: 0, oks: 0, down: false })
+  /** `rounds` of probes with the same answers (true: the kubelet answered); what was declared and recovered, over all of them. */
+  const run = (platform: ReturnType<typeof machine>[], witnesses: ReturnType<typeof witness>[], platformAnswers: boolean[], witnessAnswers: boolean[], rounds = 3, offPlatform = false) => {
+    const declared: ReturnType<typeof machine>[] = [], recovered: ReturnType<typeof machine>[] = []
+    for (let i = 0; i < rounds; i++) { const o = judgeProbes(platform, witnesses, { platform: platformAnswers, witnesses: witnessAnswers }, 3, offPlatform); declared.push(...o.declared); recovered.push(...o.recovered) }
+    return { declared, recovered }
+  }
+  test('three platform machines, no witness: one failing is declared after three rounds, as it always was', () => {
+    const m = [machine(), machine(), machine()]
+    const o = judgeProbes(m, [], { platform: [false, true, true], witnesses: [] }, 3)
+    expect(o.declared).toEqual([]); expect(m[0]!.fails).toBe(1)
+    const done = run(m, [], [false, true, true], [], 2)
+    expect(done.declared).toEqual([m[0]!]); expect(m[0]!.dead).toBe(true); expect(m[1]!.dead || m[2]!.dead).toBe(false)
+  })
+  test('two platform machines alone: one failing is half, and nothing is declared (the rule that the program\'s own network is more likely)', () => {
+    const m = [machine(), machine()]
+    expect(run(m, [], [false, true], []).declared).toEqual([])
+    expect(m.some((x) => x.dead)).toBe(false)
+  })
+  test('two platform machines and two witnesses that answer: one platform machine failing is declared, as one of three is today', () => {
+    const m = [machine(), machine()], w = [witness(), witness()]
+    const done = run(m, w, [true, false], [true, true])
+    expect(done.declared).toEqual([m[1]!])
+    expect(m.map((x) => x.dead)).toEqual([false, true])
+  })
+  test('a witness that fails with it holds the declaration back: half of the four fail at once', () => {
+    const m = [machine(), machine()], w = [witness(), witness()]
+    expect(run(m, w, [true, false], [true, false]).declared).toEqual([])
+    expect(m.some((x) => x.dead)).toBe(false)
+    // and when the witness answers again the declaration follows, in the three rounds after
+    expect(run(m, w, [true, false], [true, true]).declared).toEqual([m[1]!])
+  })
+  test("three platform machines and a witness that is down: one platform machine failing is declared, as it is without the witness (a witness only helps)", () => {
+    const m = [machine(), machine(), machine()], w = [witness()]
+    const done = run(m, w, [true, false, true], [false])
+    expect(done.declared).toEqual([m[1]!])
+    expect(m.map((x) => x.dead)).toEqual([false, true, false])
+  })
+  test("two platform machines and two witnesses: two of the four failing declares nothing, whichever two", () => {
+    for (const [p, wa] of [[[true, false], [true, false]], [[false, false], [true, true]], [[true, true], [false, false]]] as [boolean[], boolean[]][]) {
+      const m = [machine(), machine()], w = [witness(), witness()]
+      expect(run(m, w, p, wa).declared).toEqual([])
+      expect(m.some((x) => x.dead)).toBe(false)
+    }
+  })
+  test("a pod that is cut from every platform machine but not from its own side (the control layer on machines outside the platform's): counted as on a platform machine it would declare the whole platform dead; off the platform, with no platform machine answering, it declares nothing", () => {
+    // from where the pod stands every platform machine fails, and all three witnesses (the keeper's machines, the controller's) answer: they are on its side of the cut
+    const cut = (offPlatform: boolean) => { const m = [machine(), machine()], w = [witness(), witness(), witness()]; return { m, ...run(m, w, [false, false], [true, true, true], 6, offPlatform) } }
+    const counted = cut(false)
+    expect(counted.m.map((x) => x.dead)).toEqual([true, true])
+    expect(counted.declared).toHaveLength(2)
+    const off = cut(true)
+    expect(off.declared).toEqual([])
+    expect(off.m.map((x) => x.dead)).toEqual([false, false])
+    // the witnesses are still probed and kept: one that stops answering is told, as ever
+    const m = [machine(), machine()], w = [witness()]
+    const o = [1, 2, 3].map(() => judgeProbes(m, w, { platform: [true, true], witnesses: [false] }, 3, true))
+    expect(o.flatMap((x) => x.witnessesDown)).toEqual([w[0]!])
+  })
+  test("a platform of two machines, one lost, read by a pod off the platform: the witnesses count while the other platform machine answers, so the lost one is declared (and a total cut is not)", () => {
+    // our own shape: two platform machines, the keepers and the controller on machines outside, the control layer on machines of its own
+    for (const witnesses of [3, 2, 1]) {
+      const m = [machine(), machine()], w = Array.from({ length: witnesses }, witness)
+      const done = run(m, w, [true, false], w.map(() => true), 3, true)
+      expect(done.declared).toEqual([m[1]!])
+      expect(m.map((x) => x.dead)).toEqual([false, true])
+    }
+    // the same pod, the other platform machine lost: the first is declared
+    const m = [machine(), machine()], w = [witness(), witness()]
+    expect(run(m, w, [false, true], [true, true], 3, true).declared).toEqual([m[0]!])
+    // the total cut, with the same witnesses answering: nothing is declared, and the answer of one machine ends it (it declares the other)
+    const cut = [machine(), machine()], cw = [witness(), witness(), witness()]
+    expect(run(cut, cw, [false, false], [true, true, true], 9, true).declared).toEqual([])
+    expect(cut.some((x) => x.dead)).toBe(false)
+    expect(run(cut, cw, [true, false], [true, true, true], 3, true).declared).toEqual([cut[1]!])
+    // a witness that fails with the lost machine still holds the declaration back, as it does for a pod on the platform: two of four fail
+    const held = [machine(), machine()], hw = [witness(), witness()]
+    expect(run(held, hw, [true, false], [true, false], 3, true).declared).toEqual([])
+  })
+  test('read off the platform, a real loss is still declared: one of three failing, whatever the witnesses say', () => {
+    for (const witnessAnswers of [[true, true], [false, false], [true, false]]) {
+      const m = [machine(), machine(), machine()], w = [witness(), witness()]
+      expect(run(m, w, [true, false, true], witnessAnswers, 3, true).declared).toEqual([m[1]!])
+    }
+  })
+  describe('a total cut that heals unevenly: a failure counts toward a declaration only in a round where a declaration is allowed', () => {
+    /** Rounds one after another: `[platform answers, witness answers]` for each; what was declared in each. */
+    const rounds = (m: ReturnType<typeof machine>[], w: ReturnType<typeof witness>[], seq: [boolean[], boolean[]][], offPlatform: boolean) =>
+      seq.map(([p, wa]) => judgeProbes(m, w, { platform: p, witnesses: wa }, 3, offPlatform).declared)
+    const cutFor = (n: number, k: number, wa: boolean[]): [boolean[], boolean[]][] => Array.from({ length: k }, () => [Array(n).fill(false), wa])
+    test('two platform machines, off the platform: both fail for 5 rounds with the witnesses answering, then A answers: B is not declared at once, but after three rounds of its own failing', () => {
+      const m = [machine(), machine()], w = [witness(), witness(), witness()], wa = [true, true, true]
+      expect(rounds(m, w, cutFor(2, 5, wa), true).flat()).toEqual([])
+      const after = rounds(m, w, [[[true, false], wa], [[true, false], wa], [[true, false], wa]], true)
+      expect(after.map((d) => d.length)).toEqual([0, 0, 1])
+      expect(after[2]).toEqual([m[1]!])
+      expect(m[0]!.dead).toBe(false)
+    })
+    test('the same shape for a pod on the platform (witnesses counted whatever answers): the machine that answered is not declared, the other after three rounds', () => {
+      const m = [machine(), machine()], w = [witness(), witness()], wa = [true, true]
+      // on the platform the witnesses are counted in every round, so a round with both failing and two witnesses answering is allowed by the witnesses (2 of 4 is half): none declared
+      expect(rounds(m, w, cutFor(2, 5, wa), false).flat()).toEqual([])
+      const after = rounds(m, w, [[[true, false], wa], [[true, false], wa], [[true, false], wa]], false)
+      expect(after.map((d) => d.length)).toEqual([0, 0, 1])
+      expect(m.map((x) => x.dead)).toEqual([false, true])
+    })
+    test('three machines: all fail for 5 rounds, then A answers and B and C go on failing: neither is declared before its own three rounds after the heal', () => {
+      for (const off of [false, true]) {
+        const m = [machine(), machine(), machine()], w = [witness(), witness(), witness()], wa = [true, true, true]
+        expect(rounds(m, w, cutFor(3, 5, wa), off).flat()).toEqual([])
+        const after = rounds(m, w, [[[true, false, false], wa], [[true, false, false], wa], [[true, false, false], wa]], off)
+        expect(after.map((d) => d.length)).toEqual([0, 0, 2])
+        expect(m.map((x) => x.dead)).toEqual([false, true, true])
+      }
+    })
+    test('a real loss is not delayed: one of three failing in rounds where a declaration is allowed is declared after three rounds, as before', () => {
+      const m = [machine(), machine(), machine()], w = [witness()]
+      expect(rounds(m, w, Array.from({ length: 3 }, () => [[true, false, true], [true]] as [boolean[], boolean[]]), true).map((d) => d.length)).toEqual([0, 0, 1])
+    })
+    test('a round that does not allow a declaration, between failing rounds, starts the count again: two failed, one cut round, then two failed is not three in a row', () => {
+      const m = [machine(), machine(), machine()], w: ReturnType<typeof witness>[] = []
+      const fail = (n: number) => Array.from({ length: n }, () => [[true, false, true], []] as [boolean[], boolean[]])
+      expect(rounds(m, w, [...fail(2), [[false, false, false], []], ...fail(2)], false).flat()).toEqual([])
+      expect(rounds(m, w, fail(1), false).flat()).toEqual([m[1]!])
+    })
+  })
+  test("with no witness at all, a platform of two machines off the platform still declares none for one lost (half of two), and three declare the one", () => {
+    const two = [machine(), machine()]
+    expect(run(two, [], [true, false], [], 3, true).declared).toEqual([])
+    const three = [machine(), machine(), machine()]
+    expect(run(three, [], [true, false, true], [], 3, true).declared).toEqual([three[1]!])
+  })
+  test("a witness is told when it is down (after three failed rounds) and when it answers again, once each", () => {
+    const m = [machine(), machine(), machine()], w = [witness()]
+    const down: unknown[] = [], up: unknown[] = []
+    for (const a of [true, false, false, false, false, false, true, true, true, true]) { const o = judgeProbes(m, w, { platform: [true, true, true], witnesses: [a] }, 3); down.push(...o.witnessesDown); up.push(...o.witnessesUp) }
+    expect(down).toEqual([w[0]!]); expect(up).toEqual([w[0]!]); expect(w[0]!.down).toBe(false)
+  })
+  test('a witness is never declared: failing for any number of rounds, it only counts, and only a platform machine is returned', () => {
+    const m = [machine(), machine(), machine()], w = [witness()]
+    const done = run(m, w, [true, true, true], [false], 20)
+    expect(done.declared).toEqual([])
+    expect(w[0]!.fails).toBe(20)
+    expect(run(m, w, [true, true, true], [true], 1).declared).toEqual([]); expect(w[0]!.fails).toBe(0)
+  })
+  test("four platform machines and a witness: a platform machine failing with the witness is two of five and is declared; two with the witness is three of five and is not", () => {
+    const m = [machine(), machine(), machine(), machine()], w = [witness()]
+    expect(run(m, w, [false, true, true, true], [false]).declared).toEqual([m[0]!])
+    const m2 = [machine(), machine(), machine(), machine()], w2 = [witness()]
+    expect(run(m2, w2, [false, false, true, true], [false]).declared).toEqual([])
+  })
+  test('a declared machine that answers three rounds in a row is recovered', () => {
+    const m = [machine(), machine(), machine()]
+    run(m, [], [false, true, true], [])
+    expect(m[0]!.dead).toBe(true)
+    expect(run(m, [], [true, true, true], [], 2).recovered).toEqual([])
+    expect(run(m, [], [true, true, true], [], 1).recovered).toEqual([m[0]!])
+    expect(m[0]!.dead).toBe(false)
   })
 })
 
@@ -1131,7 +1576,8 @@ describe('the look never turns a wake the old route would have answered into a f
     expect(lookFn).toContain("bounded(kube('GET'")
     expect(lookFn).toContain('await bounded(stopCompute(d.name))')
     expect(lookFn).not.toContain('await stopCompute(')
-    expect(lookFn.match(/STOP_RESERVE_MS/g)!.length).toBe(2) // before the reread and before the stop
+    expect(lookFn.match(/STOP_RESERVE_MS/g)!.length).toBe(3) // before the reread, before the step down and before the stop
+    expect(lookFn).toContain('await bounded(startCompute(d, { maxStep: lower.cap }))') // the step down's reads and writes are bounded too
     expect(control).toContain("process.env['START_HARD_S'] ?? '8'")
     expect(control).toContain('const hardEnds = requestAt + START_HARD_S * 1000')
     expect(Number(/START_HARD_S'\] \?\? '(\d+)'/.exec(control)![1])).toBeLessThanOrEqual(9)
@@ -1280,8 +1726,11 @@ describe('a database\'s Postgres version: 19 by default since 2026-11-26, 18 for
     expect(records).toContain('tenant: r.tenant, timeline: r.timeline, pgVersion: r.pg, createdAt: r.created') // and written there by save
     expect(control).toContain('const pg = requestedPgVersion(asked, DEFAULT_PG)')
     expect(control).toContain('{ new_timeline_id: timeline, pg_version: pg }')
-    expect(control).toContain("pg_version: parent.pg }), 'create branch timeline', [409])") // a branch and a restore are of the parent's version
-    expect(control).toContain('created: new Date().toISOString(), pg: parent.pg, closed: false }, lsn, kind }')
+    expect(control).toContain("ancestor_timeline_id: ancestor, ...(lsn ? { ancestor_start_lsn: lsn } : {}), pg_version: parent.pg })") // a branch and a restore are of the parent's version
+    // a 409 from the storage controller is not taken for a timeline that exists: the pageserver is asked (it answers 409 for every refusal a pageserver gives it)
+    expect(control).toContain("if (there.ok) { storageBusy.asked.delete(busyKey); return { lsn, ancestor, ...(kind ? { kind } : {}) } }")
+    expect(control).toContain("ok(created, 'create branch timeline')")
+    expect(control).toContain('created: new Date().toISOString(), pg: parent.pg, closed: false }, ...point }')
     expect(control).toContain("pg_version: d.pg }), 'create the recovered timeline'")
     expect(control).toContain("{ pgVersion: Number(b.pg_version) }") // the API's version is the Database's
     expect(control).toContain('await createDb(name, act.pg, ns)')
@@ -1294,4 +1743,23 @@ describe('a database\'s Postgres version: 19 by default since 2026-11-26, 18 for
   test('a Deployment carries its version as a label, so a later move of every compute to a new image can leave the other version\'s alone', () => {
     expect(control).toContain("'peat-pg': String(d.pg)")
   })
+})
+
+describe('the size loop does not wait on a step down', () => {
+  test('reconcileSizes starts the step downs and goes on: a stop and a start per database would stall every other database\'s autoscale', () => {
+    const run = readFileSync(join(import.meta.dir, '../src/control/databases-run.ts'), 'utf8')
+    expect(run).toContain('void stepDownStuck(allPods, objects)')
+    expect(run).not.toContain('await stepDownStuck(')
+  })
+})
+
+describe('the control layer loads as the image starts it', () => {
+  test('its modules import each other without reading a constant before it is set (a ring)', () => {
+    const keys = mkdtempSync(join(tmpdir(), 'peat-keys-'))
+    try {
+      writeFileSync(join(keys, 'auth_private_key.pem'), generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }))
+      const r = Bun.spawnSync(['bun', 'src/main.ts', 'control'], { cwd: join(import.meta.dir, '..'), env: { PATH: process.env['PATH'] ?? '', COMPUTE_IMAGE: 'x', KEY_DIR: keys, PORT: '0', KUBERNETES_SERVICE_HOST: '127.0.0.1', KUBERNETES_SERVICE_PORT: '1' }, timeout: 6000 })
+      expect(`${r.stdout}${r.stderr}`).not.toContain('before initialization')
+    } finally { rmSync(keys, { recursive: true, force: true }) }
+  }, 20000)
 })

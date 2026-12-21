@@ -14,8 +14,10 @@
 // Nothing rendered copies a label of the Platform object (a tool that applies the Platform by label and prunes what carries its label
 // would otherwise take the pieces with it). Each object carries the operator's own two labels and nothing of the Platform's.
 import { durationMs } from '../api/schema'
-import { GROUP, controlUser, frontDoor, placement, toEnv, type Names } from '../names'
-import { SAFEKEEPER_RESOURCES, hostDir } from '../storage-spec'
+import { ACTING_LABEL, GROUP, LEAVE_AFTER_S, controlUser, frontDoor, leaveLostMachine, lostMachine, placement, stayOnLostMachine, toEnv, type Names } from '../names'
+import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, REMOTE_TIMEOUT, uploadLimits, type Placement } from '../storage-spec'
+import { quantityBytes } from '../usage'
+import { poolerOffered } from '../pooling'
 import { MOVE_SCRIPT, moveExecRole, MOVE_SCRIPT_CONFIG_MAP, MOVE_SCRIPT_PATH, MOVE_TARGET_LABEL } from '../move'
 import type { Resolved } from './platform'
 import { TOKENS, type Holder } from './keys'
@@ -38,6 +40,8 @@ export const SECRETS = {
   pageserverTokens: 'peat-pageserver-tokens',
   safekeeperTokens: 'peat-safekeeper-tokens',
   caKey: 'peat-ca-key',
+  /** With an issuer and `keys.caSecret`: the issuer's certificate alone (no key), which the control layer's pooler login hands the gateways to check the computes' certificates against. */
+  issuerCa: 'peat-issuer-ca',
 } as const
 /** The ConfigMap of the authority's public certificate (ca.crt) a client verifies the databases with (sslmode=verify-full): never its key. */
 export const CA_CONFIG_MAP = 'peat-ca'
@@ -82,21 +86,80 @@ function policy(r: Resolved, namespace: string, app: string, ingress: { from: un
 }
 const secretEnv = (name: string, secret: string, key: string) => ({ name, valueFrom: { secretKeyRef: { name: secret, key } } })
 const storeEnv = (secret: string) => [secretEnv('AWS_ACCESS_KEY_ID', secret, 'AWS_ACCESS_KEY_ID'), secretEnv('AWS_SECRET_ACCESS_KEY', secret, 'AWS_SECRET_ACCESS_KEY')]
-const remoteStorage = (r: Resolved, s: { bucket: string; prefix: string }) => `{ endpoint='${r.store.endpoint}', bucket_name='${s.bucket}', bucket_region='${r.store.region}', prefix_in_bucket='${s.prefix}', timeout='20m' }`
+const remoteStorage = (r: Resolved, s: { bucket: string; prefix: string }, uploads = '') => `{ endpoint='${r.store.endpoint}', bucket_name='${s.bucket}', bucket_region='${r.store.region}', prefix_in_bucket='${s.prefix}', timeout='${REMOTE_TIMEOUT}'${uploads} }`
+/**
+ * The store's own certificate authority (objectStore.ca): a ConfigMap of the platform namespace, mounted into every piece that reaches the store. The Rust
+ * pieces read their trusted roots from the one file SSL_CERT_FILE names, and from it alone, so each makes a bundle of the image's public roots and the given
+ * certificate before it starts, and is given the bundle's path; the control layer's runtime takes extra roots in addition to its own (NODE_EXTRA_CA_CERTS).
+ * The ConfigMap's entry is a name the schema holds to a file name, so it is safe in a shell line.
+ */
+export const STORE_CA_MOUNT = '/store-ca'
+export const STORE_CA_BUNDLE = '/tmp/store-ca-bundle.pem'
+const SYSTEM_ROOTS = '/etc/ssl/certs/ca-certificates.crt'
+export const storeCaVolume = (r: Resolved) => (r.store.ca ? [{ name: 'store-ca', configMap: { name: r.store.ca.configMap, items: [{ key: r.store.ca.key, path: r.store.ca.key }] } }] : [])
+export const storeCaMount = (r: Resolved) => (r.store.ca ? [{ name: 'store-ca', mountPath: STORE_CA_MOUNT, readOnly: true }] : [])
+/** The shell lines that make the bundle of a Rust piece (the storage image's public roots, then the store's authority); none without objectStore.ca. */
+export const storeCaBundle = (r: Resolved) => (r.store.ca ? `{ cat ${SYSTEM_ROOTS}; echo; cat ${STORE_CA_MOUNT}/${r.store.ca.key}; } > ${STORE_CA_BUNDLE}\n` : '')
+export const storeCaEnv = (r: Resolved) => (r.store.ca ? [{ name: 'SSL_CERT_FILE', value: STORE_CA_BUNDLE }] : [])
 /** A pod on the platform's machines: the label selected, the taint tolerated, no service account token unless it calls the API, no service links. */
 function platformPod(names: Names, extra: Record<string, any> = {}, apiAccess = false) {
   const p = placement(names)
   return { automountServiceAccountToken: apiAccess, enableServiceLinks: false, ...extra, nodeSelector: { ...p.nodeSelector, ...(extra.nodeSelector ?? {}) }, tolerations: [...p.tolerations, ...(extra.tolerations ?? [])] }
 }
 const pinTo = (node: string) => ({ 'kubernetes.io/hostname': node })
-/** Kubernetes adds a 300 s toleration of an unreachable or not-ready machine to every pod: a pod of ours on a dead machine leaves it after 5. */
-const LEAVE_A_DEAD_MACHINE = [
-  { key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
-  { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 5 },
-]
+/**
+ * The pod of the storage controller and the broker (`extra` pins it to the controller's machine by name): a platform pod, or, with
+ * `controller.outside`, a pod on that machine by its name alone with the tolerations the Platform gives (the machine carries no platform label, and no other piece
+ * selects it: nothing else of the platform can land there).
+ */
+function controllerPod(r: Resolved, extra: Record<string, any>, apiAccess = false) {
+  const outside = r.spec.controller.outside
+  if (!outside) return platformPod(r.names, extra, apiAccess)
+  return { automountServiceAccountToken: apiAccess, enableServiceLinks: false, ...extra, tolerations: [...(outside.tolerations ?? []), ...stayOnLostMachine(r.names)] }
+}
+/**
+ * The pod of the control layer. By default a platform pod, and with spread `machines` no two on one machine. With `control.outside`, pods on
+ * the machines it names and no others, by node name (`matchFields` on `metadata.name`, one term for each machine: a node's hostname label may be another thing), at
+ * most one on each (the anti-affinity is kept whatever the spread: the count was checked against the names), the first machine preferred
+ * by the scheduler too (it matters when more machines are named than pods run), with the tolerations the Platform gives besides the
+ * one that makes a pod leave a lost machine. The machines carry no platform label and no other piece is placed on them by name.
+ */
+function controlPod(r: Resolved, labels: Record<string, string>, extra: Record<string, any>) {
+  const outside = r.spec.control.outside
+  if (!outside) return platformPod(r.names, { ...extra, ...twoMachines(r.spec.spread, labels), tolerations: leaveLostMachine(r.names) }, true)
+  // one term for each machine: a field selector of `In` takes exactly one value (the API server refuses more), and the terms are alternatives
+  const named = (machine: string) => ({ matchFields: [{ key: 'metadata.name', operator: 'In', values: [machine] }] })
+  return {
+    automountServiceAccountToken: true, enableServiceLinks: false, ...extra,
+    affinity: {
+      nodeAffinity: {
+        requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: outside.machines.map(named) },
+        preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 100, preference: named(outside.machines[0]!) }],
+      },
+      ...apart(labels),
+    },
+    tolerations: [...stayOnLostMachine(r.names), ...leaveLostMachine(r.names), ...(outside.tolerations ?? [])],
+  }
+}
+/**
+ * Where the safekeeper on `node` may run, as the control layer makes it from the environment this operator gives it (`placementFor`):
+ * the keeper's label and tolerations on a keeper machine, the platform's label and taint everywhere else. The machine pin is not part of it.
+ */
+export function safekeeperPlacement(r: Resolved, node: string): Placement {
+  const outside = r.spec.safekeepers.outside
+  const keeper = { nodeSelector: outside ? { [outside.label.key]: outside.label.value } : {}, tolerations: [...(outside?.tolerations ?? []), ...stayOnLostMachine(r.names)] }
+  return placementFor(node, { keeperMachines: outside?.machines ?? [], platform: placement(r.names), keeper })
+}
+/**
+ * Kubernetes adds a 300 s toleration of an unreachable or not-ready machine to every pod: a pod of ours that is made again on another machine leaves a dead one after 5.
+ * The install file's operator carries it always (it is no piece of a Platform and can run on any machine); the Platform's pieces carry it under `short` patience
+ * (`leaveLostMachine`) and, under `unlimited`, the same two with no seconds (`stayOnLostMachine`, part of every platform pod's placement).
+ */
+export const LEAVE_A_DEAD_MACHINE = lostMachine(LEAVE_AFTER_S)
 const RESTRICTED_CONTAINER = { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } }
 const RESTRICTED_POD = { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: 'RuntimeDefault' } }
-const twoMachines = (spread: string, labels: Record<string, string>) => spread === 'none' ? {} : { affinity: { podAntiAffinity: { requiredDuringSchedulingIgnoredDuringExecution: [{ labelSelector: { matchLabels: labels }, topologyKey: 'kubernetes.io/hostname' }] } } }
+const apart = (labels: Record<string, string>) => ({ podAntiAffinity: { requiredDuringSchedulingIgnoredDuringExecution: [{ labelSelector: { matchLabels: labels }, topologyKey: 'kubernetes.io/hostname' }] } })
+const twoMachines = (spread: string, labels: Record<string, string>) => spread === 'none' ? {} : { affinity: apart(labels) }
 
 // ---- the base
 
@@ -133,6 +196,8 @@ export function keySecrets(r: Resolved, kept: Record<string, string>): Manifest[
     secret(SECRETS.safekeeperTokens, n.namespace, tokens('safekeeper')),
     // the authority's key is in the platform namespace alone, where the control layer signs each database's certificate with it (when no issuer is named)
     ...(r.spec.certificates.issuer ? [] : [secret(SECRETS.caKey, n.namespace, { 'tls.crt': kept['ca.crt'] ?? '', 'tls.key': kept['ca.key'] ?? '' }, 'kubernetes.io/tls')]),
+    // with an issuer that offers the pooled address, the issuer's certificate alone (its key is never kept), for the pooler (control/pooling.ts) to check the computes against
+    ...(r.spec.certificates.issuer && poolerOffered(r.spec) ? [secret(SECRETS.issuerCa, n.namespace, { 'tls.crt': kept['ca.crt'] ?? '' })] : []),
     // and its public certificate, for clients, in the database namespace (where each database's name is): the authority that signs the
     // databases' certificates, so with an issuer only when keys.caSecret names the issuer's authority (the platform's own would sign nothing)
     ...(r.spec.certificates.issuer && !r.spec.keys.caSecret ? [] : [{ apiVersion: 'v1', kind: 'ConfigMap', metadata: meta(r, CA_CONFIG_MAP, n.dbNamespace), data: { 'ca.crt': kept['ca.crt'] ?? '' } } as Manifest]),
@@ -151,7 +216,7 @@ export function broker(r: Resolved, image = r.images.storage): Manifest[] {
     service(r, 'storage-broker', 'storage-broker', [{ name: 'grpc', port: PORTS.brokerGrpc }]),
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'storage-broker', r.names.namespace),
-      spec: { replicas: 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: platformPod(r.names, {
+      spec: { replicas: r.halted.controller ? 0 : 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: controllerPod(r, {
         nodeSelector: pinTo(r.placements.controller),
         containers: [{ name: 'storage-broker', image, command: ['/usr/local/bin/storage_broker', '--listen-addr', `0.0.0.0:${PORTS.brokerGrpc}`], ports: [{ containerPort: PORTS.brokerGrpc }], resources: { requests: { cpu: '50m', memory: '32Mi' }, limits: { memory: '128Mi' } }, readinessProbe: { tcpSocket: { port: PORTS.brokerGrpc }, periodSeconds: 5 } }],
       }) } },
@@ -181,7 +246,7 @@ export function controller(r: Resolved, image = r.images.storage): Manifest[] {
     // inline table, which it refuses ("invalid key"). `--address-for-peers` is this pod's own address, named in the Leader record: the
     // copy's writer waits until the record names this controller and stops when it names another, a new controller asks the one the
     // record names to step down, and the records' copy tool finds it there. The Service's address would be every pod's at once.
-    ? ['--records', 'kubernetes', '--records-namespace', n.namespace, '--records-copy-storage', `remote_storage=${remoteStorage(r, r.store.records)}`, '--address-for-peers', `http://$(POD_IP):${PORTS.controller}`]
+    ? ['--records', 'kubernetes', '--records-namespace', n.namespace, '--records-copy-storage', `remote_storage=${remoteStorage(r, r.store.records, r.store.uploads.requests ? `, concurrency_limit=${r.store.uploads.requests}` : '')}`, '--address-for-peers', `http://$(POD_IP):${PORTS.controller}`]
     : ['--database-url', '$(DATABASE_URL)']
   const recordsEnv = kubernetes ? [...storeEnv(r.store.records.credentialsSecret), { name: 'POD_IP', valueFrom: { fieldRef: { fieldPath: 'status.podIP' } } }] : [secretEnv('DATABASE_URL', r.spec.controller.postgres!.urlSecret, r.spec.controller.postgres!.key)]
   return [
@@ -193,13 +258,15 @@ export function controller(r: Resolved, image = r.images.storage): Manifest[] {
     ] : []),
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'storage-controller', n.namespace),
-      spec: { replicas: 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: platformPod(n, {
+      spec: { replicas: r.halted.controller ? 0 : 1, strategy: { type: 'Recreate' }, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: controllerPod(r, {
         serviceAccountName: CONTROLLER_ACCOUNT,
         nodeSelector: pinTo(r.placements.controller),
+        ...(r.store.ca && kubernetes ? { volumes: storeCaVolume(r) } : {}),
         containers: [{
           name: 'storage-controller', image,
-          command: ['/usr/local/bin/storage_controller', '--listen', `0.0.0.0:${PORTS.controller}`, ...records, '--control-plane-url', `http://peat-control.${n.namespace}.svc:${PORTS.control}/hook`, '--timelines-onto-safekeepers', `--timeline-safekeeper-count=${r.spec.safekeepers.count}`, '--handle-ps-local-disk-loss', '--max-warming-up-interval=30s'],
-          env: [...recordsEnv, secretEnv('PUBLIC_KEY', SECRETS.authPublic, 'auth_public_key.pem'), secretEnv('PAGESERVER_JWT_TOKEN', t, 'storcon_to_pageservers.jwt'), secretEnv('SAFEKEEPER_JWT_TOKEN', t, 'storcon_to_safekeepers.jwt'), secretEnv('CONTROL_PLANE_JWT_TOKEN', t, 'storcon_to_control_plane.jwt'), secretEnv('PEER_JWT_TOKEN', t, 'storcon_peer.jwt')],
+          command: [...(r.store.ca && kubernetes ? ['/bin/sh', '-c', `set -eu\n${storeCaBundle(r)}exec "$@"`, 'sh'] : []), '/usr/local/bin/storage_controller', '--listen', `0.0.0.0:${PORTS.controller}`, ...records, '--control-plane-url', `http://peat-control.${n.namespace}.svc:${PORTS.control}/hook`, '--timelines-onto-safekeepers', `--timeline-safekeeper-count=${r.spec.safekeepers.count}`, '--handle-ps-local-disk-loss', '--max-warming-up-interval=30s'],
+          ...(r.store.ca && kubernetes ? { volumeMounts: storeCaMount(r) } : {}),
+          env: [...(kubernetes ? storeCaEnv(r) : []), ...recordsEnv, secretEnv('PUBLIC_KEY', SECRETS.authPublic, 'auth_public_key.pem'), secretEnv('PAGESERVER_JWT_TOKEN', t, 'storcon_to_pageservers.jwt'), secretEnv('SAFEKEEPER_JWT_TOKEN', t, 'storcon_to_safekeepers.jwt'), secretEnv('CONTROL_PLANE_JWT_TOKEN', t, 'storcon_to_control_plane.jwt'), secretEnv('PEER_JWT_TOKEN', t, 'storcon_peer.jwt')],
           ports: [{ containerPort: PORTS.controller }],
           resources: { requests: { cpu: '50m', memory: r.spec.controller.memory.request }, limits: { memory: r.spec.controller.memory.limit } },
           readinessProbe: { httpGet: { path: '/status', port: PORTS.controller }, periodSeconds: 5 },
@@ -209,22 +276,30 @@ export function controller(r: Resolved, image = r.images.storage): Manifest[] {
   ]
 }
 
+/** How long a pageserver has to flush and upload when it is stopped. */
+export const PAGESERVER_GRACE_S = 300
 /**
  * A pageserver, pinned to its machine (its data is there), its node id its place in the list. Two init containers: one, as root, makes the
  * directory the pageserver's (uid 1000); the other writes `identity.toml`, `pageserver.toml` and `metadata.json` (what the pageserver
  * registers itself with the controller from) and REFUSES when the directory already holds another node's identity. It restarts only when
  * its pod is deleted (OnDelete): an image change never restarts two at once, and an upgrade restarts each in turn, drained first.
  */
-export function pageserver(r: Resolved, at: { id: number; node: string }, image = r.images.storage): Manifest {
+export function pageserver(r: Resolved, at: { id: number; node: string; zone?: string }, image = r.images.storage): Manifest {
   const n = r.names
   const id = at.id
   const labels = { app: 'pageserver', 'node-id': String(id) }
   const host = `${pageserverPiece(id)}-0.pageserver.${n.namespace}.svc.cluster.local`
   const vol = r.spec.pageservers.storage.hostPath!
+  // the memory settings follow the container's limit (pageserverTuning says how and why); a limit that is no quantity (the kind forbids one) gets the default's
+  const tune = pageserverTuning(quantityBytes(r.spec.pageservers.memory.limit) ?? 1536 * 2 ** 20)
+  // the zone the pageserver registers under: its own, kept when its machine changes (the controller refuses a node id that registers again
+  // under another); a placement that has none (made before zones were kept) uses its machine's name as it always did, and its pod is unchanged
+  const zoneVar = at.zone === undefined ? 'NODE_NAME' : 'PEAT_ZONE'
+  const zoneEnv = at.zone === undefined ? [] : [{ name: 'PEAT_ZONE', value: at.zone }]
   const script = `set -eu
 id=${id}
 mkdir -p /vol/neon
-if [ -f /vol/neon/identity.toml ] && [ "$(cat /vol/neon/identity.toml)" != "id=$id" ]; then
+${storeCaBundle(r)}if [ -f /vol/neon/identity.toml ] && [ "$(cat /vol/neon/identity.toml)" != "id=$id" ]; then
   echo "refusing to start: this directory belongs to $(cat /vol/neon/identity.toml), not id=$id" >&2
   exit 1
 fi
@@ -235,32 +310,40 @@ broker_endpoint='http://storage-broker:${PORTS.brokerGrpc}'
 pg_distrib_dir='/usr/local/'
 listen_pg_addr='0.0.0.0:${PORTS.pageserverPg}'
 listen_http_addr='0.0.0.0:${PORTS.pageserverHttp}'
-availability_zone='\${NODE_NAME}'
+availability_zone='\${${zoneVar}}'
 control_plane_api='http://storage-controller:${PORTS.controller}/upcall/v1/'
 pg_auth_type='NeonJWT'
 http_auth_type='NeonJWT'
 auth_validation_public_key_path='/auth/auth_public_key.pem'
 control_plane_api_token='$(cat /tok/pageserver_to_controller.jwt)'
-remote_storage=${remoteStorage(r, r.store.pageservers)}
+remote_storage=${remoteStorage(r, r.store.pageservers, uploadLimits(r.store.uploads))}
+page_cache_size=${tune.pageCachePages}
+[tenant_config]
+checkpoint_distance=${tune.checkpointDistance}
+compaction_threshold=${tune.compactionThreshold}
+l0_flush_delay_threshold=${tune.l0FlushDelayThreshold}
 TOML
-printf '{"host":"%s","http_host":"%s","http_port":${PORTS.pageserverHttp},"port":${PORTS.pageserverPg},"availability_zone_id":"%s"}' "$host" "$host" "$NODE_NAME" > /vol/neon/metadata.json
+printf '{"host":"%s","http_host":"%s","http_port":${PORTS.pageserverHttp},"port":${PORTS.pageserverPg},"availability_zone_id":"%s"}' "$host" "$host" "$${zoneVar}" > /vol/neon/metadata.json
 `
   return {
     apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: meta(r, pageserverPiece(id), n.namespace),
     spec: {
-      serviceName: 'pageserver', replicas: 1, updateStrategy: { type: 'OnDelete' }, selector: { matchLabels: labels },
+      serviceName: 'pageserver', replicas: r.halted.pageservers ? 0 : 1, updateStrategy: { type: 'OnDelete' }, selector: { matchLabels: labels },
       template: { metadata: { labels }, spec: platformPod(n, {
         nodeSelector: pinTo(at.node),
+        // a stop (spec.stopped) ends it by SIGTERM: it flushes what it holds and uploads it to the store within this time, and a platform whose
+        // store is moved starts on a copy made after that (Kubernetes' own 30 s is short for a pageserver with a backlog on a slow line)
+        terminationGracePeriodSeconds: PAGESERVER_GRACE_S,
         initContainers: [
           // the volume's root too is the pageserver's (uid 1000): a pageserver whose folder was wiped under it makes it again as it restarts
           { name: 'prep', image, securityContext: { runAsUser: 0 }, command: ['/bin/sh', '-c', 'set -eu; chown 1000:1000 /vol; mkdir -p /vol/neon; chown 1000:1000 /vol/neon'], volumeMounts: [{ name: 'volume', mountPath: '/vol' }] },
-          { name: 'config', image, env: [{ name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }], command: ['/bin/sh', '-c'], args: [script], volumeMounts: [{ name: 'volume', mountPath: '/vol' }, { name: 'tok', mountPath: '/tok' }] },
+          { name: 'config', image, env: [{ name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }, ...zoneEnv], command: ['/bin/sh', '-c'], args: [script], volumeMounts: [{ name: 'volume', mountPath: '/vol' }, { name: 'tok', mountPath: '/tok' }, ...storeCaMount(r)] },
         ],
         containers: [{
           name: 'pageserver', image,
           // the config script again before the pageserver (the same identity guard): a restart after the folder was wiped writes it afresh, as
           // a pod made again would, and the pageserver re-attaches its tenants from the controller
-          env: [...storeEnv(r.store.pageservers.credentialsSecret), secretEnv('NEON_AUTH_TOKEN', SECRETS.pageserverTokens, 'pageserver_to_safekeepers.jwt'), { name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }],
+          env: [...storeEnv(r.store.pageservers.credentialsSecret), ...storeCaEnv(r), secretEnv('NEON_AUTH_TOKEN', SECRETS.pageserverTokens, 'pageserver_to_safekeepers.jwt'), { name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } }, ...zoneEnv],
           command: ['/bin/sh', '-c', `${script}exec /usr/local/bin/pageserver -D /vol/neon\n`],
           ports: [{ containerPort: PORTS.pageserverPg }, { containerPort: PORTS.pageserverHttp }],
           resources: { requests: { cpu: '500m', memory: r.spec.pageservers.memory.request }, limits: { memory: r.spec.pageservers.memory.limit } },
@@ -268,12 +351,13 @@ printf '{"host":"%s","http_host":"%s","http_port":${PORTS.pageserverHttp},"port"
           // its folder or its identity gone under it (a volume wiped, a disk replaced): the kubelet restarts it, and the command above makes them again
           // 5 s for each look, three missed in a row (30 to 35 s): a stall of the disk is not taken for a wipe
           livenessProbe: { exec: { command: ['/bin/sh', '-c', 'test -f /vol/neon/identity.toml'] }, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3 },
-          volumeMounts: [{ name: 'volume', mountPath: '/vol' }, { name: 'auth', mountPath: '/auth' }, { name: 'tok', mountPath: '/tok' }],
+          volumeMounts: [{ name: 'volume', mountPath: '/vol' }, { name: 'auth', mountPath: '/auth' }, { name: 'tok', mountPath: '/tok' }, ...storeCaMount(r)],
         }],
         volumes: [
           { name: 'volume', hostPath: hostDir(vol.path, vol.create) },
           { name: 'auth', secret: { secretName: SECRETS.authPublic } },
           { name: 'tok', secret: { secretName: SECRETS.pageserverTokens } },
+          ...storeCaVolume(r),
         ],
       }) },
     },
@@ -341,8 +425,33 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'COMPUTE_MEMORY_REQUEST', value: s.computes.memory.request },
     { name: 'COMPUTE_MEMORY_LIMIT', value: s.computes.memory.limit },
     { name: 'PGDATA_LIMIT', value: s.computes.scratch },
+    ...(s.computes.shm !== undefined ? [{ name: 'COMPUTE_SHM', value: s.computes.shm }] : []),
     { name: 'STATS_ACCOUNT', value: STATS_ACCOUNT },
-    { name: 'COMPUTE_CACHE', value: s.computes.cache },
+    // the cache is read at 0 only (off); the ceiling is each database's own most, within the optional bound (steps.ts)
+    ...(quantityBytes(s.computes.cache) === 0 ? [{ name: 'COMPUTE_CACHE', value: '0' }] : []),
+    ...(s.computes.cacheMax !== undefined ? [{ name: 'COMPUTE_CACHE_MAX', value: s.computes.cacheMax }] : []),
+    // the cache's hot set across a sleep (lfc.ts)
+    { name: 'LFC_STATE_ENABLED', value: String(s.computes.cacheState.enabled) },
+    { name: 'LFC_STATE_SAVE_EVERY', value: s.computes.cacheState.saveEvery },
+    { name: 'LFC_STATE_PREWARM_MAX', value: s.computes.cacheState.prewarmMax },
+    { name: 'COMPUTE_STEP_WIDTH', value: String(s.computes.steps.width) },
+    { name: 'COMPUTE_STEP_BUFFER_SHARE', value: String(s.computes.steps.bufferShare) },
+    { name: 'COMPUTE_STEP_CONNECTIONS_PER_GIB', value: String(s.computes.steps.connectionsPerGiB) },
+    { name: 'COMPUTE_STEP_MAX_CONNECTIONS', value: String(s.computes.steps.maxConnections) },
+    { name: 'COMPUTE_STEP_REQUEST_BUFFERS', value: String(s.computes.steps.requestBuffers) },
+    // the warm rollover (rollover.ts) and the windows it never starts in
+    { name: 'ROLLOVER_ENABLED', value: String(s.computes.rollover.enabled) },
+    { name: 'ROLLOVER_LONG_TRANSACTION', value: s.computes.rollover.longTransaction },
+    { name: 'ROLLOVER_WAIT', value: s.computes.rollover.wait },
+    { name: 'ROLLOVER_PUT_OFF', value: s.computes.rollover.putOff },
+    { name: 'ROLLOVER_FAILURES_PER_DAY', value: String(s.computes.rollover.failuresPerDay) },
+    { name: 'ROLLOVER_STALE_AFTER', value: s.computes.rollover.staleAfter },
+    { name: 'ROLLOVER_DRAIN_WAIT', value: s.computes.rollover.drainWait },
+    { name: 'ROLLOVER_STEP_UP', value: String(s.computes.rollover.stepUp) },
+    { name: 'ROLLOVER_STEP_UPS_PER_DAY', value: String(s.computes.rollover.stepUpsPerDay) },
+    { name: 'ROLLOVER_CONCURRENCY', value: String(s.computes.rollover.concurrency) },
+    ...(s.computes.rollover.resumeAfter !== undefined ? [{ name: 'ROLLOVER_RESUME_AFTER', value: s.computes.rollover.resumeAfter }] : []),
+    { name: 'QUIET_HOURS', value: JSON.stringify(s.upgrades.quietHours) },
     // a compute waits 10 s, not Neon's 150 s, on a pageserver that stopped answering, and a dial to a machine that lost power gives up after 5 s
     { name: 'PS_RESPONSE_DISCONNECT_MS', value: '10000' },
     { name: 'PS_CONN_OPTS', value: '?tcp_user_timeout=5000' },
@@ -350,6 +459,7 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
     { name: 'SPREAD', value: s.spread },
     { name: 'CERT_ISSUER', value: issuer ? `${issuer.kind}/${issuer.name}` : '' },
+    { name: 'POOLER_ENABLED', value: String(poolerOffered(s)) },
     { name: 'DB_DOMAIN', value: s.gateways.domain ?? '' },
     // the WAL trim's key (it may list and delete in the safekeepers' bucket), once an hour, every timeline
     ...storeEnv(r.store.walTrim),
@@ -357,12 +467,17 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'S3_BUCKET', value: sk.bucket },
     { name: 'S3_PREFIX', value: sk.prefix },
     { name: 'S3_REGION', value: r.store.region },
+    // the store's own authority: this layer's runtime trusts it in addition to its own roots (the WAL trim's client), and the safekeepers it makes are given it and the cap on their requests
+    ...(r.store.ca ? [{ name: 'NODE_EXTRA_CA_CERTS', value: `${STORE_CA_MOUNT}/${r.store.ca.key}` }, { name: 'S3_CA_CONFIGMAP', value: r.store.ca.configMap }, { name: 'S3_CA_KEY', value: r.store.ca.key }] : []),
+    ...(r.store.uploads.requests ? [{ name: 'S3_CONCURRENCY', value: String(r.store.uploads.requests) }] : []),
     { name: 'WAL_TRIM_EVERY_S', value: '3600' },
     // the safekeepers: the control layer makes the first ones when none exists and replaces a lost one after 30 minutes away
     { name: 'SAFEKEEPER_SEED', value: r.placements.safekeepers.map((m) => `${m.id}=${m.node}`).join(',') },
     { name: 'SK_GONE_S', value: '1800' },
     { name: 'SK_MIGRATE_PARALLEL', value: '16' },
     { name: 'SK_WAL_BACKUP_JOBS', value: '2' },
+    { name: 'SK_UPLOAD_CONCURRENCY', value: String(r.store.uploads.concurrency) },
+    { name: 'SK_UPLOAD_MAX_MBIT', value: String(r.store.uploads.maxMbit ?? '') },
     { name: 'SAFEKEEPER_STORE_SECRET', value: sk.credentialsSecret },
     { name: 'SAFEKEEPER_VOLUME', value: s.safekeepers.storage.hostPath!.path },
     { name: 'SAFEKEEPER_VOLUME_TYPE', value: s.safekeepers.storage.hostPath!.create ? 'DirectoryOrCreate' : 'Directory' },
@@ -372,6 +487,14 @@ export function controlEnv(r: Resolved, images = r.images): { name: string; valu
     { name: 'KEEPER_MACHINES', value: (outside?.machines ?? []).join(',') },
     { name: 'KEEPER_LABEL', value: outside ? `${outside.label.key}=${outside.label.value}` : `${GROUP}/keeper=true` },
     { name: 'KEEPER_TOLERATIONS', value: JSON.stringify(outside?.tolerations ?? []) },
+    // the controller's machine when it is outside the platform's: a witness (probed and counted, never declared dead or tainted)
+    { name: 'CONTROLLER_OUTSIDE_MACHINE', value: s.controller.outside?.machine ?? '' },
+    // the control layer on named machines (none rendered otherwise): none of them is a witness, and a pod on one reads the machines' "everything is down" rule over the platform's alone (config.ts); the first one named is preferred to act, and only the acting pod is the Service's endpoint
+    ...(s.control.outside ? [
+      { name: 'CONTROL_MACHINES', value: s.control.outside.machines.join(',') },
+      { name: 'CONTROL_PREFERRED_MACHINE', value: s.control.outside.machines[0]! },
+      { name: 'NODE_NAME', valueFrom: { fieldRef: { fieldPath: 'spec.nodeName' } } },
+    ] : []),
   ]
 }
 
@@ -401,15 +524,16 @@ export function controlAccount(r: Resolved): Manifest[] {
     { apiVersion: 'v1', kind: 'ServiceAccount', metadata: meta(r, STATS_ACCOUNT, n.namespace), automountServiceAccountToken: false },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(r, STATS_ACCOUNT), rules: [rule([''], ['nodes/stats'], ['get'])] },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRoleBinding', metadata: meta(r, STATS_ACCOUNT), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: STATS_ACCOUNT }, subjects: [{ kind: 'ServiceAccount', name: STATS_ACCOUNT, namespace: n.namespace }] },
-    ...role(r, n.namespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['secrets', 'configmaps'], CRUD), rule(['apps'], ['statefulsets'], ['get', 'list', 'create', 'update', 'delete']), rule(['batch'], ['jobs'], ['get']), rule(['coordination.k8s.io'], ['leases'], ['get', 'list', 'create', 'update', 'patch']), { apiGroups: [''], resources: ['serviceaccounts/token'], resourceNames: [STATS_ACCOUNT], verbs: ['create'] }]),
+    // pods: with control.outside also patch, for the one label by which the acting pod is the Service's only endpoint (leader.ts, actingLabelTick)
+    ...role(r, n.namespace, [rule([''], ['pods'], r.spec.control.outside ? ['get', 'list', 'patch', 'delete'] : ['get', 'list', 'delete']), rule([''], ['secrets', 'configmaps'], CRUD), rule(['apps'], ['statefulsets'], ['get', 'list', 'create', 'update', 'delete']), rule(['batch'], ['jobs'], ['get']), rule(['coordination.k8s.io'], ['leases'], ['get', 'list', 'create', 'update', 'patch']), { apiGroups: [''], resources: ['serviceaccounts/token'], resourceNames: [STATS_ACCOUNT], verbs: ['create'] }]),
     // no pods/exec: the operator grants it for a move's own pods while the move needs them (moveExecGrant), and takes it back after
     // pods/resize: a running compute's memory changed where it runs (reconcileSizes); it changes a pod's resources and nothing else of it
-    ...role(r, n.computeNamespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['pods/resize'], ['patch']), rule([''], ['secrets'], CRUD), rule(['apps'], ['deployments'], CRUD), rule(['cert-manager.io'], ['certificates'], CRUD)]),
+    ...role(r, n.computeNamespace, [rule([''], ['pods'], ['get', 'list', 'delete']), rule([''], ['pods/resize'], ['patch']), rule([''], ['secrets'], CRUD), rule(['apps'], ['deployments'], CRUD), rule(['cert-manager.io'], ['certificates'], CRUD), rule(['policy'], ['poddisruptionbudgets'], ['get', 'list', 'create', 'delete'])]),
     ...role(r, n.dbNamespace, [rule([''], ['services'], ['get', 'list', 'create', 'update', 'delete'])]),
     ...role(r, n.gatewayNamespace, [rule([''], ['pods'], ['get', 'list', 'delete'])]),
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(r, `${CONTROL_ACCOUNT}-nodes`), rules: [rule([''], ['nodes'], ['get', 'list', 'patch'])] },
     // the databases' records: the Database objects of every namespace, their status and their finalizer (the API makes one in the database namespace, or the namespace it is asked for)
-    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(r, `${CONTROL_ACCOUNT}-databases`), rules: [rule([GROUP], ['databases'], ['get', 'list', 'watch', 'create', 'patch', 'update', 'delete']), rule([GROUP], ['databases/status'], ['get', 'patch', 'update'])] },
+    { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: meta(r, `${CONTROL_ACCOUNT}-databases`), rules: [rule([GROUP], ['databases'], ['get', 'list', 'watch', 'create', 'patch', 'update', 'delete']), rule([GROUP], ['databases/status'], ['get', 'patch', 'update']), rule([''], ['events'], ['create'])] },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRoleBinding', metadata: meta(r, `${CONTROL_ACCOUNT}-databases`), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: `${CONTROL_ACCOUNT}-databases` }, subjects: [{ kind: 'ServiceAccount', name: CONTROL_ACCOUNT, namespace: n.namespace }] },
     { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRoleBinding', metadata: meta(r, `${CONTROL_ACCOUNT}-nodes`), roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: `${CONTROL_ACCOUNT}-nodes` }, subjects: [{ kind: 'ServiceAccount', name: CONTROL_ACCOUNT, namespace: n.namespace }] },
   ]
@@ -419,28 +543,28 @@ export function control(r: Resolved, images = r.images): Manifest[] {
   const n = r.names
   const labels = { app: 'peat-control' }
   const probe = { httpGet: { path: '/healthz', port: PORTS.control }, periodSeconds: 3 }
-  const issuer = r.spec.certificates.issuer
+  // the authority's certificate (and, when this layer signs with it, its key) at /ca: the platform's own, or with an issuer (and the pooled address) the one keys.caSecret gives
+  const ca = r.spec.certificates.issuer ? (poolerOffered(r.spec) ? SECRETS.issuerCa : undefined) : SECRETS.caKey
   return [
     ...controlAccount(r),
-    { apiVersion: 'v1', kind: 'Service', metadata: meta(r, 'peat-control', n.namespace), spec: { selector: labels, ports: [{ name: 'http', port: PORTS.control }] } },
+    // with `control.outside` only the acting pod is sent calls: it labels itself (leader.ts: actingLabelTick) and the pods of the Deployment do not carry the label, so the Service's selector is the label's alone
+    { apiVersion: 'v1', kind: 'Service', metadata: meta(r, 'peat-control', n.namespace), spec: { selector: r.spec.control.outside ? { ...labels, [ACTING_LABEL]: 'true' } : labels, ports: [{ name: 'http', port: PORTS.control }] } },
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'peat-control', n.namespace),
       spec: {
-        replicas: r.spec.control.replicas, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }, selector: { matchLabels: labels },
+        replicas: r.halted.control ? 0 : r.spec.control.replicas, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }, selector: { matchLabels: labels },
         // `peat-ha` marks the pods the control layer replaces at once when their machine is declared dead
-        template: { metadata: { labels: { ...labels, 'peat-ha': 'true' } }, spec: platformPod(n, {
+        template: { metadata: { labels: { ...labels, 'peat-ha': 'true' } }, spec: controlPod(r, labels, {
           serviceAccountName: CONTROL_ACCOUNT,
-          ...twoMachines(r.spec.spread, labels),
-          tolerations: LEAVE_A_DEAD_MACHINE,
           securityContext: RESTRICTED_POD,
           containers: [{
             name: 'control', image: images.control, args: ['control'], env: controlEnv(r, images), ports: [{ containerPort: PORTS.control }],
             resources: { requests: { cpu: '20m', memory: r.spec.control.memory.request }, limits: { memory: r.spec.control.memory.limit } },
             securityContext: RESTRICTED_CONTAINER, readinessProbe: probe, livenessProbe: { ...probe, failureThreshold: 10 },
-            volumeMounts: [{ name: 'key', mountPath: '/keys', readOnly: true }, ...(issuer ? [] : [{ name: 'ca', mountPath: '/ca', readOnly: true }]), { name: 'tmp', mountPath: '/tmp' }],
+            volumeMounts: [{ name: 'key', mountPath: '/keys', readOnly: true }, ...(ca ? [{ name: 'ca', mountPath: '/ca', readOnly: true }] : []), ...storeCaMount(r), { name: 'tmp', mountPath: '/tmp' }],
           }],
-          volumes: [{ name: 'key', secret: { secretName: SECRETS.controlKey } }, ...(issuer ? [] : [{ name: 'ca', secret: { secretName: SECRETS.caKey } }]), { name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }],
-        }, true) },
+          volumes: [{ name: 'key', secret: { secretName: SECRETS.controlKey } }, ...(ca ? [{ name: 'ca', secret: { secretName: ca } }] : []), ...storeCaVolume(r), { name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }],
+        }) },
       },
     },
     ...controlPolicies(r),
@@ -461,6 +585,8 @@ export function controlPolicies(r: Resolved): Manifest[] {
       { to: [inPeat('pageserver')], ports: tcp(PORTS.pageserverHttp) },
       { to: [inPeat('safekeeper')], ports: tcp(PORTS.safekeeperHttp) },
       { to: [computes], ports: tcp(3080, 5432) },
+      // the gateways' pooler, which it asks to hold a database's pooled transactions around a rollover's switch
+      { to: [gateways], ports: tcp(PORTS.gatewayMetrics) },
       // the kubelet port of every platform machine, the probe that tells a dead machine; and the store, for the WAL trim
       KUBELET(r),
       STORE(r),
@@ -486,15 +612,16 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'peat-gateway', n.gatewayNamespace),
       spec: {
-        replicas: r.spec.gateways.count, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }, selector: { matchLabels: labels },
+        replicas: r.halted.gateways ? 0 : r.spec.gateways.count, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }, selector: { matchLabels: labels },
         template: { metadata: { labels: { ...labels, 'peat-ha': 'true' } }, spec: platformPod(n, {
           ...twoMachines(r.spec.spread, labels),
-          tolerations: LEAVE_A_DEAD_MACHINE,
+          tolerations: leaveLostMachine(n),
           terminationGracePeriodSeconds: 10,
           securityContext: RESTRICTED_POD,
           containers: [{
             name: 'gateway', image: images.control, args: ['gateway'],
-            env: [...toEnv(n), { name: 'HOME', value: '/tmp' }, { name: 'IDLE_MINUTES', value: String(idleMinutesOf(r.spec.computes.idleAfter)) }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } }],
+            env: [...toEnv(n), { name: 'HOME', value: '/tmp' }, { name: 'IDLE_MINUTES', value: String(idleMinutesOf(r.spec.computes.idleAfter)) }, { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+              { name: 'POOLER_ENABLED', value: String(poolerOffered(r.spec)) }, { name: 'POOLER_POOL_SIZE', value: String(r.spec.gateways.pooler.poolSize) }, { name: 'POOLER_MAX_CLIENTS', value: String(r.spec.gateways.pooler.maxClients) }, { name: 'POOLER_HANDSHAKE_S', value: String(r.spec.gateways.pooler.handshakeSeconds) }],
             ports: [{ name: 'pg', containerPort: PORTS.gatewayPg }, { name: 'metrics', containerPort: PORTS.gatewayMetrics }],
             resources: { requests: { cpu: '20m', memory: r.spec.gateways.memory.request }, limits: { memory: r.spec.gateways.memory.limit } },
             securityContext: RESTRICTED_CONTAINER, readinessProbe: probe, livenessProbe: { ...probe, failureThreshold: 10 },
@@ -504,9 +631,13 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
         }) },
       },
     },
+    // A drain or any other eviction may take one gateway at a time, never both: the front door is every database's way in. maxUnavailable (not minAvailable) so that a lone gateway is never held
+    // forever: with one, it allows the eviction (a budget of minAvailable 1 would stop every drain of its machine), and with more it still keeps all but one up. None is made for a lone gateway, where
+    // it would protect nothing. A pod that is not Ready may always be evicted (AlwaysAllow), so that gateways that are down do not hold a drain. The Deployment's own rollouts are not evictions and do not read it.
+    ...(r.spec.gateways.count > 1 ? [{ apiVersion: 'policy/v1', kind: 'PodDisruptionBudget', metadata: meta(r, 'peat-gateway', n.gatewayNamespace), spec: { maxUnavailable: 1, unhealthyPodEvictionPolicy: 'AlwaysAllow', selector: { matchLabels: labels } } }] : []),
     // In: the front door's 5432 from any pod, and from outside from gateways.allowFrom (all by default; a client is a pod of the cluster or comes through the Service; the databases' own logins keep the wrong caller out: TLS and a password),
     // the other gateway's and a scraper's 9090. Out: DNS, the control layer, the computes' 5432 and the other gateway's 9090.
-    policy(r, n.gatewayNamespace, 'peat-gateway', [{ from: [{ namespaceSelector: {} }, ...r.spec.gateways.allowFrom.map((cidr) => ({ ipBlock: { cidr } }))], ports: tcp(PORTS.gatewayPg) }, { from: [SCRAPER, piece(n.gatewayNamespace, 'peat-gateway')], ports: tcp(PORTS.gatewayMetrics) }],
+    policy(r, n.gatewayNamespace, 'peat-gateway', [{ from: [{ namespaceSelector: {} }, ...r.spec.gateways.allowFrom.map((cidr) => ({ ipBlock: { cidr } }))], ports: tcp(PORTS.gatewayPg) }, { from: [SCRAPER, piece(n.gatewayNamespace, 'peat-gateway'), piece(n.namespace, 'peat-control')], ports: tcp(PORTS.gatewayMetrics) }],
       [DNS, { to: [piece(n.namespace, 'peat-control')], ports: tcp(PORTS.control) }, { to: [piece(n.computeNamespace, 'peat-compute')], ports: tcp(5432) }, { to: [piece(n.gatewayNamespace, 'peat-gateway')], ports: tcp(PORTS.gatewayMetrics) }]),
   ]
 }
@@ -524,7 +655,7 @@ export function keeperPrep(r: Resolved, image = r.images.storage): Manifest[] {
     apiVersion: 'batch/v1', kind: 'Job', metadata: meta(r, KEEPER_PREP_JOB, r.names.namespace),
     spec: { backoffLimit: 3, template: { metadata: { labels: { app: KEEPER_PREP_JOB } }, spec: {
       restartPolicy: 'OnFailure', automountServiceAccountToken: false, enableServiceLinks: false,
-      nodeSelector: { [outside.label.key]: outside.label.value }, tolerations: outside.tolerations ?? [],
+      nodeSelector: { [outside.label.key]: outside.label.value }, tolerations: [...(outside.tolerations ?? []), ...stayOnLostMachine(r.names)],
       containers: [{ name: 'mkdir', image, securityContext: { runAsUser: 0 }, command: ['/bin/sh', '-c', `set -eu; mkdir -p /vol/${dir}; chown 1000:1000 /vol/${dir}`], resources: { requests: { cpu: '10m', memory: '16Mi' }, limits: { memory: '64Mi' } }, volumeMounts: [{ name: 'parent', mountPath: '/vol' }] }],
       volumes: [{ name: 'parent', hostPath: { path: parent, type: 'Directory' } }],
     } } },
@@ -543,9 +674,11 @@ export function keeperPrep(r: Resolved, image = r.images.storage): Manifest[] {
  *     the one before while an upgrade is under way), no host namespaces, nothing privileged or with added capabilities, no host port, only
  *     the default account, no unconfined seccomp profile, and a hostPath only on the safekeepers' volume: the safekeeper's shape.
  *   - Services: ClusterIP or ExternalName only, no external IPs, and an ExternalName only in the database namespace and only to the front door.
- *   - Deployments: only in the compute namespace, of the compute images (`computeImages`), with no host namespace, nothing privileged, no
- *     host port or volume and no account token. A change that keeps every image of a compute is not judged on its images: a compute made
- *     on the release before an upgrade keeps that image until its next start, and is stopped on it.
+ *   - Deployments: only in the compute namespace, of the compute images (`computeImages`: the release's, and the one before it, which the last
+ *     upgrade's two ends name), with no host namespace, nothing privileged, no host port or volume and no account token. A change that keeps
+ *     every image of a compute is not judged on its images: a compute made on the release before an upgrade keeps that image until its next
+ *     start, and is stopped on it. The release before is admitted so that the clean-up of a rollover an upgrade came in the middle of can put
+ *     back the template the Deployment had (it holds the release before's image); two releases back is not.
  */
 export const NODE_POLICY = 'peat-control-keeps-to-peat-nodes'
 export const STATEFULSET_POLICY = 'peat-control-statefulsets-keep-to-the-safekeeper'
@@ -705,8 +838,8 @@ const stamped = (ms: Manifest[], release: (m: Manifest) => string): Manifest[] =
   ms.map((m) => (m.kind === 'Deployment' || m.kind === 'StatefulSet' ? { ...m, metadata: { ...m.metadata, annotations: { ...(m.metadata.annotations ?? {}), [RELEASE_ANNOTATION]: release(m) } } } : m))
 
 /** Every object of the platform, in the order it is applied: the base first, the guards before the account they hold. */
-export function render(r: Resolved, kept: Record<string, string>, at: ImagesAt = () => r.images, storageImages: string[] = [r.images.storage]): Manifest[] {
-  return stamped([...base(r), ...keySecrets(r, kept), ...guards(r, [...new Set(storageImages)], [...new Set([r.images.compute[18], r.images.compute[19], at('control').compute[18], at('control').compute[19]])]), ...storage(r, at), ...keeperPrep(r, at('control').storage), ...control(r, at('control')), ...gateways(r, at('gateways'))], (m) => at(pieceOf(m)).release)
+export function render(r: Resolved, kept: Record<string, string>, at: ImagesAt = () => r.images, storageImages: string[] = [r.images.storage], earlierCompute: string[] = []): Manifest[] {
+  return stamped([...base(r), ...keySecrets(r, kept), ...guards(r, [...new Set(storageImages)], [...new Set([r.images.compute[18], r.images.compute[19], at('control').compute[18], at('control').compute[19], ...earlierCompute])]), ...storage(r, at), ...keeperPrep(r, at('control').storage), ...control(r, at('control')), ...gateways(r, at('gateways'))], (m) => at(pieceOf(m)).release)
 }
 
 export { SAFEKEEPER_RESOURCES }

@@ -44,6 +44,8 @@ async fn create_s3_client() -> anyhow::Result<Arc<GenericRemoteStorage>> {
             prefix_in_bucket: Some(BUCKET_PREFIX.to_string()),
             endpoint: None,
             concurrency_limit: NonZeroUsize::new(100).unwrap(),
+            write_concurrency_limit: None,
+            upload_bytes_per_second: None,
             max_keys_per_list_response: None,
             upload_storage_class: None,
         }),

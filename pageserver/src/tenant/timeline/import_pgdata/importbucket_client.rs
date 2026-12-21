@@ -52,6 +52,8 @@ pub async fn new(
                         // separately from the usual S3 client, but the concern here is bandwidth
                         // usage.
                         concurrency_limit: 128.try_into().unwrap(),
+                        write_concurrency_limit: None,
+                        upload_bytes_per_second: None,
                         max_keys_per_list_response: Some(1000),
                         upload_storage_class: None, // irrelevant
                     },

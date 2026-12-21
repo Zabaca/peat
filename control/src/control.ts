@@ -13,24 +13,31 @@
 // Its records are the Database objects (the status of each holds its record); its other marks are ConfigMaps and Secrets in the platform
 // namespace. Run by Bun from the control image, under the account `peat-control`.
 // The program is this file, which answers the calls and starts the loops, and the files of src/control/, one per part of the work.
-import { callerVerdict, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
+import { dryRefusal, restoreCopy } from './records-copy'
+import { callerVerdict, CONTROLLER_ASK_MS, controllerWait, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
 import { copyRecords, type Db, DB_API, dbObjectPath, HELD_SELECTOR, purgeHeld } from './records'
-import { DB_NAME, DRILL } from './databases'
+import { DB_NAME, DRILL, NEW_DB_NAME } from './databases'
 import { GROUP } from './names'
-import { CNS, DB_NS, GW_NS, KEEPER_MACHINES, NS, SK_MAX_ID, SK_SUFFIX } from './control/config'
+import { CNS, CONTROL_MACHINES, DB_NS, GW_NS, KEEPER_MACHINES, NS, SK_MAX_ID, SK_SUFFIX } from './control/config'
 import { hookTokenOk, kube, ok, scoped, storcon } from './control/cluster'
 import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './control/db-records'
 import { depPath, livePod, PROBE_EVERY_MS } from './control/compute'
-import { ClosedDb, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
-import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts } from './control/watch'
+import { makeLookups, poolerLogin, pooledCert, readyForPooling } from './control/pooling'
+import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
+import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts, witnessStates } from './control/watch'
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
-import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
-import { acquireLease, gatewayPeers, isLeader, leaderTick, leaseSeen, ME } from './control/leader'
-import { notDeleting, restartStaleComputes } from './control/calls'
+import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, retirementGate, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
+import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, leaderTick, leaseHeld, leaseSeen, ME, releaseOnTerm } from './control/leader'
+import { notDeleting, reconcileNames, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
 import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
 import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
-import { repoint, resafekeepers } from './control/hooks'
+import { repoint, resafekeepers, HookRetry } from './control/hooks'
+import { reconcileRollovers } from './control/rollover'
+import { copyDeps, recordsCopy, recordsCopyCycle, recordsCopyMetrics } from './control/records-copy'
+import { lfcStateCall, migrateLfcSecrets } from './control/lfc'
+import { LFC_PATH } from './lfc'
+import { currentDuringRollover, FAULT_ENV, faultFor, ROLL_ID, rolloverActive, standbyAnswer } from './rollover'
 
 // ---- who may call what
 // The API has no login (the network policy names its callers, and a `kubectl exec` or port-forward is the admin's). So a caller is held to the routes it uses, by the class its pod address says it is: the gateways (which accept
@@ -47,10 +54,14 @@ const CALLER_ROUTES: Record<string, [string, RegExp][]> = {
     ['GET', /^\/pod\/[a-z0-9]([a-z0-9-]{0,250}[a-z0-9])?$/],
     ['POST', /^\/gateway\/lease$/],
     ['POST', /^\/db\/[a-z][a-z0-9-]{0,30}\/(start|stop)$/],
+    // the pooled address: the pooler's login, a pooled name's certificate, a database readied for a pooled client
+    ['GET', /^\/(pooler\/login|pooled-cert\/[a-z][a-z0-9-]{0,30})$/],
+    ['POST', /^\/pooling\/[a-z][a-z0-9-]{0,30}$/],
   ],
   safekeeper: [['GET', /^\/sk\/\d+\/may-start-empty$/]],
   controller: [['PUT', /^\/hook\/[^/]+$/]],
-  compute: [['GET', /^\/compute\/current$/], ['POST', /^\/compute\/grow$/]],
+  // and compute_ctl's own two calls for the cache's saved list (lfc.ts): a compute may read and write a list under a path made of its own tenant, timeline and endpoint, which the call checks against its token (the same pattern as LFC_PATH, lfc.ts: this table is read as text by a test)
+  compute: [['GET', /^\/compute\/(current|standby)$/], ['POST', /^\/compute\/grow$/], ['GET', /^\/[0-9a-f]{32}\/[0-9a-f]{32}\/peat-[a-z][a-z0-9-]{0,35}\/lfc_state$/], ['PUT', /^\/[0-9a-f]{32}\/[0-9a-f]{32}\/peat-[a-z][a-z0-9-]{0,35}\/lfc_state$/]],
   unknown: [['GET', /^\/(healthz|metrics)$/]],
 }
 let callerCache: { at: number; ips: Promise<Map<string, string>> } | undefined
@@ -82,7 +93,7 @@ const reservedName = (name: unknown, req: Request) => typeof name === 'string' &
 const RESERVED_MESSAGE = { error: 'database names that start with drill are reserved for the platform drills' }
 
 const hookLog: any[] = []
-Bun.serve({
+const server = Bun.serve({
   port: 8080,
   idleTimeout: 120,
   async fetch(req, server) {
@@ -174,13 +185,22 @@ Bun.serve({
       const decom = path.match(/^\/sk\/(\d+)\/decommission$/)
       if (req.method === 'POST' && decom) {
         const id = Number(decom[1])
-        const list = await storcon('GET', '/control/v1/safekeeper')
-        const sk = Array.isArray(list.json) ? (list.json as any[]).find((x) => x.id === id) : undefined
+        // a controller that is not back is a quick refusal that says what it waits for (the ask would hang a minute and answer 500); nothing is changed
+        const back = controllerWait(await storcon('GET', '/control/v1/safekeeper', undefined, CONTROLLER_ASK_MS).catch(() => null))
+        if (!back.allow) return json({ error: `safekeeper ${id} is not decommissioned: ${back.why}`, waitingFor: back.waitingFor, retryAfterS: back.retryAfterS }, 409)
+        const list = back.list
+        const sk = list.find((x) => x.id === id)
         if (!sk) return json({ error: `no safekeeper ${id}` }, 404)
+        const highestId = Math.max(...list.map((x) => x.id as number))
         const answers = (h: any) => fetch(`http://${h.host}:${h.http_port}/v1/status`, { headers: scoped('safekeeperdata'), signal: AbortSignal.timeout(3000) }).then((r) => r.ok).catch(() => false)
-        const live = (list.json as any[]).filter((x) => x.id !== id && !/^decom/i.test(String(x.scheduling_policy)))
+        const live = list.filter((x) => x.id !== id && !/^decom/i.test(String(x.scheduling_policy)))
         let othersAnswering = (await Promise.all(live.map(answers))).filter(Boolean).length
         const answersItself = await answers(sk)
+        // a member whose machine is gone is retired only once its replacement runs (`retirementWait`): the other way the control layer seeds its new members on the machine that is gone. A member that answers, one whose Node is there and one with no pod are never held here.
+        if (!answersItself) {
+          const wait = await retirementGate(id)
+          if (!wait.allow) return json({ error: `safekeeper ${id} is not decommissioned: ${wait.why}`, waitingFor: wait.waitingFor, retryAfterS: wait.retryAfterS }, 409)
+        }
         // Nobody answering is not evidence of a total loss (a box reboot or a blip on this pod silences every member): each other member must carry a lost-disk mark, or have its pod Running on a Ready node and still be silent after a minute
         let lossEvidenced = false
         if (!answersItself && othersAnswering === 0) {
@@ -202,14 +222,17 @@ Bun.serve({
           }
         }
         // the closing count is read only when it can decide (it is slow at many databases): not for a member that answers, nor when nobody does
-        const count = answersItself || othersAnswering === 0 ? null : await readTimelines(id, sk.host, Math.max(...(list.json as any[]).map((x) => x.id as number)), true).then((c) => ({ todo: c.todo.length, unknown: c.unknown, close: c.close })).catch(() => null)
-        const verdict = decommissionDecision({ answers: answersItself, othersAnswering, lossEvidenced, count, force: url.searchParams.get('force') === '1' })
+        const count = answersItself || othersAnswering === 0 ? null : await readTimelines(id, sk.host, highestId, true).then((c) => ({ todo: c.todo.length, unknown: c.unknown, close: c.close })).catch(() => null)
+        // a member only known to have lost its Node (`sk-nodegone-<id>`) may have its disk: that is never evidence of a loss (`decommissionDecision`)
+        const nodeGone = await kube('GET', `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${id}`)
+        const verdict = decommissionDecision({ answers: answersItself, othersAnswering, lossEvidenced, count, force: url.searchParams.get('force') === '1', goneMachine: nodeGone.status === 200 ? String(nodeGone.json?.data?.machine ?? 'its machine') : undefined })
         if (!verdict.allow) return json({ error: `safekeeper ${id} is not decommissioned: ${verdict.why}`, ...(count ?? {}) }, 409)
         console.log(`sk-decommission: safekeeper ${id}: ${verdict.why}`)
         ok(await storcon('POST', `/control/v1/safekeeper/${id}/scheduling_policy`, { scheduling_policy: 'Decomissioned' }), 'decommission')
         await kube('DELETE', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${id}`)
         await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${id}`)
         await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-lost-${id}`)
+        await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${id}`)
         await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-keeper-tried-${id}`)
         console.log(`sk-decommission: safekeeper ${id} decommissioned by an operator`)
         return json({ decommissioned: id })
@@ -220,15 +243,43 @@ Bun.serve({
       // nothing; `?held=<name>` (repeated) brings a deleted database back from its held data first. The ConfigMaps stay, marked
       // `peat-superseded`. Loopback only, like the routes below.
       if (req.method === 'POST' && path === '/records/copy') return json(await copyRecords(RECORDS, { dry: url.searchParams.get('dry') === '1', held: url.searchParams.getAll('held').filter((n) => HELD_SELECTOR.test(n)) }))
+      // The copy of the records in the store (records-copy.ts): its state, a restore of it into a cluster that holds no records (`?dry=1` reports only), and a person's word that another cluster's copy is to go
+      // (`replace` is the count the state shows). Loopback only. A restore and a take-over run on the acting pod, which holds the copy's writer.
+      if (req.method === 'GET' && path === '/records-copy') return json({ leader: isLeader, ...recordsCopy.status })
+      if (req.method === 'POST' && (path === '/records-copy/restore' || path === '/records-copy/take-over')) {
+        const dry = url.searchParams.get('dry') === '1'
+        const refused = dryRefusal(path, url.searchParams.has('dry'))
+        if (refused) return json({ error: refused.error }, refused.status)
+        if (!isLeader && !(dry && path === '/records-copy/restore')) {
+          const lease = await kube('GET', `/apis/coordination.k8s.io/v1/namespaces/${NS}/leases/peat-control-leader`)
+          return json({ error: `this pod is not the acting control layer: call the pod that holds the lease, ${lease.json?.spec?.holderIdentity ?? 'unknown'}` }, 409)
+        }
+        if (path === '/records-copy/take-over') { const n = Number(url.searchParams.get('replace')); const r = Number.isInteger(n) && n >= 0 ? await recordsCopy.takeOver(n) : { status: 400, body: { error: 'replace=<the number of records and logins the copy holds>' } }; return json(r.body, r.status) }
+        // `from=previous/<time>.json` restores a kept copy, `missing=1` writes only what a cluster that lost some of its own records lacks
+        const opts = { ...(url.searchParams.get('from') ? { from: url.searchParams.get('from')! } : {}), ...(url.searchParams.get('missing') === '1' ? { missing: true } : {}) }
+        const r = dry ? await restoreCopy(copyDeps(), true, opts) : await recordsCopy.restore(false, opts)
+        return json(r.body, r.status)
+      }
       if (req.method === 'GET' && path === '/hook-log') return json(hookLog)
+      // compute_ctl's save and read of its cache's list of pages (the "endpoint storage" its spec names: this layer)
+      if ((req.method === 'GET' || req.method === 'PUT') && LFC_PATH.test(path)) return lfcStateCall(req, path)
       if (req.method === 'GET' && path === '/compute/current') {
         // is this pod still the current compute of its database? (asked by the compute pod's own shell when compute_ctl exits)
         const name = url.searchParams.get('name') ?? '', pod = url.searchParams.get('pod') ?? ''
         if (!DB_NAME.test(name) || !POD_NAME.test(pod)) return json({ current: false })
         const dep = await kube('GET', depPath(name))
         const cur = await livePod(name)
+        // during a rollover's switch the old compute is never current (its compute_ctl has ended or is ending, and is never started again: the standby takes over)
+        const rollover = (await dbObjects()).find((o) => o.metadata.name === name)?.status?.rollover
         // newline-terminated: the pod's shell reads the answer with grep, which does not act on an unterminated last line until the connection closes
-        return new Response(JSON.stringify({ current: dep.status === 200 && dep.json.spec.replicas === 1 && cur?.metadata?.name === pod }) + '\n', { headers: { 'content-type': 'application/json' } })
+        return new Response(JSON.stringify({ current: dep.status === 200 && dep.json.spec.replicas === 1 && cur?.metadata?.name === pod && currentDuringRollover(cur, rollover) }) + '\n', { headers: { 'content-type': 'application/json' } })
+      }
+      if (req.method === 'GET' && path === '/compute/standby') {
+        // which spec a pod made for a rollover starts from (standbyAnswer says what the answers mean); asked by the pod's own shell before compute_ctl, until it is told
+        const name = url.searchParams.get('name') ?? '', roll = url.searchParams.get('roll') ?? ''
+        if (!DB_NAME.test(name) || !ROLL_ID.test(roll)) return json({ as: 'hold' })
+        const o = (await dbObjects()).find((x) => x.metadata.name === name)
+        return new Response(JSON.stringify({ as: standbyAnswer(roll, o?.status?.rollover, faultFor(process.env[FAULT_ENV], name)) }) + '\n', { headers: { 'content-type': 'application/json' } })
       }
       if (req.method === 'POST' && path === '/compute/grow') {
         // a compute whose size is left to its use asks for room (its own watcher saw it hold three quarters of its limit)
@@ -311,17 +362,20 @@ Bun.serve({
         const top = Object.entries(h.objectTypeCounts ?? {}).sort((a, b) => b[1] - a[1]).slice(0, 25)
         return json({ me: ME, leader: isLeader, uptimeS: Math.round(process.uptime()), memory: process.memoryUsage(), heap: { size: h.heapSize, capacity: h.heapCapacity, extra: h.extraMemorySize }, objectTypes: Object.fromEntries(top), maps: { nodeStates: nodeStates.size, podFails: podFails.size, certReloaded: certReloaded.size, missingSince: missingSince.size, recoveredAt: recoveredAt.size, walFloors: walFloors.size, trimmedAt: trimmedAt.size, skSeen: skSeen.size, skJobHistory: skJobHistory.length, hookLog: hookLog.length, gauges: Object.keys(gauges).length, counters: Object.keys(counters).length, firstStarted: firstStarted.size, leaseSeen: leaseSeen.size } })
       }
-      if (req.method === 'GET' && path === '/reconcile') return json({ me: ME, leader: isLeader, counters, machines: [...nodeStates.values()] })
+      if (req.method === 'GET' && path === '/reconcile') return json({ me: ME, leader: isLeader, counters, machines: [...nodeStates.values()], witnesses: [...witnessStates.values()] })
       if (req.method === 'GET' && path === '/metrics') {
         const lines = Object.entries(counters).map(([k, v]) => `peat_control_${k} ${v}`)
         lines.push(`peat_control_is_leader ${isLeader ? 1 : 0}`)
+        if (CONTROL_MACHINES.length > 0) lines.push(`peat_control_acting_label ${actingLabelled ? 1 : 0}`)
         for (const [k, v] of Object.entries(memoryGauges(process.memoryUsage()))) lines.push(`peat_control_${k} ${v}`)
         for (const [k, v] of Object.entries(gauges)) lines.push(`peat_control_${k} ${v}`)
         if (skJob) lines.push(`peat_control_sk_migrations_done ${skJob.done}`, `peat_control_sk_migrations_total ${skJob.total}`, `peat_control_sk_migrations_failed ${skJob.failed}`)
         for (const [id, n] of Object.entries(missingAttached)) lines.push(`peat_control_attached_tenants_missing{node="${id}"} ${n}`)
         for (const [id, sec] of Object.entries(nodeWarming)) lines.push(`peat_control_node_warming_up_seconds{node="${id}"} ${sec}`)
         for (const s of nodeStates.values()) lines.push(`peat_control_machine_dead{machine="${s.name}"} ${s.dead ? 1 : 0}`)
+        for (const s of witnessStates.values()) lines.push(`peat_control_witness_failing{machine="${s.name}"} ${s.down ? 1 : 0}`)
         // the databases' computes, from the pod that acts only (a sum over the pods is then the platform's); a list that fails leaves them out of this reading
+        lines.push(...recordsCopyMetrics())
         if (isLeader) lines.push(...await computeUsage().catch(() => []))
         return new Response(lines.join('\n') + '\n', { headers: { 'content-type': 'text/plain' } })
       }
@@ -330,13 +384,18 @@ Bun.serve({
       if (req.method === 'GET' && path === '/services') return json(await routeRows())
       if (req.method === 'GET' && path === '/compute-addrs') return json(await computeAddrs())
       if (req.method === 'GET' && path.startsWith('/route/')) { if (!DB_NAME.test(path.slice('/route/'.length))) return json({ error: 'bad name' }, 400); const d = await getDb(path.slice('/route/'.length)); return d && d.port && !d.closed ? json({ port: d.port }) : d?.closed ? json({ error: `${d.name} is closed` }, 409) : json({ error: 'no such database' }, 404) }
+      // the pooled address (control/pooling.ts): the pooler's login, a pooled name's certificate (made here by the platform's authority, handed to the gateways, never logged), a database made ready
+      if (req.method === 'GET' && path === '/pooler/login') { try { return json(await poolerLogin()) } catch (e) { return json({ error: String((e as any)?.message ?? e) }, 501) } }
+      if (req.method === 'GET' && path.startsWith('/pooled-cert/')) { const n = path.slice('/pooled-cert/'.length); if (!DB_NAME.test(n)) return json({ error: 'bad name' }, 400); const c = await pooledCert(n); return c ? json(c) : json({ error: 'no such database' }, 404) }
+      const pooling = path.match(/^\/pooling\/([a-z][a-z0-9-]{0,30})$/)
+      if (req.method === 'POST' && pooling) { const r = await readyForPooling(pooling[1]!); return r.ok ? json({ port: r.port, password: r.password }) : json({ error: r.error }, r.status) }
       if (req.method === 'GET' && path.startsWith('/pod/')) { if (!POD_NAME.test(path.slice(5))) return json({ error: 'bad name' }, 400); const r = await kube('GET', `/api/v1/namespaces/${CNS}/pods/${path.slice(5)}`); return json(r.json, r.status) }
       // Making a database through the API writes its Database object (in DB_NS, or `namespace`; a branch, a restore and a replica in their
       // parent's) and waits for the acting layer to make it, as the command does: one record, whoever asks.
       if (req.method === 'POST' && (path === '/db' || path === '/branch' || path === '/restore' || path === '/replica')) {
         const b = await read(req)
         if (reservedName(b.name, req)) return json(RESERVED_MESSAGE, 403)
-        if (typeof b.name !== 'string' || !DB_NAME.test(b.name)) return json({ error: `bad name ${JSON.stringify(b.name)}` }, 400)
+        if (typeof b.name !== 'string' || !NEW_DB_NAME.test(b.name)) return json({ error: `bad name ${JSON.stringify(b.name)}: 1 to 31 lowercase letters, digits or hyphens, starting with a letter, not ending in -pooled and not pgbouncer` }, 400)
         if (path === '/restore' && !b.at) return json({ error: 'restore needs "at"' }, 400)
         if (b.namespace !== undefined && (typeof b.namespace !== 'string' || !NAMESPACE_NAME.test(b.namespace))) return json({ error: `bad namespace ${JSON.stringify(b.namespace)}` }, 400)
         const parent = path === '/db' ? null : await getDb(String(b.from ?? ''))
@@ -387,6 +446,8 @@ Bun.serve({
           forgetDbs()
           const mvState = (await dbObjects()).find((x) => x.metadata.name === name)?.status?.move?.state
           if (mvState && !MOVE_STATES_DONE.includes(mvState)) return json({ error: `${name} is being moved: it is stopped when the move ends` }, 409)
+          // a rollover's switch needs its database's compute: a stop asked meanwhile waits for it (the gateways' idle sleep asks again)
+          if (rolloverActive((await dbObjects()).find((x) => x.metadata.name === name)?.status?.rollover)) return json({ error: `${name} is being rolled over: it is stopped when the rollover ends` }, 409)
           // the gateway's sleep: the door is shut before the answer (no address, the row asleep); the stop goes on after it, within the gateway's 10 s limit or not
           // a gateway's stop that meets another's door answers at once: that stop goes on, and the gateway's sleep is under way
           const shut = await shutTheDoor(name, { waitIfJoined: false })
@@ -399,12 +460,18 @@ Bun.serve({
       return json({ error: 'not found' }, 404)
     } catch (e) {
       console.log(`error ${req.method} ${path}: ${e}`)
-      return json({ error: String(e) }, 500)
+      return json({ error: String(e) }, e instanceof HookRetry ? e.status : 500)
     }
   },
 })
 console.log('peat control layer listening on 8080')
 void loop('leader election', 2000, leaderTick)
+// told to stop (a drain, a rollout, a delete), the acting pod gives the lease up: the other takes it at its next tick and not when the ten seconds have run out
+releaseOnTerm(server)
+// the renew deadline is read by a timer of its own: the election's tick may be waiting on an API call (up to 15 s) while the lease is about to be taken by the other pod
+setInterval(() => { leaseHeld() }, 1000)
+// with the control layer on named machines only the acting pod is sent calls: it carries the label the Service selects by
+if (CONTROL_MACHINES.length > 0) void loop('acting label', 1000, async () => { await actingLabelTick() })
 void loop('safekeepers', 5000, skWatch)
 void loop('seed the safekeepers', 5000, seedSafekeepers)
 if (WAL_TRIM_EVERY_S > 0) void loop('wal trim', WAL_TRIM_EVERY_S * 1000, walTrimCycle)
@@ -413,9 +480,15 @@ void loop('probe machines', PROBE_EVERY_MS, probeNodes)
 void loop('reconcile computes', PROBE_EVERY_MS + 1000, reconcileComputes)
 void loop('reload renewed certificates', 300_000, reloadRenewedCerts)
 void loop('renew the certificates this layer signs', 3_600_000, renewOwnCerts)
+void loop('pooled names', 60_000, reconcilePooledNames)
+void loop('database names', 30_000, reconcileNames)
+void loop('pooler lookups', 5_000, async () => { await makeLookups() })
 void loop('databases', 2000, reconcileDatabases)
 void loop('sizes', 5000, reconcileSizes)
+void loop('move the cache lists from Secrets to the store', 30_000, migrateLfcSecrets)
 void loop('restart hours', 60_000, restartStaleComputes)
+void loop('rollovers', 2000, reconcileRollovers)
+void loop('copy the records into the store', 10_000, recordsCopyCycle)
 void loop('remove held data whose hold is over', 3_600_000, async () => { if (isLeader) await purgeHeld(RECORDS, await notDeleting()) })
 // JavaScriptCore collects lazily and does not know the container's memory limit: run in the pod, the garbage of the loops and of every call piled up until the kernel killed the process at 256 MiB (read 2026-11-21: with the
 // program's own loops and calls, a local run of the same Bun held 1.6 MiB of heap with a full collection every 30 s and grew its live promises and closures without one). A full collection of a heap this small takes

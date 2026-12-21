@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ancestorFor, olderTimelineFor, ownMemberProbe, recoverDecision, recoverStep, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint, type MemberProbe, type RecoveryMark, type TimelineProbe } from '../src/storage-spec'
+import { ancestorFor, bytesPast, CONTROLLER_ASK_AGAIN_S, controllerWait, NO_REPLACEMENT_MACHINE, retirementWait, olderTimelineFor, ownMemberProbe, readReachesAt, recoverDecision, RECOVER_ASK_AGAIN_S, recoverStep, recoveryLoss, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint, type MemberProbe, type RecoveryMark, type TimelineProbe } from '../src/storage-spec'
 import { controlImports, controlSource } from './control-source'
 
 /**
@@ -31,6 +31,23 @@ describe('when a database may be recovered', () => {
     expect(recoverDecision({ ...base, probes: [...three, probe(4, 'silent', false)] }).allow).toBe(false)
   })
 
+  test('a retired member whose pod is still being removed is a wait with a time to ask again; a member that may hold the timeline is not', () => {
+    const going = [...three, { ...probe(1, 'silent', false), retired: true }, { ...probe(2, 'silent', false), retired: true }]
+    const d = recoverDecision({ ...base, probes: going })
+    expect(d).toMatchObject({ allow: false, retryAfterS: RECOVER_ASK_AGAIN_S })
+    expect(d.why).toMatch(/safekeeper 1, 2 was retired and its pod is not gone yet/)
+    // one silent member that is not a retired one keeps the refusal and asks for no wait
+    const held = recoverDecision({ ...base, probes: [...going, probe(4, 'silent', false)] })
+    expect(held.allow).toBe(false); expect(held.retryAfterS).toBeUndefined(); expect(held.why).toContain('does not answer')
+    // once the pods are gone (a retired member whose pod is gone is `unknown`), the same probes allow it
+    expect(recoverDecision({ ...base, probes: [...three, { ...probe(1, 'unknown', false), retired: true }] }).allow).toBe(true)
+  })
+  test('too few Active members, and a replacement that is open, are waits too', () => {
+    expect(recoverDecision({ ...base, probes: [probe(7, 'unknown'), probe(8, 'unknown')] }).retryAfterS).toBe(RECOVER_ASK_AGAIN_S)
+    expect(recoverDecision({ ...base, replacementOpen: 'safekeeper 2' }).retryAfterS).toBe(RECOVER_ASK_AGAIN_S)
+    expect(recoverDecision({ ...base, mode: 'replica' }).retryAfterS).toBeUndefined()
+  })
+
   test('a new timeline needs three Active members that answer (the seeding after a total loss makes them)', () => {
     expect(recoverDecision({ ...base, probes: [probe(7, 'unknown'), probe(8, 'unknown')] }).why).toContain('2 Active')
     expect(recoverDecision({ ...base, probes: [probe(7, 'unknown'), probe(8, 'unknown'), probe(9, 'unknown', false)] }).allow).toBe(false)
@@ -45,16 +62,16 @@ describe('when a database may be recovered', () => {
 
 describe('where the new timeline branches off', () => {
   test('the pageserver`s last uploaded record, never what it holds only in memory', () => {
-    expect(recoveryPoint({ remote_consistent_lsn: '0/1000000', remote_consistent_lsn_visible: '0/1000000', last_record_lsn: '0/1100000' })).toEqual({ ok: true, lsn: '0/1000000', unuploadedBytes: 0x100000 })
+    expect(recoveryPoint({ remote_consistent_lsn: '0/1000000', remote_consistent_lsn_visible: '0/1000000', last_record_lsn: '0/1100000' })).toEqual({ ok: true, lsn: '0/1000000', heldBytes: 0x100000 })
   })
 
   test('an idle timeline reads 0/0 in remote_consistent_lsn: the visible one is used, and either alone when the other is missing', () => {
-    expect(recoveryPoint({ remote_consistent_lsn: '0/0', remote_consistent_lsn_visible: '1/2000', last_record_lsn: '1/2000' })).toEqual({ ok: true, lsn: '1/2000', unuploadedBytes: 0 })
+    expect(recoveryPoint({ remote_consistent_lsn: '0/0', remote_consistent_lsn_visible: '1/2000', last_record_lsn: '1/2000' })).toEqual({ ok: true, lsn: '1/2000', heldBytes: 0 })
     expect(recoveryPoint({ remote_consistent_lsn: '1/4000', last_record_lsn: '1/4000' })).toMatchObject({ ok: true, lsn: '1/4000' })
   })
 
   test('positions are compared as numbers, not as text: 9/0 is behind 10/0', () => {
-    expect(recoveryPoint({ remote_consistent_lsn_visible: '9/0', last_record_lsn: '10/0' })).toEqual({ ok: true, lsn: '9/0', unuploadedBytes: 0x100000000 * 7 })
+    expect(recoveryPoint({ remote_consistent_lsn_visible: '9/0', last_record_lsn: '10/0' })).toEqual({ ok: true, lsn: '9/0', heldBytes: 0x100000000 * 7 })
   })
 
   test('nothing uploaded, or unreadable: refused, never a guess', () => {
@@ -66,6 +83,152 @@ describe('where the new timeline branches off', () => {
   test('not behind the timeline`s own branch point (the pageserver refuses a branch there)', () => {
     expect(recoveryPoint({ remote_consistent_lsn: '0/1000', last_record_lsn: '0/9000', ancestor_lsn: '0/2000' }).ok).toBe(false)
     expect(recoveryPoint({ remote_consistent_lsn: '0/2000', last_record_lsn: '0/9000', ancestor_lsn: '0/2000' }).ok).toBe(true)
+  })
+})
+
+describe('what a recovery says it loses', () => {
+  const nothingHeld = { lsn: '0/58DFF80', heldBytes: 0 }
+
+  test('with nothing held past the upload the amount is still unknown, never 0: a pageserver that lost its disk cannot know', () => {
+    const loss = recoveryLoss(nothingHeld, '2026-12-16T14:41:55Z', false)
+    expect(loss.amount).toBe('unknown')
+    expect(loss).not.toHaveProperty('atLeastBytes')
+    expect(JSON.stringify(loss)).not.toMatch(/"(unuploadedBytes|heldBytes)"|\b0 bytes/)
+    expect(loss.note).toContain('the last commit at 2026-12-16T14:41:55Z')
+    expect(loss.note).toContain('Everything written after that is lost')
+    expect(loss.note).toContain('cannot be known')
+  })
+
+  test('a real number is kept where it is real: what the pageserver still held past its upload, as a floor', () => {
+    const loss = recoveryLoss({ lsn: '0/1000000', heldBytes: 0x100000 }, '2026-12-16T14:41:55Z', false)
+    expect(loss).toMatchObject({ amount: 'unknown', atLeastBytes: 0x100000 })
+    expect(loss.note).toContain('At least 1048576 bytes')
+    // only a dry run suggests waiting for the next upload: a real call has already chosen
+    expect(loss.note).not.toContain('asking again')
+    expect(recoveryLoss({ lsn: '0/1000000', heldBytes: 0x100000 }, null, true).note).toContain('asking again after the pageserver')
+  })
+
+  test('without a moment the position is named and the answer says the store could not tell it', () => {
+    const loss = recoveryLoss(nothingHeld, null, false)
+    expect(loss.note).toContain('log position 0/58DFF80 (the store could not tell the moment of it)')
+    expect(loss.note).toContain('Everything written after that is lost')
+  })
+
+  test('the moment is the pageserver`s date as it gave it, or nothing', () => {
+    expect(readReachesAt('2026-12-16T14:41:55.372Z')).toBe('2026-12-16T14:41:55.372Z')
+    expect(readReachesAt(null)).toBeNull()
+    expect(readReachesAt('')).toBeNull()
+    expect(readReachesAt('not a date')).toBeNull()
+    expect(readReachesAt({ error: 'x' })).toBeNull()
+  })
+
+  test('the route puts the moment and the loss in the dry and the real answer, and no count that reads as nothing', () => {
+    const fnSrc = control.slice(control.indexOf('async function recoverDatabase'), control.indexOf('// ---- what the gateway copy reads'))
+    expect(fnSrc).toContain('get_timestamp_of_lsn')
+    expect(fnSrc).toContain('const preview = { database: name, from: d.timeline, to: newTimeline, lsn, reachesAt, loss,')
+    // the dry answer and the real one both carry the preview
+    expect(fnSrc).toContain('body: { dry: true, ...preview }')
+    expect(fnSrc).toContain('body: { ...preview, resumed:')
+    expect(control).not.toContain('unuploadedBytes')
+    // a failed ask for the moment never holds the recovery up
+    expect(fnSrc).toMatch(/get_timestamp_of_lsn[^\n]*\.catch\(\(\) => null\)/)
+  })
+})
+
+describe('a call that needs the storage controller before it is back', () => {
+  test('a list that did not come is a refusal that changes nothing, says what it waits for and when to ask again', () => {
+    for (const answer of [null, { status: 503, json: {} }, { status: 200, json: { raw: '<html>' } }]) {
+      const v = controllerWait(answer)
+      expect(v.allow).toBe(false)
+      if (v.allow) continue
+      expect(v.retryAfterS).toBe(CONTROLLER_ASK_AGAIN_S)
+      expect(v.waitingFor).toBe('the storage controller to answer')
+      expect(v.why).toContain('nothing was changed')
+      expect(v.why).toContain(`Ask again in about ${CONTROLLER_ASK_AGAIN_S} s`)
+    }
+    expect(controllerWait(null)).toMatchObject({ allow: false })
+    const none = controllerWait(null)
+    expect(!none.allow && none.why).toContain('the connection was refused, or nothing came within 5 s')
+    const seen = controllerWait({ status: 503, json: {} })
+    expect(!seen.allow && seen.why).toContain('it answered 503')
+  })
+
+  test('a list that came is given back to the call', () => {
+    expect(controllerWait({ status: 200, json: [{ id: 1 }] })).toEqual({ allow: true, list: [{ id: 1 }] })
+  })
+
+  test('the retirement asks the list with the short wait and refuses with 409 and retryAfterS before it reads or changes anything', () => {
+    const at = control.indexOf("const decom = path.match(/^\\/sk\\/(\\d+)\\/decommission$/)")
+    expect(at).toBeGreaterThan(0)
+    const route = control.slice(at, control.indexOf("return json({ decommissioned: id })", at))
+    expect(route).toContain("storcon('GET', '/control/v1/safekeeper', undefined, CONTROLLER_ASK_MS)")
+    expect(route).toContain('retryAfterS: back.retryAfterS }, 409)')
+    expect(route.indexOf('controllerWait(')).toBeLessThan(route.indexOf("kube('DELETE'"))
+    expect(route).toContain("kube('DELETE'")
+    expect(route.indexOf('controllerWait(')).toBeLessThan(route.indexOf('scheduling_policy'))
+  })
+
+  test('the recovery has the same refusal in place of a 60 second hang and a 503', () => {
+    const fnSrc = control.slice(control.indexOf('async function recoverDatabase'), control.indexOf('// ---- what the gateway copy reads'))
+    expect(fnSrc).toContain("storcon('GET', '/control/v1/safekeeper', undefined, CONTROLLER_ASK_MS)")
+    expect(fnSrc).toContain('retryAfterS: back.retryAfterS')
+    expect(fnSrc).not.toContain('the storage controller did not answer')
+  })
+})
+
+describe('a retirement before the replacement runs', () => {
+  const base = { id: 4, machineGone: true, replacement: null as { newId: number; ready: boolean } | null }
+
+  test('a member whose machine is gone is refused until its replacement is Ready, saying what it waits for, whatever force says', () => {
+    const none = retirementWait(base)
+    expect(none).toMatchObject({ allow: false, retryAfterS: CONTROLLER_ASK_AGAIN_S })
+    expect(!none.allow && none.waitingFor).toContain('the control layer to make the replacement of safekeeper 4')
+    expect(!none.allow && none.why).toContain('nothing was changed')
+    const making = retirementWait({ ...base, replacement: { newId: 7, ready: false } })
+    expect(!making.allow && making.waitingFor).toBe('the replacement of safekeeper 4, member 7, to be Ready')
+    expect(retirementWait({ ...base, replacement: { newId: 7, ready: true } })).toEqual({ allow: true })
+  })
+
+  test('with no machine to take the replacement the answer says to label one', () => {
+    const v = retirementWait({ ...base, lastJobNote: `Error: ${NO_REPLACEMENT_MACHINE}: waiting` })
+    expect(!v.allow && v.waitingFor).toContain('kubectl label node <machine> peat.zabaca.com/machine=true')
+    // a replacement that exists is waited for, whatever an older job said
+    const made = retirementWait({ ...base, replacement: { newId: 7, ready: false }, lastJobNote: NO_REPLACEMENT_MACHINE })
+    expect(!made.allow && made.waitingFor).toContain('member 7')
+  })
+
+  test('it never holds a member whose machine is there: a disk that died (sk-lost), a machine that came back, a lost cluster`s old members (no pod, so no machine)', () => {
+    expect(retirementWait({ ...base, machineGone: false })).toEqual({ allow: true })
+    expect(retirementWait({ ...base, machineGone: false, replacement: { newId: 7, ready: false } })).toEqual({ allow: true })
+  })
+
+  test('the route reads it after it knows the member does not answer and before it changes anything, force or not', () => {
+    const at = control.indexOf("const decom = path.match(")
+    const route = control.slice(at, control.indexOf("return json({ decommissioned: id })", at))
+    expect(route).toContain('if (!answersItself) {')
+    const gate = route.indexOf('retirementGate(')
+    expect(gate).toBeGreaterThan(route.indexOf('const answersItself'))
+    expect(gate).toBeLessThan(route.indexOf("force: url.searchParams.get('force')"))
+    expect(gate).toBeLessThan(route.indexOf("scheduling_policy: 'Decomissioned'"))
+    expect(gate).toBeLessThan(route.indexOf("kube('DELETE'"))
+    // a member with no pod has no machine: never held
+    expect(route).toContain('retirementGate(id)')
+    expect(route).not.toContain('skMachine(id)')
+    expect(route).toContain('retryAfterS: wait.retryAfterS }, 409)')
+  })
+})
+
+describe('a recovery that resumes from its mark', () => {
+  test('what the pageserver holds is counted from the mark`s position, and no later upload is promised', () => {
+    expect(bytesPast('0/2000', '0/1000')).toBe(0x1000)
+    expect(bytesPast('0/1000', '0/2000')).toBe(0)
+    expect(bytesPast(undefined, '0/2000')).toBe(0)
+    const resumed = recoveryLoss({ lsn: '0/1000', heldBytes: 0x1000 }, null, false)
+    expect(resumed.atLeastBytes).toBe(0x1000)
+    expect(resumed.note).not.toContain('asking again')
+    const fnSrc = control.slice(control.indexOf('async function recoverDatabase'), control.indexOf('// ---- what the gateway copy reads'))
+    expect(fnSrc).toContain('recoveryLoss({ lsn, heldBytes }, reachesAt, dry && mark.status !== 200)')
+    expect(fnSrc).toContain('bytesPast(info.last_record_lsn, lsn)')
   })
 })
 

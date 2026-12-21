@@ -3,10 +3,10 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_NAMES } from '../src/names'
-import { DRILLS } from '../src/drills/drills'
+import { DRILLS, RECOVER_ASKS, recoverUnderName, secondaryGate } from '../src/drills/drills'
 import { FAKE_MACHINES, FakeClock, FakeCtx, PlanExec, fakeSettings } from '../src/drills/fake'
 import { CLEAR_MINUTES, DEFAULT_VOLUMES, Guard, PEAT_ALERTS, RESTORED_CLUSTER, Refusal, SILENCE_MINUTES, assertMachine, assertNamespace, assertNoPending, assertReplayable, drillSettings, egressReachesStore, machineCommand, namespacesOf, parseMachineCommand, peatAlertNames, pendingPath, quietConflict, readPending, silenceMatchers, volumeTarget, type DrillSettings, type Exec, type Replay, type Result, type Shape } from '../src/drills/guard'
-import { DB, READER_EXPECT, READER_SQL, FILLER_BYTES, FILLER_ROWS, ackedRowsResult, analyzeReader, analyzeWriter, diffSnapshots, sqlClientAction, type Snapshot } from '../src/drills/lib'
+import { DB, READER_EXPECT, READER_SQL, FILLER_BYTES, FILLER_ROWS, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, diffSnapshots, gainPercent, median, pgbenchTps, placementLine, secondaryExpected, settled, sqlClientAction, type Snapshot } from '../src/drills/lib'
 import { plan } from '../src/drills/run'
 
 /**
@@ -358,6 +358,19 @@ describe('the silence', () => {
     expect(read('drills.ts')).toContain('await c.setCheckpoint(D, 30)')
     expect(read('drills.ts')).toContain('await c.setCheckpoint(DB, 30)')
   })
+  test('a drill database\'s memory and buffer are one merge patch of its own object, and only a drill database\'s, in whole Mi or Gi and 128 to 16384 MB', async () => {
+    const x = new PlanExec(); const g = guard(x, true)
+    await g.setDrillDatabase('drill-buffers', { memoryLimit: '4096Mi', sharedBuffers: '1024MB' })
+    const set = g.actions.find((a) => a.what.startsWith('set drill-buffers'))!
+    expect(set.argv).toEqual(['kubectl', '-n', DEFAULT_NAMES.dbNamespace, 'patch', 'databases.peat.zabaca.com', 'drill-buffers', '--type=merge', '-p', JSON.stringify({ metadata: { annotations: { 'peat.zabaca.com/drill-shared-buffers': '1024MB' } }, spec: { memory: { limit: '4096Mi' } } })])
+    // a dry run sends nothing
+    expect(x.argvs.some((a) => a.includes('patch'))).toBe(false)
+    for (const [db, o] of [['orders', { memoryLimit: '4Gi' }], ['tenant-one', { sharedBuffers: '1024MB' }], ['drill-x', { memoryLimit: '4GB' }], ['drill-x', { memoryLimit: '0Gi' }], ['drill-x', { memoryLimit: '4Gi; x' }], ['drill-x', { sharedBuffers: '127MB' }], ['drill-x', { sharedBuffers: '16385MB' }], ['drill-x', { sharedBuffers: '1GB' }]] as const) await expect(g.setDrillDatabase(db, o), `${db} ${JSON.stringify(o)}`).rejects.toBeInstanceOf(Refusal)
+    // for real, the one command goes to the Database object in the databases' namespace and a failure says so
+    const rec = new Recorder(() => ({ code: 1, out: '', err: 'denied' }))
+    await expect(guard(rec).setDrillDatabase('drill-x', { memoryLimit: '2Gi' })).rejects.toThrow(/patch drill-x: denied/)
+    expect(rec.argvs).toHaveLength(1)
+  })
   test('the alerts the drills test are the platform\'s own, the six stuck states are covered once each, and only the critical one is let through', () => {
     // the two alerts of the safekeepers' replacement rest on their rule tests, not on a drill
     const all = peatAlertNames()
@@ -653,6 +666,22 @@ describe('every drill, run against a fake world with the real guard', () => {
     await expect(DRILLS.find((d) => d.name === 'worker-comp')!.run(c, { want: 'with-gateway' })).rejects.toThrow(/Nothing was cut/)
     expect(g.actions.filter((a) => a.what.startsWith('cut '))).toEqual([])
   })
+  test('worker-ctl refuses before cutting when the acting control layer is on a machine outside the platform\'s (control.outside): a drill cuts a platform machine only; ctl-leader kills the acting pod instead and cuts nothing', async () => {
+    const outside = async () => ({ pod: 'peat-control-7', node: 'vm-1' })
+    const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    const c = Object.assign(new FakeCtx(g, 'worker-ctl', 1), { controlLeader: outside })
+    await expect(DRILLS.find((d) => d.name === 'worker-ctl')!.run(c, {})).rejects.toThrow(/vm-1, which is not one of the platform's machines.*nothing was cut.*ctl-leader/)
+    expect(g.actions).toEqual([])
+    expect(c.started).toEqual([])
+    const h = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    const d = Object.assign(new FakeCtx(h, 'ctl-leader', 1), { controlLeader: outside })
+    await DRILLS.find((x) => x.name === 'ctl-leader')!.run(d, {})
+    expect(h.actions.map((a) => a.what)).toEqual(['kill peat/peat-control-7'])
+    // and with the acting layer on a platform machine, as before, worker-ctl cuts that machine
+    const k = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    await DRILLS.find((x) => x.name === 'worker-ctl')!.run(new FakeCtx(k, 'worker-ctl', 1), {})
+    expect(k.actions.filter((a) => a.what.startsWith('cut ')).map((a) => a.what)).toEqual(['cut machine-2'])
+  })
   test('the drills that cut a machine put their SQL client, writer and reader on a machine they do not cut', async () => {
     for (const d of DRILLS.filter((d) => d.machineCut)) {
       const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
@@ -775,5 +804,175 @@ describe('the clients and the analysis', () => {
     const dns = { ns: 'kube-system', name: 'coredns-1', uid: 'ffff6666', node: 'main', restarts: 0, job: false }
     const d = diffSnapshots(snap([runner, own, dns]), snap([{ ...runner, restarts: 2 }, { ...own, restarts: 3 }, { ...dns, restarts: 1 }]), { platform: NAMESPACES })
     expect(d.flagged).toEqual(['ci-runners/runner-1: restarts 0 to 2'])
+  })
+})
+
+describe('the numbers the buffer measurement reads', () => {
+  test('pgbench\'s transactions per second are read from its closing line, and a run that did not finish has none', () => {
+    const log = 'pgbench (19devel)\ntransaction type: <builtin: select only>\nnumber of transactions actually processed: 91234\nlatency average = 0.700 ms\ninitial connection time = 31.2 ms\ntps = 22834.567890 (without initial connection time)\n'
+    expect(pgbenchTps(log)).toBe(22834.56789)
+    expect(pgbenchTps('progress: 5.0 s, 20000.0 tps, lat 0.8 ms\n')).toBeNull()
+    expect(pgbenchTps('')).toBeNull()
+    expect(pgbenchTps('tps = 12 (including connections establishing)')).toBeNull()
+  })
+  test('the median is the middle one, the mean of the two in the middle for an even count, and nothing for none', () => {
+    expect(median([30, 10, 20])).toBe(20)
+    expect(median([40, 10, 30, 20])).toBe(25)
+    expect(median([7])).toBe(7)
+    expect(median([])).toBeNull()
+  })
+  test('a load has settled when at least three rounds are done and the last two are within 5% of each other', () => {
+    expect(settled([])).toBe(false)
+    expect(settled([40000, 41000])).toBe(false)
+    expect(settled([36000, 52000, 60000])).toBe(false)
+    expect(settled([36000, 52000, 53000])).toBe(true)
+    expect(settled([60000, 60000, 66000])).toBe(false)
+    expect(settled([60000, 57000, 55000])).toBe(true)
+    expect(settled([0, 0, 0])).toBe(false)
+  })
+  test('the gain is in per cent to one decimal, and the bar is met at 20% and not below it', () => {
+    expect(gainPercent(1000, 1250)).toBe(25)
+    expect(gainPercent(1000, 1234)).toBe(23.4)
+    expect(gainPercent(1000, 900)).toBe(-10)
+    expect(gainPercent(null, 1250)).toBeNull()
+    expect(gainPercent(0, 1250)).toBeNull()
+    expect(gainPercent(1000, null)).toBeNull()
+    expect(barVerdict(1000, 1200)).toMatch(/^MET: 20% more/)
+    expect(barVerdict(1000, 1199)).toMatch(/^NOT MET: 19.9% more/)
+    expect(barVerdict(1000, null)).toMatch(/^NOT JUDGED/)
+    expect(barVerdict(null, 1300)).toMatch(/^NOT JUDGED/)
+  })
+  test('the cache-follow drill\'s database is a fixed 512 MiB started anew: its cache has the first step\'s top (1 GiB) to grow into, and the doubling stays inside that step, and the drill can show the following', async () => {
+    const drill = DRILLS.find((d) => d.name === 'cache-follow')!
+    const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    await drill.run(new FakeCtx(g, 'cache-follow', 1), {} as any)
+    const memory = g.actions.filter((a) => /^set drill-cache/.test(a.what)).map((a) => JSON.stringify(a.argv))
+    expect(memory[0]).toContain('512Mi')
+  })
+  test('the rollover drill asks only for rollovers of its own databases, with only the faults the control layer lists, and every phase and fault is in its plan', async () => {
+    const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    await g.requestDrillRollover('drill-roll', 'promote')
+    const asked = g.actions.find((a) => a.what === 'rollover of drill-roll with the fault promote')!
+    expect(asked.argv!.slice(0, 5)).toEqual(['kubectl', '-n', DEFAULT_NAMES.dbNamespace, 'patch', 'databases.peat.zabaca.com'])
+    const patch = JSON.parse(asked.argv![asked.argv!.indexOf('-p') + 1]!)
+    // the fault is on the control layer's own environment, never on the database's object (an owner can write that): the request carries none
+    expect(patch.metadata).toBeUndefined()
+    expect(typeof patch.spec.requests.rollover).toBe('string')
+    expect(g.actions.some((a) => a.what === 'patch env ROLLOVER_DRILL_FAULT of peat/deployment/peat-control')).toBe(true)
+    // with no fault the environment is put back at once (the value is empty: no fault)
+    const before = g.actions.length
+    await g.requestDrillRollover('drill-roll', null)
+    expect(g.actions.slice(before).some((a) => a.what.startsWith('patch env ROLLOVER_DRILL_FAULT'))).toBe(true)
+    const plain = JSON.parse(g.actions.filter((a) => a.what === 'rollover of drill-roll')[0]!.argv!.slice(-1)[0]!)
+    expect(plain.metadata).toBeUndefined()
+    // a drill's database holds an unlogged table: the request carries the word `peat rollover --unlogged` adds, unless the drill asks without it
+    expect(plain.spec.requests.rollover).toMatch(/ unlogged$/)
+    await g.requestDrillRollover('drill-roll', null, false)
+    expect(JSON.parse(g.actions.filter((a) => a.what === 'rollover of drill-roll').at(-1)!.argv!.slice(-1)[0]!).spec.requests.rollover).not.toMatch(/unlogged/)
+    for (const [db, fault] of [['orders', null], ['tenant-one', 'promote'], ['drill-x', 'rm -rf'], ['drill-x', 'crash']] as const) await expect(g.requestDrillRollover(db, fault), `${db} ${fault}`).rejects.toBeInstanceOf(Refusal)
+    await expect(g.drillRollover('orders')).rejects.toBeInstanceOf(Refusal)
+    const drill = DRILLS.find((d) => d.name === 'rollover')!
+    const run = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+    await drill.run(new FakeCtx(run, 'rollover', 1), {} as any)
+    const asks = run.actions.filter((a) => /^rollover of /.test(a.what)).map((a) => a.what)
+    expect(asks).toEqual(['rollover of drill-roll', 'rollover of drill-roll', 'rollover of drill-roll with the fault standby-stuck', 'rollover of drill-roll with the fault promote', 'rollover of drill-roll with the fault crash-preparing', 'rollover of drill-roll', 'rollover of drill-roll with the fault crash-after-terminate', 'rollover of drill-roll', 'rollover of drill-roll', 'rollover of drill-roll2'])
+    // the step phase: the owner's memory raised to a fixed 2 GiB, which is in the step above the first
+    expect(run.actions.some((a) => /^set drill-roll: memory 2048Mi/.test(a.what))).toBe(true)
+  })
+  test('the measurement\'s sizes are the run\'s to choose: the database\'s memory and the buffers, today\'s values by default, each passed by the guard', async () => {
+    const buffers = DRILLS.find((d) => d.name === 'buffers')!
+    const run = async (o: Record<string, unknown>) => {
+      const g = new Guard(new PlanExec(), { dry: true, clock: new FakeClock(), log: () => {}, settings: fakeSettings() })
+      const c = new FakeCtx(g, 'buffers', 1)
+      await buffers.run(c, o as any)
+      return { patched: g.actions.filter((a) => /^set drill-buffers/.test(a.what)).map((a) => JSON.stringify(a.argv)).join('\n'), said: c.results.map((r) => `${r.what} = ${r.value}`).join('\n') }
+    }
+    const today = await run({})
+    expect(today.patched).toContain('4096Mi')
+    // every size is named, 128MB too: with none named the step the database is in would give it a buffer of its own
+    expect(today.patched).toContain('drill-shared-buffers\\":\\"128MB')
+    expect(today.patched).toContain('1024MB')
+    expect(today.patched).toContain('2048MB')
+    expect(today.said).toContain('the bar: a buffer of a quarter of the memory (1024MB)')
+    // a 3 GiB machine: a database of 2560 MiB, buffers of 128MB and a quarter of it
+    const small = await run({ memMb: 2560, buffers: [128, 640] })
+    expect(small.patched).toContain('2560Mi')
+    expect(small.patched).toContain('640MB')
+    expect(small.patched).not.toContain('4096Mi')
+    expect(small.patched).not.toContain('2048MB')
+    expect(small.said).toContain('the bar: a buffer of a quarter of the memory (640MB)')
+    // sizes that leave out a quarter of the memory do not judge the bar
+    const other = await run({ memMb: 2560, buffers: [128, 1024] })
+    expect(other.said).toMatch(/the bar: .* = NOT JUDGED: the sizes asked for do not include a quarter of the memory/)
+  })
+})
+
+describe('a platform with one pageserver (spread: none): the known-good-state check and the drills that need a second', () => {
+  test('a tenant with no secondary passes where the controller lists one pageserver, and fails where it lists two or cannot be read', () => {
+    const none = { attached: 1, secondary: [] }
+    expect(placementLine('db', none, 1)).toMatchObject({ ok: true })
+    expect(placementLine('db', none, 1).line).toMatch(/one pageserver: there is none to hold one/)
+    expect(placementLine('db', none, 2)).toMatchObject({ ok: false })
+    expect(placementLine('db', none, 3).line).toMatch(/should hold one/)
+    expect(placementLine('db', none, null)).toMatchObject({ ok: false })
+    expect(placementLine('db', { attached: 1, secondary: [2] }, 2)).toMatchObject({ ok: true })
+    expect(placementLine('db', { attached: 1, secondary: [2] }, 1)).toMatchObject({ ok: true })
+    expect([secondaryExpected(null), secondaryExpected(0), secondaryExpected(1), secondaryExpected(2)]).toEqual([true, true, false, true])
+  })
+  test('only the failover drill needs a second pageserver, and it refuses with the reason on one; the restore drills do not', () => {
+    expect(DRILLS.filter((d) => d.needsSecondary).map((d) => d.name)).toEqual(['ps-hold'])
+    const hold = DRILLS.find((d) => d.name === 'ps-hold')!
+    expect(secondaryGate(hold, 1)).toMatch(/ps-hold measures a failover to a secondary pageserver, and this platform has 1.*Nothing was changed/)
+    expect(secondaryGate(hold, 2)).toBeNull()
+    expect(secondaryGate(hold, null)).toBeNull()
+    for (const name of ['restore-store', 'recover-name', 'ps-quick', 'sk1', 'disk-loss']) expect(secondaryGate(DRILLS.find((d) => d.name === name)!, 1), name).toBeNull()
+  })
+  test('neither restore drill reads a tenant\'s secondary', () => {
+    const t = read('drills.ts')
+    for (const name of ['restore-store', 'recover-name']) {
+      const from = t.indexOf(`name: '${name}'`)
+      const body = t.slice(from, t.indexOf("\n  {\n    name: '", from + 10) > 0 ? t.indexOf("\n  {\n    name: '", from + 10) : undefined)
+      expect(body.length, name).toBeGreaterThan(500)
+      expect(body, name).not.toMatch(/\.secondary|secondary\[/)
+    }
+  })
+})
+
+describe('the recovery asked again, as a person would', () => {
+  /** A context that answers `answers` in turn to the recover call and records what the drill noted and how long it waited. */
+  function ctx(answers: { status: number; json: unknown }[]) {
+    const asked: string[] = [], slept: number[] = []
+    const c = { g: { control: async (_m: string, path: string) => { asked.push(path); return answers[Math.min(asked.length - 1, answers.length - 1)]! } }, note: () => {}, sleep: async (s: number) => { slept.push(s) } }
+    return { c: c as unknown as Parameters<typeof recoverUnderName>[0], asked, slept }
+  }
+  const waiting = { status: 409, json: { error: 'x is not recovered: safekeeper 1, 2, 3 was retired and its pod is not gone yet', retryAfterS: 30 } }
+  test('a refusal that says to wait is asked again after the wait it names, and a 200 ends it', async () => {
+    const t = ctx([waiting, waiting, { status: 200, json: { dry: true } }])
+    await recoverUnderName(t.c, 'db', true)
+    expect(t.asked).toEqual(['/db/db/recover?dry=1', '/db/db/recover?dry=1', '/db/db/recover?dry=1'])
+    expect(t.slept).toEqual([30, 30])
+  })
+  test('a wait that never ends is the drill\'s failure after a bounded number of asks, with the route\'s own words', async () => {
+    const t = ctx([waiting])
+    await expect(recoverUnderName(t.c, 'db', false)).rejects.toThrow(/409.*retired.*asked 6 times/)
+    expect(t.asked).toHaveLength(RECOVER_ASKS)
+  })
+  test('a refusal that names no wait, or any other answer, fails at once: the route\'s check is not loosened', async () => {
+    for (const a of [{ status: 409, json: { error: 'safekeeper 1 still knows its timeline' } }, { status: 502, json: { retryAfterS: 30 } }]) {
+      const t = ctx([a])
+      await expect(recoverUnderName(t.c, 'db', true)).rejects.toThrow(/recover db \(dry\): (409|502)/)
+      expect(t.asked).toHaveLength(1); expect(t.slept).toEqual([])
+    }
+  })
+  test('a wait the route names is capped, so a slow answer does not stall the drill', async () => {
+    const t = ctx([{ status: 409, json: { retryAfterS: 600 } }, { status: 200, json: {} }])
+    await recoverUnderName(t.c, 'db', true)
+    expect(t.slept).toEqual([30])
+  })
+  test('restore-store retires the lost members and recovers the database under its name, and checks the acknowledged rows', () => {
+    const t = read('drills.ts')
+    const from = t.indexOf("name: 'restore-store'")
+    const body = t.slice(from, t.indexOf("\n  {\n    name: '", from + 10))
+    for (const needle of ['retireLost(c, sks)', 'recoverUnderName(c, DB, true)', 'recoverUnderName(c, DB, false)', "'B: the acknowledged rows"]) expect(body, needle).toContain(needle)
   })
 })

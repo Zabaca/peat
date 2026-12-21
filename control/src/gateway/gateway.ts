@@ -45,7 +45,7 @@
 // backup at once (the operator works the next run out from the schedule's last check, which a suspended schedule does not move). A branch has no schedules.
 //
 // Three things for real data. A sleep the API server refuses because the Cluster changed since it was read is counted
-// (`pg_gateway_sleeps_refused_total`) beside its log line and decided again at the next look. An awake database is put to sleep only at a look at which its Cluster reports a ready instance.
+// (`pg_gateway_sleeps_refused_total`), logged once while its reason stands, and decided again at the next look. An awake database is put to sleep only at a look at which its Cluster reports a ready instance.
 // And when a wake begins, the caller that made it is named: its first message is read for the login and the database if it is a plain startup message (`readStartup`; a caller that asks for
 // encryption first reads as `encrypted`, since what follows is inside the handshake), and the login is the label of `pg_gateway_wake_callers_total` and a word of the wake's log line. Only
 // a well-formed role name is a label, at most `MAX_LOGINS` per database, then `other`; nothing else of the message is logged or kept.
@@ -188,6 +188,8 @@ export interface Options {
   wakeRetryMs?: number
   /** How often the Services are read (default 5 s). */
   refreshMs?: number
+  /** How long a handed-over caller waits for the database's answer to its SSLRequest, once a database has the connection, before the pair is closed (default 125 s, what the front door gave it before it handed callers over). */
+  answerMs?: number
   /** How long the second side of a pair is given to finish once the first has gone, before it is cut (default 5 s). */
   closeGraceMs?: number
   /**
@@ -217,6 +219,30 @@ const BUCKETS = [0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 10, 12, 15, 20, 30, 45, 60
 const NAME = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/
 /** What it keeps of a client's bytes while no database has the connection: past this the client is paused, not closed (a Postgres client sends one small packet and waits; a fast one is held back). */
 const MAX_PENDING_BYTES = 1024 * 1024
+/** The one byte a Postgres server answers an SSLRequest with when it takes TLS. */
+const S_BYTE = 0x53
+/**
+ * A caller the front door (front.ts) hands to the gateway inside this process, in place of a loopback connection to the route's listener: a hop that cost every statement a second read and write
+ * in the one thread that passes every database's bytes. `request` is the SSLRequest the compute is sent: the one the caller sent (the door has answered it with `S` itself), or, for a caller in direct TLS (no SSLRequest, no `S`), the same eight bytes made here; `after` is what the caller sent next, from its
+ * ClientHello on, which goes to the database only once the database has answered the SSLRequest. `refused` is called once if that answer never comes as `S`: the database said something else,
+ * went, or did not answer within `answerMs`; and once if the gateway gives up on the caller before any database has it (the wake failed or ran out its limit). The door counts the
+ * caller as failed then. A caller that leaves is not told, so it stays counted as routed.
+ */
+export interface Hello {
+  request: Buffer
+  after: Buffer
+  refused?: () => void
+}
+
+/** What a handed-over caller sent while its database has not answered the SSLRequest: kept, and sent after the ClientHello (`early` is undefined once the answer is in). */
+interface Gate {
+  early: Buffer[] | undefined
+  bytes: number
+}
+
+/** How long a handed-over caller waits for the database's answer to the SSLRequest: a wake is held up to its own limit (120 s) before this starts, and the door gave up at 125 s. */
+const ANSWER_MS = 125_000
+
 /** How long a side that is closing is given to finish what it was sent. */
 const CLOSE_GRACE_MS = 5_000
 /**
@@ -493,6 +519,8 @@ interface Watch {
    * settled, and no row is taken from a look while it is. One change at a time per database.
    */
   changing?: Promise<void>
+  /** Why the API server last refused a sleep of this database (a 409), until a change of the gateway's is made: the refusal is logged once per reason, not at every look. */
+  refusedFor?: string
   /** When the gateway last changed (or began to change) this database's Cluster: a row listed before it is older than what the gateway has done, and is not taken in. */
   changedAt: number
   /** When the gateway's own fence landed: a light wake begun soon after it waits to see the server stopped before it takes a yes. */
@@ -521,6 +549,7 @@ export function createGateway(opts: Options) {
   const stoppedWaitMs = opts.stoppedWaitMs ?? 3_000
   const refreshMs = opts.refreshMs ?? 5_000
   const closeGraceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS
+  const answerMs = opts.answerMs ?? ANSWER_MS
   const keepAliveMs = opts.keepAliveMs ?? KEEPALIVE_MS
   const stallMs = opts.stallMs ?? STALL_MS
   const dial = opts.connect ?? ((t: { host: string; port: number }) => connect({ host: t.host, port: t.port }))
@@ -1256,7 +1285,10 @@ export function createGateway(opts: Options) {
       (error: Error) => {
         if (/^409\b/.test(error.message)) {
           if (sleepFor) seriesOf(database).refused[sleepFor] += 1
-          log(`pg-gateway: ${database} changed since it was read: not put to sleep now, decided again at the next look`)
+          // said once while the reason stands: a database the other gateway is serving is refused at every look for as long as it is in use (about 700 lines an hour for one database)
+          const why = error.message.replace(/^409\s*/, '')
+          if (w.refusedFor !== why) log(`pg-gateway: ${database} not put to sleep now (${why || 'refused'}), decided again at the next look; said once while the reason stands, pg_gateway_sleeps_refused_total counts each`)
+          w.refusedFor = why
         } else apiError(`putting ${database} to sleep`, error)
         return false
       },
@@ -1266,7 +1298,7 @@ export function createGateway(opts: Options) {
     const ok = await done
     w.changedAt = now()
     if (w.changing === settled) w.changing = undefined
-    if (ok) after()
+    if (ok) { w.refusedFor = undefined; after() }
     else if (w.state === to) w.state = previous
     return ok
   }
@@ -1425,7 +1457,7 @@ export function createGateway(opts: Options) {
    * arrives while nothing listens is lost, so the client's data is taken from the first moment (`onConnection`) and handed over here. Each side is paused while the other's write
    * buffer is full, so a large read does not pile up in memory.
    */
-  function splice(database: Database, client: Socket, upstream: Socket, pending: Buffer[]) {
+  function splice(database: Database, client: Socket, upstream: Socket, pending: Buffer[], gate: Gate, hello?: Hello) {
     const s = seriesOf(database)
     s.sessions += 1
     // a session is use: the idle time starts again when the last one ends (below), and does not run while one is open
@@ -1433,11 +1465,45 @@ export function createGateway(opts: Options) {
     sockets.add(upstream)
     upstream.on('error', noop)
     let full = false
-    for (const chunk of pending) if (!upstream.write(chunk)) full = true
+    // A caller the front door handed over (`Hello`) has been told `S` by the door itself (or, in direct TLS, needs none: its ClientHello came first), so the database's own answer to the SSLRequest is read here and not passed on, and only then is the
+    // ClientHello sent (Postgres refuses bytes that follow an SSLRequest before it has answered). What the caller sends meanwhile is kept (`gate`) and goes after the ClientHello. The caller
+    // is still read meanwhile (up to MAX_PENDING_BYTES, then it is paused): under Bun a paused socket is not told of its peer's end or reset, and a caller that left would hold the pair until the answer.
+    let answered = hello === undefined
+    // The door is told once that the answer did not come as `S` (it counts the caller as failed): the database said another thing, went, or was not heard from in `answerMs`.
+    let told = false
+    let callerLeft = false
+    const refuse = () => {
+      if (answered || told || callerLeft) return
+      told = true
+      hello?.refused?.()
+    }
+    let answerTimer: ReturnType<typeof setTimeout> | undefined
+    const early = hello ? pending.slice(1) : []
+    if (hello) {
+      gate.early = early
+      gate.bytes = early.reduce((n, b) => n + b.length, 0)
+    }
+    for (const chunk of hello ? pending.slice(0, 1) : pending) if (!upstream.write(chunk)) full = true
     // A client held back while it waited goes on, unless the database's side is full: its drain goes on for it.
-    if (full) client.pause()
+    if (full || (!answered && gate.bytes > MAX_PENDING_BYTES)) client.pause()
     else client.resume()
-    upstream.on('data', (chunk) => {
+    upstream.on('data', (chunk: Buffer) => {
+      if (!answered) {
+        clearTimeout(answerTimer)
+        // anything but `S` (the database does not take TLS) is the end of the caller, as it was when the door read the answer itself
+        if (chunk[0] !== S_BYTE) {
+          refuse()
+          return void client.destroy()
+        }
+        answered = true
+        let blocked = !upstream.write(hello!.after)
+        for (const held of early) if (!upstream.write(held)) blocked = true
+        gate.early = undefined
+        if (blocked) client.pause()
+        else client.resume()
+        chunk = chunk.subarray(1)
+        if (chunk.length === 0) return
+      }
       if (!client.write(chunk)) upstream.pause()
     })
     client.on('drain', () => upstream.resume())
@@ -1454,6 +1520,7 @@ export function createGateway(opts: Options) {
       if (released) return
       released = true
       clearTimeout(cut)
+      clearTimeout(answerTimer)
       clearInterval(watch)
       s.sessions -= 1
       watchOf(database).lastActive = now()
@@ -1469,6 +1536,8 @@ export function createGateway(opts: Options) {
       }, closeGraceMs)
       cut.unref()
     }
+    // the caller's own end, error or close is read before the pair's ending (`over`) ends the database's side, whose close would otherwise be told to the door as a refusal
+    for (const event of ['end', 'error', 'close'] as const) client.once(event, () => void (callerLeft = true))
     for (const side of sides) {
       side.once('end', over)
       side.once('error', over)
@@ -1476,6 +1545,19 @@ export function createGateway(opts: Options) {
         over()
         if (sides.every((other) => other.destroyed)) release()
       })
+    }
+    if (!answered) {
+      // the database going before it has answered is a refusal too; the caller going is not (the door has nothing to count)
+      for (const event of ['end', 'error', 'close'] as const) upstream.once(event, refuse)
+      // A database that takes the SSLRequest and says nothing is not waited for for good: both sides are cut, as the door did when it waited for the answer itself.
+      answerTimer = setTimeout(() => {
+        if (released || answered) return
+        log(`pg-gateway: ${database} did not answer the SSLRequest in ${answerMs} ms: the pair is closed`)
+        refuse()
+        for (const side of sides) side.destroy()
+        release()
+      }, answerMs)
+      answerTimer.unref()
     }
     // A write to the client that makes no progress. A client that drops off the network in the middle of a read leaves bytes waiting that nothing will ever accept (keepalive does not probe a
     // socket with data queued, so TCP's own retransmission limit, about 15 minutes, is what finds it, and the database is held awake that long). "Waiting" is bytes handed to the client's socket
@@ -1501,23 +1583,35 @@ export function createGateway(opts: Options) {
     watch.unref()
   }
 
-  async function onConnection(port: number, client: Socket): Promise<void> {
+  async function onConnection(port: number, client: Socket, hello?: Hello): Promise<void> {
+    // A caller handed over that has already gone is not taken up: its `close` has been said, so nothing would ever take it out of `sockets`.
+    if (client.destroyed) return
     sockets.add(client)
     client.once('close', () => sockets.delete(client))
     keepAlive(client)
     // What the client sends while no database has the connection is kept here, from the first byte (a Postgres client sends one small packet and waits).
-    const pending: Buffer[] = []
-    let kept = 0
+    const pending: Buffer[] = hello ? [hello.request] : []
+    let kept = hello ? hello.request.length : 0
     let upstream: Socket | null = null
     // A caller that goes before a database has the connection (it half-closes, or resets and Bun says only that it ended) is closed at once: nothing it could be sent is left to
     // send, and a held caller that is not seen to be gone is dialed for until its limit, and handed a database's connection that nobody reads. Once a database has it, `splice` ends the pair.
     const gone = () => {
-      if (!upstream) client.destroy()
+      if (upstream) return
+      client.destroy()
+      sockets.delete(client)
     }
     client.on('error', gone)
     client.once('end', gone)
+    const gate: Gate = { early: undefined, bytes: 0 }
     client.on('data', (chunk: Buffer) => {
       if (upstream) {
+        // a handed-over caller whose database has not yet answered the SSLRequest: what it sends waits for the ClientHello to go first
+        if (gate.early) {
+          gate.early.push(chunk)
+          gate.bytes += chunk.length
+          if (gate.bytes > MAX_PENDING_BYTES) client.pause()
+          return
+        }
         if (!upstream.write(chunk)) client.pause()
         return
       }
@@ -1548,7 +1642,10 @@ export function createGateway(opts: Options) {
       w.waiting -= 1
     }
     if (!reached) {
+      // the wake failed or ran out its limit: the door counts the caller failed, not routed. A caller that had already gone (`gone` closed it) is not told.
+      const left = client.destroyed
       client.destroy()
+      if (!left) hello?.refused?.()
       return
     }
     if (client.destroyed) {
@@ -1556,7 +1653,7 @@ export function createGateway(opts: Options) {
       return
     }
     // Handed over in one synchronous step, so no chunk falls between what was kept and what is forwarded.
-    splice(database, client, reached, pending)
+    splice(database, client, reached, pending, gate, hello)
     upstream = reached
   }
 
@@ -1693,8 +1790,19 @@ export function createGateway(opts: Options) {
     tick,
     handle,
     metrics,
+    /** The databases with a session open through this gateway now. */
+    open: (): Database[] => [...series].filter(([, s]) => s.sessions > 0).map(([database]) => database),
     /** The ports it listens on, sorted. */
     ports: () => [...routes.keys()].sort((a, b) => a - b),
+    /**
+     * Takes a caller from the front door as if it had connected to the route on `port`: false (and the caller untouched) when there is no such route yet. The door must give it up before calling
+     * (stop reading it), and call in the same turn, so that no byte falls between.
+     */
+    adopt(port: number, client: Socket, hello: Hello): boolean {
+      if (!routes.has(port)) return false
+      void onConnection(port, client, hello)
+      return true
+    },
     start() {
       void tick()
       timer = setInterval(() => void tick(), refreshMs)

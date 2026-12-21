@@ -82,9 +82,18 @@ export const dropRolesSql = (roles: string[]) => roles.map((r) => `select pg_ter
 
 // ---- the door: the sessions that got in after it shut
 
-/** A compute's sessions that are neither its own (cloud_admin's) nor the move's role's: a client that got in after the door shut (a gateway
+/**
+ * A backend that is still connecting from the compute's own side: its user is not known yet (a backend is listed with no user and no
+ * database until it has logged in, so it cannot be told from a cloud_admin session by name), and its address is the compute's own (a
+ * loopback address, or none for a socket in the pod), where only the pod's own programs connect from: the readiness probe, which makes
+ * one every second (`psql -h 127.0.0.1 -U cloud_admin`), and the move's own commands. The probe cannot name itself by application_name,
+ * which is set only after the login. Only this is left out: a backend still connecting from any other address is counted, and so is
+ * every session with a user, from any address, loopback included (a kubectl port-forward reaches the compute from its loopback).
+ */
+const OWN_CONNECTING = "usename is null and (client_addr is null or client_addr <<= '127.0.0.0/8'::inet or client_addr <<= '::1/128'::inet)"
+/** A compute's sessions that are neither its own (cloud_admin's, or one of its own still connecting) nor the move's role's: a client that got in after the door shut (a gateway
  * whose read of the routes failed keeps the old route, and a pooled client reconnects as soon as the source is started again for the copy). */
-const outside = (role: string) => `from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid() and usename is distinct from 'cloud_admin' and usename is distinct from ${lit(role)}`
+const outside = (role: string) => `from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid() and usename is distinct from 'cloud_admin' and usename is distinct from ${lit(role)} and not (${OWN_CONNECTING})`
 /** Who holds such a session, one a line (the user and the database, never what it runs). */
 export const outsideSessionsSql = (role: string) => `select coalesce(usename, '-') || ' on ' || coalesce(datname, '-') ${outside(role)} order by 1;\n`
 /** Ends every such session (waiting up to 5 s for each to go), and prints how many it ended. */

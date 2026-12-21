@@ -9,17 +9,26 @@
 import { API_VERSION, GROUP, type Platform, type PlatformSpec } from '../api/v1alpha1'
 import { ok, pathOf, serverApply, serverApplyPreview, type Kube } from '../kube'
 import { NONCE_ANNOTATION, Owned } from './owned'
-import { issuerCaFindings, keyProblems, makeMissing, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
+import { issuerCaFindings, keyProblems, makeMissing, suppliedCaProblems, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
 import { issuerProblems, podReasons, secretProblems, storeProblems, type StoreProbe } from './prereqs'
-import { choosePlacements, imagesOf, resolve, specOf, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved } from './platform'
+import { ACTING_LABEL } from '../names'
+import { choosePlacements, imagesOf, resolve, sameStore, specOf, storeIdentity, withRecordedStore, type ClusterRead, type Images, type Placements, type ReleaseImages, type Resolved, type StoreIdentity } from './platform'
+import { haltedAt, stopPass, type StopState } from './stop'
 import { storageOf, type Storage } from './storage'
-import { UNRECORDED, decide, identicalImages, imagesFor, pageserverOf, sameImages, settingsOf, stepApplies, stepsOf, type UpgradeState } from './upgrade'
-import { piecesOf, runStep } from './upgrade-run'
+import { UNRECORDED, computeImagesOf, decide, identicalImages, imagesFor, pageserverOf, sameImages, settingsOf, stepApplies, stepsOf, type UpgradeState } from './upgrade'
+import { piecesOf, podReady, runStep, safekeeperOps, safekeeperOutdated } from './upgrade-run'
 import { differences } from './differences'
-import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, render, type Manifest } from './render'
+import { COMPUTE_IMAGE_ENV, KEYS_SECRET, MANAGED_BY, OPERATOR_NAMESPACE, OPERATOR_STORE_POLICY, OPERATOR, PLATFORM_LABEL, RECORDS_GROUP, RELEASE_ANNOTATION, moveExecGrant, pageserverPiece, render, type Manifest } from './render'
 import { moveExecPods, moveExecRole } from '../move'
+import { LOGIN_WAIT, READY_ASLEEP } from '../databases'
+import { BUDGET_LABEL, platformStop, rolloverExecPods } from '../rollover'
+import { quantityBytes } from '../usage'
+import { durationMs } from '../api/schema'
+import { mayBePooled, poolerOffered, pooledName } from '../pooling'
 
 export const FIELD_MANAGER = OPERATOR
+/** How often the status's `checkedAt` moves while nothing else changes. */
+export const CHECKED_EVERY_MS = 60_000
 /** The operator's record of where each pinned piece runs, in the platform namespace. */
 export const PLACEMENTS_CONFIG_MAP = 'peat-placements'
 /** Every kind the renderer makes, so a prune lists each. */
@@ -33,6 +42,7 @@ export const RENDERED_KINDS: { apiVersion: string; kind: string; namespaced: boo
   { apiVersion: 'apps/v1', kind: 'StatefulSet', namespaced: true },
   { apiVersion: 'batch/v1', kind: 'Job', namespaced: true },
   { apiVersion: 'networking.k8s.io/v1', kind: 'NetworkPolicy', namespaced: true },
+  { apiVersion: 'policy/v1', kind: 'PodDisruptionBudget', namespaced: true },
   { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'Role', namespaced: true },
   { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'RoleBinding', namespaced: true },
   { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', namespaced: false },
@@ -49,7 +59,7 @@ const kindOf = (key: string) => RENDERED_KINDS.find((x) => x.kind === key.split(
 export interface PassResult { platform?: string; phase: string; message: string; applied: number; pruned: number; refused: string[] }
 
 /** The upgrade's optional fields: in a merge patch a field left out is kept, so a cleared one is written as null (which removes it). */
-const UPGRADE_CLEARABLE = ['step', 'phase', 'since', 'halted', 'lastCheck', 'retried', 'complete', 'refill', 'reason'] as const
+const UPGRADE_CLEARABLE = ['step', 'phase', 'since', 'halted', 'lastCheck', 'retried', 'complete', 'refill', 'reason', 'earlierCompute'] as const
 /** Writes the status, unless it would change nothing (a pass every few seconds over a settled platform writes nothing); null removes a field. */
 async function writeStatus(k: Kube, p: Platform, status: Record<string, unknown>): Promise<void> {
   const u = status['upgrade'] as Record<string, unknown> | undefined
@@ -59,6 +69,16 @@ async function writeStatus(k: Kube, p: Platform, status: Record<string, unknown>
   const bare = (v: unknown): unknown => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v as Record<string, unknown>).filter(([, x]) => x !== null && x !== undefined).map(([a, x]) => [a, bare(x)])) : v)
   if (Object.entries(next).every(([key2, v]) => JSON.stringify(bare(v) ?? null) === JSON.stringify(bare(now[key2]) ?? null))) return
   await k.request('PATCH', `${platformsPath}/${p.metadata.name}/status`, { status: next }, 'application/merge-patch+json')
+}
+
+/** An event on the Platform (it has no namespace, so the event is in `default`): best effort, never a reason for a pass to fail. */
+async function tellPlatform(k: Kube, p: Platform, reason: string, message: string): Promise<void> {
+  const now = new Date().toISOString()
+  await k.request('POST', '/api/v1/namespaces/default/events', {
+    apiVersion: 'v1', kind: 'Event', metadata: { generateName: `${p.metadata.name}.`, namespace: 'default' },
+    involvedObject: { apiVersion: `${GROUP}/v1alpha1`, kind: 'Platform', name: p.metadata.name, uid: p.metadata.uid },
+    reason, message: message.slice(0, 1000), type: 'Warning', source: { component: 'peat-operator' }, firstTimestamp: now, lastTimestamp: now, count: 1,
+  }).catch(() => undefined)
 }
 
 /** The machines that carry the platform's label. */
@@ -80,12 +100,18 @@ async function forgetOwnStoreRule(k: Kube): Promise<number> {
   return 1
 }
 
+/** The node of that name, or none when the cluster does not have it (any other answer that is not a success stops the pass). */
+async function machineNamed(k: Kube, name: string): Promise<any | undefined> {
+  const got = ok(await k.request('GET', `/api/v1/nodes/${encodeURIComponent(name)}`), `read the machine ${name}`, [404])
+  return got.status === 404 ? undefined : got.json
+}
 /**
  * What the network rules need of the cluster: the API server's endpoint (the EndpointSlice kubernetes in default, its addresses and
  * its ports; unread or empty: none, and the rules allow any address on 443 and 6443), and the internal addresses of the machines the
- * control layer probes (the labelled ones and the outside keepers').
+ * control layer probes (the labelled ones, the outside keepers' and the controller's outside machine). The control layer's own outside machines
+ * (`control.outside`) are not probed, so the rules do not name them.
  */
-async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[]): Promise<ClusterRead> {
+async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[], controllerOutside?: any): Promise<ClusterRead> {
   // a read that fails (the API server busy: a 429, a 5xx) stops the pass, so the rules stay as they are; only a cluster with no such slice gets the any-address rule
   const slice = ok(await k.request('GET', '/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes'), "read the API server's endpoint", [404])
   const host = (a: string) => (a.includes(':') ? `${a}/128` : `${a}/32`)
@@ -95,21 +121,31 @@ async function clusterRead(k: Kube, spec: PlatformSpec, labelled: any[]): Promis
     ports: [...new Set(((slice.json.ports ?? []) as any[]).map((x) => Number(x.port)).filter((x) => x > 0))].sort((a, b) => a - b),
   } : undefined
   const outside = spec.safekeepers.outside ? (await labelledMachines(k, spec.safekeepers.outside.label)).nodes : []
-  const machines = [...new Set([...labelled, ...outside].flatMap((n) => ((n.status?.addresses ?? []) as any[]).filter((a) => a.type === 'InternalIP').map((a) => host(String(a.address)))))]
+  const machines = [...new Set([...labelled, ...outside, ...(controllerOutside ? [controllerOutside] : [])].flatMap((n) => ((n.status?.addresses ?? []) as any[]).filter((a) => a.type === 'InternalIP').map((a) => host(String(a.address)))))]
   return { ...(apiServer ? { apiServer } : {}), machines }
 }
 
-async function readPlacements(k: Kube, ns: string): Promise<Partial<Placements>> {
-  const r = await k.request('GET', `/api/v1/namespaces/${ns}/configmaps/${PLACEMENTS_CONFIG_MAP}`)
-  if (r.status !== 200) return {}
-  try { return JSON.parse(r.json.data?.['placements.json'] ?? '{}') } catch { return {} }
+/**
+ * The operator's record of its placements: the record, or none when there is none (a 404). Any other answer than 200 or 404 (a 429, a 5xx)
+ * stops the pass, and so does a record that does not read as the placements: a pass that took either for "none" would choose every
+ * placement again and write them over the record, moving a running pageserver onto another machine and zone.
+ */
+async function readPlacements(k: Kube, ns: string): Promise<{ record?: Partial<Placements> }> {
+  const r = ok(await k.request('GET', `/api/v1/namespaces/${ns}/configmaps/${PLACEMENTS_CONFIG_MAP}`), 'read the placements', [404])
+  if (r.status === 404) return {}
+  let parsed: unknown
+  try { parsed = JSON.parse(String(r.json.data?.['placements.json'])) } catch { throw new Error(`the placements (ConfigMap ${PLACEMENTS_CONFIG_MAP} in ${ns}) are not JSON`) }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`the placements (ConfigMap ${PLACEMENTS_CONFIG_MAP} in ${ns}) are not an object`)
+  return { record: parsed as Partial<Placements> }
 }
 
 /**
  * The keys as kept, with any the install gives in place of the operator's own; and, with an issuer, the issuer's certificate alone
- * (`issuer`: issuerCaFindings, keys.ts), which is published and never kept; a Secret that holds the issuer's key fails the pass.
+ * (`issuer`: issuerCaFindings, keys.ts), which is published and never kept; a Secret that holds the issuer's key fails the pass. An authority
+ * given to sign with (`keys.caSecret`, no issuer) that cannot sign is `refused` (suppliedCaProblems, keys.ts): the pass fails with that, never
+ * a Ready platform whose certificates no client accepts.
  */
-async function readKeys(k: Kube, r: Resolved): Promise<{ kept: Record<string, string>; issuer?: ReturnType<typeof issuerCaFindings> }> {
+async function readKeys(k: Kube, r: Resolved): Promise<{ kept: Record<string, string>; issuer?: ReturnType<typeof issuerCaFindings>; refused?: string[] }> {
   const n = r.names
   const secretData = async (ns: string, name: string, what: string): Promise<Record<string, string> | null> => {
     const s = await k.request('GET', `/api/v1/namespaces/${ns}/secrets/${name}`)
@@ -130,9 +166,11 @@ async function readKeys(k: Kube, r: Resolved): Promise<{ kept: Record<string, st
   }
   if (r.spec.keys.caSecret) {
     const given = await secretData(n.namespace, r.spec.keys.caSecret, `read ${r.spec.keys.caSecret}`)
-    if (!given?.['tls.crt'] || !given?.['tls.key']) throw new Error(`keys.caSecret: ${n.namespace}/${r.spec.keys.caSecret} holds no tls.crt and tls.key`)
+    if (!given?.['tls.crt'] || !given?.['tls.key']) return { kept, refused: [`keys.caSecret: ${n.namespace}/${r.spec.keys.caSecret} ${given ? 'holds no tls.crt and tls.key' : 'does not exist'}`] }
     kept[CA_CERT] = given['tls.crt']
     kept[CA_KEY] = given['tls.key']
+    const refused = suppliedCaProblems({ cert: given['tls.crt'], key: given['tls.key'] })
+    if (refused.length) return { kept, refused }
   }
   return { kept }
 }
@@ -144,8 +182,15 @@ async function writeKeys(k: Kube, r: Resolved, kept: Record<string, string>): Pr
   else ok(made, 'make the keys')
 }
 
-/** The pieces and whether each is ready, for the status: the Deployments and StatefulSets the operator made, and the safekeepers the control layer made. */
-async function pieces(k: Kube, r: Resolved, rendered: Manifest[]): Promise<{ kind: string; namespace: string; name: string; release: string; ready: boolean; message?: string }[]> {
+/**
+ * The pieces and whether each is ready, for the status: the Deployments and StatefulSets the operator made, and the safekeepers the control layer made.
+ * `forStart` is the check that ends a whole-platform start (stop.ts): with `control.outside` the control layer is ready at one ready pod that carries
+ * the acting label then (the only pod the Service sends calls to, so the gateways, which open next, find an endpoint), as its machine that is lost
+ * leaves its pod waiting for it for as long as the machine is away, and a start that waited for both would leave the gateways closed for as long. A
+ * ready pod that is not (yet) the acting one does not end it: it is a second or two from the label, or the other pod's lease has still to go.
+ * Everywhere else (the status, the upgrade's holds) every pod is wanted.
+ */
+async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = false): Promise<{ kind: string; namespace: string; name: string; release: string; ready: boolean; message?: string }[]> {
   const out: { kind: string; namespace: string; name: string; release: string; ready: boolean; message?: string }[] = []
   // the release a workload was rendered at, as stamped on it; one made before stamps by its image's tag
   const releaseOf = (o: any) => String(o?.metadata?.annotations?.[RELEASE_ANNOTATION] ?? String(o?.spec?.template?.spec?.containers?.[0]?.image ?? '').replace(/^.*[:@]/, ''))
@@ -161,13 +206,63 @@ async function pieces(k: Kube, r: Resolved, rendered: Manifest[]): Promise<{ kin
     const why = await podReasons(k, ns, o)
     return why ? { ready: false, message: `${j.message}: ${why}` } : j
   }
+  // A piece whose pods read ready is not serving when a machine under one is not Ready or is no longer in the cluster (Kubernetes marks the pods
+  // of a machine that is Unknown not ready itself, but not those of a machine whose Node object was deleted, which is how a person says it is lost),
+  // or when the control layer marked its keeper lost (it refused to start on an empty disk, or its machine is gone). Read only, and only for the
+  // status and the upgrade's holds: the start of a platform (`forStart`) judges as it did. None of it starts or deletes anything: the machine rules
+  // that do (a Node deleted) are the pass's own, further down, and read the cluster, not this answer.
+  const podsIn = new Map<string, any[]>()
+  const podsOf = async (o: any, ns: string): Promise<any[]> => {
+    const labels = (o?.spec?.selector?.matchLabels ?? {}) as Record<string, string>
+    if (!Object.keys(labels).length) return [] // a selector that names nothing would take every pod of the namespace for this piece's
+    if (!podsIn.has(ns)) { const l = await k.request('GET', `/api/v1/namespaces/${ns}/pods`); podsIn.set(ns, l.status === 200 ? ((l.json.items ?? []) as any[]) : []) }
+    return podsIn.get(ns)!.filter((p) => !p.metadata?.deletionTimestamp && Object.entries(labels).every(([a, b]) => p.metadata?.labels?.[a] === b))
+  }
+  const machines = new Map<string, string | undefined>()
+  const machineTrouble = async (name: string): Promise<string | undefined> => {
+    if (!machines.has(name)) {
+      machines.set(name, await machineNamed(k, name).then((n) => {
+        if (!n) return 'is not in the cluster any more'
+        const ready = ((n.status?.conditions ?? []) as any[]).find((c) => c.type === 'Ready')
+        return ready && ready.status !== 'True' ? `is not Ready (${ready.status === 'Unknown' ? 'it does not report' : String(ready.reason ?? 'NotReady')})` : undefined
+      }, () => undefined))
+    }
+    return machines.get(name)
+  }
+  const lost = new Map<string, string>()
+  if (!forStart) {
+    for (const [label, why] of [['peat-sk-lost', 'it refused to start on an empty disk: its disk is lost'], ['peat-sk-nodegone', 'its machine is gone from the cluster']] as const) {
+      const marks = await k.request('GET', `/api/v1/namespaces/${r.names.namespace}/configmaps?labelSelector=${label}`)
+      for (const x of (marks.status === 200 ? ((marks.json.items ?? []) as any[]) : [])) if (x.data?.id) lost.set(`safekeeper-w${x.data.id}`, `${why} (the control layer's mark ${x.metadata?.name})`)
+    }
+  }
+  const troubled = async (o: any, ns: string, j: { ready: boolean; message?: string }): Promise<{ ready: boolean; message?: string }> => {
+    if (forStart) return j
+    const why = lost.get(String(o.metadata?.name))
+    if (why) return { ready: false, message: j.ready ? why : `${j.message}: ${why}` }
+    if (!j.ready) return j
+    const bad: string[] = []
+    for (const pod of await podsOf(o, ns)) {
+      const node = String(pod.spec?.nodeName ?? '')
+      const trouble = node ? await machineTrouble(node) : undefined
+      if (trouble) bad.push(`machine ${node} ${trouble}`)
+    }
+    return bad.length ? { ready: false, message: [...new Set(bad)].join('; ') } : j
+  }
   for (const m of rendered.filter((x) => x.kind === 'Deployment' || x.kind === 'StatefulSet')) {
     const live = await k.request('GET', pathOf(m))
     if (live.status !== 200) { out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(m), ready: false, message: 'not made yet' }); continue }
-    out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ...(await judged(live.json, m.metadata.namespace!)) })
+    if (forStart && r.spec.control.outside && m.kind === 'Deployment' && m.metadata.name === 'peat-control') {
+      const actors = await k.request('GET', `/api/v1/namespaces/${m.metadata.namespace}/pods?labelSelector=${sel({ app: 'peat-control', [ACTING_LABEL]: 'true' })}`)
+      const ready = actors.status === 200 && (actors.json.items as any[]).some((p) => !p.metadata?.deletionTimestamp && podReady(p))
+      const why = ready ? undefined : await podReasons(k, m.metadata.namespace!, live.json)
+      out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ready, message: ready ? undefined : `no ready pod carries the label ${ACTING_LABEL} yet (${live.json.status?.readyReplicas ?? 0} of ${live.json.spec?.replicas ?? 1} ready)${why ? `: ${why}` : ''}` })
+      continue
+    }
+    out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ...(await troubled(live.json, m.metadata.namespace!, await judged(live.json, m.metadata.namespace!))) })
   }
   const sks = await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`)
-  for (const s of (sks.status === 200 ? sks.json.items : []) as any[]) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: s.metadata.name, release: releaseOf(s), ...(await judged(s, r.names.namespace)) })
+  for (const s of (sks.status === 200 ? sks.json.items : []) as any[]) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: s.metadata.name, release: releaseOf(s), ...(await troubled(s, r.names.namespace, await judged(s, r.names.namespace))) })
   if (sks.status === 200 && (sks.json.items as any[]).length < r.spec.safekeepers.count) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: 'safekeepers', release: r.images.release, ready: false, message: `${(sks.json.items as any[]).length} of ${r.spec.safekeepers.count} safekeepers made (the control layer makes them once it runs)` })
   return out
 }
@@ -204,20 +299,26 @@ async function published(k: Kube, r: Resolved, keys: Record<string, string>, caP
     const password = Buffer.from(String(login.json.data?.password ?? ''), 'base64').toString()
     const serviceHost = `${d.metadata.name}.${r.names.dbNamespace}.svc`
     const host = r.spec.gateways.domain ? `${d.metadata.name}.${r.spec.gateways.domain}` : serviceHost
+    // the pooled address (gateways.pooler): the same name with `-pooled` after the database's, at the same front door; offered where the platform offers it (poolerOffered)
+    const pooled = poolerOffered(r.spec) && !d.spec?.replicaOf && d.spec?.pooled !== false && mayBePooled(d.metadata.name) && !dbs.some((x) => x.metadata.name === pooledName(d.metadata.name)) ? { pooledServiceHost: `${d.metadata.name}-pooled.${r.names.dbNamespace}.svc`, pooledHost: r.spec.gateways.domain ? `${d.metadata.name}-pooled.${r.spec.gateways.domain}` : `${d.metadata.name}-pooled.${r.names.dbNamespace}.svc` } : undefined
     out.push({ apiVersion: 'v1', kind: 'Secret', metadata: meta(`${d.metadata.name}-login`, d.metadata.namespace, d.metadata.uid ? [d] : []), type: 'Opaque', stringData: {
       username: 'app', password, dbname: 'app', host, serviceHost, port: '5432',
       url: `postgresql://app:${encodeURIComponent(password)}@${host}:5432/app?sslmode=verify-full`,
+      ...(pooled ? { ...pooled, pooledUrl: `postgresql://app:${encodeURIComponent(password)}@${pooled.pooledHost}:5432/app?sslmode=verify-full` } : {}),
     } })
   }
   // a move's own pods, granted for exec while the move needs them (move.ts, moveExecPods): the computes are read only when a Database asks
-  const asking = dbs.filter((d) => Array.isArray(d.status?.move?.pods) && d.status.move.pods.length > 0)
+  const asking = dbs.filter((d) => (Array.isArray(d.status?.move?.pods) && d.status.move.pods.length > 0) || (Array.isArray(d.status?.rollover?.pods) && d.status.rollover.pods.length > 0))
   if (asking.length) {
     const pods = (ok(await k.request('GET', `/api/v1/namespaces/${r.names.computeNamespace}/pods?labelSelector=app%3Dpeat-compute`), 'list the computes').json.items as any[])
       .map((p) => ({ name: String(p.metadata.name), labels: (p.metadata.labels ?? {}) as Record<string, string>, deleting: Boolean(p.metadata.deletionTimestamp) }))
-    for (const d of asking) out.push(...moveExecGrant(r, String(d.metadata.name), moveExecPods(d, pods)))
+    for (const d of asking) out.push(...moveExecGrant(r, String(d.metadata.name), [...new Set([...moveExecPods(d, pods), ...rolloverExecPods(d, pods)])].sort()))
   }
   return { manifests: out, dbs, keep }
 }
+
+/** The keys of a database's login Secret that carry the pooled address (published only while the database has one). */
+const POOLED_LOGIN_KEYS = ['pooledServiceHost', 'pooledHost', 'pooledUrl']
 
 /**
  * The images the platform runs, read from its live objects: for a status an earlier operator wrote without them, where a guess from the
@@ -257,6 +358,8 @@ export interface Deps {
   releaseImages?: ReleaseImages
   /** One request to the store, for the bucket check of a first install (the operator's pod passes the real one; none: no check). */
   storeProbe?: StoreProbe
+  /** Throws when the pod may not change anything now (it was told to stop, or no longer surely holds its Lease: fence.ts): asked before each call to the storage that is not a read. */
+  mayWrite?: () => void
 }
 
 /**
@@ -274,7 +377,7 @@ async function pruneMoveGrants(k: Kube, computeNs: string | undefined, platform:
     .map((x) => ({ name: String(x.metadata.name), labels: (x.metadata.labels ?? {}) as Record<string, string>, deleting: Boolean(x.metadata.deletionTimestamp) }))
   for (const role of roles) {
     const db = dbs.find((d) => moveExecRole(String(d.metadata.name)) === role.metadata.name)
-    if (db && moveExecPods(db, pods).length) continue
+    if (db && (moveExecPods(db, pods).length || rolloverExecPods(db, pods).length)) continue
     for (const kind of ['rolebindings', 'roles']) {
       const path = `/apis/rbac.authorization.k8s.io/v1/namespaces/${computeNs}/${kind}/${role.metadata.name}`
       const live = await k.request('GET', path)
@@ -282,6 +385,36 @@ async function pruneMoveGrants(k: Kube, computeNs: string | undefined, platform:
     }
   }
 }
+
+/** How long the control layer's Lease may go unrenewed before no control layer is taken to be acting: its pods renew it every few seconds, and a restart of them takes seconds. */
+export const CONTROL_DOWN_MS = 180_000
+/** The Lease's `resourceVersion` the operator last saw, and when it first saw that one on its own clock: a control layer that acts changes it with every renewal (a clock of this process, never the Lease's own `renewTime`, which another machine's clock wrote). */
+let leaseSeen: { platformNs: string; version: string; at: number } | undefined
+/** For tests: the operator starts watching the Lease afresh. */
+export const forgetLeaseSeen = () => { leaseSeen = undefined }
+/**
+ * A disruption budget the control layer made for a compute holds a drain at the compute's door until the control layer rolls the compute away or lifts the budget itself. With no control layer acting
+ * nothing would, and a drain would wait for ever: the operator takes the budgets back, and the control layer makes them again once it acts. A control layer acts while its Lease is renewed: the operator
+ * judges that by whether the Lease's resourceVersion changed, timed on its own clock (CONTROL_DOWN_MS since it last saw it change, or since it first looked), never by comparing the renewTime the Lease holds with its own clock, which
+ * the control layer's machine wrote. A Lease it cannot read says nothing: the budgets stay. Returns how many it removed.
+ */
+export async function liftBudgetsOfAbsentControl(k: Kube, platformNs: string | undefined, computeNs: string | undefined, now: Date): Promise<number> {
+  if (!platformNs || !computeNs) return 0
+  const lease = await k.request('GET', `/apis/coordination.k8s.io/v1/namespaces/${platformNs}/leases/peat-control-leader`)
+  if (lease.status !== 200 && lease.status !== 404) return 0
+  const version = lease.status === 200 ? String(lease.json.metadata?.resourceVersion ?? '') : 'absent'
+  if (!leaseSeen || leaseSeen.platformNs !== platformNs || leaseSeen.version !== version) { leaseSeen = { platformNs, version, at: now.getTime() }; return 0 }
+  if (now.getTime() - leaseSeen.at < CONTROL_DOWN_MS) return 0
+  const listed = await k.request('GET', `/apis/policy/v1/namespaces/${computeNs}/poddisruptionbudgets?labelSelector=${BUDGET_LABEL}%3Dtrue`)
+  const items = listed.status === 200 ? ((listed.json.items ?? []) as any[]) : []
+  let n = 0
+  for (const b of items) { const gone = await k.request('DELETE', `/apis/policy/v1/namespaces/${computeNs}/poddisruptionbudgets/${b.metadata.name}`); if (gone.status < 300) n++ }
+  if (n) console.log(`no control layer has renewed its Lease for ${Math.round(CONTROL_DOWN_MS / 60_000)} min or more: ${n} disruption budget(s) of the computes are lifted, so that a drain is not held for one that is not there; the control layer makes them again when it acts`)
+  return n
+}
+
+/** The Platform's `RolloverStopped` event was told for this message: told once per stop, even when the status that records it could not be written. */
+let toldStop = ''
 
 export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const now = (deps.now ?? (() => new Date()))()
@@ -295,10 +428,16 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const ordered = [...all].sort((a, b) => String(a.metadata.creationTimestamp).localeCompare(String(b.metadata.creationTimestamp)) || a.metadata.name.localeCompare(b.metadata.name))
   const p = ordered[0]!
   for (const other of ordered.slice(1)) await writeStatus(k, other, { phase: 'Failed', message: `a cluster holds one platform: ${p.metadata.name} is the one acted on` })
-  const done = async (phase: string, message: string, more: Record<string, unknown> = {}, counts = { applied: 0, pruned: 0, refused: [] as string[] }): Promise<PassResult> => {
+  // said at the end of every message: a stop that was asked for and waits (set once the stop's pass has run)
+  let tail = ''
+  const done = async (phase: string, said: string, more: Record<string, unknown> = {}, counts = { applied: 0, pruned: 0, refused: [] as string[] }): Promise<PassResult> => {
     // the first time it is Ready, kept: from then on it is a platform that has run, never a first install
     const first = phase === 'Ready' && !(p.status as any)?.firstReadyAt ? { firstReadyAt: now.toISOString() } : {}
-    await writeStatus(k, p, { phase, message, ...more, ...first })
+    const message = said + tail
+    // when the operator last looked, refreshed once a minute (a status that is written at every pass would never be left alone): a Ready that is old says so
+    const was = Date.parse(String((p.status as any)?.checkedAt ?? ''))
+    const checkedAt = Number.isFinite(was) && now.getTime() - was < CHECKED_EVERY_MS && now.getTime() >= was ? String((p.status as any).checkedAt) : now.toISOString()
+    await writeStatus(k, p, { phase, message, ...more, ...first, checkedAt })
     return { platform: p.metadata.name, phase, message, ...counts }
   }
   // a Platform just applied says at once that it is taken up (the first pass may take a while before it writes its outcome)
@@ -310,9 +449,19 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   }
   const recordedComputes = ((p.status as any)?.namespaces?.computes as string | undefined)
   if (p.spec?.suspend) return done('Suspended', 'suspend is true: the operator changes nothing')
+  await liftBudgetsOfAbsentControl(k, (p.status as any)?.namespaces?.platform, recordedComputes, now).catch((e) => console.log(`budgets: ${String(e).slice(0, 200)}`))
   const checked = specOf(p)
   if ('errors' in checked) return failed(`the Platform is not valid: ${checked.errors.join('; ')}`, recordedComputes)
-  const spec = checked.spec
+  const asked = checked.spec
+  // the store: a platform that has run keeps the store it recorded until it is stopped; a change of it (the endpoint, a bucket, a Secret, the
+  // authority) is applied only while it is Stopped, and from the start that follows (stop.ts)
+  const st0 = (p.status ?? {}) as any
+  const stopState = st0.stop as StopState | undefined
+  const recorded = st0.store as Partial<StoreIdentity> | undefined
+  const storeChanged = Boolean(st0.firstReadyAt && recorded && !sameStore(storeIdentity(asked), recorded))
+  const storeApplies = !storeChanged || stopState?.phase === 'stopped'
+  const spec = storeChanged && !storeApplies ? withRecordedStore(asked, recorded!) : asked
+  const storeNote = storeChanged && !storeApplies ? `; the store in the Platform (${asked.objectStore.endpoint}) is not applied: the platform keeps running on the store it has (${spec.objectStore.endpoint}) until it is stopped (set stopped to true, wait for Stopped, then set it false: guide, Moving the store)` : ''
   // the operator's own namespace holds its record of what it made: none of the platform's may be it
   const mine = Object.entries(spec.namespaces).find(([, ns]) => ns === k.namespace)
   if (mine) return failed(`the Platform is not valid: namespaces.${mine[0]}: ${k.namespace} is the operator's own namespace; the platform needs namespaces of its own`, recordedComputes)
@@ -335,11 +484,35 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     if (served.status !== 200) return failed(`controller.records kubernetes needs the storage controller's record kinds (${RECORDS_GROUP}), which this cluster does not serve: apply an install file and storage images of a release that has them, or set records postgres`, spec.namespaces.computes)
   }
   const machines = await labelledMachines(k, spec.machines.label)
-  const kept = await readPlacements(k, spec.namespaces.platform)
+  const placementRead = await readPlacements(k, spec.namespaces.platform)
+  const kept = placementRead.record ?? {}
+  // No record on a platform that has run is not a first install: choosing again would put its pageserver on a machine it has no data on,
+  // under another zone, and the storage controller would refuse it. It is refused, with the way on, and nothing is written.
+  if (!placementRead.record) {
+    const sts = ok(await k.request('GET', `/apis/apps/v1/namespaces/${spec.namespaces.platform}/statefulsets`), 'list the StatefulSets of the platform')
+    const ran = Boolean(st0.firstReadyAt) || (sts.json.items as any[]).some((x) => pageserverOf(String(x.metadata?.name)))
+    if (ran) return failed(`the operator's record of where each piece runs (ConfigMap ${PLACEMENTS_CONFIG_MAP} in ${spec.namespaces.platform}) is missing on a platform that has run: choosing the placements again could put a pageserver on a machine that holds none of its data and under another zone, which the storage controller refuses. Put the record back from a copy, or make it from where the pieces run now: kubectl -n ${spec.namespaces.platform} create configmap ${PLACEMENTS_CONFIG_MAP} --from-literal=placements.json='{"pageservers":[{"id":1,"node":"<the pageserver's machine>"}],"safekeepers":[...],"controller":"<the controller's machine>"}' (a pageserver entry with no zone keeps its pod as it is)`, spec.namespaces.computes)
+  }
   const zones = Object.fromEntries(machines.nodes.map((n) => [String(n.metadata.name), String(n.metadata?.labels?.[spec.safekeepers.zoneLabel] ?? n.metadata.name)]))
-  const chosen = choosePlacements(spec, machines.names, kept, zones)
+  // the controller's machine outside the platform's must exist (a name that matches no node would leave the controller Pending for ever)
+  let controllerOutside: any
+  if (spec.controller.outside) {
+    controllerOutside = await machineNamed(k, spec.controller.outside.machine)
+    if (!controllerOutside) return failed(`controller.outside.machine: no machine named ${spec.controller.outside.machine}`, spec.namespaces.computes)
+  }
+  // The control layer's own machines (`control.outside`) are read the same way, but one that is gone is said and not a failed pass: its pod waits
+  // for it and the other pod acts, a spare's machine is not essential, and a pass that stopped here would stop every piece of the platform
+  // (the upgrade, the stop, the repairs) for as long as a machine of the control layer is missing. The warning is in the status's message.
+  const lostControlMachines: string[] = []
+  for (const machine of spec.control.outside?.machines ?? []) if (!(await machineNamed(k, machine))) lostControlMachines.push(machine)
+  // a pageserver's kept machine that no longer carries the label is moved only when the cluster no longer has the machine at all (its Node
+  // object is deleted: a person's or a cloud's word that it is lost for good). A machine that is unreachable or rebooting is still a Node,
+  // still labelled, and moves nothing: two pageservers of one identity are the danger.
+  const gone: string[] = []
+  for (const x of kept.pageservers ?? []) if (!machines.names.includes(x.node) && !gone.includes(x.node) && !(await machineNamed(k, x.node))) gone.push(x.node)
+  const chosen = choosePlacements(spec, machines.names, kept, zones, gone)
   if ('errors' in chosen) return failed(chosen.errors.join('; '), spec.namespaces.computes)
-  const r = resolve(p, spec, chosen.placements, deps.releaseImages, await clusterRead(k, spec, machines.nodes))
+  const r = resolve(p, spec, chosen.placements, deps.releaseImages, await clusterRead(k, spec, machines.nodes, controllerOutside))
 
   // the record of what the operator made, in its own namespace; a record that cannot be read stops the pass here
   const owned = await Owned.load(k, k.namespace)
@@ -360,6 +533,11 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
         ok(await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', propagationPolicy: 'Background', preconditions: { uid: String(live.json.metadata.uid) } }), `remove ${key(m)} to make it again`, [404])
         await owned.forget(key(m))
         return applyOne(m)
+      }
+      // a login that no longer carries the pooled address (the database opted out, or the pooler was switched off): server-side apply of `stringData` leaves the keys it no longer sets in the Secret's `data`, so they are taken out here first
+      if (m.kind === 'Secret' && m.metadata.name.endsWith('-login') && (m as any).stringData) {
+        const stale = POOLED_LOGIN_KEYS.filter((x) => live.json.data?.[x] !== undefined && (m as any).stringData[x] === undefined)
+        if (stale.length) ok(await k.request('PATCH', pathOf(m), { data: Object.fromEntries(stale.map((x) => [x, null])) }, 'application/merge-patch+json'), `take the pooled address out of ${key(m)}`)
       }
       ok(await serverApply(k, m, FIELD_MANAGER), `apply ${key(m)}`)
     } else {
@@ -391,13 +569,15 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const st = (p.status ?? {}) as any
   const firstInstall = !st.firstReadyAt && !st.release && !st.upgrade
   if (!outside.length && deps.storeProbe && firstInstall) {
-    const store = await storeProblems(r, secrets.creds, deps.storeProbe)
+    const store = await storeProblems(r, secrets.creds, deps.storeProbe, secrets.ca)
     outside.push(...store.problems)
     for (const u of store.unanswered) console.log(`the store check: ${u}`)
   }
   if (outside.length) return failed(outside.join('; '), r.names.computeNamespace)
 
   const read = await readKeys(k, r)
+  // an authority that cannot sign is refused before anything is made or kept from it
+  if (read.refused?.length) return failed(`the keys: ${read.refused.join('; ')}`, r.names.computeNamespace)
   let keys = read.kept
   const missing = makeMissing(keys)
   if (Object.keys(missing).length) {
@@ -426,10 +606,66 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // the release is recorded under the spec's name)
   const unstartable = seeded?.disagree.length ? `the pieces do not all run the same images (${seeded.disagree.slice(0, 4).join('; ')}): nothing is recorded or started until they do`
     : running?.release === UNRECORDED && !sameImages(running.images, r.images) ? `the pieces run images no release records (storage ${running.images.storage}, control ${running.images.control}): pin spec.images to what runs (the release is then recorded under the spec's name), then change it` : ''
+  // a stop or a start (spec.stopped): the phase it is in decides which pieces are held at nothing, and an upgrade neither starts nor goes on meanwhile
+  const stop = await stopPass(k, r, {
+    wanted: asked.stopped === true,
+    state: stopState,
+    busy: Boolean(status.upgrade && !status.upgrade.complete),
+    now,
+    storeChanged,
+    storeCheck: async () => {
+      if (!deps.storeProbe) return []
+      const found = await storeProblems(r, secrets.creds, deps.storeProbe, secrets.ca)
+      return [...found.problems, ...found.unanswered]
+    },
+    piecesNotReady: async () => (await pieces(k, r, render(r, keys), true)).filter((x) => !x.ready).map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`),
+    storage: () => (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!, fetch, deps.mayWrite)))(r, keys),
+    begin: async (state) => { await writeStatus(k, p, { stop: state, store: storeIdentity(spec) }) },
+  })
+  r.halted = haltedAt(stop.state?.phase)
+  tail = stop.refusal ? `; ${stop.refusal}` : ''
+  const stopActive = stop.state !== undefined || stop.finishedStart === true
   const sks = await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`)
   const skNames = sks.status === 200 ? (sks.json.items as any[]).map((x) => String(x.metadata.name)) : []
-  // a piece's pod template is only ever changed in that piece's own step: the step of a workload the operator renders, and whether an
-  // apply would change its template (the API server's dry run against the live one, so defaults and a field no longer set both count)
+  // a safekeeper is the control layer's StatefulSet, made once from the placement of its day: one made before the machines' label or taint
+  // changed keeps the old one, and its pod made again could not be placed. A safekeeper whose pod is not placed (Pending where it is no
+  // longer tolerated, or not made yet) serves nothing, so it is given the new one at once, as the step that would give it would wait behind
+  // the check before every step, which it fails. So is one whose pod is not Ready on a first install (nothing serves yet). A safekeeper
+  // whose pod is Ready is serving, and a patch restarts it: it is given the new placement only in its own step, one at a time, never here,
+  // whatever the status says (a Platform restored without its status reads as a first install over a platform that serves). On a platform
+  // that has been Ready its step is a change of settings (`skToPlace`, below); on one that never was, serving all the same, there is no
+  // step (a change of settings starts only once a platform has been Ready, as for every piece), so it keeps the one it has until the
+  // platform reads Ready and its step comes, a release upgrade reaches it, or its pod is made again and cannot be placed
+  const skToPlace: any[] = []
+  for (const x of sks.status === 200 ? (sks.json.items as any[]) : []) {
+    const podPath = `/api/v1/namespaces/${r.names.namespace}/pods/${x.metadata.name}-0`
+    const pod = await k.request('GET', podPath)
+    // a pod that could not be read (the API server busy: the answer is an error, not a throw) decides nothing: it is neither unplaced nor
+    // known to be serving, so the safekeeper is left for the next pass. Were it given a step, the step's own checks would hold it, but a
+    // safekeeper that is in fact unplaced is mended at once, not queued behind them; a change of settings between steps that loses its last
+    // piece for a pass ends and starts again on the next
+    if (pod.status !== 200 && pod.status !== 404) continue
+    const unplaced = pod.status === 404 || !pod.json.spec?.nodeName
+    if (safekeeperOutdated(r, x)) {
+      if (!unplaced && !(firstInstall && !podReady(pod.json))) { if (status.firstReadyAt) skToPlace.push(x); continue }
+      ok(await k.request('PATCH', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets/${x.metadata.name}`, safekeeperOps(r, x), 'application/json-patch+json'), `place ${x.metadata.name}`)
+    }
+    // A StatefulSet does not make again a pod of its old template that never became ready, so such a pod is deleted, decided from the pod
+    // on every pass and not from the patch (a pass that failed or stopped between the two would leave it for good). Only a pod with no
+    // machine, and only where the StatefulSet's controller has seen the template its pod is older than: until then its status still names
+    // the revision the pod is of, and the pod goes on a later pass. A pod with a machine may be serving, or starting.
+    const settled = (x.status?.observedGeneration ?? 0) >= (x.metadata?.generation ?? 0)
+    const revision = x.status?.updateRevision
+    const podRevision = pod.json?.metadata?.labels?.['controller-revision-hash']
+    if (pod.status === 200 && unplaced && !pod.json.metadata?.deletionTimestamp && settled && revision && podRevision && podRevision !== revision) {
+      // the uid keeps it to this very pod; one already gone (404) or already another (409) is what was wanted
+      const gone = ok(await k.request('DELETE', podPath, { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid: String(pod.json.metadata.uid) } }), `delete the unplaced pod of ${x.metadata.name}`, [404, 409])
+      if (gone.status < 300) console.log(`safekeeper ${x.metadata.name}: its pod ${x.metadata.name}-0 has no machine and is of an older template than its StatefulSet's: deleted, to be made again from the current one`)
+    }
+  }
+  // a piece's pod template is changed only in that piece's own step (but for a safekeeper that serves nothing, above, and everything of a
+  // first install): the step of a workload the operator renders, and whether an apply would change its template (the API server's dry run
+  // against the live one, so defaults and a field no longer set both count)
   const stepOfWorkload = (m: Manifest): string | undefined => {
     const [ns, name] = [m.metadata.namespace, m.metadata.name]
     if (m.kind === 'Deployment' && ns === r.names.namespace && (name === 'storage-controller' || name === 'storage-broker')) return 'controller'
@@ -438,10 +674,32 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     if (m.kind === 'StatefulSet' && ns === r.names.namespace && pageserverOf(name)) return name
     return undefined
   }
+  // A pinned piece whose machine is gone from the cluster serves nothing and cannot be restarted onto anything: it is given its new machine
+  // at once, never in the walk, whose check before the first step waits for every piece to be ready (the pieces that cannot run until moved).
+  // Decided from the live object, so a pass that fails between the placement and the apply leaves it for the next. The pageserver's pod, of
+  // OnDelete, is deleted below so that it is made again on its new machine; a Deployment's rollout makes its new pod by itself.
+  const pinOf = (o: any): string => String(o?.spec?.template?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? '')
+  const absent = new Map<string, boolean>()
+  const machineAbsent = async (name: string): Promise<boolean> => {
+    if (!absent.has(name)) absent.set(name, !(await machineNamed(k, name)))
+    return absent.get(name)!
+  }
+  const atOnce = new Set<string>()
+  if (!stopActive && status.firstReadyAt) {
+    for (const m of render(r, keys, () => running?.images ?? r.images)) {
+      const s = stepOfWorkload(m)
+      if (!s || s === 'control' || s === 'gateways') continue
+      const live = await k.request('GET', pathOf(m))
+      if (live.status !== 200 || !(await owned.ours(key(m), live.json))) continue
+      const was = pinOf(live.json)
+      if (was && was !== pinOf(m) && (await machineAbsent(was))) atOnce.add(s)
+    }
+  }
   const canon = (x: unknown): string => JSON.stringify(x, (_k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v))
   const templateChanges = async (m: Manifest): Promise<boolean> => {
-    // a platform that has never been Ready serves nothing yet: its install changes its pieces freely
-    if (!status.firstReadyAt) return false
+    // a platform that has never been Ready serves nothing yet: its install changes its pieces freely; a stopped one, and one that is starting,
+    // runs no piece to move, so every piece starts on the template as it is now
+    if (!status.firstReadyAt || stopActive) return false
     const now2 = await k.request('GET', pathOf(m))
     if (now2.status !== 200) return false
     // an object the operator did not make is refused by the apply, whatever its template: never a piece to move
@@ -453,18 +711,19 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const under = status.upgrade && !status.upgrade.complete ? (status.upgrade as UpgradeState) : undefined
   // read while no upgrade of release is under way (it holds each piece to its own step by itself): the pieces rendered at what runs
   const changed: string[] = []
-  if (!under || settingsOf(under)) {
+  if (!stopActive && (!under || settingsOf(under))) {
     const base = under?.toImages ?? running?.images ?? r.images
-    for (const m of render(r, keys, () => base)) { const s = stepOfWorkload(m); if (s && !changed.includes(s) && (await templateChanges(m))) changed.push(s) }
+    for (const m of render(r, keys, () => base)) { const s = stepOfWorkload(m); if (s && !changed.includes(s) && !atOnce.has(s) && (await templateChanges(m))) changed.push(s) }
+    for (const x of skToPlace) changed.push(String(x.metadata.name))
   }
-  const decision = decide({ release: spec.release, images: r.images, running, state: status.upgrade as UpgradeState | undefined, steps: stepsOf(r.placements.pageservers.map((x) => x.id), skNames), changed, retry: spec.requests?.retry, quietHours: spec.upgrades.quietHours, now })
+  const decision: ReturnType<typeof decide> = stopActive ? { kind: 'none' } : decide({ release: spec.release, images: r.images, running, state: status.upgrade as UpgradeState | undefined, steps: stepsOf(r.placements.pageservers.map((x) => x.id), skNames), changed, retry: spec.requests?.retry, quietHours: spec.upgrades.quietHours, now })
   // an upgrade (none under way: one finished keeps complete) does not start from pieces it cannot start from
   const startHeld = (!status.upgrade || status.upgrade.complete) && decision.kind !== 'none' && decision.kind !== 'finish' && Boolean(unstartable)
   let upgrade: UpgradeState | undefined = decision.kind === 'none' || startHeld ? undefined : decision.state
   let stepMessage = ''
   if (decision.kind === 'continue' && !startHeld) {
     const before = await pieces(k, r, render(r, keys, imagesFor(upgrade, r.images)))
-    const storage = (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!)))(r, keys)
+    const storage = (deps.storage ?? ((res, kk) => storageOf(res, kk['auth_private_key.pem']!, fetch, deps.mayWrite)))(r, keys)
     const work = await runStep(k, r, storage, upgrade!, now, before.filter((x) => !x.ready).map((x) => x.name))
     upgrade = work.state
     stepMessage = work.message
@@ -478,20 +737,49 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // the authority that signs the databases' certificates: with an issuer, only the one keys.caSecret names (none is published otherwise)
   const caPublished = !r.spec.certificates.issuer || Boolean(r.spec.keys.caSecret)
   const pub = await published(k, r, keys, caPublished)
-  const rendered = [...render(r, keys, at, live ? [live.fromImages.storage, live.toImages.storage] : steady ? [steady.storage, r.images.storage] : [r.images.storage]), ...pub.manifests]
+  // the compute images of both ends of the last upgrade, under way or finished (the Deployments of the computes may hold either: a rollover's clean-up puts the older back)
+  const rendered = [...render(r, keys, at, live ? [live.fromImages.storage, live.toImages.storage] : steady ? [steady.storage, r.images.storage] : [r.images.storage], computeImagesOf(upgrade ?? (status.upgrade as UpgradeState | undefined))), ...pub.manifests]
   // a piece whose pod template would change is left as it runs until its own step applies it (in an upgrade, or in a change of settings)
   const heldBack: string[] = []
   for (const m of rendered.filter((x) => x.kind !== 'Namespace')) {
     const s = stepOfWorkload(m)
-    if (s && !stepApplies(live, s) && (await templateChanges(m))) { heldBack.push(m.metadata.name); continue }
+    if (s && !stepApplies(live, s) && !atOnce.has(s) && (await templateChanges(m))) { heldBack.push(m.metadata.name); continue }
     await applyOne(m)
+  }
+  // A pageserver's pod that cannot run is deleted, to be made again from the StatefulSet's current template (an OnDelete StatefulSet makes
+  // none again by itself): one bound to a machine the cluster no longer has (the cluster's own clean-up of it comes after a while), and one
+  // no machine was found for that is of an older template than its StatefulSet's (made again when its machine went, from the template of
+  // that day, and Pending for ever: it asks for the machine that is gone). A pod that runs is never touched here.
+  for (const x of r.placements.pageservers) {
+    const name = pageserverPiece(x.id)
+    const [sts, pod] = await Promise.all([k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets/${name}`), k.request('GET', `/api/v1/namespaces/${r.names.namespace}/pods/${name}-0`)])
+    if (sts.status !== 200 || pod.status !== 200 || pod.json.metadata?.deletionTimestamp) continue
+    const bound = String(pod.json.spec?.nodeName ?? '')
+    const revision = sts.json.status?.updateRevision
+    const podRevision = pod.json.metadata?.labels?.['controller-revision-hash']
+    const settled = (sts.json.status?.observedGeneration ?? 0) >= (sts.json.metadata?.generation ?? 0)
+    const orphan = bound !== '' && !machines.names.includes(bound) && (await machineAbsent(bound))
+    const stuck = bound === '' && settled && Boolean(revision && podRevision && podRevision !== revision)
+    if (!orphan && !stuck) continue
+    const gonePod = ok(await k.request('DELETE', `/api/v1/namespaces/${r.names.namespace}/pods/${name}-0`, { apiVersion: 'v1', kind: 'DeleteOptions', ...(orphan ? { gracePeriodSeconds: 0 } : {}), preconditions: { uid: String(pod.json.metadata.uid) } }), `delete the pod of ${name} that cannot run`, [404, 409])
+    if (gonePod.status < 300) console.log(`${name}: its pod ${orphan ? `is bound to ${bound}, which the cluster no longer has` : 'has no machine and is of an older template than its StatefulSet\'s'}: deleted, to be made again from the current one`)
+  }
+  if (atOnce.size) {
+    const moved = [...atOnce].map((x) => (x === 'controller' ? 'the storage controller and the broker' : x)).join(', ')
+    console.log(`placed at once, their machine being gone from the cluster: ${moved}`)
+    await tellPlatform(k, p, 'MovedOffLostMachine', `${moved} placed on a machine of the platform at once: the machine they were on is no longer in the cluster`)
   }
   // a database's status names its copies once they are there: its login written (not a person's own Secret of that name, refused above)
   const loginsWritten = new Set(pub.manifests.filter((m) => m.kind === 'Secret').map(key).filter((k2) => !refused.some((x) => x.startsWith(`${k2} `))))
   for (const d of pub.dbs) {
     if (!loginsWritten.has(`Secret/${d.metadata.namespace}/${d.metadata.name}-login`)) continue
-    if (!d.status?.tenant || d.metadata.deletionTimestamp || (d.status.loginSecret && (d.status.caConfigMap || !caPublished))) continue
-    await k.request('PATCH', `/apis/${API_VERSION}/namespaces/${d.metadata.namespace}/databases/${d.metadata.name}/status`, { status: { loginSecret: `${d.metadata.name}-login`, ...(caPublished ? { caConfigMap: CA_CONFIG_MAP } : {}) } }, 'application/merge-patch+json')
+    if (!d.status?.tenant || d.metadata.deletionTimestamp) continue
+    // a database the control layer made and left `Creating` until its login is here is Ready now: on the version read, so that a close or a delete that came meanwhile is not written over
+    // by its phase and its record, not its message: a stop's answer, a replica's catch-up note or a refusal written meanwhile replaces the message, and the database would stay Creating for good
+    const waiting = d.status.phase === 'Creating' && Boolean(d.status.record)
+    const listed = Boolean(d.status.loginSecret && (d.status.caConfigMap || !caPublished))
+    if (listed && !waiting) continue
+    await k.request('PATCH', `/apis/${API_VERSION}/namespaces/${d.metadata.namespace}/databases/${d.metadata.name}/status`, { ...(waiting ? { metadata: { resourceVersion: d.metadata.resourceVersion } } : {}), status: { loginSecret: `${d.metadata.name}-login`, ...(caPublished ? { caConfigMap: CA_CONFIG_MAP } : {}), ...(waiting ? { phase: 'Ready', ...(d.status.message === LOGIN_WAIT ? { message: READY_ASLEEP } : {}) } : {}) } }, 'application/merge-patch+json')
   }
 
   // what the operator made and no longer renders, by its record: removed only inside the platform's namespaces, or cluster-scoped and still
@@ -522,11 +810,18 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const ps = await pieces(k, r, rendered)
   const notReady = ps.filter((x) => !x.ready)
   const counts = { applied: applied.length, pruned, refused }
-  const more = { pieces: ps, survives: r.survives, ...(upgrade ? { upgrade } : {}) }
+  // every automatic rollover stopped for the platform (rollover.ts: platformStop) is said here, where a person looks first
+  const rolloversStopped = platformStop(pub.dbs, Date.parse(String(r.spec.computes.rollover.resumeAfter ?? '')) || 0)
+  // told when it trips, once (the status written below carries `stopped`, so the next pass does not tell it again): `kubectl describe platform` and `kubectl get events` show it
+  if (!rolloversStopped) toldStop = ''
+  else if (!status.rollover?.stopped && toldStop !== rolloversStopped.message) { toldStop = rolloversStopped.message; await tellPlatform(k, p, 'RolloverStopped', rolloversStopped.message) }
+  // the store recorded is the one the pieces run on: written while none is under way, and by the stop's own pass before a start begins (stop.ts, `begin`); a refused stop is said beside the status
+  const more = { pieces: ps, survives: r.survives, rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}), stop: stop.state ?? null, ...(stop.state ? {} : { store: storeIdentity(spec) }) }
   // while an upgrade is under way no one release is what every piece runs: status.release is cleared until it ends (the upgrade holds both ends)
   const midway = live ? { release: null, images: null } : {}
   // a change of settings reads as one: it has one release at both ends, and no way back of its own
   const ofSettings = Boolean(live && settingsOf(live)) || (decision.kind === 'finish' && settingsOf(decision.state))
+  if (stop.phase) return done(stop.phase, stop.message + (stop.phase === 'Stopped' ? '' : storeNote), { ...more, ...midway }, counts)
   if (live?.halted && ofSettings) return done('Halted', `the change of settings on ${live.to} halted at ${live.halted.step}: ${live.halted.reason}. peat retry goes on from there`, { ...more, ...midway }, counts)
   if (decision.kind === 'pause' && live && ofSettings) return done('Paused', `the change of settings on ${live.to} waits for the quiet hours (${decision.window}) to end: ${live.steps.length - live.moved.length} of ${live.steps.length} pieces still to change`, { ...more, ...midway }, counts)
   if (live && ofSettings) return done('Upgrading', `a change of settings on ${live.to}, one piece at a time: ${stepMessage}`, { ...more, ...midway }, counts)
@@ -545,13 +840,21 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const mapNote = map && (map.release !== spec.release || map.registry !== spec.images.registry.replace(/\/$/, '')) ? `; the operator's image map is of release ${map.release} on ${map.registry}, not ${spec.release} on ${spec.images.registry.replace(/\/$/, '')}: the images it does not pin are the registry's tags` : ''
   // the pieces' way out to the API server when neither the Platform nor the cluster's endpoint names it: said, as it is the broad rule
   const apiNote = r.network.apiServerFrom === 'any' ? '; the pieces reach the API server at any address on 443 and 6443 (no EndpointSlice kubernetes in default to read, and no network.apiServer)' : ''
+  // a Platform made before the cache's ceiling was each database's own holds a stored default in computes.cache: it is not read, and the status says so
+  const cacheNote = spec.computes.cache !== undefined && quantityBytes(spec.computes.cache) !== 0 ? `; computes.cache (${spec.computes.cache}) is not read any more, only 0 (the cache off) is: a compute's cache is as large as its database's ceiling (the most of its range, or the top of its step for a fixed size), and computes.cacheMax is the bound an operator sets` : ''
+  // a Platform made before a stale compute was rolled at once holds a stored staleAfter of 24h (the old default): it is read as the wait it says, as a deliberate 24h cannot be told from it, and the status says what it is
+  const staleNote = !spec.upgrades.restartHours?.length && staleAfterIsOldDefault(spec.computes.rollover.staleAfter) ? `; computes.rollover.staleAfter is ${spec.computes.rollover.staleAfter}, which was the default before a stale compute was rolled as soon as it is seen: it waits that long as it says, and 0s (the default now) rolls it at once` : ''
+  const lostNote = lostControlMachines.length ? `; control.outside.machines: no machine named ${lostControlMachines.join(', ')} (the pod for ${lostControlMachines.length > 1 ? 'each' : 'it'} waits, and the other acts; name a machine that exists, or lower control.replicas)` : ''
   const heldNote = heldBack.length ? `; ${heldBack.join(', ')} ${heldBack.length > 1 ? 'keep their' : 'keeps its'} running settings until a step applies the change` : ''
-  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + heldNote + mapNote + apiNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
+  const message = (unstartable ? unstartable : refused.length ? refused[0]! : notReady.length ? `waiting for ${notReady.map((x) => `${x.name}${x.message ? ` (${x.message})` : ''}`).join(', ')}` : `every piece is ready on ${spec.release}`) + lostNote + heldNote + cacheNote + staleNote + mapNote + apiNote + storeNote + (read.issuer?.warnings.length ? `; ${read.issuer.warnings.join('; ')}` : '')
   // the release every piece runs, recorded once all are ready on it, whatever is refused: what the next upgrade starts from; never a
   // release no record names, nor images the pieces do not agree on (the images recorded under the release recorded)
   const record = !notReady.length && !status.release && (decision.kind === 'none' || startHeld) && !unstartable && running?.release !== UNRECORDED
   const recordedRelease = running?.release ?? spec.release
   return done(phase, message, { ...more, namespaces: spec.namespaces, ...(record ? { release: recordedRelease, images: { ...(running?.images ?? r.images), release: recordedRelease } } : {}) }, counts)
 }
+
+/** True for a wait of one day, which was `computes.rollover.staleAfter`'s default until a stale compute was rolled as soon as it was seen. */
+const staleAfterIsOldDefault = (d: string | undefined): boolean => { try { return d !== undefined && durationMs(d) === 86_400_000 } catch { return false } }
 
 export { GROUP }

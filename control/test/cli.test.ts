@@ -68,6 +68,110 @@ describe('keeping them', () => {
     expect(await peat('stop', 'orders')).toBe(0)
     expect(k.get(DB, 'databases', 'shop', 'orders').spec.requests.stop).toBe('2026-12-01T12:00:00.000Z')
   })
+  test('rollover asks once and reads the control layer\'s account until the rollover ends: done, or put back with its reason', async () => {
+    made('orders')
+    const o = () => k.get(DB, 'databases', 'shop', 'orders')
+    setTimeout(() => { o().status.answered = { rollover: o().spec.requests.rollover }; o().status.rollover = { phase: 'preparing', message: 'making the standby' } }, 20)
+    setTimeout(() => { o().status.rollover = { phase: 'done', message: 'rolled over to compute-orders-x: 10 of 12 pages carried', gapMs: 2300, sessionsCut: 3 } }, 60)
+    expect(await peat('rollover', 'orders')).toBe(0)
+    expect(o().spec.requests.rollover).toBe('2026-12-01T12:00:00.000Z')
+    expect(lines.join('\n')).toContain('making the standby')
+    expect(lines.at(-1)).toBe('shop/orders: rolled over; writes waited about 2.3 s; 3 session(s) were open')
+    // the clock is fixed here, so the answer of the first ask is cleared before the second
+    o().status.answered = {}; o().status.rollover = undefined
+    setTimeout(() => { o().status.answered = { rollover: o().spec.requests.rollover }; o().status.rollover = { phase: 'failed', message: 'failed, put back: the standby was not promoted' } }, 20)
+    expect(await peat('rollover', 'orders')).toBe(1)
+    expect(lines.at(-1)).toContain('the rollover did not happen: failed, put back: the standby was not promoted')
+    expect(await peat('rollover')).toBe(1)
+  })
+  test('rollover on a database with unlogged tables that hold rows says why and goes ahead only with --unlogged, which is the word after the request', async () => {
+    made('orders')
+    const o = () => k.get(DB, 'databases', 'shop', 'orders')
+    setTimeout(() => { o().status.answered = { rollover: o().spec.requests.rollover }; o().status.rollover = { phase: 'waiting', message: '3 unlogged table(s) hold rows, which a rollover empties as any restart does: ask again with peat rollover <name> --unlogged to go ahead' } }, 20)
+    expect(await peat('rollover', 'orders')).toBe(1)
+    expect(o().spec.requests.rollover).toBe('2026-12-01T12:00:00.000Z')
+    expect(lines.at(-1)).toContain('--unlogged')
+    o().status.answered = {}; o().status.rollover = undefined
+    setTimeout(() => { o().status.answered = { rollover: o().spec.requests.rollover }; o().status.rollover = { phase: 'done', message: 'rolled over' } }, 20)
+    expect(await peat('rollover', 'orders', '--unlogged')).toBe(0)
+    expect(o().spec.requests.rollover).toBe('2026-12-01T12:00:00.000Z unlogged')
+  })
+  test('reset and in-place restore are one-off requests that retain the existing restore-copy command', async () => {
+    made('orders', 'shop')
+    made('orders-dev', 'shop')
+    const answer = (kind: 'reset' | 'restore') => setTimeout(() => {
+      const o = k.get(DB, 'databases', 'shop', 'orders-dev')
+      o.status.answered = { [kind]: kind === 'reset' ? o.spec.requests.reset : o.spec.requests.restore.id }
+      o.status.repoint = { kind, state: 'done', source: kind === 'reset' ? 'orders' : 'orders-dev' }
+    }, 20)
+    answer('reset')
+    expect(await peat('reset', 'orders-dev', '--parent', '--yes')).toBe(0)
+    expect(k.get(DB, 'databases', 'shop', 'orders-dev').spec.requests.reset).toBe('2026-12-01T12:00:00.000Z')
+    answer('restore')
+    expect(await peat('restore', 'orders-dev', '--in-place', '--at', '16/b374d848', '--yes')).toBe(0)
+    expect(k.get(DB, 'databases', 'shop', 'orders-dev').spec.requests.restore).toEqual({ id: '2026-12-01T12:00:00.000Z', source: 'orders-dev', at: '16/B374D848' })
+    expect(await peat('restore', 'orders', 'orders-old', '--at', '2026-12-01T09:30:00Z', '--no-wait')).toBe(0)
+    expect(k.get(DB, 'databases', 'shop', 'orders-old').spec).toEqual({ parent: 'orders', at: '2026-12-01T09:30:00.000Z' })
+  })
+  test('a reset and a restore in place discard data, so each asks for --yes as a delete does: without it nothing is asked of the database, and the line says what is kept', async () => {
+    made('orders', 'shop')
+    made('orders-dev', 'shop')
+    k.put({ ...k.get(DB, 'databases', 'shop', 'orders-dev'), spec: { parent: 'orders' } })
+    expect(await peat('reset', 'orders-dev', '--parent')).toBe(1)
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/b374d848')).toBe(1)
+    expect(k.get(DB, 'databases', 'shop', 'orders-dev').spec.requests).toBeUndefined()
+    expect(k.get(DB, 'databases', 'shop', 'orders').spec.requests).toBeUndefined()
+    const said = lines.join('\n')
+    expect(said).toContain("resetting shop/orders-dev")
+    expect(said).toContain("its parent orders")
+    expect(said).toContain("kept in storage for the platform's delete hold (7 days unless the platform sets another), then removed: add --yes")
+    expect(said).toContain('restoring shop/orders')
+    expect(said).toContain('no peat command reaches them again')
+    expect(said).toContain('peat restore orders <new name> --at 16/B374D848')
+    // the copy into a new database discards nothing and asks for nothing
+    expect(await peat('restore', 'orders', 'orders-old', '--at', '2026-12-01T09:30:00Z', '--no-wait')).toBe(0)
+  })
+  test('a restore in place can keep what it replaces (--keep-as) and a later one goes back to the copy (--from): both are asked as one request, and the line says what is kept and how to go back', async () => {
+    made('orders', 'shop')
+    const o = () => k.get(DB, 'databases', 'shop', 'orders')
+    // the request id is the clock's, the same each time: the earlier answer is taken away first, so the command waits for this one
+    const answer = (state: string, more: Record<string, unknown> = {}) => { o().status.answered = {}; setTimeout(() => { o().status.answered = { restore: o().spec.requests.restore.id }; o().status.repoint = { kind: 'restore', state, ...more } }, 20) }
+    // without --yes: what is kept, and the way to keep the writes
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/b374d848', '--keep-as', 'orders-before')).toBe(1)
+    expect(lines.join('\n')).toContain('kept as a new database, orders-before, asleep (peat restore orders --in-place --from orders-before --yes brings it back')
+    lines = []
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/b374d848')).toBe(1)
+    expect(lines.join('\n')).toContain('add --keep-as <name> to keep them as a database that a later restore --from <name> brings back')
+    expect(o().spec.requests).toBeUndefined()
+    // asked with a name: the request carries it, and the answer says where it is
+    lines = []
+    answer('done', { preservedAs: 'orders-before' })
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/b374d848', '--keep-as', 'orders-before', '--yes')).toBe(0)
+    expect(o().spec.requests.restore).toEqual({ id: '2026-12-01T12:00:00.000Z', source: 'orders', at: '16/B374D848', preserveAs: 'orders-before' })
+    expect(lines.join('\n')).toContain('restored to 16/B374D848; what it replaced is kept as orders-before (peat restore orders --in-place --from orders-before --yes goes back)')
+    // a name that was taken before the switch ended: the restore was made and no copy was
+    lines = []
+    answer('done')
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/b374d848', '--keep-as', 'orders-before', '--yes')).toBe(0)
+    expect(lines.join('\n')).toContain('no copy was made, orders-before was taken before the switch ended')
+    // the way back: the copy as it stands, with no moment, or at a moment of its history
+    lines = []
+    answer('done')
+    expect(await peat('restore', 'orders', '--in-place', '--from', 'orders-before', '--yes')).toBe(0)
+    expect(o().spec.requests.restore).toEqual({ id: '2026-12-01T12:00:00.000Z', source: 'orders-before' })
+    expect(lines.join('\n')).toContain('restored to orders-before as it stands')
+    answer('done')
+    expect(await peat('restore', 'orders', '--in-place', '--from', 'orders-before', '--at', '2026-12-01T09:30:00Z', '--yes')).toBe(0)
+    expect(o().spec.requests.restore).toEqual({ id: '2026-12-01T12:00:00.000Z', source: 'orders-before', at: '2026-12-01T09:30:00.000Z' })
+    // a name that cannot be a database's, the database's own, and a copy asked for a restore into a new database are refused before anything is asked
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/1', '--keep-as', 'Bad Name', '--yes')).toBe(1)
+    expect(await peat('restore', 'orders', '--in-place', '--at', '16/1', '--keep-as', 'orders', '--yes')).toBe(1)
+    expect(await peat('restore', 'orders', 'orders-old', '--at', '16/1', '--keep-as', 'orders-before')).toBe(1)
+    expect(lines.join('\n')).toContain('--from and --keep-as are for peat restore <db> --in-place')
+    expect(k.get(DB, 'databases', 'shop', 'orders-old')).toBeUndefined()
+    // the way back without a moment needs --from: a restore of its own history still needs one
+    expect(await peat('restore', 'orders', '--in-place', '--yes')).toBe(1)
+  })
   test('close and open change the spec and wait for the phase', async () => {
     made('orders')
     setTimeout(() => { k.get(DB, 'databases', 'shop', 'orders').status.phase = 'Closed' }, 20)
@@ -283,6 +387,17 @@ describe('reading', () => {
     expect(await peat('ca')).toBe(0)
     expect(lines.at(-1)).toBe('-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----')
   })
+  test('show tells an awake database its memory step, and when its compute needs more than the step\'s top, what becomes of it', async () => {
+    made('orders', 'shop', { awake: true, memory: { request: '512Mi', limit: '1536Mi' }, step: { bottom: '0Mi', top: '1024Mi', sharedBuffers: '128MB', maxConnections: 100, next: 'it needed 1280Mi for 15 minutes, above the top of its step (1024Mi): it steps up next; waits for the end of the platform\'s quiet hours (02:30 to 08:30 America/Los_Angeles)' } })
+    expect(await peat('show', 'orders')).toBe(0)
+    expect(lines.join('\n')).toContain('  memory step 0Mi to 1024Mi: buffer 128MB, 100 connections; its memory now 1536Mi')
+    expect(lines.join('\n').split('\n').at(-1)).toBe('  it needed 1280Mi for 15 minutes, above the top of its step (1024Mi): it steps up next; waits for the end of the platform\'s quiet hours (02:30 to 08:30 America/Los_Angeles)')
+    // asleep: nothing of a compute that is not there
+    made('quiet', 'shop', { awake: false, step: { bottom: '0Mi', top: '1024Mi', sharedBuffers: '128MB', maxConnections: 100 } })
+    lines = []
+    expect(await peat('show', 'quiet')).toBe(0)
+    expect(lines.join('\n')).not.toContain('memory step')
+  })
   test('status and retry, on the Platform', async () => {
     k.put({ apiVersion: DB, kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-2026-12-15' }, status: { phase: 'Halted', release: 'release-2026-12-01', survives: "one machine's loss", message: 'halted', pieces: [{ kind: 'Deployment', namespace: 'peat', name: 'storage-controller', release: 'release-2026-12-15', ready: true }], upgrade: { halted: { step: 'pageserver-w1', reason: 'a secondary is not warm' } } } })
     expect(await peat('status')).toBe(0)
@@ -290,5 +405,21 @@ describe('reading', () => {
     expect(lines.join('\n')).toContain('halted at pageserver-w1: a secondary is not warm')
     expect(await peat('retry')).toBe(0)
     expect(k.get(DB, 'platforms', null, 'peat').spec.requests.retry).toBe('2026-12-01T12:00:00.000Z')
+  })
+  test('status says so when the operator has not checked for minutes: a Ready that is old is the last it saw', async () => {
+    const platform = (checkedAt: string) => ({ apiVersion: DB, kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-2026-12-15' }, status: { phase: 'Ready', release: 'release-2026-12-15', survives: "one machine's loss", message: 'every piece is ready', checkedAt } })
+    k.put(platform(new Date(Date.now() - 20_000).toISOString()))
+    expect(await peat('status')).toBe(0)
+    expect(lines.join('\n')).not.toContain('last checked')
+    lines = []
+    k.put(platform(new Date(Date.now() - 12 * 60_000).toISOString()))
+    expect(await peat('status')).toBe(0)
+    expect(lines.join('\n')).toContain('last checked')
+    expect(lines.join('\n')).toContain('12 min ago): no pass of the operator has ended since: it is not running, cannot reach the cluster, or its passes keep failing')
+    // a status from before the field existed says nothing of it
+    lines = []
+    k.put({ ...platform('x'), status: { phase: 'Ready', release: 'release-2026-12-15', message: 'every piece is ready' } })
+    expect(await peat('status')).toBe(0)
+    expect(lines.join('\n')).not.toContain('last checked')
   })
 })

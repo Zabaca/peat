@@ -4,10 +4,11 @@
 // is an index-only scan the compute keeps in memory and never asks the pageserver), "the store unreachable" is a NetworkPolicy taken off
 // the storage pods' egress (the store itself is never touched), a machine cut is the installer's own command (as a power cut does) and is
 // started again by the guard's undo log, and a lost safekeeper is replaced by the control layer's own automation (`/sk-replace`).
-import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, ackedRowsResult, analyzeReader, analyzeWriter, type Ctx } from './lib'
+import { DB, FILLER_BYTES, FILLER_ROWS, READER_EXPECT, READER_SQL, ackedRowsResult, analyzeReader, analyzeWriter, barVerdict, gainPercent, loop, median, pgbenchTps, secondaryExpected, settled, type Ctx } from './lib'
 import { RESTORED_CLUSTER } from './guard'
 
-export interface Opts { want?: 'with-gateway' | 'without-gateway'; gb?: number }
+/** `memMb` and `buffers` are the buffers drill's: the database's memory in MB (4096) and the buffer sizes in MB it is measured at (128, a quarter and a half of the memory; the first is the one the others are compared with). */
+export interface Opts { want?: 'with-gateway' | 'without-gateway'; gb?: number; memMb?: number; buffers?: number[] }
 export interface DrillSpec {
   name: string
   group: 'setup' | 'pod' | 'machine' | 'store' | 'wipe' | 'restore' | 'alert' | 'uplink'
@@ -17,9 +18,17 @@ export interface DrillSpec {
   /** Cuts a machine, the store or loads the uplink: must be clear of the install's quiet hours. */
   clear: boolean
   machineCut: boolean
+  /** Needs a second pageserver, because what it measures is a tenant's failover to its secondary: it refuses to start on a platform with one pageserver (`secondaryGate`), saying so. Every other drill runs on one. */
+  needsSecondary?: boolean
   /** The alerts this drill is testing (an alert drill: they are left out of the silence, seen active in Alertmanager and, unless `notify`, silenced then) and whether the tested alert is let through to the install's receivers. */
   alerts?: { tested: string[]; notify: boolean }
   run(c: Ctx, o: Opts): Promise<void>
+}
+
+/** The refusal for a drill that needs a second pageserver on a platform that has one (null: it may run). */
+export function secondaryGate(spec: Pick<DrillSpec, 'name' | 'needsSecondary'>, pageservers: number | null): string | null {
+  if (!spec.needsSecondary || secondaryExpected(pageservers)) return null
+  return `${spec.name} measures a failover to a secondary pageserver, and this platform has ${pageservers}: there is none to fail over to. Nothing was changed. The drills that do not need a second pageserver run here.`
 }
 
 /** The wipes and the restore wipe whole volumes, losing whatever has not reached the store, of EVERY database on the platform: they refuse while the control layer lists one that is not a drill's own. (The drills delete their own databases through the control layer, and the storage then deletes those timelines' objects in the store; no other database's object is touched.) */
@@ -34,6 +43,40 @@ async function onlyRecreatable(c: Ctx): Promise<string[]> {
   const others = dbs.map((d) => d.name).filter((n) => !c.g.settings.recreatable.test(n))
   if (others.length) throw new Error(`the platform holds databases that are not known to be recreatable (${others.join(', ')}): this drill loses every safekeeper's copy of every timeline. Nothing was changed.`)
   return dbs.map((d) => d.name)
+}
+/**
+ * After every safekeeper's disk is lost and its pod started again on an empty one: each lost member is retired (`POST /sk/<id>/decommission`, as the README's way on says: the control layer has already made a new member for each, and never
+ * accepts a total loss by itself), and the control layer's new members are waited for. Returns them.
+ */
+async function retireLost(c: Ctx, old: { id: number }[]): Promise<{ id: number; node: string }[]> {
+  for (const x of old) {
+    let r = await c.g.control('POST', `/sk/${x.id}/decommission`)
+    if (r.status !== 200) { c.note(`decommission ${x.id}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}; asked again in a minute`); await c.sleep(60); r = await c.g.control('POST', `/sk/${x.id}/decommission`) }
+    c.note(`decommission ${x.id}: ${r.status} ${JSON.stringify(r.json).slice(0, 200)}`)
+    if (r.status !== 200) throw new Error(`decommission ${x.id} was refused: not forced; the way on is by hand`)
+  }
+  const oldIds = new Set(old.map((x) => x.id))
+  let fresh: { id: number; node: string }[] = []
+  for (let k = 0; k < 200; k++) {
+    fresh = (await c.safekeepers()).filter((x) => !oldIds.has(x.id))
+    if (fresh.length >= 3 && (await c.waitReady(c.g.names.namespace, 'app=safekeeper', 3))) break
+    await c.sleep(3)
+  }
+  if (fresh.length < 3) throw new Error(`the control layer made ${fresh.length} new members in 10 minutes`)
+  return fresh
+}
+/** How long a recovery is asked again, as a person would, when the refusal says it waits for the control layer's own work (`retryAfterS`): a bounded number of asks, and then it is the drill's failure. */
+export const RECOVER_ASKS = 6
+/** `POST /db/<name>/recover` (`?dry=1` for the preview). A 409 that carries `retryAfterS` is asked again after that many seconds (at most RECOVER_ASKS asks); any other answer that is not 200 fails the drill, with the route's own words. */
+export async function recoverUnderName(c: Ctx, n: string, dry: boolean): Promise<void> {
+  for (let ask = 1; ; ask++) {
+    const r = await c.g.control('POST', `/db/${n}/recover${dry ? '?dry=1' : ''}`)
+    c.note(`recover ${n}${dry ? ' (dry)' : ''}${ask > 1 ? `, ask ${ask}` : ''}: ${r.status} ${JSON.stringify(r.json).slice(0, 600)}`)
+    if (r.status === 200) return
+    const wait = r.status === 409 ? Number((r.json as { retryAfterS?: number } | null)?.retryAfterS) : NaN
+    if (!(wait > 0) || ask >= RECOVER_ASKS) throw new Error(`recover ${n}${dry ? ' (dry)' : ''}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}${wait > 0 ? ` (asked ${ask} times)` : ''}`)
+    await c.sleep(Math.min(wait, 30))
+  }
 }
 const ps = (n: number) => `pageserver-w${n}-0`
 const sk = (n: number) => `safekeeper-w${n}-0`
@@ -95,7 +138,7 @@ const podDrills: DrillSpec[] = [
     run: (c) => failureDrill(c, { clientNode: clientMachine, fault: async (i) => { await c.g.killPod(c.g.names.namespace, ps(i.attached)) } }),
   },
   {
-    name: 'ps-hold', group: 'pod', title: 'the attached pageserver killed and held down 240 s: does the controller fail over to the secondary, and how', minutes: 9, clear: false, machineCut: false,
+    name: 'ps-hold', group: 'pod', title: 'the attached pageserver killed and held down 240 s: does the controller fail over to the secondary, and how', minutes: 9, clear: false, machineCut: false, needsSecondary: true,
     run: (c) => failureDrill(c, { clientNode: clientMachine, fault: async (i) => { await c.g.killPod(c.g.names.namespace, ps(i.attached)); await c.g.holdDown(c.g.names.namespace, 'statefulset', `pageserver-w${i.attached}`, 240); c.note(`attached/secondary at the end of the hold: ${JSON.stringify(await c.placement(i.tenant))}`) } }),
   },
   {
@@ -138,6 +181,16 @@ const podDrills: DrillSpec[] = [
   {
     name: 'ctl', group: 'pod', title: 'the storage controller killed; its Deployment brings it back', minutes: 4, clear: false, machineCut: false,
     run: (c) => failureDrill(c, { clientNode: clientMachine, fault: async () => { const p = (await c.pods(c.g.names.namespace, 'app=storage-controller'))[0]!; await c.g.killPod(c.g.names.namespace, p.name) } }),
+  },
+  {
+    name: 'ctl-leader', group: 'pod', title: 'the acting control layer pod killed, as the drain of its machine does: the other takes the lease within a minute. No machine is cut, so it runs where the control layer is on machines outside the platform\'s (control.outside) too', minutes: 4, clear: false, machineCut: false,
+    run: (c) => failureDrill(c, { clientNode: clientMachine, fault: async () => {
+      const l = await c.controlLeader()
+      c.note(`killing the acting control layer pod ${l.pod} on ${l.node}`)
+      await c.g.killPod(c.g.names.namespace, l.pod)
+      await c.sleep(40)
+      c.note(`40 s later the lease is held by ${await c.controlLeader().then((x) => `${x.pod} on ${x.node}`, (e) => `a pod that cannot be read (${String(e).slice(0, 120)})`)}`)
+    } }),
   },
   {
     name: 'broker', group: 'pod', title: 'the storage broker killed; its Deployment brings it back', minutes: 4, clear: false, machineCut: false,
@@ -237,6 +290,135 @@ const sleepDrills: DrillSpec[] = [
   },
 ]
 
+// ---- the local cache following a compute's memory, and what a larger buffer buys
+
+const settingOf = async (c: Ctx, db: string, name: string): Promise<string> => (await c.sql(db, `select setting from pg_settings where name = '${name}'`)).trim()
+/** The cache a compute holds now, from Postgres itself: its largest and its size in use (MB), and when its Postgres started (a restart changes it). */
+async function cacheOf(c: Ctx, db: string): Promise<{ max: number; use: number; started: string }> {
+  return { max: Number(await settingOf(c, db, 'neon.max_file_cache_size')), use: Number(await settingOf(c, db, 'neon.file_cache_size_limit')), started: (await c.sql(db, 'select pg_postmaster_start_time()')).trim() }
+}
+/** Waits, up to `seconds`, for the cache in use to be `mb`; the seconds it took, or null. */
+async function waitCacheUse(c: Ctx, db: string, mb: number, seconds: number): Promise<number | null> {
+  const t0 = c.g.now()
+  while (c.g.now() - t0 < seconds * 1000) {
+    if ((await cacheOf(c, db).catch(() => null))?.use === mb) return Math.round((c.g.now() - t0) / 100) / 10
+    await c.sleep(3)
+  }
+  return null
+}
+/** The compute stopped and started again by the control layer's own calls: the next start writes its settings anew (the buffer a drill's database names, the cache from its memory). */
+async function restartCompute(c: Ctx, db: string): Promise<void> {
+  const sel = `app=peat-compute,compute=${db}`
+  await c.g.control('POST', `/db/${db}/stop`)
+  for (let i = 0; i < 60 && (await awakeComputes(c, db)) > 0; i++) await c.sleep(2)
+  await c.g.control('POST', `/db/${db}/start`)
+  if (!(await c.waitReady(c.g.names.computeNamespace, sel, 180))) throw new Error(`${db}: its compute was not Ready 180 s after a start`)
+}
+let benchRuns = 0
+/** One pgbench run from a client pod through the front door (16 sessions, prepared statements): the pod is made, read until it prints its tps line, and taken away. `args` picks the load (-S, or a mix of builtin scripts). */
+async function pgbench(c: Ctx, node: string, db: string, args: string, seconds: number): Promise<number | null> {
+  const pod = `drill-bench-${++benchRuns}`
+  await c.startClientPod(pod, node, db, `pgbench -n -M prepared -c 16 -j 4 ${args} -T ${seconds} 2>&1`)
+  const t0 = c.g.now()
+  let tps: number | null = null, log = ''
+  while (tps === null && c.g.now() - t0 < (seconds + 180) * 1000) { await c.sleep(5); log = await c.clientLog(pod).catch(() => ''); tps = pgbenchTps(log) }
+  if (tps === null) c.note(`${pod} (${args}): no tps line after ${seconds + 180} s; its log ended: ${log.trim().split('\n').slice(-3).join(' | ').slice(0, 300)}`)
+  await c.g.deleteObject(c.g.names.computeNamespace, 'Pod', pod)
+  return tps
+}
+
+const cacheDrills: DrillSpec[] = [
+  {
+    name: 'cache-follow', group: 'pod', title: 'a database given more memory while it runs: its local cache in use follows by a reload, with no restart and no session ended; then given less', minutes: 8, clear: false, machineCut: false,
+    async run(c) {
+      const D = 'drill-cache', ns = c.g.names.computeNamespace
+      await c.createDb(D); await c.waitReady(ns, `app=peat-compute,compute=${D}`, 180)
+      // a fixed 512 MiB is in the first step (up to 1 GiB), whose top (1 GiB) is the cache's ceiling: there is room above the memory to follow into, and the doubling below stays inside the step (a step above the
+      // first is only twice as wide as the one below, so no memory in it can be doubled inside it; a database at 1 GiB has a ceiling equal to its memory, and the cache could show no following). The compute started at the
+      // platform's 1 GiB is started again for it, so that it takes that ceiling.
+      await c.g.setDrillDatabase(D, { memoryLimit: '512Mi' })
+      await restartCompute(c, D)
+      const start = await cacheOf(c, D)
+      c.record('cache at the start: largest, in use (MB)', `${start.max}; ${start.use}`, start.max > start.use ? 'the largest is the top of the database\'s step, the size in use is the memory' : 'THE LARGEST IS NOT ABOVE THE SIZE IN USE: nothing for the cache to grow into (the Platform\'s computes.cacheMax is at or below the database\'s memory, or the cache is off)')
+      // a session open across both changes: it must still be there at the end
+      const node = clientMachine(await gather(c, D))
+      c.sqlClientOn(node)
+      await c.startClientPod('drill-session', node, D, `psql -qAtX -c "select 'session survived', pg_sleep(100)"`, { PGCONNECT_TIMEOUT: '60' })
+      const grown = Math.min(start.max, start.use * 2)
+      await c.g.setDrillDatabase(D, { memoryLimit: `${start.use * 2}Mi` })
+      const up = await waitCacheUse(c, D, grown, 90)
+      const mid = await cacheOf(c, D).catch(() => null)
+      c.record(`memory doubled to ${start.use * 2} MiB: cache in use after a reload (MB), seconds`, `${mid?.use ?? 'unread'}; ${up ?? 'NOT within 90 s'}`, `Postgres ${mid && mid.started === start.started ? 'was not restarted' : 'WAS RESTARTED OR NOT READ'}`)
+      await c.g.setDrillDatabase(D, { memoryLimit: `${start.use}Mi` })
+      const down = await waitCacheUse(c, D, start.use, 120)
+      const end = await cacheOf(c, D).catch(() => null)
+      c.record(`memory back to ${start.use} MiB: cache in use (MB), seconds`, `${end?.use ?? 'unread'}; ${down ?? 'NOT within 120 s'}`, down === null ? 'the pod\'s memory may not have been lowered (a cluster before Kubernetes 1.35 may refuse); see the Database\'s status.resize' : `Postgres ${end && end.started === start.started ? 'was not restarted' : 'WAS RESTARTED OR NOT READ'}`)
+      let session = ''
+      for (let i = 0; i < 40 && !session.trim(); i++) { session = await c.clientLog('drill-session').catch(() => ''); if (!session.trim()) await c.sleep(5) }
+      c.record('a session open through both changes', /session survived/.test(session) ? 'survived' : 'ENDED OR NOT FINISHED', session.trim().slice(0, 160))
+      await c.stopClients(); await c.g.control('DELETE', `/db/${D}`)
+    },
+  },
+  {
+    name: 'buffers', group: 'pod', title: 'what a larger buffer buys: one database of 4 GiB with about 3 GiB of often-read data (pgbench), the same read-heavy and mixed loads at 128MB of buffer and at a quarter and a half of its memory, its cache already following its memory', minutes: 75, clear: false, machineCut: false,
+    async run(c, o) {
+      const D = 'drill-buffers', ns = c.g.names.computeNamespace, MEM_MB = o.memMb ?? 4096, CLIENTS = 16
+      const gb = o.gb ?? 3, scale = Math.round(gb * 64) // a scale of pgbench is about 15 MB of accounts and their index
+      // a buffer and a cache fill while the load runs: the warm-up is rounds of one load until two in a row are within 5% of each other (at least three, at most ten), then the runs that are measured
+      const ROUND_S = 60, MAX_ROUNDS = 10, RUN_S = 60, READ_RUNS = 5, MIX_RUNS = 3
+      await c.createDb(D); await c.waitReady(ns, `app=peat-compute,compute=${D}`, 180)
+      await c.setCheckpoint(D, 30)
+      const node = clientMachine(await gather(c, D))
+      c.sqlClientOn(node)
+      // the database is given its memory and started anew, so that its step, and the cache's ceiling (the top of the step), are those of its size: the buffers below are measured with a cache as large as the memory
+      await c.g.setDrillDatabase(D, { memoryLimit: `${MEM_MB}Mi` })
+      await restartCompute(c, D)
+      const start = await cacheOf(c, D)
+      c.record('the cache at the database\'s size (largest MB; in use)', `${start.max}; ${start.use}`, start.use >= Math.min(start.max, MEM_MB) ? '' : 'NOT AS LARGE AS THE MEMORY: the buffers below are measured with a smaller cache')
+      // the data: pgbench's accounts, made on the server
+      const init = `drill-bench-init`
+      await c.startClientPod(init, node, D, `pgbench -i -s ${scale} -I dtGvp 2>&1`)
+      let done = false
+      for (let t = 0; t < 360 && !done; t++) { await c.sleep(5); done = /done in /.test(await c.clientLog(init).catch(() => '')) }
+      c.note(`pgbench -i -s ${scale}: ${done ? 'done' : 'NOT FINISHED in 30 minutes'}; log: ${(await c.clientLog(init).catch(() => '')).trim().split('\n').slice(-2).join(' | ').slice(0, 240)}`)
+      await c.g.deleteObject(ns, 'Pod', init)
+      for (let k = 0; k < 120 && !(await c.flushed(D).catch(() => false)); k++) await c.sleep(5) // (a pageserver that restarts under the load is waited for)
+      c.record('the data (pgbench scale; database size)', `${scale}; ${(await c.sql(D, "select pg_size_pretty(pg_database_size('app')), pg_database_size('app')")).trim()}`, `asked for about ${gb} GiB of often-read data`)
+      // the same loads at each buffer, the compute started anew for each so that it takes the buffer, the cache in use already the memory
+      const sizes = o.buffers ?? [128, MEM_MB / 4, MEM_MB / 2]
+      const medians: { read: number | null; mixed: number | null }[] = []
+      for (const mb of sizes) {
+        // every size is named, 128MB too: the step the database is in gives it a buffer of its own otherwise
+        await c.g.setDrillDatabase(D, { sharedBuffers: `${mb}MB` })
+        await restartCompute(c, D)
+        const now = await cacheOf(c, D), buffers = (await settingOf(c, D, 'shared_buffers')).trim()
+        c.record(`${mb}MB: shared_buffers in blocks of 8 kB; cache largest, in use (MB)`, `${buffers}; ${now.max}; ${now.use}`, `asked ${mb}MB (${mb * 128} blocks)`)
+        const rounds: number[] = []
+        while (rounds.length < MAX_ROUNDS && !settled(rounds)) { const t = await pgbench(c, node, D, '-S', ROUND_S); if (t === null) break; rounds.push(t) }
+        const hit0 = (await c.sql(D, "select blks_hit, blks_read from pg_stat_database where datname = 'app'")).trim().split('|').map(Number)
+        const reads: number[] = []
+        for (let i = 0; i < READ_RUNS; i++) { const t = await pgbench(c, node, D, '-S', RUN_S); if (t !== null) reads.push(t) }
+        const hit1 = (await c.sql(D, "select blks_hit, blks_read from pg_stat_database where datname = 'app'")).trim().split('|').map(Number)
+        const dh = (hit1[0] ?? 0) - (hit0[0] ?? 0), dr = (hit1[1] ?? 0) - (hit0[1] ?? 0)
+        const mixes: number[] = []
+        for (let i = 0; i < MIX_RUNS; i++) { const t = await pgbench(c, node, D, '-b select-only@9 -b tpcb-like@1', RUN_S); if (t !== null) mixes.push(t) }
+        const read = median(reads), mixed = median(mixes)
+        medians.push({ read, mixed })
+        c.record(`${mb}MB: read-heavy (select-only, ${CLIENTS} sessions) tps: warm-up rounds of ${ROUND_S} s until settled; ${READ_RUNS} runs of ${RUN_S} s; median`, `${rounds.map((t) => Math.round(t)).join(', ') || 'none'}${settled(rounds) ? '' : ' (NOT SETTLED)'}; ${reads.map((t) => Math.round(t)).join(', ') || 'none'}; ${read === null ? 'none' : Math.round(read)}`, `buffer hits ${dh + dr > 0 ? Math.round((dh / (dh + dr)) * 1000) / 10 : 'unread'}% of the blocks read in the measured runs`)
+        c.record(`${mb}MB: mixed (9 select-only to 1 tpcb-like) tps: ${MIX_RUNS} runs of ${RUN_S} s; median`, `${mixes.map((t) => Math.round(t)).join(', ') || 'none'}; ${mixed === null ? 'none' : Math.round(mixed)}`)
+      }
+      const base = medians[0]!.read, names = sizes.map((mb) => `${mb}MB`).join(', ')
+      const gains = (pick: (m: { read: number | null; mixed: number | null }) => number | null) => sizes.slice(1).map((mb, i) => `${mb}MB ${gainPercent(pick(medians[0]!), pick(medians[i + 1]!)) ?? 'n/a'}%`).join(', ')
+      c.record(`read-heavy median tps by buffer (${names})`, medians.map((m) => m.read ?? 'none').join('; '), `gain over ${sizes[0]}MB: ${gains((m) => m.read)}`)
+      c.record(`mixed median tps by buffer (${names})`, medians.map((m) => m.mixed ?? 'none').join('; '), `gain over ${sizes[0]}MB: ${gains((m) => m.mixed)}`)
+      // the bar is about a quarter of the memory: judged only when the sizes include it, against the first
+      const quarter = sizes.indexOf(MEM_MB / 4)
+      c.record(`the bar: a buffer of a quarter of the memory (${MEM_MB / 4}MB) gives at least 20% more read-heavy transactions per second than ${sizes[0]}MB`, quarter > 0 ? barVerdict(base, medians[quarter]!.read) : 'NOT JUDGED: the sizes asked for do not include a quarter of the memory', 'this platform and this machine only: the live platform decides')
+      await c.stopClients(); await c.g.control('DELETE', `/db/${D}`)
+    },
+  },
+]
+
 // ---- machine cuts
 
 async function waitNodeReady(c: Ctx, node: string, seconds: number): Promise<number | null> {
@@ -277,7 +459,12 @@ const machineDrills: DrillSpec[] = [
   },
   {
     name: 'worker-ctl', group: 'machine', title: 'the machine of the acting control layer cut', minutes: 12, clear: true, machineCut: true,
-    run: (c) => failureDrill(c, { clientNode: (i) => notCut(i, i.leaderNode, clientMachine(i)), fault: (i) => cutAndRestore(c, i.leaderNode, i) }),
+    async run(c) {
+      const i = await gather(c)
+      // with control.outside the acting layer is on a machine that is not the platform's, and a drill cuts a platform machine only (the guard refuses any other, whatever is asked)
+      if (!i.machines.includes(i.leaderNode)) throw new Error(`the acting control layer is on ${i.leaderNode}, which is not one of the platform's machines (control.outside names machines of its own): a drill cuts only a platform machine, so nothing was cut. Run ctl-leader instead, which kills the acting pod.`)
+      await failureDrill(c, { clientNode: () => notCut(i, i.leaderNode, clientMachine(i)), fault: (j) => cutAndRestore(c, i.leaderNode, j) })
+    },
   },
   {
     name: 'worker-w3', group: 'machine', title: 'the storage controller\'s machine cut: no failover can happen while it is down', minutes: 12, clear: true, machineCut: true,
@@ -483,7 +670,7 @@ const restoreDrills: DrillSpec[] = [
     },
   },
   {
-    name: 'restore-store', group: 'restore', title: 'restore from the store alone: every pageserver volume, then every safekeeper volume, wiped after the uploads have finished', minutes: 40, clear: false, machineCut: false,
+    name: 'restore-store', group: 'restore', title: 'restore from the store alone: every pageserver volume, then every safekeeper volume, wiped after the uploads have finished (the lost safekeepers retired, the database recovered under its own name)', minutes: 40, clear: false, machineCut: false,
     async run(c) {
       await onlyDrillDatabases(c)
       const before = await c.sql(DB, sum('alerts_bulk')), beforeRows = await c.sql(DB, 'select count(*), max(n) from proof_rows')
@@ -517,13 +704,18 @@ const restoreDrills: DrillSpec[] = [
       for (const x of sks) await c.g.wipeVolume(x.node, `${c.g.settings.volumes.safekeeper}/sk-${x.id}`)
       for (const x of sks) await c.g.release(c.g.names.namespace, 'statefulset', `safekeeper-w${x.id}`)
       c.note('every safekeeper\'s directory wiped and the pods started again: each is a registered member on an empty disk')
-      await c.sleep(120)
-      c.note(`safekeeper pods after 2 minutes: ${(await c.pods(c.g.names.namespace, 'app=safekeeper')).map((p) => `${p.name}:${p.ready ? 'ready' : 'not ready'}`).join(' ')}`)
-      c.note(`control layer's view: ${JSON.stringify((await c.g.control('GET', '/sk-replace').catch(() => ({ json: null }))).json).slice(0, 500)}`)
-      await c.g.control('POST', `/db/${DB}/start`).catch((e) => c.note(`start after the safekeepers' wipe: ${e}`))
+      await c.sleep(60)
+      c.note(`safekeeper pods a minute after: ${(await c.pods(c.g.names.namespace, 'app=safekeeper')).map((p) => `${p.name}:${p.ready ? 'ready' : 'not ready'}`).join(' ')}`)
+      // no database can start with every safekeeper lost (the README's way on): each lost member is retired, the control layer's new members are waited for, and the database is recovered under its own name from the store's last upload
+      const fresh = await retireLost(c, sks)
+      c.note(`new members: ${fresh.map((x) => `${x.id} on ${x.node}`).join(', ')}`)
+      await recoverUnderName(c, DB, true); await recoverUnderName(c, DB, false)
+      await c.g.control('POST', `/db/${DB}/start`).catch((e) => c.note(`start after the recovery: ${e}`))
       const ok = await c.waitReady(c.g.names.computeNamespace, `app=peat-compute,compute=${DB}`, 300)
       const afterB = ok ? await c.sqlRetry(DB, sum('alerts_bulk'), 300) : null
+      const rowsB = ok ? await c.sqlRetry(DB, 'select count(*), max(n) from proof_rows', 120) : null
       c.record('B: every safekeeper wiped: the database reads back (s)', afterB === null ? 'DOES NOT START' : `${Math.round((c.g.now() - b0) / 1000)}; ${before === afterB ? 'IDENTICAL' : 'DIFFERENT'}`)
+      c.record('B: the acknowledged rows (proof_rows count, max)', rowsB === null ? 'NOT READ' : rowsB === beforeRows ? 'IDENTICAL' : 'DIFFERENT', `before ${beforeRows}; after ${rowsB}`)
       const w = ok ? await c.sqlRetry(DB, 'insert into proof_rows default values returning n', 120) : null
       c.record('B: a write after the safekeepers\' wipe', w === null ? 'FAILS' : 'ok')
     },
@@ -571,27 +763,10 @@ const restoreDrills: DrillSpec[] = [
       await c.sleep(60)
       c.note(`safekeeper pods a minute after: ${(await c.pods(c.g.names.namespace, 'app=safekeeper')).map((p) => `${p.name}:${p.ready ? 'ready' : 'not ready'}`).join(' ')}`)
       // each lost member is retired (the control layer then makes three new ones)
-      for (const x of old) {
-        let r = await c.g.control('POST', `/sk/${x.id}/decommission`)
-        if (r.status !== 200) { c.note(`decommission ${x.id}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}; asked again in a minute`); await c.sleep(60); r = await c.g.control('POST', `/sk/${x.id}/decommission`) }
-        c.note(`decommission ${x.id}: ${r.status} ${JSON.stringify(r.json).slice(0, 200)}`)
-        if (r.status !== 200) throw new Error(`decommission ${x.id} was refused: not forced; the way on is by hand`)
-      }
-      const oldIds = new Set(old.map((x) => x.id))
-      let fresh: { id: number; node: string }[] = []
-      for (let k = 0; k < 200; k++) {
-        fresh = (await c.safekeepers()).filter((x) => !oldIds.has(x.id))
-        if (fresh.length >= 3 && (await c.waitReady(c.g.names.namespace, 'app=safekeeper', 3))) break
-        await c.sleep(3)
-      }
-      if (fresh.length < 3) throw new Error(`the control layer made ${fresh.length} new members in 10 minutes`)
+      const fresh = await retireLost(c, old)
       c.record('the new members made and registered (s after the loss)', String(Math.round((c.g.now() - t0) / 1000)), fresh.map((x) => `${x.id} on ${x.node}`).join(', '))
       // each database, under its own name: the dry call, the call, the same string, the same rows, a write
-      const recover = async (n: string, dry: boolean) => {
-        const r = await c.g.control('POST', `/db/${n}/recover${dry ? '?dry=1' : ''}`)
-        c.note(`recover ${n}${dry ? ' (dry)' : ''}: ${r.status} ${JSON.stringify(r.json).slice(0, 600)}`)
-        if (r.status !== 200) throw new Error(`recover ${n}${dry ? ' (dry)' : ''}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}`)
-      }
+      const recover = recoverUnderName.bind(null, c)
       await recover(DB, true); await recover(DB, false)
       const afterDb = await c.sqlRetry(DB, mine('rec_rows'), 300)
       const bulkAfter = await c.sqlRetry(DB, sum('alerts_bulk'), 60)
@@ -695,6 +870,199 @@ const uplinkDrills: DrillSpec[] = [
   },
 ]
 
+// ---- the warm rollover: a running compute replaced by a standby that is promoted
+
+/** A session that stays open: one statement a second, each line stamped; it prints `ended <ms>` when the server ends it. */
+const SESSION_COMMAND = `(while true; do echo "select now();"; sleep 1; done) | psql -qAtX 2>&1 | while IFS= read -r l; do echo "$(date +%s%3N) $l"; done; echo "ended $(date +%s%3N)"`
+/** A transaction that stays open a while, then ends well. */
+const LONG_TRANSACTION_COMMAND = `printf 'begin;\\nselect 1;\\nselect pg_sleep(50);\\nselect 4242424;\\ncommit;\\n' | psql -qAtX 2>&1; echo "end $(date +%s%3N)"`
+const TERMINAL_PHASES = ['done', 'failed', 'waiting', 'stopped']
+
+/** A table of 6 million rows, 580 MB: more than a compute's buffer, so that what a read does not find in the compute's local cache comes from the pageserver (a cold one reads it in seconds, a warm one in a fraction). */
+const CACHE_ROWS = 6_000_000
+const CACHE_SQL = 'select count(*), sum(length(a)) from cache_rows'
+/** The milliseconds a full read of the cache table takes from a new client, through the front door (the compute's cache decides how much of it comes from the pageserver). */
+async function timedRead(c: Ctx, node: string, db: string, name: string, sql = CACHE_SQL): Promise<number | null> {
+  const pod = `drill-timed-${name}`
+  await c.startClientPod(pod, node, db, `a=$(date +%s%3N); psql -qAtX -c "select 1" > /dev/null 2>&1; s=$(date +%s%3N); out=$(psql -qAtX -c "${sql}" 2>&1); rc=$?; e=$(date +%s%3N); echo "took $((e - s)) rc=$rc connect $((s - a)) $out"; sleep 3600`)
+  let ms: number | null = null
+  let said = ''
+  for (let i = 0; i < 40 && ms === null; i++) { said = await c.clientLog(pod).catch(() => ''); const m = /took (\d+) rc=0 /.exec(said); if (m) ms = Number(m[1]); else if (/took \d+ rc=/.test(said)) break; else await c.sleep(2) }
+  if (ms === null) c.note(`${pod}: the read did not finish well: ${said.trim().slice(0, 200)}`)
+  await c.g.deleteObject(c.g.names.computeNamespace, 'Pod', pod)
+  return ms
+}
+/** A rollover asked for, with a fault or none, and what the database says when it ends: its status, and the seconds it took. */
+async function rollOnce(c: Ctx, db: string, fault: string | null, maxSeconds: number, unlogged = true): Promise<{ status: any; seconds: number | null }> {
+  const t0 = c.g.now()
+  const at = await c.g.requestDrillRollover(db, fault, unlogged)
+  while (c.g.now() - t0 < maxSeconds * 1000) {
+    const r = await c.g.drillRollover(db).catch(() => null)
+    if (r && r.answered === at && r.rollover && TERMINAL_PHASES.includes(r.rollover.phase)) return { status: r.rollover, seconds: Math.round((c.g.now() - t0) / 100) / 10 }
+    await c.sleep(2)
+  }
+  return { status: (await c.g.drillRollover(db).catch(() => null))?.rollover, seconds: null }
+}
+/** The clients of an earlier phase stopped and gone, so that a new one of the same name is not made beside a pod that is still ending (it would be taken for the new one and then vanish). */
+async function clientsGone(c: Ctx): Promise<void> {
+  await c.stopClients()
+  // read from the API with no filter: a pod that is ending is still its name's, and the pods list of the context leaves it out
+  const left = async () => (await c.g.kread(['-n', c.g.names.computeNamespace, 'get', 'pods', '-l', 'app=drill-client', '-o', 'name']).catch(() => '')).split('\n').filter((l) => l.startsWith('pod/') && l !== 'pod/drill-sql')
+  for (let i = 0; i < 30 && (await left()).length > 0; i++) await c.sleep(2)
+}
+const sessionsEnded = (logs: string[]): number => logs.filter((l) => /(^|\n)ended /.test(l)).length
+
+const rolloverDrills: DrillSpec[] = [
+  {
+    name: 'rollover', group: 'pod', title: 'a running compute replaced by one that is already running (a standby promoted): under a writer and open sessions, into a higher step, with a failure injected at each stage, and refused by the long-transaction and one-at-a-time guards', minutes: 30, clear: false, machineCut: false,
+    async run(c) {
+      const D = 'drill-roll', ns = c.g.names.computeNamespace, sel = `app=peat-compute,compute=${D}`
+      await c.createDb(D); await c.waitReady(ns, sel, 180)
+      await c.setCheckpoint(D, 30)
+      await c.sql(D, 'create table if not exists proof_rows (n bigserial primary key, ts timestamptz default now())')
+      await c.sql(D, 'create table if not exists filler (id int primary key, payload text)')
+      await c.sql(D, `insert into filler select g, left(repeat(md5(g::text), ${Math.ceil(FILLER_BYTES / 32)}), ${FILLER_BYTES}) from generate_series(1, ${FILLER_ROWS}) g on conflict do nothing`, 300)
+      await c.sql(D, `create table if not exists cache_rows as select g as id, md5(g::text) as a, md5((g + 1)::text) as b from generate_series(1, ${CACHE_ROWS}) g`, 600)
+      await c.sql(D, 'create table if not exists pooled_rows (n bigserial primary key, ts timestamptz default now())')
+      await c.sql(D, 'create unlogged table if not exists scratch (id int)'); await c.sql(D, 'insert into scratch select g from generate_series(1, 1000) g')
+      const node = clientMachine(await gather(c, D))
+      c.sqlClientOn(node)
+      const computePods = async () => (await c.pods(ns, sel)).map((p) => p.name).sort().join(',')
+      const serving = async (what: string) => c.record(`${what}: the database answers and its compute is Ready`, (await c.sqlRetry(D, 'select 1', 120)) === null ? 'NO' : 'yes', `pods: ${await computePods().catch(() => '')}`)
+      /** One phase under load: a writer, a reader and three open sessions through the front door, `act` while they run, then what the writer, the reader and the sessions saw. */
+      const underLoad = async (label: string, act: () => Promise<void>, settle = 20, pooled = false) => {
+        await clientsGone(c)
+        await c.startWriter(node, D); await c.startReader(node, D)
+        for (const n of [1, 2, 3]) await c.startClientPod(`drill-session-${n}`, node, D, SESSION_COMMAND)
+        // clients of the pooled address beside them: a writer (a new connection a second) and a session that stays open, each on the database's `-pooled` name
+        const poolEnv = { PGHOST: `${D}-pooled.${c.g.names.dbNamespace}.svc` }
+        if (pooled) { await c.startClientPod('drill-pooled-writer', node, D, loop('pooled writer', 'insert into pooled_rows default values returning n, ts', 40), poolEnv); await c.startClientPod('drill-pooled-session', node, D, SESSION_COMMAND, poolEnv) }
+        await c.sleep(15)
+        const at = await c.clientClock()
+        await act()
+        await c.sleep(settle)
+        const wlog = await c.clientLog('drill-writer'), rlog = await c.clientLog('drill-reader')
+        const slogs = await Promise.all([1, 2, 3].map((n) => c.clientLog(`drill-session-${n}`).catch(() => '')))
+        const rows = await c.sqlRetry(D, 'select n from proof_rows order by n', 300)
+        if (pooled) {
+          const pw = analyzeWriter(await c.clientLog('drill-pooled-writer').catch(() => ''), (await c.sqlRetry(D, 'select n from pooled_rows order by n', 300)) ?? '', at)
+          const ps = await c.clientLog('drill-pooled-session').catch(() => '')
+          c.record(`${label}: pooled address, writer: longest gap between acknowledged commits (s), errors, acknowledged rows missing`, `${pw.longestGapS}; ${pw.errsFromFault}; ${ackedRowsResult(pw, (await c.sqlRetry(D, 'select n from pooled_rows order by n', 300)) ?? '').value}`, JSON.stringify(pw.errMessages))
+          c.record(`${label}: pooled address, the session that stays open: ended by the switch`, sessionsEnded([ps]) === 0 ? 'no' : 'YES', 'a pooled session is held through the switch, not cut')
+        }
+        const w = analyzeWriter(wlog, rows ?? '', at), r = analyzeReader(rlog, at)
+        const acked = ackedRowsResult(w, rows)
+        c.record(`${label}: acknowledged commits before it / acknowledged rows missing at the end`, acked.value, `${acked.note}${acked.note ? '; ' : ''}${w.ackedTotal} acknowledged in all`.trim())
+        c.record(`${label}: writer, longest gap between acknowledged commits (s), errors`, `${w.longestGapS}; ${w.errsFromFault}`, JSON.stringify(w.errMessages))
+        c.record(`${label}: reader (heap scan), longest gap (s), errors, wrong counts; sessions ended of 3`, `${r.longestGapS}; ${r.errsFromFault}; ${r.wrongCounts}; ${sessionsEnded(slogs)}`)
+      }
+      const said = (st: any) => `${st?.phase ?? 'no status'}: ${String(st?.message ?? '').slice(0, 300)}`
+
+      // 1. a plain rollover under a writer and open sessions, the cache warm; then the same database started cold, as a replacement was before
+      for (let i = 0; i < 3; i++) await timedRead(c, node, D, `warm${i}`)
+      const hot = await timedRead(c, node, D, 'hot')
+      const before = await computePods()
+      let first: any
+      await underLoad('rollover', async () => { first = await rollOnce(c, D, null, 240) }, 20, true)
+      c.record('rollover: how it ended, seconds it took', `${first.status?.phase ?? 'no status'}; ${first.seconds ?? 'NOT within 240 s'}`, said(first.status))
+      c.record('rollover: how long no compute accepted a connection (ms), sessions cut, cache carried', `${first.status?.gapMs ?? 'unread'}; ${first.status?.sessionsCut ?? 'unread'}; ${first.status?.cache ?? 'unread'}`)
+      c.record('rollover: the compute pod before / after', `${before} / ${await computePods()}`, 'a different pod: the old compute was replaced')
+      const after = await timedRead(c, node, D, 'after')
+      c.record('the first full read of the 580 MB cache table (ms): before the rollover (warm) / right after it', `${hot} / ${after}`)
+      c.record('an unlogged table of 1000 rows: rows after the rollover', (await c.sql(D, 'select count(*) from scratch')).trim(), 'its rows are in no log, so it comes up empty after a rollover as after any restart, and the status says so')
+      // a person's rollover of a database whose unlogged table holds rows needs `--unlogged`: asked without it, it is declined and the compute is left as it is
+      await c.sql(D, 'insert into scratch select g from generate_series(1, 10) g')
+      const podBeforeDeclined = await computePods()
+      const declined = await rollOnce(c, D, null, 120, false)
+      c.record('a rollover asked for without --unlogged while an unlogged table holds rows: how it ended, the compute pod after', `${declined.status?.phase ?? 'no status'}; ${await computePods() === podBeforeDeclined ? 'unchanged' : 'CHANGED'}`, said(declined.status))
+      await restartCompute(c, D)
+      const cold = await timedRead(c, node, D, 'cold')
+      c.record('the first full read of the 580 MB cache table (ms) on a compute started cold, as every replacement did before', String(cold))
+
+      // 2. the owner's range moved up a step: the new compute has the higher step's buffer and connections, read from Postgres
+      const shown = async (name: string) => (await c.sql(D, `select current_setting('${name}')`)).trim()
+      const buffersBefore = await shown('shared_buffers'), connsBefore = await shown('max_connections')
+      let step: any
+      await underLoad('step', async () => {
+        const prior = (await c.g.drillRollover(D).catch(() => null))?.rollover?.id
+        await c.g.setDrillDatabase(D, { memoryLimit: '2048Mi' })
+        for (let i = 0; i < 90; i++) {
+          const r = (await c.g.drillRollover(D).catch(() => null))?.rollover
+          if (r?.id && r.id !== prior && TERMINAL_PHASES.includes(r.phase)) { step = r; return }
+          await c.sleep(3)
+        }
+        step = (await c.g.drillRollover(D).catch(() => null))?.rollover
+      }, 25)
+      c.record('step: the rollover the owner\'s change started, how it ended', `${step?.kind ?? 'none'}; ${step?.phase ?? 'no status'}`, said(step))
+      c.record('step: shared_buffers and max_connections before / after, read from Postgres', `${buffersBefore}, ${connsBefore} / ${await shown('shared_buffers')}, ${await shown('max_connections')}`, 'a database of 2 GiB is in the step of 1 to 2 GiB: a larger buffer and more connections than the first step gives')
+
+      // 3. a failure injected at each stage: the old compute keeps serving or is replaced as a plain replacement was, and no acknowledged commit is lost
+      for (const [fault, what] of [
+        ['standby-stuck', 'the standby never starts'],
+        ['promote', 'the promotion cannot finish after the old compute was stopped'],
+        ['crash-preparing', 'the control layer ends while the standby is made'],
+        ['crash-after-terminate', 'the control layer ends after the old compute was stopped'],
+      ] as const) {
+        let r: any
+        await underLoad(`fault ${fault} (${what})`, async () => { r = await rollOnce(c, D, fault, 360) }, 25)
+        c.record(`fault ${fault}: how the rollover ended, seconds`, `${r.status?.phase ?? 'no status'}; ${r.seconds ?? 'NOT within 360 s'}`, said(r.status))
+        await serving(`fault ${fault}`)
+        c.record(`fault ${fault}: standby pods left behind`, String((await c.pods(ns, sel)).length > 1 ? 'MORE THAN ONE COMPUTE POD' : 'none'))
+        // the sequence of 2026-12-14, as far as a drill platform can play it: the acting layer ended while the standby was made, and the one that took over put the rollover back. A rollover asked for next must
+        // start and end, and leave one Ready compute. This does NOT reach the leftover path (a pod of an abandoned template that is never Ready, taken back by the loop): on a drill platform the clean-up is
+        // admitted, as the admission policy refuses it only after an upgrade came in the middle of the rollover, so nothing is left behind to take back. That path is played by control-layer.test.ts (a refused clean-up,
+        // a transient API error, a Ready pod under the label), and the install test has the API server judge the clean-up after its upgrade.
+        if (fault === 'crash-preparing') {
+          const later = await rollOnce(c, D, null, 240)
+          c.record('fault crash-preparing: a rollover asked for next, with no fault: how it ended, seconds', `${later.status?.phase ?? 'no status'}; ${later.seconds ?? 'NOT within 240 s'}`, said(later.status))
+          const pods = await c.pods(ns, sel)
+          c.record('fault crash-preparing: the compute pods after the next rollover (one, Ready)', pods.length === 1 && pods[0]!.ready ? 'one, Ready' : `NOT ONE READY COMPUTE: ${pods.map((x) => `${x.name} ${x.ready ? 'Ready' : 'not Ready'}`).join(', ') || 'none'}`)
+        }
+      }
+      // (the next rollover is asked with no fault, which clears the annotation)
+
+      // 4. a long transaction is waited for, not cut
+      await c.waitReady(ns, sel, 240)
+      await clientsGone(c)
+      await c.startClientPod('drill-longtx', node, D, LONG_TRANSACTION_COMMAND)
+      await c.sleep(10)
+      const longStart = c.g.now()
+      const lr = await rollOnce(c, D, null, 240)
+      await c.sleep(5)
+      const tx = await c.clientLog('drill-longtx').catch(() => '')
+      c.record('long transaction: the rollover waited for it, seconds from asking to the end; the transaction ended well', `${lr.seconds ?? 'NOT within 240 s'}; ${/4242424/.test(tx) && !/FATAL|error|lost/i.test(tx) ? 'yes' : 'NO'}`, `${said(lr.status)} (asked ${Math.round((c.g.now() - longStart) / 1000)} s ago)`)
+
+      // 5. two databases on one machine: one rollover at a time. A second database is made until one lands on the first's machine (the scheduler chooses), up to three tries; the rest are taken away.
+      const homeOf = async (db: string) => (await c.pods(ns, `app=peat-compute,compute=${db}`))[0]?.node
+      const home = await homeOf(D)
+      let D2 = '', tries = 0 // the second database's name, once one is made
+      for (const n of [2, 3, 4]) {
+        const db = `drill-roll${n}`
+        tries++
+        await c.createDb(db); await c.waitReady(ns, `app=peat-compute,compute=${db}`, 180)
+        D2 = db
+        if ((await homeOf(db)) === home || n === 4) break
+        await c.g.control('DELETE', `/db/${db}`)
+      }
+      const machines = [home, await homeOf(D2)]
+      const t0 = c.g.now()
+      const a1 = await c.g.requestDrillRollover(D, null), a2 = await c.g.requestDrillRollover(D2, null)
+      let waited = ''
+      const ended = new Set<string>()
+      while (c.g.now() - t0 < 300_000 && ended.size < 2) {
+        for (const [db, at] of [[D, a1], [D2, a2]] as const) {
+          const r = await c.g.drillRollover(db).catch(() => null)
+          if (/waits for another rollover/.test(String(r?.rollover?.message ?? ''))) waited = `${db}: ${r?.rollover?.message}`
+          if (r?.answered === at && r.rollover && TERMINAL_PHASES.includes(r.rollover.phase)) ended.add(db)
+        }
+        await c.sleep(1)
+      }
+      c.record('two databases asked for a rollover at once: machines of their computes (tries to put them on one), how many ended, the one that waited', `${machines.join(' and ')} (${tries}); ${ended.size} of 2; ${waited || 'none waited'}`, machines[0] === machines[1] ? 'one machine: the second waits for the first' : 'two machines: both may go at once (none landed on the first\'s machine in three tries)')
+      await c.stopClients(); await c.g.deleteObject(ns, 'Pod', 'drill-longtx'); await c.g.control('DELETE', `/db/${D2}`); await c.g.control('DELETE', `/db/${D}`)
+    },
+  },
+]
+
 // ---- setup: the drills' database
 
 const setup: DrillSpec = {
@@ -714,5 +1082,5 @@ const setup: DrillSpec = {
   },
 }
 
-export const DRILLS: DrillSpec[] = [setup, ...podDrills, ...sleepDrills, ...machineDrills, ...storeDrills, ...wipeDrills, ...restoreDrills, ...alertDrills, ...uplinkDrills]
+export const DRILLS: DrillSpec[] = [setup, ...podDrills, ...sleepDrills, ...cacheDrills, ...rolloverDrills, ...machineDrills, ...storeDrills, ...wipeDrills, ...restoreDrills, ...alertDrills, ...uplinkDrills]
 export const byName = (n: string) => DRILLS.find((d) => d.name === n)

@@ -110,5 +110,6 @@ export class FakeCtx implements Ctx {
   async sqlRetry(db: string, text: string) { return this.sql(db, text) }
   async flushed() { return true }
   async waitReady() { return true }
+  async pageserverCount() { return 2 }
   async alerts() { return [] }
 }
