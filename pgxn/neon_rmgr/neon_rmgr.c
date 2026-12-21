@@ -25,26 +25,6 @@ static void neon_rm_startup(void);
 static void neon_rm_cleanup(void);
 static void neon_rm_mask(char *pagedata, BlockNumber blkno);
 
-/*
- * visibilitymap_clear() with the VM page locked as the version needs it: up to 18 it locks the page itself; from 19 the
- * caller must hold it exclusively (visibilitymap.c asserts BufferIsLockedByMeInMode(vmbuf, BUFFER_LOCK_EXCLUSIVE), which
- * aborted a hot standby's WAL replay of Neon's heap records on 19)
- */
-static bool
-neon_visibilitymap_clear(Relation rel, BlockNumber heapBlk, Buffer vmbuf, uint8 flags)
-{
-#if PG_MAJORVERSION_NUM >= 19
-	bool		cleared;
-
-	LockBuffer(vmbuf, BUFFER_LOCK_EXCLUSIVE);
-	cleared = visibilitymap_clear(rel, heapBlk, vmbuf, flags);
-	LockBuffer(vmbuf, BUFFER_LOCK_UNLOCK);
-	return cleared;
-#else
-	return visibilitymap_clear(rel, heapBlk, vmbuf, flags);
-#endif
-}
-
 static void redo_neon_heap_insert(XLogReaderState *record);
 static void redo_neon_heap_delete(XLogReaderState *record);
 static void redo_neon_heap_update(XLogReaderState *record, bool hot_update);
@@ -260,7 +240,7 @@ redo_neon_heap_insert(XLogReaderState *record)
 		Buffer		vmbuffer = InvalidBuffer;
 
 		visibilitymap_pin(reln, blkno, &vmbuffer);
-		neon_visibilitymap_clear(reln, blkno, vmbuffer, VISIBILITYMAP_VALID_BITS);
+		visibilitymap_clear(reln, blkno, vmbuffer, VISIBILITYMAP_VALID_BITS);
 		ReleaseBuffer(vmbuffer);
 		FreeFakeRelcacheEntry(reln);
 	}
@@ -380,7 +360,7 @@ redo_neon_heap_delete(XLogReaderState *record)
 		Buffer		vmbuffer = InvalidBuffer;
 
 		visibilitymap_pin(reln, blkno, &vmbuffer);
-		neon_visibilitymap_clear(reln, blkno, vmbuffer, VISIBILITYMAP_VALID_BITS);
+		visibilitymap_clear(reln, blkno, vmbuffer, VISIBILITYMAP_VALID_BITS);
 		ReleaseBuffer(vmbuffer);
 		FreeFakeRelcacheEntry(reln);
 	}
@@ -481,7 +461,7 @@ redo_neon_heap_update(XLogReaderState *record, bool hot_update)
 		Buffer		vmbuffer = InvalidBuffer;
 
 		visibilitymap_pin(reln, oldblk, &vmbuffer);
-		neon_visibilitymap_clear(reln, oldblk, vmbuffer, VISIBILITYMAP_VALID_BITS);
+		visibilitymap_clear(reln, oldblk, vmbuffer, VISIBILITYMAP_VALID_BITS);
 		ReleaseBuffer(vmbuffer);
 		FreeFakeRelcacheEntry(reln);
 	}
@@ -565,7 +545,7 @@ redo_neon_heap_update(XLogReaderState *record, bool hot_update)
 		Buffer		vmbuffer = InvalidBuffer;
 
 		visibilitymap_pin(reln, newblk, &vmbuffer);
-		neon_visibilitymap_clear(reln, newblk, vmbuffer, VISIBILITYMAP_VALID_BITS);
+		visibilitymap_clear(reln, newblk, vmbuffer, VISIBILITYMAP_VALID_BITS);
 		ReleaseBuffer(vmbuffer);
 		FreeFakeRelcacheEntry(reln);
 	}
@@ -724,7 +704,7 @@ redo_neon_heap_lock(XLogReaderState *record)
 		reln = CreateFakeRelcacheEntry(rlocator);
 
 		visibilitymap_pin(reln, block, &vmbuffer);
-		neon_visibilitymap_clear(reln, block, vmbuffer, VISIBILITYMAP_ALL_FROZEN);
+		visibilitymap_clear(reln, block, vmbuffer, VISIBILITYMAP_ALL_FROZEN);
 
 		ReleaseBuffer(vmbuffer);
 		FreeFakeRelcacheEntry(reln);
@@ -815,7 +795,7 @@ redo_neon_heap_multi_insert(XLogReaderState *record)
 		Buffer		vmbuffer = InvalidBuffer;
 
 		visibilitymap_pin(reln, blkno, &vmbuffer);
-		neon_visibilitymap_clear(reln, blkno, vmbuffer, VISIBILITYMAP_VALID_BITS);
+		visibilitymap_clear(reln, blkno, vmbuffer, VISIBILITYMAP_VALID_BITS);
 		ReleaseBuffer(vmbuffer);
 		FreeFakeRelcacheEntry(reln);
 	}
