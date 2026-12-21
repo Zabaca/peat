@@ -1,0 +1,17 @@
+# Neon's regression tests that CI's assertion build (Postgres 19 with --enable-cassert, the job
+# `assertions` of peat-ci.yml, run by run-assertions.sh) runs: files that start a WAL redo
+# process, a read replica or a hot standby, a branch or a restart of the pageserver, which is
+# where Postgres 19's assertions have fired in Peat's own paths. One path per line; add a file
+# when an assertion bug is found that the release suite missed, and say which in a comment.
+#   - test_branching, test_pageserver_restart: the walredo process's fake shared memory
+#     (shmem.c asserts that every allocation is aligned; pull request 94).
+#   - test_hot_standby, test_replica_start, test_readonly_node: replay on a replica, where
+#     neon_rmgr clears visibility-map bits (visibilitymap_clear asserts the page is locked
+#     exclusively; pull request 95).
+#   - test_vm_bits: the visibility map itself.
+test_runner/regress/test_branching.py
+test_runner/regress/test_pageserver_restart.py
+test_runner/regress/test_hot_standby.py
+test_runner/regress/test_replica_start.py
+test_runner/regress/test_readonly_node.py
+test_runner/regress/test_vm_bits.py

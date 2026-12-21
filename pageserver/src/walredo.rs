@@ -640,15 +640,26 @@ mod tests {
     use crate::walredo::RedoAttemptType;
     use crate::walredo::harness::RedoHarness;
 
-    #[tokio::test]
-    async fn test_ping() {
+    async fn ping(pg_version: PgMajorVersion) {
         let h = RedoHarness::new().unwrap();
 
         h.manager
-            .ping(PgMajorVersion::PG18)
+            .ping(pg_version)
             .instrument(h.span())
             .await
             .expect("ping should work");
+    }
+
+    #[tokio::test]
+    async fn test_ping() {
+        ping(PgMajorVersion::PG18).await;
+    }
+
+    /// Starts Postgres 19's walredo process, which in a build with assertions
+    /// (`--enable-cassert`) aborts at startup if its fake shared memory is not page-aligned.
+    #[tokio::test]
+    async fn test_ping_v19() {
+        ping(PgMajorVersion::PG19).await;
     }
 
     #[tokio::test]
@@ -712,8 +723,7 @@ mod tests {
         assert_eq!(page, crate::ZERO_PAGE);
     }
 
-    #[tokio::test]
-    async fn test_stderr() {
+    async fn stderr(pg_version: PgMajorVersion) {
         let h = RedoHarness::new().unwrap();
         h
             .manager
@@ -722,12 +732,22 @@ mod tests {
                 Lsn::INVALID,
                 None,
                 short_records(),
-                PgMajorVersion::PG18, /* Peat builds 18 only; Neon used 16 here, which printed to stderr on startup */
+                pg_version, /* Neon used 16 here, which printed to stderr on startup */
                 RedoAttemptType::ReadPage,
             )
             .instrument(h.span())
             .await
             .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn test_stderr() {
+        stderr(PgMajorVersion::PG18).await;
+    }
+
+    #[tokio::test]
+    async fn test_stderr_v19() {
+        stderr(PgMajorVersion::PG19).await;
     }
 
     #[allow(clippy::octal_escapes)]

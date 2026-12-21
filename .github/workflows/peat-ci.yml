@@ -60,6 +60,8 @@ jobs:
   # that names a release changes; not LICENSE or NOTICE, which the images hold), has all four,
   # the release is made from those (the promote job)
   # and nothing is built or run a second time. The control job still runs on the tag.
+  # `assertions` says whether the assertions job runs: `code`, except that a pull request which
+  # touches none of what Postgres's assertions can see skips it (the step below lists what).
   changes:
     name: what changed
     runs-on: ubuntu-24.04
@@ -69,6 +71,7 @@ jobs:
       packages: read
     outputs:
       code: ${{ steps.files.outputs.code }}
+      assertions: ${{ steps.files.outputs.assertions }}
       source: ${{ steps.files.outputs.source }}
     steps:
       - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
@@ -89,11 +92,22 @@ jobs:
           code=true
           if [[ "$EVENT" == pull_request || ( "$EVENT" == push && "$GITHUB_REF" == refs/heads/main ) ]]; then
             if files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[] | .filename, (.previous_filename // empty)'); then
+              changed=$files
               count=$(grep -c . <<<"$files" || true)
               other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^LICENSE$|^NOTICE$|^guide/|^control/examples/)' <<<"$files" || true)
               echo "$count files changed, $other of them not prose"
               if (( count > 0 && count < 300 && other == 0 )); then code=false; fi
             fi
+          fi
+          # The assertion build (the assertions job) is slower than the build, so a pull request
+          # runs it only when it touches what Postgres's assertions can see: the Postgres trees
+          # and Neon's extensions, the WAL redo process and the code that feeds it, the build
+          # rules, the Python tests, the CI itself. Every push to main runs it. In doubt it runs.
+          assertions=$code
+          if [[ "$EVENT" == pull_request && "$code" == true && -n "${changed:-}" ]]; then
+            near=$(grep -cE '^(pgxn/|vendor/|libs/postgres_ffi/|libs/walproposer/|libs/wal_decoder/|pageserver/src/walredo|pageserver/src/walingest|compute_tools/|test_runner/|Makefile$|postgres\.mk$|\.gitmodules$|\.github/)' <<<"$changed" || true)
+            echo "$near of $count files are where the assertion build looks"
+            if (( count > 0 && count < 300 && near == 0 )); then assertions=false; fi
           fi
           source=
           if [[ "$EVENT" == push && "$GITHUB_REF" == refs/tags/release-* ]]; then
@@ -114,8 +128,11 @@ jobs:
             done
             if [[ -n "$source" ]]; then echo "the release is made from the published images of $source"; else echo "no commit with published images matches this tag: building"; fi
           fi
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "source=$source" >> "$GITHUB_OUTPUT"
+          {
+            echo "code=$code"
+            echo "assertions=$assertions"
+            echo "source=$source"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: build and Rust tests (${{ matrix.arch }}, release)
@@ -608,6 +625,184 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: regress-records-amd64
+          path: ${{ runner.temp }}/results
+          retention-days: 7
+
+  # Postgres 19 built with assertions (--enable-cassert, the Makefile's BUILD_TYPE=debug): the
+  # release build above compiles every Assert() out, so a Postgres assertion that fires (two did
+  # on 2026-12-21: the walredo process's fake shared memory not page-aligned, and neon_rmgr
+  # clearing a visibility-map bit without the page's lock; pull requests 94 and 95) is never seen
+  # by it. This job builds 19 with assertions, Neon's extensions against it and the Rust
+  # programs as in the build job (release: the Rust code is not what the assertions check, and
+  # the build job's caches serve it), then runs the Rust tests of the walredo process on 18 and 19
+  # and a short list of Neon's Python tests (.github/peat/assertion-tests.txt) that start walredo,
+  # a replica, a branch or a restart. A failed assertion fails the job even where its test
+  # passed (.github/peat/run-assertions.sh).
+  # amd64 only: what it checks is C code that does not differ by architecture here, and a pair
+  # of runners would double the flakes of a job that is read by a person.
+  # Not a dependency of any other job: the publish job does not wait for it. It runs on every
+  # push to main and manual run that builds (not one that changes prose only), and on a pull request that touches what the
+  # assertions can see (the changes job's `assertions`), in parallel with the build job. On a
+  # warm cache it is expected to take about as long as the build job (not yet measured); on a
+  # cold one (a pull request before main has written this job's Rust cache) 31 minutes, against
+  # the build job's 21 on the same run.
+  assertions:
+    name: assertion build and tests (Postgres 19, amd64)
+    needs: [ changes ]
+    if: needs.changes.outputs.assertions == 'true' && !startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    # As the build job: rustc through sccache, which this job only reads.
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /home/runner/.cache/sccache
+      SCCACHE_CACHE_SIZE: 3G
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Free disk space
+        run: .github/peat/free-disk.sh
+
+      # The Rust dependencies' build. rust-cache puts the job's name into its key, so the build
+      # job's cache is not found here: this job keeps its own (about 800 MB), written from
+      # pushes to main only, like every cache here.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          add-rust-environment-hash-key: false
+          key: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Install build dependencies
+        run: .github/peat/install-deps.sh
+
+      # The build job's compiler cache, restored (the workspace's own crates, compiled the
+      # same way here); this job saves none.
+      - name: The compiler cache's key
+        id: sccache
+        run: echo "sources=${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', '**/Cargo.toml', '**/*.rs', '**/*.proto') }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/sccache
+          key: sccache-amd64-${{ steps.sccache.outputs.sources }}
+          restore-keys: sccache-amd64-
+
+      # What the Rust build needs of Postgres is the release build's: 18 (the walproposer
+      # library) and the headers of 14 to 17 and 19, the build job's cache, under the build
+      # job's key (the same words, so the same key). Built here only when that cache is not
+      # there (a change to the Postgres trees or the build rules not yet on main).
+      - name: Postgres cache key (release, as the build job's)
+        id: pg
+        run: |
+          trees=$(git submodule status vendor/postgres-v14 vendor/postgres-v15 vendor/postgres-v16 vendor/postgres-v17 vendor/postgres-v18 vendor/postgres-v19 | sha256sum | cut -c1-16)
+          rules=$(cat Makefile postgres.mk .github/peat/install-deps.sh | sha256sum | cut -c1-16)
+          compiler=$( (cc --version | head -1; mold --version) | sha256sum | cut -c1-12)
+          echo "key=postgres-18and19full-hdr14to17-$BUILD_TYPE-${ImageOS:-unknown}-${ImageVersion:-unknown}-$(uname -m)-$compiler-$trees-$rules" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: pg-cache
+        with:
+          path: |
+            pg_install
+            build/v18/src/test/regress
+            build/v18/src/test/isolation
+            build/v19/src/test/regress
+            build/v19/src/test/isolation
+          key: ${{ steps.pg.outputs.key }}
+
+      - name: Build Postgres 18 and the headers (release), not in the build job's cache
+        if: steps.pg-cache.outputs.cache-hit != 'true'
+        run: mold -run make -j"$(nproc)" postgres-install-v18 postgres-headers-install
+
+      # The cache holds the release build of 19, which this job does not use: take it out and
+      # put the assertion build in its place.
+      - name: Take out the release Postgres 19
+        run: rm -rf pg_install/v19 build/v19
+
+      # About a minute and a half on a hosted runner at -O0, so no cache of its own.
+      - name: Build Postgres 19 with assertions
+        run: |
+          mold -run make -j"$(nproc)" BUILD_TYPE=debug postgres-install-v19
+          pg_install/v19/bin/pg_config --configure
+
+      # The Rust programs: release, as the build job. Its extension for 18 comes with them (the
+      # walproposer library is made from it); then Neon's extensions for 19 in the assertion build
+      # (BUILD_TYPE=debug: Postgres's flags; the Rust library they link is the release one).
+      - name: Build (Neon, its extension for 18, then its extension for 19 with assertions)
+        id: build
+        run: |
+          mold -run make -j"$(nproc)" PG_INSTALL_CACHED=1 neon CARGO_BUILD_FLAGS="$CARGO_FLAGS"
+          mold -run make -j"$(nproc)" PG_INSTALL_CACHED=1 BUILD_TYPE=debug \
+            CARGO_PROFILE=--profile=release NEON_CARGO_ARTIFACT_TARGET_DIR="$PWD/target/release" \
+            CARGO_BUILD_FLAGS="$CARGO_FLAGS" neon-pg-ext-v19
+          df -h /
+
+      # walredo's tests start Postgres 19's redo process (pg_install/v19/bin/postgres --wal-redo)
+      # from this checkout's pg_install, the assertion build. The two short tests of 14's records
+      # stay out, as in the build job (Known issues in FORK.md).
+      - name: Rust tests of the walredo process (Postgres 18 and 19)
+        run: |
+          read -ra flags <<< "$CARGO_FLAGS"
+          cargo nextest run "${flags[@]}" --release --no-fail-fast \
+            -E 'package(pageserver) & test(/^walredo::tests::/) & !test(/^walredo::tests::(short_v14_redo|short_v14_fails_for_wrong_key_but_returns_zero_page)$/)'
+
+      - name: The compiler cache's use
+        if: always()
+        run: sccache --show-stats || true
+
+      # These run after the walredo tests even when those failed (a job that stops at its
+      # first red step shows one assertion at a time), but not when the build failed.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          python-version: '3.11'
+
+      - name: Install the test suite's dependencies
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
+            libreadline8 libicu74 libseccomp2 libpq5 zstd lsof
+          python -m pip install --quiet --require-hashes --no-deps -r .github/peat/poetry-requirements.txt
+          ./scripts/pysync
+          .github/peat/install-sql-exporter.sh
+
+      - name: A filesystem of its own for the test output
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/peat/test-filesystem.sh 11G /mnt/test-output
+
+      - name: Run the tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          TEST_OUTPUT: /mnt/test-output/out
+        run: .github/peat/run-assertions.sh "$RUNNER_TEMP/junit.xml"
+
+      - name: Report reruns
+        if: ${{ !cancelled() }}
+        run: python3 -I .github/peat/report_reruns.py "$RUNNER_TEMP/reruns.jsonl" /mnt/test-output/out "$RUNNER_TEMP/results"
+
+      - name: Keep the results
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          cp "$RUNNER_TEMP/junit.xml" "$RUNNER_TEMP/results/" 2>/dev/null || true
+          df -h /mnt/test-output / > "$RUNNER_TEMP/results/disk.txt" || true
+
+      - name: Keep the logs of a failed run
+        if: failure()
+        run: |
+          find /mnt/test-output/out -name '*.log' -size -20M -print0 \
+            | tar --null -T - -czf "$RUNNER_TEMP/results/logs.tar.gz" || true
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: assertions-pg19-amd64
           path: ${{ runner.temp }}/results
           retention-days: 7
 
