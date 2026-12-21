@@ -25,7 +25,9 @@
 // of every drill is checked by this file's own rules without a cluster.
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fromEnv, placement, type Names, type Toleration } from '../names'
+import { fromEnv, GROUP, placement, type Names, type Toleration } from '../names'
+import { DRILL_SHARED_BUFFERS } from '../databases'
+import { FAULT_ENV, ROLLOVER_FAULTS, UNLOGGED_WORD } from '../rollover'
 import { describeWindow, meets, parseWindows, type Window } from '../quiet-hours'
 
 export class Refusal extends Error {
@@ -509,7 +511,7 @@ export class Guard {
   }
 
   /**
-   * A short `checkpoint_timeout` on ONE drill database's tenant (the platform's default, 10 minutes, is left alone): the storage controller's tenant config. Only a database named drill*, only 10 to 120 seconds. The
+   * A short `checkpoint_timeout` on ONE drill database's tenant (a drill database's tenant is made with the platform's default, 60 seconds; this changes it for the drill): the storage controller's tenant config. Only a database named drill*, only 10 to 120 seconds. The
    * pageserver then flushes and uploads a write within about a minute, so "flushed" follows a load; the setting goes with the tenant when the database is deleted.
    */
   async setTenantCheckpoint(db: string, seconds: number): Promise<void> {
@@ -525,6 +527,60 @@ export class Guard {
     const r = await this.x.run(['kubectl', '-n', this.ns, 'exec', 'deploy/peat-control', '--', 'bun', '-e', this.storageScript('pageserverapi', url, 'PUT', { tenant_id: tenant, checkpoint_timeout: `${seconds}s` })], { timeoutMs: 90_000 })
     const j = r.code === 0 ? JSON.parse(r.out.trim().split('\n').pop() || '{}') : null
     if (!j || !(j.status >= 200 && j.status < 300)) throw new Error(`tenant config: ${r.out.trim().slice(0, 200)} ${r.err.trim().slice(0, 200)}`)
+  }
+
+  /**
+   * A drill database's memory limit and its buffer, written on its Database object (a merge patch of `spec.memory.limit` and the buffer annotation the control layer honours on a drill's database alone). The memory is
+   * given to the compute where it runs; the buffer is taken at its next start. Only a database named drill*, a limit in whole Mi or Gi and a buffer of 128 to 16384 MB; the object goes when the database is deleted.
+   */
+  async setDrillDatabase(db: string, o: { memoryLimit?: string; sharedBuffers?: string }): Promise<void> {
+    if (!/^drill[a-z0-9-]{0,26}$/.test(db)) throw new Refusal(`only a drill database's object: ${JSON.stringify(db)}`)
+    if (o.memoryLimit !== undefined && !/^[1-9][0-9]{0,4}(Mi|Gi)$/.test(o.memoryLimit)) throw new Refusal(`a memory limit in whole Mi or Gi: ${JSON.stringify(o.memoryLimit)}`)
+    const mb = o.sharedBuffers === undefined ? undefined : /^([0-9]{3,5})MB$/.exec(o.sharedBuffers)
+    if (o.sharedBuffers !== undefined && (!mb || Number(mb[1]) < 128 || Number(mb[1]) > 16384)) throw new Refusal(`a buffer of 128MB to 16384MB: ${JSON.stringify(o.sharedBuffers)}`)
+    const patch = {
+      ...(o.sharedBuffers !== undefined ? { metadata: { annotations: { [DRILL_SHARED_BUFFERS]: o.sharedBuffers } } } : {}),
+      ...(o.memoryLimit !== undefined ? { spec: { memory: { limit: o.memoryLimit } } } : {}),
+    }
+    const argv = ['kubectl', '-n', this.names.dbNamespace, 'patch', `databases.${GROUP}`, db, '--type=merge', '-p', JSON.stringify(patch)]
+    this.actions.push({ what: `set ${db}: ${o.memoryLimit ? `memory ${o.memoryLimit} ` : ''}${o.sharedBuffers ? `buffer ${o.sharedBuffers}` : ''}`.trim(), argv })
+    this.log(`SET DATABASE ${db} ${JSON.stringify(o)}`)
+    if (this.dry) return
+    const r = await this.x.run(argv)
+    if (r.code !== 0) throw new Error(`patch ${db}: ${r.err.trim().slice(0, 300)}`)
+  }
+
+  /** Whether a rollover fault is set on the control layer now (so that the next rollover with none puts it back). */
+  private faultSet = false
+  /**
+   * A rollover asked for on a drill database, as `peat rollover` asks (spec.requests.rollover, the time), with a fault of the rollover's own (the standby never starts, the promotion cannot finish, the control layer
+   * ends in the middle) or none. A fault is turned on in the control layer's own environment (`ROLLOVER_DRILL_FAULT`, `<database>=<fault>`, set on its Deployment here and put back by the undo log), never on the database's object:
+   * an owner can write that, and the control layer reads faults from nowhere else. Only a database named drill* and only the faults the control layer lists. The time it asked, as the control layer answers it in `status.answered.rollover`.
+   */
+  async requestDrillRollover(db: string, fault: string | null = null, unlogged = true): Promise<string> {
+    if (!/^drill[a-z0-9-]{0,26}$/.test(db)) throw new Refusal(`only a drill database's rollover: ${JSON.stringify(db)}`)
+    if (fault !== null && !(ROLLOVER_FAULTS as readonly string[]).includes(fault)) throw new Refusal(`not a rollover fault: ${JSON.stringify(fault)} (${ROLLOVER_FAULTS.join(', ')})`)
+    if (fault !== null || this.faultSet) {
+      await this.patchEnv(this.names.namespace, 'deployment', 'peat-control', { name: FAULT_ENV, value: fault === null ? '' : `${db}=${fault}` })
+      await this.rolloutStatus(this.names.namespace, 'deployment', 'peat-control')
+      this.faultSet = fault !== null
+    }
+    // `peat rollover --unlogged` adds the word after the request: a drill database has an unlogged table, and a rollover without the word would be declined (a drill asks without it once, to see that)
+    const at = `${new Date(this.now()).toISOString()}${unlogged ? UNLOGGED_WORD : ''}`
+    const argv = ['kubectl', '-n', this.names.dbNamespace, 'patch', `databases.${GROUP}`, db, '--type=merge', '-p', JSON.stringify({ spec: { requests: { rollover: at } } })]
+    this.actions.push({ what: `rollover of ${db}${fault ? ` with the fault ${fault}` : ''}`, argv })
+    this.log(`ROLLOVER ${db} ${fault ?? ''}`)
+    if (this.dry) return at
+    const r = await this.x.run(argv)
+    if (r.code !== 0) throw new Error(`rollover ${db}: ${r.err.trim().slice(0, 300)}`)
+    return at
+  }
+  /** What a drill database says of its rollover and what it was answered with (a read). */
+  async drillRollover(db: string): Promise<{ rollover: any; answered: string | undefined }> {
+    if (!/^drill[a-z0-9-]{0,26}$/.test(db)) throw new Refusal(`only a drill database's rollover: ${JSON.stringify(db)}`)
+    if (this.dry) return { rollover: undefined, answered: undefined }
+    const o = await this.kjson<any>(['-n', this.names.dbNamespace, 'get', `databases.${GROUP}`, db])
+    return { rollover: o.status?.rollover, answered: o.status?.answered?.rollover }
   }
 
   // ---- the undo log

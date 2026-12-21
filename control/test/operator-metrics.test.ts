@@ -47,6 +47,18 @@ test('every alert has an expression, a severity and words for a person; the plat
   for (const p of phases) expect(PHASES as readonly string[]).toContain(p)
 })
 
+test('the alert for data files that do not reach the bucket reads the pageserver\'s own counters of bytes begun and bytes finished', () => {
+  const [rule] = docs('alerts.yaml')
+  const alert = rule.spec.groups.flatMap((g: any) => g.rules).find((a: any) => a.alert === 'PeatLayersNotReachingBucket')
+  expect(alert.expr).toContain('pageserver_remote_timeline_client_bytes_started{file_kind="layer",op_kind="upload"}')
+  expect(alert.expr).toContain('pageserver_remote_timeline_client_bytes_finished{file_kind="layer",op_kind="upload"}')
+  expect(alert.for).toBe('30m')
+  // the counters are in the pageserver's source under these names
+  const metrics = readFileSync(join(import.meta.dir, '../../pageserver/src/metrics.rs'), 'utf8')
+  expect(metrics).toContain('"pageserver_remote_timeline_client_bytes_started"')
+  expect(metrics).toContain('"pageserver_remote_timeline_client_bytes_finished"')
+})
+
 test('the dashboard is one Grafana dashboard whose every panel has a query and a note', () => {
   const d = JSON.parse(example('dashboard.json'))
   const panels = d.panels.filter((p: any) => p.type !== 'row')

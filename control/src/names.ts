@@ -9,11 +9,20 @@
 
 /** The API group of Peat's object kinds (Platform, Database) and the prefix of its labels, annotations and taints. */
 export const GROUP = 'peat.zabaca.com'
+/** The label the acting control layer pod carries when the control layer runs on named machines (`control.outside`); the Service of the control layer selects by it. */
+export const ACTING_LABEL = `${GROUP}/acting`
 export const VERSION = 'v1alpha1'
 
 export interface Label { key: string; value: string }
 export interface Taint { key: string; value: string; effect: 'NoSchedule' | 'PreferNoSchedule' | 'NoExecute' }
 export interface Toleration { key?: string; operator?: 'Equal' | 'Exists'; value?: string; effect?: string; tolerationSeconds?: number }
+/**
+ * How long a pod of the platform waits when Kubernetes loses sight of its machine (an `unreachable` or `not-ready` taint, which a link that drops makes
+ * for every machine behind it) before the cluster removes it. `unlimited`: for as long as the taint lasts, which is right where the pod has nowhere else
+ * to run (one machine): the machine's own kubelet never stopped it, and it is the removal that would end every database on it. `short`: the pods that are
+ * made again on another machine leave after 5 s, so that a lost machine is replaced at once; the pinned ones keep the 300 s Kubernetes gives every pod.
+ */
+export type Patience = 'unlimited' | 'short'
 
 export interface Names {
   /** The storage, the control layer and its records, the leases. */
@@ -30,6 +39,8 @@ export interface Names {
   machineTaint: Taint | null
   /** The taint the control layer puts on a platform machine it has declared dead, and takes off when it answers again. */
   deadTaint: Taint
+  /** How long a pod waits for a machine that is lost from sight (`Patience`). */
+  unreachablePatience: Patience
 }
 
 export const DEFAULT_NAMES: Names = {
@@ -40,6 +51,7 @@ export const DEFAULT_NAMES: Names = {
   machineLabel: { key: `${GROUP}/machine`, value: 'true' },
   machineTaint: null,
   deadTaint: { key: `${GROUP}/dead`, value: 'true', effect: 'NoSchedule' },
+  unreachablePatience: 'short',
 }
 
 /** `key=value` as a label; a missing `=` is refused, never guessed. */
@@ -70,7 +82,15 @@ export function fromEnv(env: Record<string, string | undefined> = process.env): 
     machineLabel: env['MACHINE_LABEL'] ? parseLabel(env['MACHINE_LABEL']) : DEFAULT_NAMES.machineLabel,
     machineTaint: env['MACHINE_TAINT'] !== undefined ? parseTaint(env['MACHINE_TAINT']) : DEFAULT_NAMES.machineTaint,
     deadTaint: env['DEAD_TAINT'] ? (parseTaint(env['DEAD_TAINT']) ?? DEFAULT_NAMES.deadTaint) : DEFAULT_NAMES.deadTaint,
+    unreachablePatience: parsePatience(env['UNREACHABLE_PATIENCE']),
   }
+}
+
+/** `unlimited` or `short`; unset is `short`, any other word is refused, never guessed. */
+export function parsePatience(text: string | undefined): Patience {
+  if (text === undefined || text === '') return DEFAULT_NAMES.unreachablePatience
+  if (text === 'unlimited' || text === 'short') return text
+  throw new Error(`the patience for a lost machine is unlimited or short, not ${JSON.stringify(text)}`)
 }
 
 /** The environment that gives a piece these names: what the operator puts on every piece it runs. */
@@ -83,15 +103,36 @@ export function toEnv(n: Names): { name: string; value: string }[] {
     { name: 'MACHINE_LABEL', value: formatLabel(n.machineLabel) },
     { name: 'MACHINE_TAINT', value: formatTaint(n.machineTaint) },
     { name: 'DEAD_TAINT', value: formatTaint(n.deadTaint) },
+    // written only under unlimited: short is what an unset value reads, and a platform that stays short hands its pieces the environment it always did (no template of it changes)
+    ...(n.unreachablePatience === 'unlimited' ? [{ name: 'UNREACHABLE_PATIENCE', value: n.unreachablePatience }] : []),
   ]
 }
 
-/** What every pod placed on the platform's machines carries: the label selected and, when the machines are tainted, the taint tolerated. */
+/** The two NoExecute tolerations of a machine Kubernetes cannot see or that is not ready: for `seconds`, or with none for as long as the taint lasts. */
+export const lostMachine = (seconds?: number): Toleration[] => ['node.kubernetes.io/unreachable', 'node.kubernetes.io/not-ready'].map((key) => ({ key, operator: 'Exists', effect: 'NoExecute', ...(seconds === undefined ? {} : { tolerationSeconds: seconds }) }))
+/** How long a pod that is made again on another machine waits for a lost one when the patience is short. */
+export const LEAVE_AFTER_S = 5
+/** What a pod keeps its place for under `unlimited` and carries by nothing else: the two tolerations with no seconds. Nothing under `short`. Every pod placed on the platform's machines or by name outside them carries it. */
+export const stayOnLostMachine = (n: Names): Toleration[] => (n.unreachablePatience === 'unlimited' ? lostMachine() : [])
+/** What a pod that is made again on another machine carries under `short`: the same two, for 5 s. Nothing under `unlimited` (`stayOnLostMachine` is on it already, and a toleration is not made twice). */
+export const leaveLostMachine = (n: Names): Toleration[] => (n.unreachablePatience === 'unlimited' ? [] : lostMachine(LEAVE_AFTER_S))
+/** The part of the settings stamp the patience makes: nothing under `short`, so a platform that stays short keeps the stamp it had and no compute is rolled for it. */
+export const patienceSettings = (n: Names): Record<string, string> => (n.unreachablePatience === 'unlimited' ? { lostMachine: 'unlimited' } : {})
+
+/** What every pod placed on the platform's machines carries: the label selected, when the machines are tainted the taint tolerated, and under `unlimited` the lost machine tolerated for good. */
 export function placement(n: Names): { nodeSelector: Record<string, string>; tolerations: Toleration[] } {
   return {
     nodeSelector: { [n.machineLabel.key]: n.machineLabel.value },
-    tolerations: n.machineTaint ? [{ key: n.machineTaint.key, operator: 'Equal', value: n.machineTaint.value, effect: n.machineTaint.effect }] : [],
+    tolerations: [...(n.machineTaint ? [{ key: n.machineTaint.key, operator: 'Equal' as const, value: n.machineTaint.value, effect: n.machineTaint.effect }] : []), ...stayOnLostMachine(n)],
   }
+}
+/**
+ * Where a compute may run: the platform's placement, and off a lost machine in 5 s under `short` (Kubernetes adds a 300 s toleration of an unreachable or
+ * not-ready machine to every pod, which would keep a compute on a dead machine for five minutes before it is replaced), or not at all under `unlimited`.
+ */
+export const computePlacement = (n: Names): { nodeSelector: Record<string, string>; tolerations: Toleration[] } => {
+  const p = placement(n)
+  return { nodeSelector: p.nodeSelector, tolerations: [...p.tolerations, ...leaveLostMachine(n)] }
 }
 
 /** The control layer's Service, which the storage controller's hook, the safekeepers, the gateways and the computes call. */

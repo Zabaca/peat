@@ -11,11 +11,13 @@ How to install Peat and use it. The same pages are on the website at [peat.zabac
 7. [Resizing a database](resizing.md)
 8. [A newer Postgres version](postgres-versions.md)
 9. [Upgrading](upgrading.md)
-10. [When something is wrong](troubleshooting.md)
-11. [Monitoring](monitoring.md)
-12. [Removing Peat](removing.md)
-13. [The peat command](command.md)
-14. [Every setting](settings.md)
+10. [Replacing a compute without a cold start](rollover.md)
+11. [Moving the store](moving-the-store.md)
+12. [When something is wrong](troubleshooting.md)
+13. [Monitoring](monitoring.md)
+14. [Removing Peat](removing.md)
+15. [The peat command](command.md)
+16. [Every setting](settings.md)
 
 The order of this list is the order of the website's sidebar. `settings.md` is written by `bun control/src/api/reference.ts` from the
 object kinds; edit the descriptions there, not the page. The full reference, for people working on Peat itself, is

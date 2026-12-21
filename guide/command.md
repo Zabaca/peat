@@ -9,7 +9,7 @@ Each release carries it as one file: `peat-linux-x64`, `peat-linux-arm64`, `peat
 `SHA256SUMS`.
 
 ```sh
-curl -fsSL -o peat https://github.com/Zabaca/peat/releases/download/release-2026-11-29.2/peat-linux-x64
+curl -fsSL -o peat https://github.com/Zabaca/peat/releases/download/release-2026-12-21/peat-linux-x64
 chmod +x peat && sudo mv peat /usr/local/bin/
 ```
 
@@ -22,10 +22,14 @@ chmod +x peat && sudo mv peat /usr/local/bin/
 | `peat make <db> [--pg 18\|19]` | A new, empty database. |
 | `peat branch <from> <db>` | A copy-on-write branch of `<from>`, as it is now. |
 | `peat restore <from> <db> --at <time>` | A new database as `<from>` was at a moment. |
+| `peat restore <db> --in-place --at <time> --yes` | Restore an existing database to a point in its own history, keeping its connection identity. What was written after that point is discarded (unless `--keep-as <name>` keeps it as a database of that name); without `--yes` it only says so. |
+| `peat restore <db> --in-place --from <copy> [--at <time>] --yes` | The way back from a restore that kept a copy: the existing database is put on a copy its own restore kept (`--keep-as`), as it stands or at a moment of its history. See [Branches and restore](branches-and-restore.md). |
+| `peat reset <db> --parent --yes` | Overwrite an existing child branch with its parent's current state, keeping its connection identity. What was written to the child is discarded; without `--yes` it only says so. |
 | `peat replica <of> <db>` | A read replica. |
 | `peat stop <db>` | Put it to sleep now. The next connection wakes it. |
 | `peat resize <db> --memory <size>` | Change the memory its compute may use, without a restart. `--request` sets what it is guaranteed. See [Resizing](resizing.md). |
 | `peat resize <db> --min <size> --max <size>` | Leave its size to its use, between the two. |
+| `peat rollover <db> [--unlogged]` | Replace its running compute now, at any hour, by one that is already running, with the old one's cache. A database whose unlogged tables hold rows is rolled only with `--unlogged` (they come up empty). See [Replacing a compute](rollover.md). |
 | `peat close <db>`, `peat open <db>` | Refuse every connection, and take them again. |
 | `peat move <db> --pg 19` | Move it to a newer Postgres version. `--rehearse`, `--verify full`, `--retry`, `--back`. |
 | `peat delete <db> --yes` | Delete it. |

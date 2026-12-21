@@ -13,6 +13,15 @@
 # bun and psql on the PATH (KIND names another kind). KEEP=1 keeps the cluster afterwards; it is deleted otherwise, pass or fail.
 # UPGRADE_FROM=<a release in the registry> installs that release first (its storage and compute images, this control image) and, after
 # the databases' checks, upgrades the platform to the images given, with a writer and a reader running throughout.
+# ISSUER=1 is the leg for a platform whose certificates come from an issuer: cert-manager is installed first, with a ClusterIssuer of a
+# throwaway authority, and the Platform names it (certificates.issuer, with keys.caSecret holding the authority's certificate alone).
+# The run ends after the first database's direct and pooled addresses have each been used with sslmode=verify-full against that
+# authority: the pooled name's certificate is the issuer's, and the pooler checks the compute against the issuer's certificate.
+# CONTROL_OUTSIDE=1 is the leg for a control layer on machines outside the platform's (control.outside): the cluster has three nodes, the platform's
+# machine is one worker and the control layer's two pods are on the control-plane node (which carries its taint, tolerated by the Platform) and the
+# other worker. The run ends after the first database has been used and the acting control layer pod has been deleted: the Role the operator writes
+# for the control layer (patch on pods, which the install file must give the operator) is accepted by the API server, one pod carries the acting
+# label and is the Service's only endpoint, and the other takes the lease and the label within the time the guide says.
 set -euo pipefail
 storage=${1:?storage image}; compute18=${2:?compute 18 image}; compute19=${3:?compute 19 image}; control=${4:?control image}
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd)
@@ -55,18 +64,36 @@ trap finish EXIT
 fail() { echo "INSTALL TEST FAILED: $*" >&2; exit 1; }
 
 echo "== a throwaway cluster"
-"$kind" create cluster --name "$cluster" --image "$node_image" --wait 180s
+if [ -n "${CONTROL_OUTSIDE:-}" ]; then
+  # a control-plane node (tainted, as in any cluster with workers) and two workers: the platform on one worker, the control layer on the other and the control-plane node
+  cat > "$work/kind.yaml" <<'KIND_YAML'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
+KIND_YAML
+  "$kind" create cluster --name "$cluster" --image "$node_image" --config "$work/kind.yaml" --wait 180s
+else
+  "$kind" create cluster --name "$cluster" --image "$node_image" --wait 180s
+fi
 "$kind" load docker-image "$control" --name "$cluster"
 # images already in the local Docker (a CI run's own), loaded rather than pulled
 for image in ${LOAD_IMAGES:-}; do "$kind" load docker-image "$image" --name "$cluster"; done
 node="$cluster-control-plane"
+# with CONTROL_OUTSIDE the platform's one machine is a worker; the control layer's machines are the control-plane node (preferred to act) and the other worker
+pull_on=("$node"); control_machines=()
+if [ -n "${CONTROL_OUTSIDE:-}" ]; then node="$cluster-worker"; pull_on=("$cluster-worker" "$cluster-worker2"); control_machines=("$cluster-control-plane" "$cluster-worker2"); fi
 # The store's image comes from Docker Hub, the one image here no run of ours built. Its pull by
 # the kubelet stalled a release's run once, so it is pulled into the node first, each try cut
 # off at two minutes and tried five times; the pod then finds it by its digest.
-for try in 1 2 3 4 5; do
-  timeout 120 docker exec "$node" ctr --namespace k8s.io images pull "$minio_image" >/dev/null && break
-  [ "$try" = 5 ] && fail "the store's image could not be pulled in five tries"
-  echo "pull of the store's image failed or stalled (try $try); again"; sleep 5
+for pull_node in "${pull_on[@]}"; do
+  for try in 1 2 3 4 5; do
+    timeout 120 docker exec "$pull_node" ctr --namespace k8s.io images pull "$minio_image" >/dev/null && break
+    [ "$try" = 5 ] && fail "the store's image could not be pulled in five tries"
+    echo "pull of the store's image failed or stalled (try $try); again"; sleep 5
+  done
 done
 k label node "$node" peat.zabaca.com/machine=true --overwrite
 
@@ -141,6 +168,29 @@ k -n peat-system rollout status deployment/peat-operator --timeout=180s
 
 echo "== the platform: its namespace and the store's Secret first, then one Platform"
 k get namespace peat >/dev/null 2>&1 || k create namespace peat  # the install file makes it
+if [ -n "${ISSUER:-}" ]; then
+  echo "== an issuer: cert-manager (a pinned release), and a ClusterIssuer of a throwaway authority"
+  cert_manager=https://github.com/cert-manager/cert-manager/releases/download/v1.18.2/cert-manager.yaml
+  curl -fsSLo "$work/cert-manager.yaml" "$cert_manager"
+  echo "0546b64bc806237885ccc80e345bce1585eb2ec2f476a7af593f030abdb3a16f  $work/cert-manager.yaml" | sha256sum -c -
+  k apply -f "$work/cert-manager.yaml" >/dev/null
+  for d in cert-manager cert-manager-cainjector cert-manager-webhook; do k -n cert-manager rollout status "deployment/$d" --timeout=300s; done
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 -subj '/CN=peat issuer test' \
+    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$work/issuer.key" -out "$work/issuer.crt" 2>/dev/null
+  k -n cert-manager create secret tls issuer-ca-keypair --cert="$work/issuer.crt" --key="$work/issuer.key"
+  # the Secret the Platform names: the authority's certificate alone, its key is never given to the platform
+  k -n peat create secret generic issuer-ca --from-file=ca.crt="$work/issuer.crt"
+  # the webhook takes a moment after its pod is ready: the issuer is made until it is accepted
+  t0=$(date +%s)
+  until k apply -f - >/dev/null 2>&1 <<ISSUER_YAML
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: { name: ca-issuer }
+spec: { ca: { secretName: issuer-ca-keypair } }
+ISSUER_YAML
+  do [ "$(since "$t0")" -lt 120 ] || fail 'the issuer was not accepted in 2 minutes'; sleep 3; done
+  k wait --for=condition=Ready clusterissuer/ca-issuer --timeout=120s
+fi
 store_secret() { k -n peat create secret generic peat-store --from-literal=AWS_ACCESS_KEY_ID=peat-test --from-literal=AWS_SECRET_ACCESS_KEY=peat-test-secret; }
 # a fresh install (no UPGRADE_FROM) meets what a newcomer can get wrong first: the Platform is applied before the store's Secret, and
 # names a bucket the store does not have; each is said in its status with what to do, then put right
@@ -165,9 +215,9 @@ spec:
   safekeepers: { storage: { hostPath: { path: /var/lib/peat/safekeeper, create: true } } }
   controller: $(if [ "$records" = postgres ]; then echo '{ records: postgres, postgres: { urlSecret: records-db } }'; else echo '{ records: kubernetes }'; fi)
   gateways: { count: 1 }
-  control: { replicas: 1 }
+  control: $(if [ -n "${CONTROL_OUTSIDE:-}" ]; then echo "{ replicas: 2, outside: { machines: [ ${control_machines[0]}, ${control_machines[1]} ], tolerations: [ { key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule } ] } }"; else echo '{ replicas: 1 }'; fi)
   computes: { idleAfter: 1m }
-  databases: { deleteHold: 1h }
+  databases: { deleteHold: 1h }$(if [ -n "${ISSUER:-}" ]; then printf '\n  certificates: { issuer: { name: ca-issuer, kind: ClusterIssuer } }\n  keys: { caSecret: issuer-ca }'; fi)
 EOF
 if [ -n "$newcomer" ]; then
   echo "== what a first install needs, said with what to do: the store's Secret, then the bucket"
@@ -302,6 +352,10 @@ expect_can yes get secrets -n shop
 expect_can no delete secrets -n shop
 expect_can yes delete secrets -n peat
 expect_can yes list secrets -n peat-compute
+# patch on pods: held in the platform namespace alone, for the one grant that needs it (the control layer's, with control.outside)
+expect_can yes patch pods -n peat
+expect_can no patch pods -n peat-compute
+expect_can no patch pods -n kube-system
 expect_can no create pods/x --subresource=exec -n kube-system
 expect_can yes create pods/x --subresource=exec -n peat-compute
 expect_can yes delete validatingadmissionpolicies/peat-control-keeps-to-peat-nodes
@@ -360,6 +414,30 @@ tunnel_up() { # tunnel_up <port>: it accepts a connection within 30 s
   until (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; do [ "$(since "$t0")" -lt 30 ] || fail "the tunnel to port $1 does not answer"; sleep 1; done
 }
 step() { echo "== $*"; tunnel_up 18080; tunnel_up 15432; }
+# Every psql to the front door goes through the tunnel above, and the tunnel is down for a second or two each time kubectl ends it (a
+# connection the front door resets ends the whole forward: "lost connection to pod", seen 2026-12-13 and 2026-12-14), so a psql that
+# comes in that gap is refused at the local port. Nothing else listens on 15432, so that refusal says the tunnel is being started again
+# and never anything about the database: this psql tries again for up to 30 s, the tunnel loop's own restart. Any other failure (a
+# timeout, a closed connection, an error from the server, a refusal that lasts) is returned as it came, so a database that never
+# answers still fails its step, and its retry loop's own limit still holds.
+psql() {
+  local t0 rc errf; t0=$(date +%s); errf=$(mktemp "$work/psql-error.XXXXXX")
+  while :; do
+    rc=0; command psql "$@" 2>"$errf" || rc=$?
+    if [ "$rc" != 0 ] && grep -q 'connection to server at "127.0.0.1", port 15432 failed: Connection refused' "$errf" && [ "$(since "$t0")" -lt 30 ]; then sleep 1; continue; fi
+    cat "$errf" >&2; rm -f "$errf"; return "$rc"
+  done
+}
+# The same for a call to the control layer's or the storage controller's tunnel (curl's exit 7: nothing accepted the connection at the
+# local port, which is the tunnel being started again); a call to any other address, and any answer of the server, is returned as it came.
+curl() {
+  local t0 rc; t0=$(date +%s)
+  while :; do
+    rc=0; command curl "$@" || rc=$?
+    if [ "$rc" = 7 ] && case " $* " in *' localhost:18080/'*|*' localhost:21234/'*) true;; *) false;; esac && [ "$(since "$t0")" -lt 30 ]; then sleep 1; continue; fi
+    return "$rc"
+  done
+}
 
 echo "== a database, through the control layer"
 tunnel control peat peat-control 18080:8080
@@ -378,6 +456,69 @@ sql 'create table t (id int primary key, payload text)'
 sql "insert into t select g, md5(g::text) from generate_series(1, 100000) g"
 [ "$(sql 'select count(*) from t')" = 100000 ] || fail 'the rows written were not read back'
 echo "  first answer $first_s s after the make; 100000 rows written and read back with verify-full"
+# the pooled address: the same database by its second name (the pooler in each gateway, TLS ended at the front door with the platform's own certificate for that name): one connection made, a row written and read back,
+# and the row seen by the direct address too
+pooled_sql() { PGPASSWORD="$password" psql "host=first-pooled.peat-db.svc hostaddr=127.0.0.1 port=15432 user=app dbname=app sslmode=verify-full sslrootcert=$work/ca.crt connect_timeout=30" -XAtq -v ON_ERROR_STOP=1 -c "$1"; }
+t0=$(date +%s); until pooled_sql 'select 1' >/dev/null 2>&1; do [ "$(since "$t0")" -lt 180 ] || fail "the pooled address of the first database did not answer in 3 minutes: $(pooled_sql 'select 1' 2>&1 | tail -2)"; sleep 3; done
+# its own table: the steps after this one count the rows of `t`
+pooled_sql 'create table pooled_t (payload text)'
+pooled_sql "insert into pooled_t values ('through the pooler')"
+[ "$(pooled_sql 'select payload from pooled_t')" = 'through the pooler' ] || fail 'the row written through the pooled address was not read back through it'
+[ "$(sql 'select payload from pooled_t')" = 'through the pooler' ] || fail 'the row written through the pooled address was not seen through the direct one'
+echo "  the pooled address: a connection made, a row written and read back through it, and seen on the direct address"
+if [ -n "${CONTROL_OUTSIDE:-}" ]; then
+  echo "== the control layer on machines outside the platform's: one pod on each, one acting and the Service's only endpoint, and a handover"
+  control_pods() { k -n peat get pods -l app=peat-control -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.nodeName}{" "}{.metadata.deletionTimestamp}{"\n"}{end}'; }
+  acting() { k -n peat get pods -l app=peat-control,peat.zabaca.com/acting=true -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'; }
+  endpoints() { k -n peat get endpointslice -l kubernetes.io/service-name=peat-control -o jsonpath='{range .items[*].endpoints[?(@.conditions.ready==true)]}{.targetRef.name}{"\n"}{end}'; }
+  on=$(control_pods | awk 'NF == 2 { print $2 }' | sort | tr '\n' ' ')
+  want=$(printf '%s\n' "${control_machines[@]}" | sort | tr '\n' ' ')
+  [ "$on" = "$want" ] || fail "the control layer's pods are on '$on', not one on each of '$want'"
+  # the Role the operator wrote for the control layer was accepted (the install file gives the operator patch on pods): the control layer may label its own pod
+  [ "$(k auth can-i patch pods -n peat --as=system:serviceaccount:peat:peat-control)" = yes ] || fail 'the control layer may not patch pods in its namespace'
+  [ "$(k auth can-i patch pods -n peat-compute --as=system:serviceaccount:peat:peat-control)" = no ] || fail 'the control layer may patch pods in the compute namespace'
+  one_acting() { # one_acting <seconds>: exactly one pod carries the label, and it is the Service's one endpoint
+    local t0 a; t0=$(date +%s)
+    until a=$(acting) && [ -n "$a" ] && [ "$(wc -l <<< "$a" | tr -d ' ')" = 1 ] && [ "$(endpoints)" = "$a" ]; do
+      [ "$(since "$t0")" -lt "$1" ] || fail "not exactly one control layer pod is the acting one and the Service's endpoint (acting: $(acting | tr '\n' ' '); endpoints: $(endpoints | tr '\n' ' '))"
+      sleep 1
+    done
+    echo "$a"
+  }
+  first_acting=$(one_acting 60)
+  echo "  two pods, on $on; $first_acting is the acting one and the Service's only endpoint"
+  # a handover as a drain makes it: the acting pod is deleted (SIGTERM: it gives the lease up) and the other pod takes the lease and the label
+  t0=$(date +%s.%N)
+  k -n peat delete pod "$first_acting" --wait=false >/dev/null
+  t1=$(date +%s)
+  until a=$(acting | grep -vx "$first_acting" | head -1) && [ -n "$a" ] && [ "$(endpoints | grep -vx "$first_acting" | head -1)" = "$a" ]; do
+    [ "$(since "$t1")" -lt 60 ] || fail "the other control layer pod did not become the acting one in 60 s after $first_acting was deleted (acting: $(acting | tr '\n' ' '); endpoints: $(endpoints | tr '\n' ' '))"
+    sleep 0.5
+  done
+  gap=$(awk -v now="$(date +%s.%N)" -v then="$t0" 'BEGIN { printf "%.1f", now - then }')
+  echo "  $a took the lease and the label ${gap} s after the acting pod was deleted"
+  # under the ten seconds of the lease: a lease that was run out (not given up as the pod stopped) cannot be taken sooner
+  awk -v g="$gap" 'BEGIN { exit !(g < 10) }' || fail "the other control layer pod took ${gap} s to act after the acting pod was deleted: the lease was run out, not given up (it lasts 10 s)"
+  k -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}' | grep -qx "$a" || fail "the lease is held by $(k -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}'), not by $a"
+  # the Deployment makes the pod again, on the machine that was left; it is not acting, and the Service still has the one endpoint
+  t1=$(date +%s); until [ "$(control_pods | awk 'NF == 2' | wc -l | tr -d ' ')" = 2 ] && [ "$(k -n peat get pods -l app=peat-control -o jsonpath='{range .items[?(@.status.containerStatuses[0].ready==true)]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' | awk 'NF == 1' | wc -l | tr -d ' ')" = 2 ]; do
+    [ "$(since "$t1")" -lt 180 ] || fail 'the control layer did not have two ready pods again in 180 s'; sleep 2
+  done
+  [ "$(one_acting 30)" = "$a" ] || fail 'the acting pod changed when the replacement came up'
+  # the control layer still answers through its Service, and the database is still there
+  retunnel control 18080
+  curl -fsS localhost:18080/dbs | grep -q first || fail 'the control layer does not list the first database through its Service after the handover'
+  echo "  the pod is made again on its machine; $a is still the one acting; the control layer answers through the Service; the run ends here"
+  exit 0
+fi
+if [ -n "${ISSUER:-}" ]; then
+  # the issuer's platform: the pooled name's certificate is one the issuer made (not the platform's own authority's), and peat-ca is the issuer's certificate
+  [ "$(k -n peat-compute get certificate pooled-tls-first -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ] || fail "the issuer did not make the pooled name's certificate"
+  [ "$(k -n peat-compute get certificate pooled-tls-first -o jsonpath='{.spec.issuerRef.name}')" = ca-issuer ] || fail "the pooled name's certificate is not the issuer's"
+  [ "$(cat "$work/ca.crt")" = "$(cat "$work/issuer.crt")" ] || fail "peat-ca does not carry the issuer's certificate"
+  echo "  the issuer's platform: both addresses verified (sslmode=verify-full) against the issuer's own certificate; the run ends here"
+  exit 0
+fi
 if [ -n "$map" ]; then
   got=$(k -n peat-compute get pods -l compute=first -o jsonpath='{.items[0].spec.containers[0].image}')
   [ "$got" = "$compute18" ] || [ "$got" = "$compute19" ] || fail "the first database's compute runs $got, not one of the map's compute images"
@@ -478,6 +619,79 @@ then_count=$(shop 'select count(*) from items' orders-then.peat-db.svc)
 [ "$(shop 'select count(*) from items' "$shop_host")" = 3000 ] || fail 'the parent changed'
 echo "  the branch reads 3000 rows; the restore to $moment reads 1000; orders still 3000"
 
+step "an existing child reset from its parent, and a database restored in place to a time and an LSN"
+dbobj orders-reset 'parent: orders'
+phase_is orders-reset Ready 120
+t0=$(date +%s); until shop 'select 1' orders-reset.peat-db.svc >/dev/null 2>&1; do [ "$(since "$t0")" -lt 180 ] || fail 'orders-reset did not answer'; sleep 3; done
+shop 'insert into items values (4000)' orders-reset.peat-db.svc
+identity=$(k -n shop get database orders-reset -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')
+old_timeline=$(k -n shop get database orders-reset -o jsonpath='{.status.timeline}')
+reset_id=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+k -n shop patch database orders-reset --type merge -p "{\"spec\":{\"requests\":{\"reset\":\"$reset_id\"}}}" >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-reset -o jsonpath='{.status.repoint.state}')" = switching ]; do [ "$(since "$t0")" -lt 60 ] || fail "orders-reset did not reach the switch: $(k -n shop get database orders-reset -o jsonpath='{.status.message}')"; sleep 0.25; done
+k -n peat delete pod -l app=peat-control --wait=false >/dev/null
+k -n peat rollout status deployment/peat-control --timeout=120s >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-reset -o jsonpath='{.status.answered.reset}')" = "$reset_id" ]; do [ "$(since "$t0")" -lt 180 ] || fail "orders-reset did not answer reset: $(k -n shop get database orders-reset -o yaml | sed -n '/^status:/,$p')"; sleep 2; done
+[ "$(k -n shop get database orders-reset -o jsonpath='{.status.repoint.state}')" = done ] || fail "orders-reset refused or failed: $(k -n shop get database orders-reset -o jsonpath='{.status.message}')"
+[ "$(k -n shop get database orders-reset -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')" = "$identity" ] || fail "reset changed orders-reset's connection identity"
+[ "$(k -n shop get database orders-reset -o jsonpath='{.status.timeline}')" != "$old_timeline" ] || fail 'reset did not switch orders-reset to a new timeline'
+t0=$(date +%s); until [ "$(shop 'select count(*) from items' orders-reset.peat-db.svc 2>/dev/null)" = 3000 ]; do [ "$(since "$t0")" -lt 180 ] || fail 'the reset child did not return to its parent state'; sleep 3; done
+k -n shop delete database orders-reset --timeout=120s >/dev/null
+
+dbobj orders-in-place ''
+phase_is orders-in-place Ready 120
+in_place_host=orders-in-place.peat-db.svc
+# the login is published by the operator, after the control layer has made the database: Ready does not say it is there yet
+t0=$(date +%s); until k -n shop get secret orders-in-place-login >/dev/null 2>&1; do [ "$(since "$t0")" -lt 60 ] || fail 'orders-in-place has no login'; sleep 2; done
+in_place_password=$(k -n shop get secret orders-in-place-login -o jsonpath='{.data.password}' | base64 -d)
+in_place() { PGPASSWORD="$in_place_password" psql "host=$2 hostaddr=127.0.0.1 port=15432 user=app dbname=app sslmode=verify-full sslrootcert=$work/shop-ca.crt connect_timeout=30" -XAtq -v ON_ERROR_STOP=1 -c "$1"; }
+t0=$(date +%s); until in_place 'select 1' "$in_place_host" >/dev/null 2>&1; do [ "$(since "$t0")" -lt 180 ] || fail 'orders-in-place did not answer'; sleep 3; done
+in_place 'create table points (id int primary key)' "$in_place_host"
+in_place 'insert into points values (1)' "$in_place_host"
+sleep 2; restore_at=$(date -u +%Y-%m-%dT%H:%M:%SZ); sleep 2
+in_place 'insert into points values (2)' "$in_place_host"
+identity=$(k -n shop get database orders-in-place -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')
+restore_id=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+k -n shop patch database orders-in-place --type merge -p "{\"spec\":{\"requests\":{\"restore\":{\"id\":\"$restore_id\",\"source\":\"orders-in-place\",\"at\":\"$restore_at\"}}}}" >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-in-place -o jsonpath='{.status.answered.restore}')" = "$restore_id" ]; do [ "$(since "$t0")" -lt 180 ] || fail "orders-in-place did not answer timestamp restore: $(k -n shop get database orders-in-place -o yaml | sed -n '/^status:/,$p')"; sleep 2; done
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')" = "$identity" ] || fail "timestamp restore changed orders-in-place's connection identity"
+t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$in_place_host" 2>/dev/null)" = 1 ]; do [ "$(since "$t0")" -lt 180 ] || fail "timestamp restore did not return to the point ($restore_at)"; sleep 3; done
+in_place 'insert into points values (3)' "$in_place_host"
+restore_lsn=$(in_place 'select pg_current_wal_lsn()' "$in_place_host")
+sleep 2
+in_place 'insert into points values (4)' "$in_place_host"
+restore_id=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+k -n shop patch database orders-in-place --type merge -p "{\"spec\":{\"requests\":{\"restore\":{\"id\":\"$restore_id\",\"source\":\"orders-in-place\",\"at\":\"$restore_lsn\"}}}}" >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-in-place -o jsonpath='{.status.answered.restore}')" = "$restore_id" ]; do [ "$(since "$t0")" -lt 180 ] || fail "orders-in-place did not answer LSN restore: $(k -n shop get database orders-in-place -o yaml | sed -n '/^status:/,$p')"; sleep 2; done
+t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$in_place_host" 2>/dev/null)" = 2 ]; do [ "$(since "$t0")" -lt 180 ] || fail "LSN restore did not return to $restore_lsn (wanted rows 1 and 3)"; sleep 3; done
+echo "  reset discarded its child-only row; in-place restore reached a timestamp and LSN, with the name, host, port and login unchanged"
+
+step "a restore in place that keeps what it replaces as a database, and the way back to it"
+# the rows are 1 and 3; 5 and 6 are written, the restore goes back to just after 5, and 6 is what the kept copy holds
+in_place 'insert into points values (5)' "$in_place_host"
+sleep 2; keep_at=$(date -u +%Y-%m-%dT%H:%M:%SZ); sleep 2
+in_place 'insert into points values (6)' "$in_place_host"
+identity=$(k -n shop get database orders-in-place -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')
+keep_id=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+k -n shop patch database orders-in-place --type merge -p "{\"spec\":{\"requests\":{\"restore\":{\"id\":\"$keep_id\",\"source\":\"orders-in-place\",\"at\":\"$keep_at\",\"preserveAs\":\"orders-in-place-before\"}}}}" >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-in-place -o jsonpath='{.status.answered.restore}')" = "$keep_id" ]; do [ "$(since "$t0")" -lt 180 ] || fail "orders-in-place did not answer the restore that keeps a copy: $(k -n shop get database orders-in-place -o yaml | sed -n '/^status:/,$p')"; sleep 2; done
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.status.repoint.state}')" = done ] || fail "the restore that keeps a copy was refused or failed: $(k -n shop get database orders-in-place -o jsonpath='{.status.message}')"
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.status.repoint.preservedAs}')" = orders-in-place-before ] || fail "the restore did not say where it kept what it replaced: $(k -n shop get database orders-in-place -o jsonpath='{.status.repoint}')"
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')" = "$identity" ] || fail "the restore that keeps a copy changed orders-in-place's connection identity"
+t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$in_place_host" 2>/dev/null)" = 3 ]; do [ "$(since "$t0")" -lt 180 ] || fail "the restore that keeps a copy did not return to $keep_at (wanted rows 1, 3 and 5)"; sleep 3; done
+kept_host=orders-in-place-before.peat-db.svc
+[ "$(k -n shop get database orders-in-place-before -o jsonpath='{.status.timeline}')" != "$(k -n shop get database orders-in-place -o jsonpath='{.status.timeline}')" ] || fail 'the kept copy names the restored timeline'
+t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$kept_host" 2>/dev/null)" = 4 ]; do [ "$(since "$t0")" -lt 180 ] || fail "the kept copy does not hold the four rows orders-in-place held when it was restored: $(in_place 'select count(*) from points' "$kept_host" 2>&1 | tail -1)"; sleep 3; done
+# the way back: the copy as it stands (the merge patch takes the moment and the name of the request before it away)
+back_id=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+k -n shop patch database orders-in-place --type merge -p "{\"spec\":{\"requests\":{\"restore\":{\"id\":\"$back_id\",\"source\":\"orders-in-place-before\",\"at\":null,\"preserveAs\":null}}}}" >/dev/null
+t0=$(date +%s); until [ "$(k -n shop get database orders-in-place -o jsonpath='{.status.answered.restore}')" = "$back_id" ]; do [ "$(since "$t0")" -lt 180 ] || fail "orders-in-place did not answer the way back: $(k -n shop get database orders-in-place -o yaml | sed -n '/^status:/,$p')"; sleep 2; done
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.status.repoint.state}')" = done ] || fail "the way back was refused or failed: $(k -n shop get database orders-in-place -o jsonpath='{.status.message}')"
+[ "$(k -n shop get database orders-in-place -o jsonpath='{.metadata.name}/{.status.host}/{.status.port}/{.status.loginSecret}')" = "$identity" ] || fail "the way back changed orders-in-place's connection identity"
+t0=$(date +%s); until [ "$(in_place 'select count(*) from points' "$in_place_host" 2>/dev/null)" = 4 ]; do [ "$(since "$t0")" -lt 180 ] || fail 'the way back did not return orders-in-place to the four rows its kept copy holds'; sleep 3; done
+[ "$(in_place 'select count(*) from points where id = 6' "$in_place_host")" = 1 ] || fail 'the row written after the restore point did not come back'
+echo "  the restore kept what it replaced as orders-in-place-before (4 rows, its own address); the way back put orders-in-place on them again, its connection details unchanged"
+
 step "a read replica: through the front door by its own name, its primary's rows, writes refused, asleep and woken"
 ro=orders-ro.peat-db.svc
 dbobj orders-ro 'replicaOf: orders'
@@ -498,7 +712,8 @@ echo "  orders-ro answered through the front door ${ro_first_s} s after it was R
 # up to the safekeepers' position at the wake)
 ro_stop() { curl -fsS -X POST "localhost:18080/db/$1/stop" >/dev/null || fail "$1 was not stopped"; t0=$(date +%s); while k -n peat-compute get pods -l "compute=$1" -o name 2>/dev/null | grep -q .; do [ "$(since "$t0")" -lt 120 ] || fail "$1 did not stop"; sleep 2; done; }
 ro_stop orders-ro
-[ "$(k -n shop get database orders-ro -o jsonpath='{.status.awake}')" = false ] || fail 'a stopped replica reads awake'
+# asleep is written by the control layer once it has seen the pods gone (its next look, half a second apart): the status is waited for, not read the moment the pods are gone
+t0=$(date +%s); until [ "$(k -n shop get database orders-ro -o jsonpath='{.status.awake}')" = false ]; do [ "$(since "$t0")" -lt 30 ] || fail 'a stopped replica reads awake 30 s after its pods were gone'; sleep 0.5; done
 shop 'insert into items values (3002)' "$shop_host"
 t0=$(date +%s)
 [ "$(shop 'select count(*) from items where id = 3002' "$ro")" = 1 ] || fail "the replica's first read after a wake does not see a row its primary wrote while it slept"
@@ -956,6 +1171,13 @@ done
 # then writes lands during the comparison
 sw_wrote=''
 for sw_try in 1 2 3 4 5 6 7 8; do
+  # the ended session can take the tunnel with it (kubectl's port-forward exits when a connection it carries is reset, seen 2026-12-11:
+  # every later try was then refused at the port), so a tunnel that has gone is opened again before the try
+  if ! kill -0 "$sw_tunnel" 2>/dev/null; then
+    k -n peat-compute port-forward "pod/$sw_pod" 25433:5432 >>"$work/tunnel-sw.log" 2>&1 &
+    pids+=($!); sw_tunnel=$!
+    tunnel_up 25433
+  fi
   if psql "host=127.0.0.1 port=25433 user=app dbname=app sslmode=disable connect_timeout=10" -XAtq -v ON_ERROR_STOP=1 -c 'insert into w values (1) on conflict do nothing' 2>>"$work/tunnel-sw.log"; then sw_wrote=$sw_try; break; fi
   sleep 0.3
 done
@@ -1015,13 +1237,38 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
   k get platform peat -o jsonpath='{range .status.pieces[*]}  {.kind} {.name} {.release}{"\n"}{end}'
   # a database woken after the upgrade runs the new compute image (the control layer and the gateways rolled: their tunnels start again)
   retunnel control 18080; retunnel front 15432
-  curl -fsS -X POST localhost:18080/db/upg/stop >/dev/null || fail 'upg was not stopped'
+  # a stale compute is rolled as soon as the platform sees it (computes.rollover.staleAfter is 0s), so upg's compute may be under its rollover onto the new image now,
+  # and a stop asked meanwhile is refused (409) until the rollover ends: it is asked again
+  t0=$(date +%s); until curl -fsS -X POST localhost:18080/db/upg/stop >/dev/null 2>&1; do [ "$(since "$t0")" -lt 300 ] || fail 'upg was not stopped'; sleep 3; done
   t0=$(date +%s); while k -n peat-compute get pods -l compute=upg -o name 2>/dev/null | grep -q .; do [ "$(since "$t0")" -lt 120 ] || fail 'upg did not go to sleep'; sleep 2; done
   # the first start on the new compute image may pull it first
   t0=$(date +%s); until upg 'select 1' >/dev/null 2>&1; do [ "$(since "$t0")" -lt 240 ] || fail 'upg did not wake after the upgrade'; sleep 3; done
   woke_on=$(k -n peat-compute get pods -l compute=upg -o jsonpath='{.items[0].spec.containers[0].image}')
   [ "$woke_on" = "$compute19" ] || fail "upg woke on $woke_on, not the new compute image $compute19"
   echo "  the upgrade took $upgrade_s s; $acked inserts acknowledged, none missing ($stored stored); the longest gaps: a reader's $max_gap s, a writer's $max_write_gap s; upg woke on the new compute image"
+
+  step "the guards after the upgrade, judged by the API server: the control layer's account may put a compute back to the release before, and to no other image"
+  # A rollover an upgrade came in the middle of is put back by the control layer, to the template the Deployment had: the image of the release before.
+  # The policy named only the new release's images once the upgrade had finished, and refused it (HTTP 422); it names the last upgrade's two ends now.
+  from_compute=$(k get platform peat -o jsonpath="{.status.upgrade.fromImages.compute['19']}")
+  [ -n "$from_compute" ] && [ "$from_compute" != "$compute19" ] || fail "the finished upgrade does not record the release before's compute image (read \"$from_compute\", the new one is $compute19)"
+  k -n peat-compute apply -f - >/dev/null <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: guard-probe-upgrade }
+spec:
+  replicas: 0
+  selector: { matchLabels: { app: guard-probe-upgrade } }
+  template:
+    metadata: { labels: { app: guard-probe-upgrade } }
+    spec: { automountServiceAccountToken: false, containers: [ { name: compute, image: "$compute19" } ] }
+EOF
+  k "${as_control[@]}" -n peat-compute patch deployment guard-probe-upgrade --type json -p "[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/image\",\"value\":\"$from_compute\"}]" --dry-run=server >/dev/null || fail "the control layer's account was refused a compute Deployment's image put back to the release before ($from_compute)"
+  echo "  allowed: the compute image of the release before ($from_compute)"
+  if out=$(k "${as_control[@]}" -n peat-compute patch deployment guard-probe-upgrade --type json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"docker.io/library/busybox:1.36"}]' --dry-run=server 2>&1); then fail 'the control layer was allowed a compute Deployment of an image the guard does not name after the upgrade'; fi
+  grep -q "only of the platform's compute images" <<< "$out" || fail "refused for another reason than the compute images: $out"
+  echo "  refused: an image of neither release"
+  k -n peat-compute delete deployment guard-probe-upgrade --wait=false >/dev/null
 fi
 
 echo "== the Platform deleted: the platform keeps running as it is; only the operator's own way out to the store goes"

@@ -5,7 +5,8 @@ import { durationMs } from '../api/schema'
 import { ok, type Kube } from '../kube'
 import type { Resolved } from './platform'
 import type { Storage } from './storage'
-import { RELEASE_ANNOTATION } from './render'
+import { RELEASE_ANNOTATION, safekeeperPlacement } from './render'
+import { placementDiffers, placementPatch, withUploadLimits } from '../storage-spec'
 import { nextPhase, overdue, pageserverOf, settingsOf, type Phase, type UpgradeState } from './upgrade'
 
 export interface StepWork { state: UpgradeState; message: string }
@@ -20,8 +21,44 @@ export function piecesOf(step: string): string[] {
 
 const imageOf = (o: any): string => String(o?.spec?.template?.spec?.containers?.[0]?.image ?? o?.spec?.containers?.[0]?.image ?? '')
 const deploymentDone = (o: any, image: string) => o && imageOf(o) === image && (o.status?.observedGeneration ?? 0) >= (o.metadata?.generation ?? 0) && (o.status?.updatedReplicas ?? 0) >= (o.spec?.replicas ?? 1) && (o.status?.readyReplicas ?? 0) >= (o.spec?.replicas ?? 1) && (o.status?.replicas ?? 0) <= (o.spec?.replicas ?? 1)
-const statefulSetDone = (o: any, image: string) => o && imageOf(o) === image && (o.status?.readyReplicas ?? 0) >= (o.spec?.replicas ?? 1) && (!o.status?.updateRevision || o.status.updateRevision === o.status.currentRevision)
-const podReady = (p: any) => !!p?.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')
+// its controller has seen the template applied (until then its status is the old template's, and reads done), and every pod is of it and ready
+const statefulSetDone = (o: any, image: string) => o && imageOf(o) === image && (o.status?.observedGeneration ?? 0) >= (o.metadata?.generation ?? 0) && (o.status?.updatedReplicas ?? 0) >= (o.spec?.replicas ?? 1) && (o.status?.readyReplicas ?? 0) >= (o.spec?.replicas ?? 1) && (!o.status?.updateRevision || o.status.updateRevision === o.status.currentRevision)
+export const podReady = (p: any) => !!p?.status?.conditions?.some((c: any) => c.type === 'Ready' && c.status === 'True')
+
+/** The machine a safekeeper's StatefulSet is pinned to. */
+const pinnedTo = (sts: any): string => String(sts?.spec?.template?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? '')
+/** The patch that gives a safekeeper's StatefulSet the upload limits the Platform says (objectStore.uploads); none when it has them. */
+const safekeeperUploadOps = (r: Resolved, sts: any): object[] => {
+  const args = sts?.spec?.template?.spec?.containers?.[0]?.args as unknown
+  const script = Array.isArray(args) && typeof args[0] === 'string' ? args[0] : ''
+  const want = withUploadLimits(script, r.store.uploads)
+  return want === script ? [] : [{ op: 'replace', path: '/spec/template/spec/containers/0/args/0', value: want }]
+}
+/**
+ * Whether a safekeeper's StatefulSet no longer carries what the Platform says of it: where it may run (a changed machine label or taint) or
+ * the limits on its uploads. Its step changes it.
+ */
+export const safekeeperOutdated = (r: Resolved, sts: any): boolean => placementDiffers(sts?.spec?.template?.spec, safekeeperPlacement(r, pinnedTo(sts))) || safekeeperUploadOps(r, sts).length > 0
+/** The patch that gives a safekeeper's StatefulSet the placement and the upload limits the Platform says, its machine pin kept; none when it has them. */
+export const safekeeperOps = (r: Resolved, sts: any): object[] => [...placementOps(r, sts), ...safekeeperUploadOps(r, sts)]
+/** Only the placement part of those (the machine must carry it before a serving member is given it). */
+const placementOps = (r: Resolved, sts: any): object[] => placementPatch(sts?.spec?.template?.spec, safekeeperPlacement(r, pinnedTo(sts)), pinnedTo(sts) || undefined)
+
+/**
+ * What a safekeeper's own machine lacks of the placement its step is about to give it, said for a person; null when the machine carries
+ * every label the new nodeSelector asks for (taints are the Platform's to tolerate, and are not read). The pod is pinned to that machine,
+ * so a pod made again from a template whose selector the machine does not satisfy is Pending, and the member that was serving is down.
+ */
+async function machineLacks(k: Kube, r: Resolved, sts: any): Promise<string | null> {
+  const node = pinnedTo(sts)
+  if (!node) return null
+  const m = await k.request('GET', `/api/v1/nodes/${node}`)
+  if (m.status === 404) return `its machine ${node} is not in the cluster, so its pod would not be restarted onto the new placement`
+  if (m.status !== 200) return `its machine ${node} could not be read (${m.status})`
+  const labels = (m.json?.metadata?.labels ?? {}) as Record<string, string>
+  const lacking = Object.entries(safekeeperPlacement(r, node).nodeSelector).filter(([key, value]) => labels[key] !== value).map(([key, value]) => `${key}=${value}`)
+  return lacking.length ? `its machine ${node} does not carry ${lacking.join(', ')}, which its new placement selects: its pod is not restarted until the machine does (label it, or set the placement back)` : null
+}
 
 export async function runStep(k: Kube, r: Resolved, storage: Storage, u: UpgradeState, now: Date, notReady: string[]): Promise<StepWork> {
   const step = u.step!
@@ -118,9 +155,18 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
     if (step.startsWith('safekeeper-w')) {
       const path = `/apis/apps/v1/namespaces/${ns}/statefulsets/${step}`
       const live = ok(await k.request('GET', path), `read ${step}`).json
+      // a placement its machine cannot satisfy is not given: it would restart a serving member onto a template its pod cannot be placed
+      // from, down until a person labels the machine. The step waits, bounded like every wait (the image waits with it: one patch, one restart)
+      const placement = safekeeperOps(r, live)
+      if (placementOps(r, live).length) {
+        const lacks = await machineLacks(k, r, live)
+        if (lacks) return wait(lacks)
+      }
+      // and where it may run (and the limits on its uploads): a changed machine label or taint reaches a safekeeper here, in its own step, as any other piece's settings do
       const ops = [
         ...((live.spec.template.spec.containers ?? []) as any[]).map((_: unknown, i: number) => ({ op: 'replace', path: `/spec/template/spec/containers/${i}/image`, value: target.storage })),
         ...((live.spec.template.spec.initContainers ?? []) as any[]).map((_: unknown, i: number) => ({ op: 'replace', path: `/spec/template/spec/initContainers/${i}/image`, value: target.storage })),
+        ...placement,
       ]
       ok(await k.request('PATCH', path, ops, 'application/json-patch+json'), `move ${step}`)
       // its release stamp too, so the status reads the release it now runs

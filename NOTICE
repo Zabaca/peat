@@ -9,3 +9,9 @@ patches 0001 and 0003 of https://github.com/matisiekpl/neond (patches/neon/), li
 License 2.0, the same licence as this repository: the retry of a sub-compaction job that L0 compaction
 preempted, and the dropping of a key's history below its base image. The tests that come with patch 0003 are
 from the same source; the tests of the retry are Peat's.
+
+The Postgres 19 compute image carries pgvector (https://github.com/pgvector/pgvector), built from its release by
+.github/peat/pgvector.sh with Neon's patch for its index builds (compute/patches/pgvector_v1.0.0.patch is that patch
+ported to pgvector 1.0.0 from compute/patches/pgvector_v0.8.7.patch, Neon's for 0.8.x). pgvector is under
+the PostgreSQL licence; its licence file is in the image at /usr/share/doc/pgvector/LICENSE and its version is in
+/usr/share/doc/peat/PROVENANCE.

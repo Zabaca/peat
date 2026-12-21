@@ -8,15 +8,19 @@
 //   peat make <db> [--pg 18|19]                            a new empty database (the platform's default version when none is named)
 //   peat branch <from> <db>                                a copy-on-write branch of <from> as it is now
 //   peat restore <from> <db> --at <time | log position>    <from> as it was at a moment, as a new database (<from> is untouched)
+//   peat restore <db> --in-place --at <time | log position> [--keep-as <name>] --yes   the existing database back to a moment of its own history (what was written after it is discarded, unless --keep-as keeps it as a database of that name)
+//   peat restore <db> --in-place --from <copy> [--at <time | log position>] --yes      the way back: the database put to a copy that an earlier --keep-as kept, as it stands or at a moment of its history
+//   peat reset <db> --parent --yes                         a child put back to its parent's current state (what was written to the child is discarded)
 //   peat replica <of> <db>                                 a read replica of <of>
 //   peat stop <db>                                         put it to sleep now (the next connection wakes it)
+//   peat rollover <db> [--unlogged]                        replace its running compute by a warm one now, at any hour (no restart: the cache is carried, only a moment's writes wait); --unlogged goes ahead with unlogged tables that hold rows, which come up empty
 //   peat resize <db> --memory <size> [--request <size>]    the memory its compute may use (and asks for): a running compute takes it without a restart
 //   peat resize <db> --min <size> --max <size>             its size left to its use, between the two (it grows under load and shrinks when quiet)
 //   peat close <db> | peat open <db>                       refuse every connection until it is opened
 //   peat move <db> --pg <version> [--rehearse | --verify counts|full]  move it to a newer Postgres version under its own name, address and login (a rehearsal copies and compares every row, and switches nothing; --verify full has the move compare every row too)
 //   peat move <db> --retry | --back                        try a failed move again; go back to the last move's version while its old copy is kept
 //   peat delete <db> --yes                                 delete it: its compute at once, its data after the platform's hold
-//   peat url <db>                                          its connection URL (from its login Secret)
+//   peat url <db> [--pooled]                               its connection URL (from its login Secret); --pooled: the pooled address's (no state between transactions)
 //   peat ca [<db>]                                         the authority's certificate, for sslmode=verify-full (the one <db>'s status names)
 //   peat status                                            the platform: its phase, its release, every piece
 //   peat retry [<platform>]                                go on with a halted upgrade from the step that halted
@@ -25,6 +29,7 @@
 // one holds that name), --kubeconfig (a list joined by ':' is read as kubectl reads it), --context, --no-wait, --timeout <seconds> (180).
 import { API_VERSION } from '../api/v1alpha1'
 import { DB_NAME } from '../databases'
+import { UNLOGGED_WORD } from '../rollover'
 import { fromKubeconfig, ok, type Kube } from '../kube'
 
 export interface Out { line(s: string): void }
@@ -58,8 +63,8 @@ export function parsePg(v: string | undefined): 18 | 19 {
  */
 export function parseArgs(argv: string[]): { words: string[]; opts: Record<string, string | true> } {
   const words: string[] = [], opts: Record<string, string | true> = {}
-  const takes = new Set(['n', 'namespace', 'kubeconfig', 'context', 'timeout', 'pg', 'at', 'verify', 'memory', 'request', 'min', 'max'])
-  const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'help', 'h'])
+  const takes = new Set(['n', 'namespace', 'kubeconfig', 'context', 'timeout', 'pg', 'at', 'verify', 'memory', 'request', 'min', 'max', 'from', 'keep-as'])
+  const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'unlogged', 'pooled', 'in-place', 'parent', 'help', 'h'])
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
     // -n<value> run together, as kubectl takes it
@@ -78,6 +83,8 @@ export function parseArgs(argv: string[]): { words: string[]; opts: Record<strin
   return { words, opts }
 }
 
+/** How long after the operator's last check (`status.checkedAt`, moved every minute) a status is said to be old. */
+const STALE_STATUS_MS = 180_000
 const dbPath = (ns: string, name?: string) => `/apis/${API_VERSION}/namespaces/${ns}/databases${name ? `/${name}` : ''}`
 
 /**
@@ -121,6 +128,9 @@ const describe = (o: any): string => {
     ...(o.spec?.parent ? [`  made from ${o.spec.parent}${o.spec.at ? ` at ${o.spec.at}` : ''}`] : []),
     ...(o.spec?.replicaOf ? [`  a replica of ${o.spec.replicaOf}`] : []),
     ...(s.message ? [`  ${s.message}`] : []),
+    // what an awake database runs in, and what becomes of it when it needs more than the step's top
+    ...(s.awake && s.step?.top ? [`  memory step ${s.step.bottom} to ${s.step.top}: buffer ${s.step.sharedBuffers}, ${s.step.maxConnections} connections${s.memory?.limit ? `; its memory now ${s.memory.limit}` : ''}`] : []),
+    ...(s.awake && s.step?.next ? [`  ${s.step.next}`] : []),
     ...(s.move?.state ? [`  ${s.move.rehearsal ? 'rehearsal' : 'move'} to Postgres ${s.move.to}: ${s.move.state}${s.move.seconds ? ` (copied in ${s.move.seconds} s)` : ''}${s.move.oldDatabase && s.move.state === 'done' ? `; the old copy ${s.move.oldDatabase} is kept until ${s.move.deleteOldAfter}` : ''}`] : []),
   ].join('\n')
 }
@@ -132,7 +142,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
   try { parsed = parseArgs(argv) } catch (e) { out.line(String((e as Error).message)); return 2 }
   const { words, opts } = parsed
   const [verb, a, b] = words
-  const usage = () => { out.line('usage: peat <list|show|make|branch|restore|replica|stop|close|open|move|delete|url|ca|status|retry> ... (peat help)'); return 2 }
+  const usage = () => { out.line('usage: peat <list|show|make|branch|restore|reset|replica|stop|rollover|close|open|move|delete|url|ca|status|retry> ... (peat help)'); return 2 }
   if (verb === 'help' || opts['help'] || opts['h']) { for (const l of HELP) out.line(l); return 0 }
   if (!verb) return usage()
   const timeoutS = Number(opts['timeout'] ?? 180)
@@ -176,9 +186,49 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         return await make(checkName(b), verb === 'branch' ? { parent: a } : { replicaOf: a }, parent.metadata.namespace, verb === 'branch' ? `making a branch of ${a}` : `making a replica of ${a}`)
       }
       case 'restore': {
+        if (opts['in-place']) {
+          if (b) throw new Refused('peat restore <db> --in-place --at <time | log position> [--keep-as <name>] --yes   (or --from <kept copy> [--at ...] to go back to a copy an earlier restore kept)')
+          const target = await find(checkName(a))
+          // --from names a copy an earlier restore of this database kept (--keep-as): it is restored as it stands, or at a moment of its history
+          const from = opts['from'] === undefined ? undefined : checkName(typeof opts['from'] === 'string' ? opts['from'] : undefined, 'the copy named by --from')
+          const keepAs = opts['keep-as'] === undefined ? undefined : checkName(typeof opts['keep-as'] === 'string' ? opts['keep-as'] : undefined, 'the name given to --keep-as')
+          if (keepAs === a) throw new Refused(`--keep-as ${keepAs} is the database's own name: name the copy of what the restore replaces something else`)
+          const at = from && opts['at'] === undefined ? undefined : parseAt(typeof opts['at'] === 'string' ? opts['at'] : undefined, (deps.now ?? Date.now)())
+          const to = at ?? `${from} as it stands`
+          // it discards data from the owner's view, as a delete does: asked for the same way, saying what is kept
+          if (!opts['yes']) {
+            out.line(`restoring ${target.metadata.namespace}/${a}${where} in place puts it back to ${to} and discards what was written to it since: ${keepAs
+              ? `what it holds now is kept as a new database, ${keepAs}, asleep (peat restore ${a} --in-place --from ${keepAs} --yes brings it back; peat delete ${keepAs} --yes when it is not wanted)`
+              : `those writes stay in storage, but no peat command reaches them again (add --keep-as <name> to keep them as a database that a later restore --from <name> brings back; peat restore ${from ?? a} <new name> --at ${at ?? '<moment>'} makes the same moment a new database and leaves this one as it is)`}: add --yes`)
+            return 1
+          }
+          const request = new Date((deps.now ?? Date.now)()).toISOString()
+          // a merge patch keeps the fields of the request before it that this one leaves out (an earlier moment, an earlier name): null takes them away
+          await patch(target, { spec: { requests: { restore: { id: request, source: from ?? target.metadata.name, at: at ?? null, preserveAs: keepAs ?? null } } } })
+          if (!wait) { out.line(`${target.metadata.namespace}/${target.metadata.name}${where}: restore asked; peat show ${a} follows it`); return 0 }
+          const x = await waitFor(k, target.metadata.namespace, target.metadata.name, (y) => y.status?.answered?.restore === request, { ...w, timeoutS: Math.max(w.timeoutS, 1800), what: 'restored' })
+          const result = x.status?.repoint ?? {}
+          out.line(`${target.metadata.namespace}/${target.metadata.name}${where}: ${result.state === 'done' ? `restored to ${to}${result.preservedAs ? `; what it replaced is kept as ${result.preservedAs} (peat restore ${a} --in-place --from ${result.preservedAs} --yes goes back)` : keepAs ? `; no copy was made, ${keepAs} was taken before the switch ended (the timeline it left is held as a reset's is)` : ''}` : `restore refused: ${result.message ?? x.status?.message ?? ''}`}`)
+          return result.state === 'done' ? 0 : 1
+        }
+        // a new database discards nothing: these two belong to the restore in place
+        if (opts['from'] !== undefined || opts['keep-as'] !== undefined) throw new Refused('--from and --keep-as are for peat restore <db> --in-place')
         const parent = await find(checkName(a, 'the parent'))
         const at = parseAt(typeof opts['at'] === 'string' ? opts['at'] : undefined, (deps.now ?? Date.now)())
         return await make(checkName(b), { parent: a, at }, parent.metadata.namespace, `making ${a} as it was at ${at}, as a new database`)
+      }
+      case 'reset': {
+        if (!opts['parent']) throw new Refused('peat reset <db> --parent --yes resets a child to its parent\'s current state')
+        const target = await find(checkName(a))
+        // it discards data from the owner's view, as a delete does: asked for the same way, saying what is kept and for how long
+        if (!opts['yes']) { out.line(`resetting ${target.metadata.namespace}/${a}${where} puts it back to the current state of its parent${target.spec?.parent ? ` ${target.spec.parent}` : ''} and discards what was written to ${a} itself: what it holds now is kept in storage for the platform's delete hold (7 days unless the platform sets another), then removed: add --yes`); return 1 }
+        const request = new Date((deps.now ?? Date.now)()).toISOString()
+        await patch(target, { spec: { requests: { reset: request } } })
+        if (!wait) { out.line(`${target.metadata.namespace}/${target.metadata.name}${where}: reset asked; peat show ${a} follows it`); return 0 }
+        const x = await waitFor(k, target.metadata.namespace, target.metadata.name, (y) => y.status?.answered?.reset === request, { ...w, timeoutS: Math.max(w.timeoutS, 1800), what: 'reset' })
+        const result = x.status?.repoint ?? {}
+        out.line(`${target.metadata.namespace}/${target.metadata.name}${where}: ${result.state === 'done' ? `reset from its parent ${result.source}` : `reset refused: ${result.message ?? x.status?.message ?? ''}`}`)
+        return result.state === 'done' ? 0 : 1
       }
       case 'stop': {
         const o = await find(checkName(a))
@@ -190,6 +240,29 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         const x = wait ? await waitFor(k, o.metadata.namespace, o.metadata.name, (y) => y.status?.answered?.stop === request && (y.status?.awake === false || woke(y)), { ...w, what: 'asleep' }) : null
         out.line(`${o.metadata.namespace}/${o.metadata.name}: ${x && woke(x) ? 'stopped, then woken again by a connection' : 'asleep; the next connection wakes it'}`)
         return 0
+      }
+      case 'rollover': {
+        const o = await find(checkName(a))
+        // a database with unlogged tables that hold rows is rolled only with --unlogged: their rows are in no log and come up empty (the control layer says so when it does not go ahead)
+        const request = `${new Date((deps.now ?? Date.now)()).toISOString()}${opts['unlogged'] ? UNLOGGED_WORD : ''}`
+        await patch(o, { spec: { requests: { rollover: request } } })
+        out.line(`${o.metadata.namespace}/${o.metadata.name}: asked for a rollover`)
+        if (!wait) return 0
+        // answered once it starts; then read until it ends (done, put back or put off), what it says on the way
+        const until = Date.now() + w.timeoutS * 1000
+        let last = ''
+        for (;;) {
+          const r = await k.request('GET', dbPath(o.metadata.namespace, o.metadata.name))
+          const x = r.status === 200 ? r.json : null
+          const ro = x?.status?.rollover
+          const mine = x?.status?.answered?.rollover === request
+          const msg = ro?.message ?? ''
+          if (msg && msg !== last && (mine || ro?.phase === 'waiting' || ro?.phase === 'stopped')) { out.line(`  ${msg}`); last = msg }
+          if (mine && ro?.phase === 'done') { out.line(`${o.metadata.namespace}/${o.metadata.name}: rolled over${ro.gapMs !== undefined ? `; writes waited about ${Math.round(ro.gapMs / 100) / 10} s` : ''}${ro.sessionsCut !== undefined ? `; ${ro.sessionsCut} session(s) were open` : ''}`); return 0 }
+          if (mine && (ro?.phase === 'failed' || ro?.phase === 'waiting')) throw new Refused(`${o.metadata.name}: the rollover did not happen: ${ro.message}${/was stopped|asked to stop/.test(String(ro.message)) ? '' : '; the compute it has serves as before'}`)
+          if (Date.now() > until) throw new Refused(`${o.metadata.name}: no rollover in ${w.timeoutS} s${msg ? `: ${msg}` : ''}`)
+          await new Promise((res) => setTimeout(res, w.everyMs))
+        }
       }
       case 'resize': {
         const o = await find(checkName(a))
@@ -294,7 +367,10 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         const secret = o.status?.loginSecret
         if (!secret) throw new Refused(`${a} has no login yet: ${o.status?.message ?? 'it is being made'}`)
         const s = ok(await k.request('GET', `/api/v1/namespaces/${o.metadata.namespace}/secrets/${secret}`), `read ${secret}`).json
-        out.line(Buffer.from(String(s.data?.url ?? ''), 'base64').toString())
+        const field = opts['pooled'] ? 'pooledUrl' : 'url'
+        const url = Buffer.from(String(s.data?.[field] ?? ''), 'base64').toString()
+        if (!url && opts['pooled']) throw new Refused(`${a}'s login has no pooled address: the platform offers none (gateways.pooler.enabled is false, or its certificates come from an issuer and keys.caSecret does not give the issuer's certificate), or the login is not yet updated`)
+        out.line(url)
         return 0
       }
       case 'ca': {
@@ -314,6 +390,9 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
           const s = p.status ?? {}
           out.line(`${p.metadata.name}: ${s.phase ?? 'not read yet'}, release ${p.spec?.release}${s.release && s.release !== p.spec?.release ? ` (running ${s.release})` : ''}; survives ${s.survives ?? '?'}`)
           if (s.message) out.line(`  ${s.message}`)
+          // a status the operator no longer writes is the last it wrote: a pass that ends moves this time within a minute
+          const quiet = Date.now() - Date.parse(String(s.checkedAt ?? ''))
+          if (Number.isFinite(quiet) && quiet > STALE_STATUS_MS) out.line(`  last checked ${s.checkedAt} (${Math.round(quiet / 60_000)} min ago): no pass of the operator has ended since: it is not running, cannot reach the cluster, or its passes keep failing (its log says which), so what is said here is what it last wrote`)
           for (const x of (s.pieces ?? []) as any[]) out.line(`  ${x.kind} ${x.namespace}/${x.name}: ${x.ready ? 'ready' : 'not ready'}, ${x.release}${x.message ? ` (${x.message})` : ''}`)
           if (s.upgrade?.halted) out.line(`  halted at ${s.upgrade.halted.step}: ${s.upgrade.halted.reason} (peat retry goes on; setting the earlier release back takes back what moved)`)
         }
@@ -341,8 +420,8 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
 /** `peat help`: the commands and options, as the header of this file gives them. */
 const HELP = [
   'peat: a platform\'s databases, through your own Kubernetes login',
-  '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>',
-  '  peat replica <of> <db>', '  peat stop <db>', '  peat resize <db> --memory <size> [--request <size>] | --min <size> --max <size>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
+  '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>', '  peat restore <db> --in-place --at <time | log position> [--keep-as <name>] --yes', '  peat restore <db> --in-place --from <kept copy> [--at <time | log position>] --yes', '  peat reset <db> --parent --yes',
+  '  peat replica <of> <db>', '  peat stop <db>', '  peat rollover <db> [--unlogged]', '  peat resize <db> --memory <size> [--request <size>] | --min <size> --max <size>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
   'options: -n/--namespace (default: the kubeconfig context\'s), -A (look a database up in every namespace), --kubeconfig, --context, --no-wait, --timeout <seconds>',
 ]
 

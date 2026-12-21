@@ -1,5 +1,6 @@
 # Peat's storage image: the four storage programs (storage broker, storage controller,
-# safekeeper, pageserver) and the storage controller's copy tool (storcon_records), built
+# safekeeper, pageserver), the storage controller's copy tool (storcon_records) and Neon's
+# storage scrubber (storage_scrubber, which checks a bucket's metadata), built
 # with the default features (no test-only HTTP API), and
 # the part of Postgres 18 and of Postgres 19 the pageserver runs itself (initdb for new
 # timelines, postgres for WAL redo, with their libraries and data files) at /usr/local/v18
@@ -13,14 +14,16 @@ LABEL org.opencontainers.image.source="https://github.com/Zabaca/peat" \
       org.opencontainers.image.description="Peat's storage broker, storage controller, safekeeper and pageserver, with Postgres 18 and 19 for the pageserver. A fork of Neon's code; not affiliated with or endorsed by Neon or Databricks." \
       org.opencontainers.image.licenses="Apache-2.0 AND PostgreSQL" \
       org.opencontainers.image.revision="${REVISION}"
-RUN apt-get update \
+# apt-get update is tried again when it fails: Ubuntu's mirrors serve index files of the
+# wrong size while they sync, which is over in minutes (.github/peat/apt-update.sh, for a build).
+RUN n=0; until apt-get update; do n=$((n+1)); [ "$n" -lt 6 ] || exit 1; sleep 30; done \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl libcurl4t64 libicu74 libldap2 libgssapi-krb5-2 liblz4-1 \
       libreadline8t64 libseccomp2 libssl3t64 libxml2 libzstd1 zlib1g \
  && rm -rf /var/lib/apt/lists/* \
  && userdel --remove ubuntu \
  && useradd --uid 1000 --home-dir /data --create-home peat
-COPY bin/storage_broker bin/storage_controller bin/storcon_records bin/safekeeper bin/pageserver /usr/local/bin/
+COPY bin/storage_broker bin/storage_controller bin/storcon_records bin/storage_scrubber bin/safekeeper bin/pageserver /usr/local/bin/
 COPY pg/v18/bin/initdb pg/v18/bin/postgres /usr/local/v18/bin/
 COPY pg/v18/lib /usr/local/v18/lib
 COPY pg/v18/share /usr/local/v18/share

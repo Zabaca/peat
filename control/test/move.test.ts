@@ -70,11 +70,28 @@ describe('the temporary role', () => {
 describe('the door', () => {
   test('the sessions that got in after it shut are every client but the compute\'s own and the move\'s; ending them waits for each to go', () => {
     for (const sql of [outsideSessionsSql('peat_move_ab12'), endOutsideSessionsSql('peat_move_ab12')]) {
-      expect(sql).toContain("backend_type = 'client backend' and pid <> pg_backend_pid() and usename is distinct from 'cloud_admin' and usename is distinct from 'peat_move_ab12'")
+      expect(sql).toContain("backend_type = 'client backend' and pid <> pg_backend_pid() and usename is distinct from 'cloud_admin' and usename is distinct from 'peat_move_ab12' and not (")
     }
     expect(endOutsideSessionsSql('')).toContain('pg_terminate_backend(pid, 5000)')
     // who, never what it runs
     expect(outsideSessionsSql('')).not.toContain('query')
+  })
+  // A backend still logging in is listed with no user and no database (seen as "- on -" in a failed move, 2026-12-14, when the compute's own
+  // readiness probe, which connects every second, was the one). The SQL is pinned here as text; its rows were checked on a real Postgres
+  // (a table shaped like pg_stat_activity, one row for each case below), as the move's text reads them.
+  test('only a backend still connecting from the compute\'s own loopback or socket is left out; one connecting from anywhere else, and any session with a user, is counted', () => {
+    for (const sql of [outsideSessionsSql('peat_move_ab12'), endOutsideSessionsSql('peat_move_ab12')]) {
+      // left out: no user yet, and an address that is the pod's own (127/8, ::1) or none (a socket in the pod)
+      expect(sql).toContain("and not (usename is null and (client_addr is null or client_addr <<= '127.0.0.0/8'::inet or client_addr <<= '::1/128'::inet))")
+      // the exclusion is only ever of a backend with no user: nothing excludes by address alone, so a login from loopback (a kubectl port-forward) is counted
+      expect(sql.match(/client_addr/g)).toHaveLength(3)
+      expect(sql.replace(/and not \(usename is null and \(.*\)\)/, '')).not.toContain('client_addr')
+      // and no other way of being left out: not by application_name (set only after the login), not by the query
+      expect(sql).not.toContain('application_name')
+    }
+    // the same rows are read by both statements: the sessions looked for are the ones ended
+    const where = (s: string) => s.slice(s.indexOf('from pg_stat_activity'))
+    expect(where(outsideSessionsSql('r')).replace(/ order by 1;\n$/, ';\n')).toBe(where(endOutsideSessionsSql('r')))
   })
   test('a client that came, wrote one row and left during the comparison is seen in the write counts; reads and an unchanged count are not', () => {
     expect(WRITES_SQL).toContain('tup_inserted + tup_updated + tup_deleted')

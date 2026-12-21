@@ -3246,6 +3246,9 @@ def test_storage_controller_leadership_transfer_during_split(
         assert leader["address"] == f"http://127.0.0.1:{storage_controller_2_port}/"
 
     env.storage_controller.wait_until_ready()
+    # Peat: the new leader may still be reconciling the shards of the split it aborted, and the
+    # consistency check refuses (and logs an error) while any shard is being reconciled.
+    env.storage_controller.reconcile_until_idle()
     env.storage_controller.consistency_check()
 
     # Check that the stepped down instance forwards requests

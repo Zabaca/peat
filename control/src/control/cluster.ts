@@ -2,16 +2,17 @@
 import { readFileSync } from 'node:fs'
 import { createPrivateKey, createPublicKey, randomBytes, sign as edSign, verify as edVerify } from 'node:crypto'
 import { NS, PS_SUFFIX, SK_MAX_ID, SK_SUFFIX, STORCON } from './config'
+import { isTenantToken, tokenClaims } from '../lfc'
 
 // ---- Kubernetes, as the pod sees it
 export const API = `https://${process.env['KUBERNETES_SERVICE_HOST'] ?? 'kubernetes.default.svc'}:${process.env['KUBERNETES_SERVICE_PORT'] ?? '443'}`
 export const SA = '/var/run/secrets/kubernetes.io/serviceaccount'
-export const kube = async (method: string, path: string, body?: unknown, contentType = 'application/json'): Promise<{ status: number; json: any }> => {
+const send = async (method: string, path: string, body: unknown, contentType: string, accept?: string): Promise<{ status: number; json: any }> => {
   const token = readFileSync(`${SA}/token`, 'utf8').trim()
   const ca = readFileSync(`${SA}/ca.crt`, 'utf8')
   const r = await fetch(`${API}${path}`, {
     method,
-    headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { 'content-type': contentType } : {}) },
+    headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { 'content-type': contentType } : {}), ...(accept ? { accept } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(15_000),
     tls: { ca },
@@ -20,6 +21,9 @@ export const kube = async (method: string, path: string, body?: unknown, content
   // an API group the cluster does not have (cert-manager's, when none is installed) answers 404 in plain text
   return { status: r.status, json: text ? safeJson(text) : {} }
 }
+export const kube = (method: string, path: string, body?: unknown, contentType = 'application/json'): Promise<{ status: number; json: any }> => send(method, path, body, contentType)
+/** A list of objects as the API server's metadata listing gives it: every item's name, labels and versions, and none of its data (a list of Secrets with their data could be hundreds of MiB). */
+export const kubeMetadata = (path: string): Promise<{ status: number; json: any }> => send('GET', path, undefined, 'application/json', 'application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1')
 /**
  * What a machine's kubelet says its pods hold: `GET /stats/summary` on the kubelet's own port. The kubelet's certificate is its own,
  * signed by no authority this pod knows, so it is not checked, and whoever answers at that address sees the token sent. So the token
@@ -92,6 +96,10 @@ export const hookTokenOk = (header: string | null): boolean => {
   } catch { return false }
 }
 
+/** Whether a bearer header is a token this layer signed for `tenant` (scope `tenant`): the one a compute holds for its own storage. Refuses when there is no key to check against. */
+export const tenantTokenOk = (header: string | null, tenant: string): boolean =>
+  !!verifyKey && isTenantToken(tokenClaims(header, (signed, sig) => edVerify(null, Buffer.from(signed), verifyKey!, sig)), tenant)
+
 // ---- Neon's storage controller and pageserver
 export const storcon = async (method: string, path: string, body?: unknown, timeoutMs = 60_000) => {
   const r = await fetch(`${STORCON}${path}`, { method, headers: { ...scoped(path.startsWith('/control/') || path.startsWith('/debug/') ? 'admin' : 'pageserverapi'), ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) })
@@ -105,6 +113,32 @@ export const pageserverHost = (nodeId: number) => `pageserver-w${nodeId}-0${PS_S
 export async function attachedNode(tenant: string): Promise<number> {
   const r = ok(await storcon('GET', `/control/v1/tenant/${tenant}`), 'describe tenant')
   return r.json.shards[0].node_attached as number
+}
+
+/** A pageserver's answer about a tenant is waited for as long as the pageserver itself waits for the tenant to activate (5 s, `ACTIVE_TENANT_TIMEOUT` of its status handler) and a moment more: a shorter wait read a node that was still activating as not serving. */
+export const OBSERVE_WAIT_MS = 5500
+/**
+ * The pageserver a compute should be pointed at now: the one that SERVES the tenant. `attachedNode` is the storage controller's intent, and in a live migration that is the destination, which may not
+ * serve the tenant yet (it is still downloading). A compute started or promoted against it would wait on a pageserver that answers nothing. So each node the controller names for the tenant (the intended
+ * one first, then its secondaries) is asked at once whether it holds the tenant active and attached (the tenant's status answers only for an attached shard, and says its state). The intended node's answer
+ * is waited for first and, when it serves, is the answer at once: a secondary's machine that is powered off is not waited for (its ask only ends at the wait). Only when the intended node does not serve are the
+ * secondaries waited for, in their order, and the first that serves is the one; when none does, the intent, as before.
+ */
+export async function observedNode(tenant: string): Promise<number> {
+  const r = ok(await storcon('GET', `/control/v1/tenant/${tenant}`), 'describe tenant')
+  const shard = r.json.shards[0]
+  const intent = shard.node_attached as number
+  const named = [...new Set([intent, ...((shard.node_secondary ?? []) as number[])].filter((n) => Number.isInteger(n)))]
+  // every node is asked at once (a restarted pageserver that is still activating its tenants holds its answer for up to the wait), and a node counts as serving only when it says so: the tenant active and
+  // attached (a 200 is also what a tenant still attaching answers, once the pageserver's own wait ends)
+  const asks = named.map(async (n) => {
+    const got = await fetch(`http://${pageserverHost(n)}:9898/v1/tenant/${tenant}`, { headers: scoped('pageserverapi'), signal: AbortSignal.timeout(OBSERVE_WAIT_MS) }).catch(() => null)
+    if (!got?.ok) return false
+    const j: any = await got.json().catch(() => null)
+    return j?.state?.slug === 'Active' && j?.attachment_status?.slug === 'attached'
+  })
+  for (let i = 0; i < named.length; i++) if (await asks[i]) return named[i]!
+  return intent
 }
 
 /** The safekeepers' own answer about a timeline: its members and membership generation (the controller creates the timeline on them; the compute must carry the same two facts). */

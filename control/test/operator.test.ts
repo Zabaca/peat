@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { X509Certificate } from 'node:crypto'
 import { ENTRIES, verifiedScope } from '../src/operator/keys'
-import { PLACEMENTS_CONFIG_MAP, reconcile } from '../src/operator/reconcile'
+import { CONTROL_DOWN_MS, forgetLeaseSeen, liftBudgetsOfAbsentControl, PLACEMENTS_CONFIG_MAP, reconcile } from '../src/operator/reconcile'
 import { KEYS_SECRET, MANAGED_BY } from '../src/operator/render'
-import { EXEC_ROLE, OPERATOR_EXEC_POLICY, OPERATOR_POLICIES, SECRETS_ROLE, installManifests } from '../src/install/install'
+import { EXEC_ROLE, OPERATOR_EXEC_POLICY, OPERATOR_POLICIES, POD_PATCH_ROLE, SECRETS_ROLE, installManifests } from '../src/install/install'
 import { RELEASE_IMAGES_ENV, imagesOf, parseReleaseImages, specOf, type ReleaseImages } from '../src/operator/platform'
 import { FakeKube, storeSecret } from './fake-kube'
 import type { StoreProbe } from '../src/operator/prereqs'
@@ -113,6 +113,151 @@ describe('a first install from one Platform', () => {
   })
 })
 
+describe('the status says Ready only while every piece is serving', () => {
+  /** A first install made Ready: every workload ready, three safekeepers, and a pod of each pageserver on its machine. */
+  const ready = async () => {
+    k.put(platform())
+    await reconcile(k)
+    for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas, updatedReplicas: o.spec.replicas }
+    for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${i + 1}`, namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, selector: { matchLabels: { app: 'safekeeper', 'peat-sk-id': String(i + 1) } }, template: { spec: { nodeSelector: { 'kubernetes.io/hostname': m }, containers: [{ image: 'ghcr.io/zabaca/peat/storage:release-2026-12-01' }] } } }, status: { readyReplicas: 1, updatedReplicas: 1 } })
+    const ps = k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1')
+    k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'pageserver-w1-0', namespace: 'peat', labels: ps.spec.selector.matchLabels }, spec: { nodeName: 'machine-1' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } })
+    k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'safekeeper-w2-0', namespace: 'peat', labels: { app: 'safekeeper', 'peat-sk-id': '2' } }, spec: { nodeName: 'machine-2' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } })
+    const r = await pass()
+    expect(r.phase).toBe('Ready')
+    return r
+  }
+  // The keepers made here are not the control layer's own, so a pass that knows the platform has been Ready would start a change of their settings; the
+  // passes below are of a platform that has not recorded its first Ready (nothing starts a step there), which is all that is asked of the status.
+  const pass = () => { delete statusOf().firstReadyAt; return reconcile(k) }
+  const machineIs = (name: string, status: string) => k.put({ ...node(name), status: { conditions: [{ type: 'Ready', status, reason: status === 'Unknown' ? 'NodeStatusUnknown' : 'KubeletNotReady' }] } })
+  /** Everything but the Platform's own status, as it is stored: what an honest status must leave alone. */
+  const rest = () => JSON.stringify([...k.objects.entries()].filter(([key]) => !key.includes('|platforms|') && !key.includes('|nodes|')).map(([key, v]) => [key, { ...v, metadata: { ...v.metadata, resourceVersion: undefined, generation: undefined } }]))
+
+  test('a machine under a piece that is not Ready, or that does not report, is said and named while the pod still reads ready; it is Ready again the pass after the machine is', async () => {
+    await ready()
+    const before = rest()
+    machineIs('machine-1', 'False')
+    const r = await pass()
+    expect(r.phase).toBe('Installing')
+    expect(r.message).toBe('waiting for pageserver-w1 (machine machine-1 is not Ready (KubeletNotReady))')
+    expect(statusOf().pieces.find((x: any) => x.name === 'pageserver-w1')).toMatchObject({ ready: false, message: 'machine machine-1 is not Ready (KubeletNotReady)' })
+    machineIs('machine-1', 'Unknown')
+    expect((await pass()).message).toContain('machine machine-1 is not Ready (it does not report)')
+    machineIs('machine-2', 'Unknown')
+    expect((await pass()).message).toContain('safekeeper-w2 (machine machine-2 is not Ready (it does not report))')
+    // nothing but the status changed: a status that tells the truth starts and deletes nothing
+    machineIs('machine-1', 'True'); machineIs('machine-2', 'True')
+    const back = await pass()
+    expect(back.phase).toBe('Ready')
+    expect(rest()).toBe(before)
+  })
+  test('a pod on a machine whose Node object was deleted is said not to be served (its pod reads ready until Kubernetes removes it)', async () => {
+    await ready()
+    k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'safekeeper-w2-0', namespace: 'peat', labels: { app: 'safekeeper', 'peat-sk-id': '2' } }, spec: { nodeName: 'vanished-machine' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } })
+    const r = await pass()
+    expect(r.phase).toBe('Installing')
+    expect(r.message).toContain('safekeeper-w2 (machine vanished-machine is not in the cluster any more)')
+  })
+  test('a keeper the control layer marked lost (it refused to start on an empty disk) is named with the reason, whether or not its pod reads ready; the mark going ends it', async () => {
+    await ready()
+    k.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'sk-lost-2', namespace: 'peat', labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: '2', at: '2026-12-16T10:00:00Z' } })
+    const r = await pass()
+    expect(r.phase).toBe('Installing')
+    expect(r.message).toBe("waiting for safekeeper-w2 (it refused to start on an empty disk: its disk is lost (the control layer's mark sk-lost-2))")
+    k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('sk-lost-2'))!)
+    expect((await pass()).phase).toBe('Ready')
+    // a keeper whose machine is gone
+    k.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'sk-nodegone-3', namespace: 'peat', labels: { 'peat-sk-nodegone': 'true' } }, data: { id: '3', machine: 'machine-3' } })
+    expect((await pass()).message).toContain("safekeeper-w3 (its machine is gone from the cluster (the control layer's mark sk-nodegone-3))")
+  })
+  test('what is not trouble is not said: a pod that is going away on a machine that is not Ready, a pod not placed yet, a machine that still reads Ready', async () => {
+    await ready()
+    machineIs('machine-1', 'False')
+    const old = k.get('v1', 'pods', 'peat', 'pageserver-w1-0')
+    k.put({ ...old, metadata: { ...old.metadata, deletionTimestamp: '2026-12-16T10:00:00Z' } })
+    expect((await pass()).phase).toBe('Ready')
+    machineIs('machine-1', 'True')
+    k.put({ ...old, spec: {} }) // no machine yet: its readiness is the workload's to say
+    expect((await pass()).phase).toBe('Ready')
+  })
+  test('saying so deletes and moves nothing, and a pass over a settled platform writes the status once a minute at most', async () => {
+    await ready()
+    machineIs('machine-1', 'Unknown')
+    const r = await pass()
+    expect(r.phase).toBe('Installing')
+    expect(k.calls.some((c) => c.startsWith('DELETE') && c.includes('/pods/'))).toBe(false)
+  })
+  test('checkedAt moves once a minute, not with each pass', async () => {
+    await ready()
+    const T = Date.parse('2027-02-01T12:00:00Z')
+    const at = (ms: number) => { delete statusOf().firstReadyAt; return { now: () => new Date(T + ms) } }
+    await reconcile(k, at(0))
+    expect(statusOf().checkedAt).toBe('2027-02-01T12:00:00.000Z')
+    await reconcile(k, at(10_000)); await reconcile(k, at(59_000))
+    expect(statusOf().checkedAt).toBe('2027-02-01T12:00:00.000Z')
+    await reconcile(k, at(61_000))
+    expect(statusOf().checkedAt).toBe('2027-02-01T12:01:01.000Z')
+    // a clock that went back is not waited out
+    await reconcile(k, at(-3_600_000))
+    expect(statusOf().checkedAt).toBe('2027-02-01T11:00:00.000Z')
+  })
+})
+
+describe('a Platform made before the cache\'s ceiling was each database\'s own', () => {
+  /** A first install made Ready, as the test above does. */
+  const ready = async (spec: Record<string, unknown>) => {
+    k.put(platform(spec))
+    await reconcile(k)
+    for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas, updatedReplicas: o.spec.replicas }
+    for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${i + 1}`, namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, template: { spec: { nodeSelector: { 'kubernetes.io/hostname': m }, containers: [{ image: 'ghcr.io/zabaca/peat/storage:release-2026-12-01' }] } } }, status: { readyReplicas: 1, updatedReplicas: 1 } })
+    return reconcile(k)
+  }
+  test('a stored computes.cache is not handed to the control layer and the status says it is not read, naming the bound', async () => {
+    const r = await ready({ computes: { cache: '1Gi' } })
+    expect(r.message).toContain('every piece is ready on release-2026-12-01')
+    expect(r.message).toContain('computes.cache (1Gi) is not read any more, only 0 (the cache off) is')
+    expect(r.message).toContain('computes.cacheMax')
+    expect(env(k.get('apps/v1', 'deployments', 'peat', 'peat-control'))['COMPUTE_CACHE']).toBeUndefined()
+  })
+  test('computes.cache at 0 turns the cache off and is no stale value; none at all says nothing', async () => {
+    const off = await ready({ computes: { cache: '0' } })
+    expect(off.message).toBe('every piece is ready on release-2026-12-01')
+    expect(env(k.get('apps/v1', 'deployments', 'peat', 'peat-control'))['COMPUTE_CACHE']).toBe('0')
+  })
+  test('a Platform that sets no cache says nothing of it', async () => {
+    const r = await ready({})
+    expect(r.message).toBe('every piece is ready on release-2026-12-01')
+  })
+})
+
+describe('a Platform made before a stale compute was rolled as soon as it is seen', () => {
+  const ready = async (spec: Record<string, unknown>) => {
+    k.put(platform(spec))
+    await reconcile(k)
+    for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas, updatedReplicas: o.spec.replicas }
+    for (const [i, m] of ['machine-1', 'machine-2', 'machine-3'].entries()) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${i + 1}`, namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, template: { spec: { nodeSelector: { 'kubernetes.io/hostname': m } } } }, status: { readyReplicas: 1 } })
+    return reconcile(k)
+  }
+  test('a stored staleAfter of 24h (the old default, which cannot be told from a wait chosen) is kept and the status says what it is and what the default is now', async () => {
+    const r = await ready({ computes: { rollover: { staleAfter: '24h' } } })
+    expect(r.message).toContain('every piece is ready on release-2026-12-01')
+    expect(r.message).toContain('computes.rollover.staleAfter is 24h')
+    expect(r.message).toContain('0s (the default now) rolls it at once')
+    expect(env(k.get('apps/v1', 'deployments', 'peat', 'peat-control'))['ROLLOVER_STALE_AFTER']).toBe('24h')
+  })
+  test('24h written as 1440m is the same wait and is said the same', async () => {
+    expect((await ready({ computes: { rollover: { staleAfter: '1440m' } } })).message).toContain('computes.rollover.staleAfter is 1440m')
+  })
+  test('a Platform that names nothing says nothing of it', async () => {
+    expect((await ready({})).message).toBe('every piece is ready on release-2026-12-01')
+  })
+  test('with restart hours the wait is not read, so nothing is said', async () => {
+    const r = await ready({ computes: { rollover: { staleAfter: '24h' } }, upgrades: { restartHours: [{ start: '02:00', end: '04:00', timeZone: 'UTC' }] } })
+    expect(r.message).toBe('every piece is ready on release-2026-12-01')
+  })
+})
+
 describe('what the operator refuses or leaves alone', () => {
   test('an object of a piece\'s name that it did not make is left as it is and named in the status', async () => {
     k.put({ apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'storage-broker', namespace: 'peat' }, spec: { replicas: 1, template: { spec: { containers: [{ image: 'someone-else' }] } } } })
@@ -213,6 +358,47 @@ describe('a given authority, and an issuer', () => {
     k.put(platform({ keys: { caSecret: 'my-ca' } }))
     await reconcile(k)
     expect(k.get('v1', 'configmaps', 'peat-db', 'peat-ca').data['ca.crt']).toBe(ca.certPem)
+  })
+  const caSecret = (cert: string, key: string, name = 'my-ca') => k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name, namespace: 'peat' }, data: { 'tls.crt': Buffer.from(cert).toString('base64'), 'tls.key': Buffer.from(key).toString('base64') } })
+  test('an authority of any name or key kind is taken: it signs, and peat-ca carries its certificate', async () => {
+    const { newCa } = await import('../src/operator/keys')
+    for (const shape of [{ commonName: 'Example Corp Root', organization: 'Example Corp' }, { key: 'rsa' as const }, { commonName: 'Example P-384 CA', key: 'p384' as const }]) {
+      const ca = newCa(new Date(), 3650, shape)
+      caSecret(ca.certPem, ca.keyPem)
+      k.put(platform({ keys: { caSecret: 'my-ca' } }))
+      const r = await reconcile(k)
+      expect(r.message).not.toContain('keys.caSecret')
+      expect(k.get('v1', 'configmaps', 'peat-db', 'peat-ca').data['ca.crt']).toBe(ca.certPem)
+    }
+  })
+  test('an authority that cannot sign is refused with keys.caSecret in the message, never a Ready platform; nothing is kept from it', async () => {
+    const { newCa } = await import('../src/operator/keys')
+    const { generateKeyPairSync } = await import('node:crypto')
+    const good = newCa(new Date('2026-01-01T00:00:00Z'))
+    const leaf = (await import('../src/operator/keys')).newLeaf(good, ['orders.peat-db.svc'])
+    const edKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }) as string
+    const refusals: [string, string, string, string][] = [
+      ['a key that is not its certificate\'s', good.certPem, newCa().keyPem, 'tls.key is not the key of tls.crt'],
+      ['a certificate that is not an authority', leaf.certPem, leaf.keyPem, 'is not a certificate authority'],
+      ['an expired authority', newCa(new Date('2020-01-01T00:00:00Z'), 30).certPem, newCa().keyPem, 'tls.crt has expired'],
+      ['a key kind that cannot sign here', good.certPem, edKey, 'ed25519'],
+      ['text that is no certificate', 'junk', good.keyPem, 'tls.crt is not a certificate'],
+    ]
+    k.put(platform({ keys: { caSecret: 'my-ca' } }))
+    for (const [what, cert, key, said] of refusals) {
+      caSecret(cert, key)
+      const r = await reconcile(k)
+      expect([what, r.phase]).toEqual([what, 'Failed'])
+      expect(r.message).toContain('keys.caSecret')
+      expect(r.message).toContain(said)
+      expect(statusOf().phase).toBe('Failed')
+    }
+    expect(k.get('v1', 'secrets', 'peat', KEYS_SECRET)).toBeUndefined()
+    // no Secret at all, or one without the pair: said in the status, as a failed pass says it
+    k.objects.delete([...k.objects.keys()].find((x) => x.includes('secrets') && x.endsWith('my-ca'))!)
+    expect((await reconcile(k)).message).toContain('keys.caSecret: peat/my-ca does not exist')
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'my-ca', namespace: 'peat' }, data: { 'tls.crt': Buffer.from(good.certPem).toString('base64') } })
+    expect((await reconcile(k)).message).toContain('keys.caSecret: peat/my-ca holds no tls.crt and tls.key')
   })
   test('with an issuer and no authority named, no peat-ca is published (the platform\'s own would sign nothing)', async () => {
     k.put(platform({ certificates: { issuer: { name: 'corp-ca', kind: 'ClusterIssuer' } } }))
@@ -366,6 +552,18 @@ describe('keeping it as declared', () => {
     expect(k.get('batch/v1', 'jobs', 'peat', 'keeper-prep')).toBeUndefined()
     expect(k.get('batch/v1', 'jobs', 'peat', 'someone-elses')).toBeDefined()
   })
+  test('the gateways\' disruption budget is made with them and removed when one gateway is left (it is made by apply, which the operator\'s install ClusterRole allows)', async () => {
+    const role = (installManifests('img') as any[]).find((x) => x.kind === 'ClusterRole' && x.metadata.name === 'peat-operator')
+    const rule = (role.rules as any[]).find((x) => x.apiGroups.includes('policy') && x.resources.includes('poddisruptionbudgets'))
+    for (const verb of ['get', 'list', 'create', 'patch', 'update', 'delete']) expect(rule.verbs).toContain(verb)
+    k.put(platform())
+    await reconcile(k)
+    expect(k.get('policy/v1', 'poddisruptionbudgets', 'peat-gateway', 'peat-gateway')?.spec).toMatchObject({ maxUnavailable: 1 })
+    k.put(platform({ gateways: { count: 1 } }))
+    const r = await reconcile(k)
+    expect(r.pruned).toBe(1)
+    expect(k.get('policy/v1', 'poddisruptionbudgets', 'peat-gateway', 'peat-gateway')).toBeUndefined()
+  })
   test('a release changed before the platform was ever Ready still goes through the ordered upgrade: the pieces that run are where it starts', async () => {
     k.put(platform())
     await reconcile(k)
@@ -400,6 +598,146 @@ describe('a move\'s exec, granted per move', () => {
   })
 })
 
+describe('a rollover\'s exec, granted while it runs', () => {
+  const compute = (name: string, db: string) => ({ apiVersion: 'v1', kind: 'Pod', metadata: { name, namespace: 'peat-compute', labels: { app: 'peat-compute', compute: db } } })
+  const rolling = (phase: string, pods: string[] | null) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'shop' }, spec: {},
+    status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 18, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 }, rollover: { id: 'r-0123456789ab', phase, oldPod: 'old-1', standbyPod: 'new-1', pods } } })
+  test('a Role of the old compute and its standby while the rollover runs, no other database\'s pod; taken back when it has ended', async () => {
+    k.put(platform())
+    await reconcile(k)
+    for (const p of [compute('old-1', 'orders'), compute('new-1', 'orders'), compute('other-1', 'shop')]) k.put(p)
+    k.put(rolling('preparing', ['old-1', 'new-1', 'other-1']))
+    await reconcile(k)
+    const role = k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat-compute', 'peat-move-orders')
+    expect(role.rules).toEqual([{ apiGroups: [''], resources: ['pods/exec'], resourceNames: ['new-1', 'old-1'], verbs: ['create', 'get'] }])
+    k.put(rolling('done', null))
+    await reconcile(k)
+    expect(k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat-compute', 'peat-move-orders')).toBeUndefined()
+    // a rollover that ended with its pods still named (a status not yet cleaned) grants nothing
+    k.put(rolling('failed', ['old-1', 'new-1']))
+    await reconcile(k)
+    expect(k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat-compute', 'peat-move-orders')).toBeUndefined()
+  })
+})
+
+describe('the Platform\'s status says when every automatic rollover is stopped', () => {
+  const failed = (name: string, min: number) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {},
+    status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 18, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 }, rollover: { phase: 'failed', kind: 'release', endedAt: new Date(Date.now() - min * 60_000).toISOString(), switchFailedAt: new Date(Date.now() - min * 60_000).toISOString() } } })
+  test('the switch of an automatic rollover failed on three databases: stopped, with their names; no rollover that ends well clears it, only the Platform\'s computes.rollover.resumeAfter does', async () => {
+    k.put(platform())
+    await reconcile(k)
+    expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toBeUndefined()
+    for (const [n, min] of [['a', 3], ['b', 2], ['c', 1]] as const) k.put(failed(n, min))
+    await reconcile(k)
+    const said = (k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover
+    expect(said).toMatchObject({ stopped: true, databases: ['a', 'b', 'c'] })
+    expect(said.message).toContain('every automatic rollover is stopped')
+    expect(said.message).toContain('computes.rollover.resumeAfter')
+    // told as an event on the Platform, once: the status written with it is what the next pass reads
+    const told = () => k.all('events').filter((e: any) => e.involvedObject?.kind === 'Platform' && e.reason === 'RolloverStopped')
+    expect(told()).toHaveLength(1)
+    expect(told()[0].message).toBe(said.message)
+    expect(told()[0].involvedObject.name).toBe('peat')
+    await reconcile(k)
+    expect(told()).toHaveLength(1)
+    // a rollover that ended well after them, on another database or on one of theirs, does not clear it
+    const ok = failed('d', 0)
+    ;(ok.status.rollover as any).phase = 'done'
+    delete (ok.status.rollover as any).switchFailedAt
+    k.put(ok)
+    const a = failed('a', 3)
+    ;(a.status.rollover as any).phase = 'done'
+    k.put(a)
+    await reconcile(k)
+    expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toMatchObject({ stopped: true })
+    // the operator clears it: the failures before the time it names are not counted
+    const p = k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat') as any
+    k.put({ ...p, spec: { ...p.spec, computes: { ...(p.spec.computes ?? {}), rollover: { resumeAfter: new Date().toISOString() } } } })
+    await reconcile(k)
+    expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toBeUndefined()
+  })
+})
+
+describe('the platform\'s stop of automatic rollovers ends by itself', () => {
+  const failedAgo = (name: string, hours: number) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {},
+    status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 18, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 }, rollover: { phase: 'failed', kind: 'release', endedAt: new Date(Date.now() - hours * 3_600_000).toISOString(), switchFailedAt: new Date(Date.now() - hours * 3_600_000).toISOString() } } })
+  test('three failed switches weeks apart are not a stop, and no event says so; three within a day are', async () => {
+    k.put(platform())
+    for (const [n, h] of [['a', 24 * 30], ['b', 24 * 10], ['c', 1]] as const) k.put(failedAgo(n, h))
+    await reconcile(k)
+    expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toBeUndefined()
+    expect(k.all('events').filter((e: any) => e.reason === 'RolloverStopped')).toHaveLength(0)
+    k.put(failedAgo('a', 5)); k.put(failedAgo('b', 3))
+    await reconcile(k)
+    expect((k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').status as any).rollover).toMatchObject({ stopped: true })
+    expect(k.all('events').filter((e: any) => e.reason === 'RolloverStopped')).toHaveLength(1)
+  })
+})
+
+describe('the Platform\'s RolloverStopped event is told once even when its status cannot be written', () => {
+  test('a status write that fails does not make every pass tell it again', async () => {
+    k.put(platform())
+    await reconcile(k)
+    const mk = (n: string, min: number) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: n, namespace: 'shop' }, spec: {},
+      status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 18, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 }, rollover: { phase: 'failed', kind: 'release', switchFailedAt: new Date(Date.now() - min * 60_000).toISOString() } } })
+    for (const [n, m] of [['a', 3], ['b', 2], ['c', 1]] as const) k.put(mk(n, m))
+    const real = k.request.bind(k)
+    k.request = (m: string, path: string, body?: unknown, ct?: string) => (m === 'PATCH' && path.includes('/platforms/') && path.endsWith('/status') ? Promise.resolve({ status: 500, json: { message: 'etcd is away' } }) : real(m, path, body, ct))
+    for (let i = 0; i < 3; i++) await reconcile(k)
+    expect(k.all('events').filter((e: any) => e.reason === 'RolloverStopped')).toHaveLength(1)
+  })
+})
+
+describe('the disruption budgets of the computes are lifted when no control layer acts', () => {
+  const budget = (n: string) => ({ apiVersion: 'policy/v1', kind: 'PodDisruptionBudget', metadata: { name: `compute-${n}`, namespace: 'peat-compute', labels: { 'peat-compute-budget': 'true' } }, spec: { minAvailable: 1, selector: { matchLabels: { compute: n } } } })
+  // the renewTime is written by another machine's clock: here it is a year off, as a clock gone wrong would have it, and only the resourceVersion says whether the Lease is renewed
+  const lease = (version: string, renewTime = '2025-01-01T00:00:00.000000Z') => ({ apiVersion: 'coordination.k8s.io/v1', kind: 'Lease', metadata: { name: 'peat-control-leader', namespace: 'peat', resourceVersion: version }, spec: { holderIdentity: 'x', leaseDurationSeconds: 10, renewTime } })
+  const left = () => k.all('poddisruptionbudgets').map((b: any) => b.metadata.name).sort()
+  const T0 = Date.parse('2026-12-13T12:00:00Z')
+  const look = (afterMs: number) => liftBudgetsOfAbsentControl(k, 'peat', 'peat-compute', new Date(T0 + afterMs))
+  beforeEach(() => forgetLeaseSeen())
+  test('a Lease that keeps changing keeps them, whatever its renewTime says; one that has not changed for the time on the operator\'s own clock takes them back; a budget that is not the control layer\'s is left alone', async () => {
+    k.put(budget('a')); k.put(budget('b'))
+    k.put({ ...budget('mine'), metadata: { name: 'someone-elses', namespace: 'peat-compute' } })
+    k.put(lease('100'))
+    // the first look says nothing of how long: it starts the count
+    expect(await look(0)).toBe(0)
+    k.put(lease('101', '2030-01-01T00:00:00.000000Z'))
+    expect(await look(CONTROL_DOWN_MS - 1000)).toBe(0)
+    k.put(lease('102'))
+    expect(await look(2 * CONTROL_DOWN_MS)).toBe(0)
+    expect(left()).toEqual(['compute-a', 'compute-b', 'someone-elses'])
+    // it stays as it was for the whole time: nobody renews it
+    expect(await look(3 * CONTROL_DOWN_MS - 1000)).toBe(0)
+    expect(await look(3 * CONTROL_DOWN_MS + 1000)).toBe(2)
+    expect(left()).toEqual(['someone-elses'])
+  })
+  test('a Lease renewed a moment ago by a clock that is far ahead is no more acting than one that is far behind: only a change counts', async () => {
+    k.put(budget('a'))
+    k.put(lease('7', new Date(T0 + 1000).toISOString()))
+    expect(await look(0)).toBe(0)
+    expect(await look(CONTROL_DOWN_MS + 1000)).toBe(1)
+  })
+  test('no Lease at all: none acts, once the operator has looked for as long', async () => {
+    k.put(budget('c'))
+    expect(await look(0)).toBe(0)
+    expect(await look(CONTROL_DOWN_MS + 1000)).toBe(1)
+    expect(left()).toEqual([])
+    // a Lease that appears starts the count again
+    k.put(budget('d')); k.put(lease('1'))
+    expect(await look(CONTROL_DOWN_MS + 2000)).toBe(0)
+    expect(left()).toEqual(['compute-d'])
+  })
+  test('a Lease that cannot be read says nothing: the budgets stay', async () => {
+    k.put(budget('a'))
+    const real = k.request.bind(k)
+    k.request = (m: string, path: string, body?: unknown, ct?: string) => (path.includes('/leases/') ? Promise.resolve({ status: 500, json: {} }) : real(m, path, body, ct))
+    expect(await look(0)).toBe(0)
+    expect(await look(5 * CONTROL_DOWN_MS)).toBe(0)
+    expect(left()).toEqual(['compute-a'])
+  })
+})
+
 describe('what a client of a database needs, in its own namespace', () => {
   test('the authority\'s certificate in every namespace that holds a Database, each made database\'s login (a branch uses its root\'s), named in its status; removed with the database', async () => {
     k.put(platform({ gateways: { domain: 'db.example.com' } }))
@@ -427,6 +765,128 @@ describe('what a client of a database needs, in its own namespace', () => {
     const r = await reconcile(k)
     expect(r.pruned).toBe(0)
     expect(k.get('v1', 'secrets', 'shop', 'orders-dev-login')).toBeDefined() // the API server's garbage collector removes it, not the operator
+  })
+  test('the login also names the pooled address (the same name with -pooled after the database\'s, at the same front door), unless the pooler is off or the platform\'s certificates come from an issuer whose own certificate is not given', async () => {
+    const orders = () => k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 } } })
+    k.put(platform({ gateways: { domain: 'db.example.com' } }))
+    await reconcile(k)
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-orders-login', namespace: 'peat' }, data: { password: Buffer.from('s3cret word').toString('base64') } })
+    orders()
+    await reconcile(k)
+    const login = k.get('v1', 'secrets', 'shop', 'orders-login')
+    expect(decode(login, 'pooledHost')).toBe('orders-pooled.db.example.com')
+    expect(decode(login, 'pooledServiceHost')).toBe('orders-pooled.peat-db.svc')
+    expect(decode(login, 'pooledUrl')).toBe('postgresql://app:s3cret%20word@orders-pooled.db.example.com:5432/app?sslmode=verify-full')
+    // a replica has none (its lookup is its primary's)
+    k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders-r', namespace: 'shop' }, spec: { replicaOf: 'orders' }, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'replica', root: false, parent: 'orders', port: 15011 } } })
+    await reconcile(k)
+    expect(k.get('v1', 'secrets', 'shop', 'orders-r-login').data.pooledUrl).toBeUndefined()
+    expect(decode(k.get('v1', 'secrets', 'shop', 'orders-r-login'), 'host')).toBe('orders-r.db.example.com')
+    // the pooler off: the login names no pooled address
+    k.put(platform({ gateways: { domain: 'db.example.com', pooler: { enabled: false } } }))
+    await reconcile(k)
+    expect(k.get('v1', 'secrets', 'shop', 'orders-login').data.pooledUrl).toBeUndefined()
+    // an issuer with no certificate of its authority given (keys.caSecret): none either
+    const issuer = { name: 'corp-ca', kind: 'ClusterIssuer' }
+    k.put({ apiVersion: 'cert-manager.io/v1', kind: 'ClusterIssuer', metadata: { name: 'corp-ca' }, spec: {} })
+    k.put(platform({ gateways: { domain: 'db.example.com' }, certificates: { issuer } }))
+    await reconcile(k)
+    expect(k.get('v1', 'secrets', 'shop', 'orders-login').data.pooledUrl).toBeUndefined()
+    // and with it given, the issuer's platform has the pooled address too, verified against the same authority as the direct one (peat-ca)
+    const { newCa } = await import('../src/operator/keys')
+    const authority = newCa()
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'corp-ca', namespace: 'peat' }, data: { 'ca.crt': Buffer.from(authority.certPem).toString('base64') } })
+    k.put(platform({ gateways: { domain: 'db.example.com' }, certificates: { issuer }, keys: { caSecret: 'corp-ca' } }))
+    await reconcile(k)
+    expect(decode(k.get('v1', 'secrets', 'shop', 'orders-login'), 'pooledUrl')).toBe('postgresql://app:s3cret%20word@orders-pooled.db.example.com:5432/app?sslmode=verify-full')
+    expect(k.get('v1', 'configmaps', 'peat-db', 'peat-ca').data['ca.crt']).toBe(authority.certPem)
+    expect(Buffer.from(k.get('v1', 'secrets', 'peat', 'peat-issuer-ca').data['tls.crt'], 'base64').toString()).toBe(authority.certPem)
+    expect(k.get('v1', 'secrets', 'peat', 'peat-issuer-ca').data['tls.key']).toBeUndefined()
+  })
+  test('a database made before names ending in -pooled were refused has its direct address in its login and no pooled one, and neither has the database whose pooled name it has as its own', async () => {
+    const mk = (name: string) => k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 } } })
+    k.put(platform({ gateways: { domain: 'db.example.com' } }))
+    await reconcile(k)
+    for (const n of ['legacy', 'legacy-pooled', 'pgbouncer', 'orders']) k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${n}-login`, namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    for (const n of ['legacy', 'legacy-pooled', 'pgbouncer', 'orders']) mk(n)
+    await reconcile(k)
+    expect(decode(k.get('v1', 'secrets', 'shop', 'legacy-pooled-login'), 'host')).toBe('legacy-pooled.db.example.com')
+    for (const n of ['legacy-pooled', 'legacy', 'pgbouncer']) expect(k.get('v1', 'secrets', 'shop', `${n}-login`).data.pooledUrl).toBeUndefined()
+    expect(decode(k.get('v1', 'secrets', 'shop', 'orders-login'), 'pooledHost')).toBe('orders-pooled.db.example.com')
+  })
+  test('a database that opted out of the pooled address (spec.pooled false) has its direct address in its login and no pooled one; the others keep theirs', async () => {
+    const mk = (name: string, spec: Record<string, unknown>) => k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, port: 15001 } } })
+    k.put(platform({ gateways: { domain: 'db.example.com' } }))
+    await reconcile(k)
+    for (const n of ['keeper', 'other']) k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${n}-login`, namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    mk('keeper', { pooled: false }); mk('other', {})
+    await reconcile(k)
+    expect(decode(k.get('v1', 'secrets', 'shop', 'keeper-login'), 'host')).toBe('keeper.db.example.com')
+    expect(k.get('v1', 'secrets', 'shop', 'keeper-login').data.pooledUrl).toBeUndefined()
+    expect(decode(k.get('v1', 'secrets', 'shop', 'other-login'), 'pooledHost')).toBe('other-pooled.db.example.com')
+  })
+  test('a database that opts out after its login carried the pooled address loses pooledUrl, pooledHost and pooledServiceHost from that login (an applied stringData leaves its old keys in data)', async () => {
+    const DB = 'peat.zabaca.com/v1alpha1'
+    k.put(platform({ gateways: { domain: 'db.example.com' } }))
+    await reconcile(k)
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-keeper-login', namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    k.put({ apiVersion: DB, kind: 'Database', metadata: { name: 'keeper', namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, port: 15001 } } })
+    await reconcile(k)
+    for (const key of ['pooledUrl', 'pooledHost', 'pooledServiceHost']) expect(k.get('v1', 'secrets', 'shop', 'keeper-login').data[key]).toBeDefined()
+    const live = k.get(DB, 'databases', 'shop', 'keeper')
+    k.put({ ...live, spec: { pooled: false } })
+    await reconcile(k)
+    const data = k.get('v1', 'secrets', 'shop', 'keeper-login').data
+    for (const key of ['pooledUrl', 'pooledHost', 'pooledServiceHost']) expect(data[key]).toBeUndefined()
+    expect(Object.keys(data).sort()).toEqual(['dbname', 'host', 'password', 'port', 'serviceHost', 'url', 'username'])
+    // and back in: opting in again writes them again
+    k.put({ ...k.get(DB, 'databases', 'shop', 'keeper'), spec: {} })
+    await reconcile(k)
+    expect(k.get('v1', 'secrets', 'shop', 'keeper-login').data.pooledUrl).toBeDefined()
+  })
+  test('a database the control layer made and left Creating until its login is published is Ready once the login is there, and not before; a close that came meanwhile is not written over', async () => {
+    k.put(platform({ gateways: { domain: 'db.example.com' } }))
+    await reconcile(k)
+    const DB = 'peat.zabaca.com/v1alpha1'
+    const made = (name: string, more: Record<string, unknown> = {}) => k.put({ apiVersion: DB, kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Creating', message: 'made: its login is being published to its namespace', record: { mode: 'primary', root: true, parent: '', port: 15010 }, ...more } })
+    const status = (name: string) => k.get(DB, 'databases', 'shop', name).status
+    made('orders')
+    // the platform's login is not there yet: nothing is published, and the database is not Ready
+    await reconcile(k)
+    expect(status('orders')).toMatchObject({ phase: 'Creating', message: 'made: its login is being published to its namespace' })
+    expect(status('orders').loginSecret).toBeUndefined()
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-orders-login', namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    await reconcile(k)
+    expect(status('orders')).toMatchObject({ phase: 'Ready', message: 'ready: it sleeps until a client connects', loginSecret: 'orders-login', caConfigMap: 'peat-ca' })
+    // a database that is Creating for another reason (its make failed, tried again) is not made Ready by a login
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-late-login', namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    // (a make that failed has no record yet: the record is written when the make is done)
+    made('late', { message: 'making it failed, tried again: boom', record: undefined })
+    await reconcile(k)
+    expect(status('late')).toMatchObject({ phase: 'Creating', message: 'making it failed, tried again: boom' })
+    // a message another writer put in the place of the wait (a person's stop answered, a replica's catch-up note, a refused request) does not leave the database Creating: it is Ready, with that message kept
+    const said: [string, string][] = [
+      ['stopped', 'asleep: the next connection wakes it'],
+      ['woken', 'stopped, then woken again by a connection'],
+      ['catchup', "awake, but it answered before it had replayed its primary's writes up to the moment it was woken (0/16B6A38) within 30 s: a read may miss the newest writes until it catches up (the safekeepers or the pageserver are slow)"],
+      ['refused', 'reset refused: the source no longer exists'],
+    ]
+    for (const [name, message] of said) { k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${name}-login`, namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } }); made(name, { message }) }
+    await reconcile(k)
+    for (const [name, message] of said) expect(status(name)).toMatchObject({ phase: 'Ready', message, loginSecret: `${name}-login` })
+    // a close that lands between the operator's read and its write: the write is refused, and the next pass sees the database Closed
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-shut-login', namespace: 'peat' }, data: { password: Buffer.from('pw').toString('base64') } })
+    made('shut')
+    const real = k.request.bind(k)
+    let closed = false
+    k.request = async (m: string, path: string, body?: unknown, ct?: string) => {
+      if (!closed && m === 'PATCH' && path.endsWith('/databases/shut/status')) { closed = true; await real('PATCH', path, { status: { phase: 'Closed', message: 'closed: every connection is refused until it is opened' } }, 'application/merge-patch+json') }
+      return real(m, path, body, ct)
+    }
+    await reconcile(k)
+    k.request = real
+    expect(closed).toBe(true)
+    expect(status('shut')).toMatchObject({ phase: 'Closed' })
   })
   test('a failed list of the Databases stops the pass, and a login not there yet leaves its copy as it is: neither prunes a published copy', async () => {
     k.put(platform())
@@ -499,23 +959,36 @@ describe('the install file', () => {
     k.noSecretsIn.delete('shop-db')
     expect((await reconcile(k)).phase).toBe('Installing')
   })
-  test('the operator holds every right it grants the control layer (the API server refuses to grant one it does not hold)', async () => {
+  // Every Role and ClusterRole the operator renders for a Platform, whatever the Platform asks for, is held by the operator in the namespace of the Role
+  // (a ClusterRole, everywhere): the API server refuses a Role write that grants what the writer does not hold (it has no `escalate`). A setting that adds
+  // a right to the control layer's Role (control.outside: patch on pods) is a variant here, so that the install file cannot lack it again.
+  const SHAPES: [string, Record<string, unknown>][] = [
+    ['the default', {}],
+    ['the control layer on machines outside the platform\'s (control.outside)', { control: { outside: { machines: ['cp-1', 'vm-1'] } } }],
+  ]
+  for (const [shape, spec] of SHAPES) test(`the operator holds every right it grants the pieces' accounts (the API server refuses to grant one it does not hold): ${shape}`, async () => {
     const m = installManifests('img') as any[]
     const clusterRole = (name: string) => m.find((x) => x.kind === 'ClusterRole' && x.metadata.name === name)
-    // what it holds everywhere (its ClusterRole, bound cluster-wide), and what it holds in a namespace besides (ClusterRoles bound there)
+    // what it holds everywhere (its ClusterRole, bound cluster-wide), and what it holds in a namespace besides (ClusterRoles bound there, and Roles of its own there)
     const everywhere = m.find((x) => x.kind === 'ClusterRole' && x.metadata.name === 'peat-operator').rules as any[]
-    const inNamespace = (ns: string) => m.filter((x) => x.kind === 'RoleBinding' && x.metadata.namespace === ns).flatMap((b) => clusterRole(b.roleRef.name).rules as any[])
+    const inNamespace = (ns: string) => m.filter((x) => x.kind === 'RoleBinding' && x.metadata.namespace === ns).flatMap((b) => (b.roleRef.kind === 'Role' ? m.find((x) => x.kind === 'Role' && x.metadata.namespace === ns && x.metadata.name === b.roleRef.name) : clusterRole(b.roleRef.name)).rules as any[])
     const unnamed = (r: any) => !r.resourceNames
     // a right on named objects only is held by one on every object, or by one that names at least the same objects
     const holds = (rules: any[], group: string, resource: string, verb: string, names?: string[]) => rules.filter((r: any) => unnamed(r) || (names !== undefined && names.every((n) => r.resourceNames.includes(n)))).some((r: any) => r.apiGroups.includes(group) && (r.resources.includes(resource) || r.resources.includes('*')) && (r.verbs.includes(verb) || r.verbs.includes('*')))
-    k.put(platform())
-    await reconcile(k)
+    for (const [n, ip] of [['cp-1', '198.51.100.40'], ['vm-1', '198.51.100.50']]) k.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: n, labels: { 'kubernetes.io/hostname': n } }, status: { addresses: [{ type: 'InternalIP', address: ip }], conditions: [{ type: 'Ready', status: 'True' }] } })
+    k.put(platform(spec))
+    const pass = await reconcile(k)
+    expect(pass.phase).not.toBe('Failed')
     const missing: string[] = []
+    const checked: string[] = []
     // a Role's rules are held in its namespace; a ClusterRole's, everywhere
     for (const x of [...k.all('roles'), ...k.all('clusterroles')].filter((y) => !String(y.metadata.name).startsWith('peat-operator'))) {
       const rules = x.kind === 'Role' ? [...everywhere, ...inNamespace(x.metadata.namespace)] : everywhere
+      checked.push(`${x.kind} ${x.metadata.namespace ?? ''}/${x.metadata.name}`)
       for (const r of (x.rules ?? []) as any[]) for (const g of r.apiGroups) for (const res of r.resources) for (const v of r.verbs) if (!holds(rules, g, res, v, r.resourceNames)) missing.push(`${x.kind} ${x.metadata.namespace ?? ''}/${x.metadata.name}: ${g}/${res} ${v}`)
     }
+    // the test looked at the control layer's Role (a check that read none would pass whatever the install holds)
+    expect(checked).toContain('Role peat/peat-control')
     expect(missing).toEqual([])
   })
   test('the kinds, the operator\'s namespace, its account and its Deployment of the image given', () => {
@@ -540,10 +1013,14 @@ describe('the install file', () => {
     // every right on Secrets in the platform's four namespaces, exec in the compute namespace only, by RoleBindings; the namespaces made first
     expect(m.filter((x) => x.kind === 'RoleBinding' && x.roleRef.name === SECRETS_ROLE).map((x) => x.metadata.namespace).sort()).toEqual(['peat', 'peat-compute', 'peat-db', 'peat-gateway'])
     expect(m.filter((x) => x.kind === 'RoleBinding' && x.roleRef.name === EXEC_ROLE).map((x) => x.metadata.namespace)).toEqual(['peat-compute'])
+    // patch on pods only in the platform namespace (the control layer's grant with control.outside), and not in the operator's ClusterRole
+    expect(m.filter((x) => x.kind === 'RoleBinding' && x.roleRef.name === POD_PATCH_ROLE).map((x) => x.metadata.namespace)).toEqual(['peat'])
+    expect(m.find((x) => x.kind === 'ClusterRole' && x.metadata.name === POD_PATCH_ROLE).rules).toEqual([{ apiGroups: [''], resources: ['pods'], verbs: ['patch'] }])
     for (const n of ['peat', 'peat-compute', 'peat-db', 'peat-gateway']) expect(m.some((x) => x.kind === 'Namespace' && x.metadata.name === n)).toBe(true)
     // a Platform that names its own namespaces: the install names them too
     const own = installManifests('img', { platform: 'db', computes: 'db-run', gateways: 'db-in', databases: 'db-names' }) as any[]
     expect(own.filter((x) => x.kind === 'RoleBinding' && x.roleRef.name === EXEC_ROLE).map((x) => x.metadata.namespace)).toEqual(['db-run'])
+    expect(own.filter((x) => x.kind === 'RoleBinding' && x.roleRef.name === POD_PATCH_ROLE).map((x) => x.metadata.namespace)).toEqual(['db'])
     // the exec it holds to grant is refused it by an admission rule of its own, whatever its RBAC
     const noExec = m.find((x) => x.kind === 'ValidatingAdmissionPolicy' && x.metadata.name === OPERATOR_EXEC_POLICY)
     expect(noExec.spec.matchConstraints.resourceRules[0]).toMatchObject({ operations: ['CONNECT'], resources: ['pods/exec', 'pods/attach'] })
@@ -838,6 +1315,23 @@ describe('the network rules read from the cluster', () => {
   })
 })
 
+describe('the operator\'s own pod on a machine that is lost', () => {
+  test('it leaves an unreachable or not-ready machine after 5 s, as the platform\'s own pieces do (Kubernetes would keep it there 300 s), and runs as one pod that is replaced, never beside the old', () => {
+    const dep = (installManifests('img') as any[]).find((x) => x.kind === 'Deployment' && x.metadata.name === 'peat-operator')
+    const pod = dep.spec.template.spec
+    expect(pod.tolerations.filter((t: any) => t.tolerationSeconds === 5).map((t: any) => `${t.key}:${t.effect}`).sort()).toEqual(['node.kubernetes.io/not-ready:NoExecute', 'node.kubernetes.io/unreachable:NoExecute'])
+    expect(pod.tolerations).toHaveLength(2)
+    expect(dep.spec.replicas).toBe(1)
+    expect(dep.spec.strategy).toEqual({ type: 'Recreate' })
+    // the platform's own pieces carry the very same two
+    k.put(platform())
+    return reconcile(k).then(() => {
+      const control = k.get('apps/v1', 'deployments', 'peat', 'peat-control')
+      expect(control.spec.template.spec.tolerations.filter((t: any) => t.tolerationSeconds === 5)).toEqual(pod.tolerations)
+    })
+  })
+})
+
 describe('a Platform deleted', () => {
   test('the platform is left running as it is; only the operator\'s own way out to the store goes, and a Platform applied again takes the rest up', async () => {
     k.put(platform())
@@ -862,5 +1356,353 @@ describe('a Platform deleted', () => {
     expect((await reconcile(k)).refused).toEqual([])
     expect(kept()).toEqual(before)
     expect(pol()).toBeDefined()
+  })
+})
+
+describe('a platform of two machines, with a controller and a keeper outside them', () => {
+  const cpToleration = { key: 'node-role.example.com/control-plane', operator: 'Exists', effect: 'NoSchedule' }
+  const keeperNode = { apiVersion: 'v1', kind: 'Node', metadata: { name: 'keeper-1', labels: { 'peat.zabaca.com/keeper': 'true', 'kubernetes.io/hostname': 'keeper-1' } }, status: { addresses: [{ type: 'InternalIP', address: '198.51.100.30' }], conditions: [{ type: 'Ready', status: 'True' }] } }
+  const cpNode = (labelled = false) => ({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'cp-1', labels: { 'kubernetes.io/hostname': 'cp-1', ...(labelled ? LABEL : {}) } }, status: { addresses: [{ type: 'InternalIP', address: '198.51.100.40' }], conditions: [{ type: 'Ready', status: 'True' }] } })
+  const dropNode = (name: string) => k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${name}`))!)
+  const shape = (extra: Record<string, unknown> = {}) => platform({ safekeepers: { outside: { machines: ['keeper-1'] } }, controller: { outside: { machine: 'cp-1', tolerations: [cpToleration] } }, ...extra })
+  const placements = () => JSON.parse(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP).data['placements.json'])
+  const hostOf = (o: any) => o.spec.template.spec.nodeSelector['kubernetes.io/hostname']
+  beforeEach(() => {
+    dropNode('machine-3')
+    k.put(keeperNode)
+    k.put(cpNode())
+  })
+
+  test('the controller and the broker are made on that machine and nothing else of the platform is; the control layer may probe its kubelet', async () => {
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).not.toBe('Failed')
+    expect(hostOf(k.get('apps/v1', 'deployments', 'peat', 'storage-controller'))).toBe('cp-1')
+    expect(hostOf(k.get('apps/v1', 'deployments', 'peat', 'storage-broker'))).toBe('cp-1')
+    expect(k.get('apps/v1', 'deployments', 'peat', 'storage-controller').spec.template.spec.tolerations).toEqual([cpToleration])
+    const onIt = [...k.all('deployments'), ...k.all('statefulsets'), ...k.all('jobs')].filter((o) => o.spec.template.spec.nodeSelector?.['kubernetes.io/hostname'] === 'cp-1').map((o) => o.metadata.name).sort()
+    expect(onIt).toEqual(['storage-broker', 'storage-controller'])
+    expect(placements()).toMatchObject({ controller: 'cp-1', pageservers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }], safekeepers: [{ id: 1, node: 'machine-1' }, { id: 2, node: 'machine-2' }, { id: 3, node: 'keeper-1' }] })
+    expect(env(k.get('apps/v1', 'deployments', 'peat', 'peat-control'))['CONTROLLER_OUTSIDE_MACHINE']).toBe('cp-1')
+    // its kubelet port is one the control layer's rule allows, beside the keeper machine's
+    const kubelet = k.get('networking.k8s.io/v1', 'networkpolicies', 'peat', 'peat-control').spec.egress.filter((e: any) => e.ports?.some((x: any) => x.port === 10250))[0].to.map((x: any) => x.ipBlock.cidr)
+    expect(kubelet).toContain('198.51.100.40/32')
+    expect(kubelet).toContain('198.51.100.30/32')
+  })
+  test('a machine that does not exist is refused by name, and nothing is made', async () => {
+    dropNode('cp-1')
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('controller.outside.machine: no machine named cp-1')
+    expect(k.all('deployments')).toEqual([])
+  })
+  test('a machine that carries the platform label is refused: it would be a platform machine', async () => {
+    k.put(cpNode(true))
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('controller.outside.machine: cp-1 carries the label')
+    expect(k.all('deployments')).toEqual([])
+  })
+  test('a platform made on three machines whose third is deleted: its kept placements are chosen again, the keeper slot on the keeper machine, no pageserver moved, and the Platform is not Failed', async () => {
+    // made as it was: three machines, a keeper machine, the controller on the third
+    k.put(node('machine-3'))
+    k.put(platform({ safekeepers: { outside: { machines: ['keeper-1'] } } }))
+    await reconcile(k)
+    const before = placements()
+    expect(before.controller).toBe('machine-3')
+    expect(before.safekeepers.map((x: any) => x.node)).toEqual(['machine-1', 'machine-2', 'machine-3'])
+    // the third machine leaves; the platform now names the controller's machine outside
+    dropNode('machine-3')
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).not.toBe('Failed')
+    const after = placements()
+    expect(after.pageservers).toEqual(before.pageservers)
+    expect(after.controller).toBe('cp-1')
+    expect(after.safekeepers).toEqual([before.safekeepers[0], before.safekeepers[1], { id: 3, node: 'keeper-1' }])
+    expect(hostOf(k.get('apps/v1', 'deployments', 'peat', 'storage-controller'))).toBe('cp-1')
+    // nothing of the safekeepers was made, patched or deleted by the operator: they are the control layer's
+    expect(k.all('statefulsets').filter((o) => o.metadata.name.startsWith('safekeeper'))).toEqual([])
+  })
+  test('the same deletion with no controller outside: the controller has no machine, and the Platform says so', async () => {
+    k.put(node('machine-3'))
+    k.put(platform({ safekeepers: { outside: { machines: ['keeper-1'] } } }))
+    await reconcile(k)
+    dropNode('machine-3')
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('the controller needs a machine with no pageserver')
+  })
+  test('a pageserver the Platform names on a machine that is deleted is refused, the status saying to name another: the name is the Platform\'s own', async () => {
+    k.put(node('machine-3'))
+    k.put(shape())
+    k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat').spec.pageservers = { count: 2, machines: ['machine-1', 'machine-3'] }
+    await reconcile(k)
+    dropNode('machine-3')
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('machine-3 does not carry the label')
+    expect(r.message).toContain('name another machine for this pageserver')
+  })
+})
+
+describe('the control layer on machines outside the platform\'s', () => {
+  const cpToleration = { key: 'node-role.example.com/control-plane', operator: 'Exists', effect: 'NoSchedule' }
+  const outsideNode = (name: string, ip: string, labelled = false) => ({ apiVersion: 'v1', kind: 'Node', metadata: { name, labels: { 'kubernetes.io/hostname': name, ...(labelled ? LABEL : {}) } }, status: { addresses: [{ type: 'InternalIP', address: ip }], conditions: [{ type: 'Ready', status: 'True' }] } })
+  const shape = (control: Record<string, unknown> = {}) => platform({ control: { outside: { machines: ['cp-1', 'vm-1'], tolerations: [cpToleration] }, ...control } })
+  const controlDeployment = () => k.get('apps/v1', 'deployments', 'peat', 'peat-control')
+  beforeEach(() => {
+    k.put(outsideNode('cp-1', '198.51.100.40'))
+    k.put(outsideNode('vm-1', '198.51.100.50'))
+  })
+
+  test('the control layer is made on those machines alone, the storage on the platform\'s; its kubelet rule and its environment carry them', async () => {
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).not.toBe('Failed')
+    const pod = controlDeployment().spec.template.spec
+    expect(pod.nodeSelector).toBeUndefined()
+    expect(pod.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms).toEqual([{ matchFields: [{ key: 'metadata.name', operator: 'In', values: ['cp-1'] }] }, { matchFields: [{ key: 'metadata.name', operator: 'In', values: ['vm-1'] }] }])
+    expect(pod.tolerations).toContainEqual(cpToleration)
+    expect(controlDeployment().spec.replicas).toBe(2)
+    expect(env(controlDeployment())).toMatchObject({ CONTROL_MACHINES: 'cp-1,vm-1', CONTROL_PREFERRED_MACHINE: 'cp-1' })
+    expect(pod.containers[0].env.find((e: any) => e.name === 'NODE_NAME').valueFrom).toEqual({ fieldRef: { fieldPath: 'spec.nodeName' } })
+    // nothing else is on them, and the storage is on the labelled machines as before
+    const onThem = [...k.all('deployments'), ...k.all('statefulsets'), ...k.all('jobs')].filter((o) => /cp-1|vm-1/.test(JSON.stringify(o.spec.template.spec))).map((o) => o.metadata.name)
+    expect(onThem).toEqual(['peat-control'])
+    // they are not probed (a witness on a pod's own side of a cut would answer when the pod is cut from the platform), so the kubelet rule does not name them
+    const kubelet = k.get('networking.k8s.io/v1', 'networkpolicies', 'peat', 'peat-control').spec.egress.filter((e: any) => e.ports?.some((x: any) => x.port === 10250))[0].to.map((x: any) => x.ipBlock.cidr)
+    expect(kubelet).not.toContain('198.51.100.40/32')
+    expect(kubelet).not.toContain('198.51.100.50/32')
+    // only the acting pod is the Service's endpoint: the Service selects the label that pod puts on itself, which the Deployment's pods do not carry, and the account may patch pods for it
+    expect(k.get('v1', 'services', 'peat', 'peat-control').spec.selector).toEqual({ app: 'peat-control', 'peat.zabaca.com/acting': 'true' })
+    expect(controlDeployment().spec.template.metadata.labels['peat.zabaca.com/acting']).toBeUndefined()
+    expect(k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat', 'peat-control').rules.find((x: any) => x.resources.includes('pods')).verbs).toContain('patch')
+  })
+  test('a platform that names none keeps the control layer on the platform\'s machines, as before', async () => {
+    k.put(platform())
+    await reconcile(k)
+    expect(controlDeployment().spec.template.spec.nodeSelector).toEqual({ 'peat.zabaca.com/machine': 'true' })
+    expect(controlDeployment().spec.template.spec.affinity.nodeAffinity).toBeUndefined()
+    expect(env(controlDeployment())['CONTROL_MACHINES']).toBeUndefined()
+    // and the Service selects every pod, and the account has no right to patch a pod
+    expect(k.get('v1', 'services', 'peat', 'peat-control').spec.selector).toEqual({ app: 'peat-control' })
+    expect(k.get('rbac.authorization.k8s.io/v1', 'roles', 'peat', 'peat-control').rules.find((x: any) => x.resources.includes('pods')).verbs).not.toContain('patch')
+  })
+  test('a control machine that does not exist is said in the status and the pass goes on: its pod waits and the other acts, and the rest of the platform is kept as declared (a controller machine that does not exist still fails the pass)', async () => {
+    k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('|vm-1'))!)
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Installing')
+    expect(r.message).toContain('control.outside.machines: no machine named vm-1')
+    expect(r.message).not.toContain('no machine named cp-1')
+    // the platform is made as for any other, the control layer's Deployment with the pods placed on the machines named (one of which is not there)
+    expect(controlDeployment().spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms).toEqual([{ matchFields: [{ key: 'metadata.name', operator: 'In', values: ['cp-1'] }] }, { matchFields: [{ key: 'metadata.name', operator: 'In', values: ['vm-1'] }] }])
+    expect(k.all('deployments').map((o: any) => o.metadata.name)).toContain('storage-controller')
+  })
+  test('a machine that carries the platform label is refused', async () => {
+    k.put(outsideNode('vm-1', '198.51.100.50', true))
+    k.put(shape())
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('control.outside.machines: vm-1 carries the label')
+    expect(k.all('deployments')).toEqual([])
+  })
+  test('more pods than machines is refused, with the count and what to do', async () => {
+    k.put(shape({ replicas: 3 }))
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('control.replicas: 3 pods do not fit the 2 machines')
+  })
+})
+
+describe('the machine of the only pageserver is lost', () => {
+  const dropNode = (name: string) => k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${name}`))!)
+  const placements = () => JSON.parse(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP).data['placements.json'])
+  const pinOf = (o: any) => o.spec.template.spec.nodeSelector['kubernetes.io/hostname']
+  const pod = (name: string, nodeName: string) => k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name, namespace: 'peat', uid: `u-${name}` }, spec: { nodeName }, status: { conditions: [{ type: 'Ready', status: 'True' }] } })
+  const podOf = () => k.get('v1', 'pods', 'peat', 'pageserver-w1-0')
+  const scriptOf = () => String(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1').spec.template.spec.initContainers[1].args[0])
+  const envOf = () => k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1').spec.template.spec.containers[0].env as any[]
+  /** A one-machine platform run to Ready on machine-1, its pageserver's pod there. */
+  const running = async (zone?: 'legacy') => {
+    k.put(platform({ spread: 'none', pageservers: { count: 1 }, gateways: { count: 1 }, control: { replicas: 1 } }))
+    await reconcile(k)
+    if (zone === 'legacy') {
+      // a platform made before zones were kept: its placement has none, and its pod registers under its machine's name
+      const cm = k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP)
+      const kept = JSON.parse(cm.data['placements.json'])
+      cm.data['placements.json'] = JSON.stringify({ ...kept, pageservers: kept.pageservers.map(({ id, node }: any) => ({ id, node })) })
+      await reconcile(k)
+    }
+    for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas, updatedReplicas: o.spec.replicas }
+    for (const i of [1, 2, 3]) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${i}`, namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, template: { spec: { nodeSelector: { 'kubernetes.io/hostname': 'machine-1' }, containers: [{ name: 'safekeeper', image: 'ghcr.io/zabaca/peat/storage:release-2026-12-01' }] } } }, status: { readyReplicas: 1, updatedReplicas: 1 } })
+    pod('pageserver-w1-0', 'machine-1')
+    const r = await reconcile(k)
+    expect(r.phase, r.message).toBe('Ready')
+  }
+
+  test('its Node deleted: the pageserver, the controller and the broker go to the other machine at once, with no walk of settings, and the pod made again', async () => {
+    await running('legacy')
+    expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-1')
+    const before = placements()
+    dropNode('machine-1')
+    const r = await reconcile(k)
+    expect(r.phase).not.toBe('Failed')
+    // no walk of settings is held up for the pieces that were moved: the control layer's own step (its seed of keepers names the machine
+    // they were on, and the replacement of the keepers is the control layer's) is the only one, and it waits on its own checks
+    expect(statusOf().upgrade?.steps ?? []).not.toContain('controller')
+    expect(statusOf().upgrade?.steps ?? []).not.toContain('pageserver-w1')
+    expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-2', zone: 'machine-1' }])
+    expect(before.pageservers).toEqual([{ id: 1, node: 'machine-1' }])
+    expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-2')
+    expect(pinOf(k.get('apps/v1', 'deployments', 'peat', 'storage-controller'))).toBe('machine-2')
+    expect(pinOf(k.get('apps/v1', 'deployments', 'peat', 'storage-broker'))).toBe('machine-2')
+    // its zone is the name of the machine it left, kept as it was registered
+    expect(envOf().find((e) => e.name === 'PEAT_ZONE')).toEqual({ name: 'PEAT_ZONE', value: 'machine-1' })
+    expect(scriptOf()).toContain("availability_zone='${PEAT_ZONE}'")
+    expect(scriptOf()).toContain('"$PEAT_ZONE" > /vol/neon/metadata.json')
+    // the pod bound to the lost machine is deleted, to be made again by its StatefulSet on the new template
+    expect(podOf()).toBeUndefined()
+    // and it is done once: the next pass changes nothing and starts nothing
+    const after = JSON.stringify([...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template))
+    await reconcile(k)
+    expect(JSON.stringify([...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template))).toBe(after)
+    expect(statusOf().upgrade?.steps ?? []).not.toContain('controller')
+  })
+
+  test('a machine that is only unreachable (its Node still there, not Ready) moves nothing: two pageservers of one identity are the danger', async () => {
+    await running()
+    const before = JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])
+    const n = k.get('v1', 'nodes', null, 'machine-1')
+    n.status = { conditions: [{ type: 'Ready', status: 'Unknown' }] }
+    n.spec = { taints: [{ key: 'node.kubernetes.io/unreachable', effect: 'NoExecute' }] }
+    for (let i = 0; i < 3; i++) expect((await reconcile(k)).phase).not.toBe('Failed')
+    expect(JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])).toBe(before)
+    expect(podOf()).toBeDefined()
+    // it returns: still where it was
+    n.status = { conditions: [{ type: 'Ready', status: 'True' }] }
+    await reconcile(k)
+    expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-1')
+    expect(podOf()).toBeDefined()
+  })
+
+  test('a machine whose label is taken off, its Node still there, is still refused, and the status says to delete the Node when the machine is lost', async () => {
+    await running()
+    delete k.get('v1', 'nodes', null, 'machine-1').metadata.labels['peat.zabaca.com/machine']
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('machine-1 does not carry the label')
+    expect(r.message).toContain('kubectl delete node machine-1')
+    expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-1')
+  })
+
+  test('a pageserver pod made again from the old template while its machine was going (Pending for the machine that is gone) is deleted; one of the current template, or one that runs, is not', async () => {
+    await running()
+    const sts = () => k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1')
+    const seen = (yes = true) => { sts().status = { ...sts().status, updateRevision: 'rev-new', observedGeneration: yes ? 1000 : 0 } }
+    const pending = (rev: string) => k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'pageserver-w1-0', namespace: 'peat', uid: `u-${rev}`, labels: { 'controller-revision-hash': rev } }, spec: {}, status: { phase: 'Pending' } })
+    seen()
+    pending('rev-new')
+    await reconcile(k)
+    expect(podOf()).toBeDefined()
+    seen()
+    pending('rev-old')
+    await reconcile(k)
+    expect(podOf()).toBeUndefined()
+    // not while its StatefulSet's controller has not seen the template: its revision is the old one's still
+    seen(false)
+    pending('rev-old')
+    await reconcile(k)
+    expect(podOf()).toBeDefined()
+  })
+
+  describe('the record of placements is read, never guessed', () => {
+    const path = '/api/v1/namespaces/peat/configmaps/' + PLACEMENTS_CONFIG_MAP
+    const state = () => JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])
+    const passFails = async () => { let thrown: unknown; try { await reconcile(k) } catch (e) { thrown = e } return thrown }
+    for (const status of [429, 500, 503]) {
+      test(`an answer of ${status} to its read stops the pass and writes nothing: the pageserver is not chosen again`, async () => {
+        await running('legacy')
+        const before = state()
+        const rv = k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP).metadata.resourceVersion
+        k.forced.set(`GET ${path}`, { status, json: { message: 'busy' } })
+        expect(await passFails()).toBeDefined()
+        k.forced.delete(`GET ${path}`)
+        expect(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP).metadata.resourceVersion).toBe(rv)
+        expect(state()).toBe(before)
+        expect((await reconcile(k)).phase).toBe('Ready')
+      })
+    }
+    test('a record that does not parse stops the pass and writes nothing', async () => {
+      await running('legacy')
+      const cm = k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP)
+      cm.data['placements.json'] = '{"pageservers": [{"id":1,'
+      const before = JSON.stringify(cm)
+      expect(await passFails()).toBeDefined()
+      expect(JSON.stringify(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP))).toBe(before)
+      expect(pinOf(k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w1'))).toBe('machine-1')
+      for (const bad of ['[]', 'null', '"x"']) { cm.data['placements.json'] = bad; expect(await passFails()).toBeDefined() }
+      delete cm.data['placements.json']
+      expect(await passFails()).toBeDefined()
+    })
+    test('no record on a new platform is a first install: placements are chosen and written', async () => {
+      k.put(platform({ spread: 'none', pageservers: { count: 1 } }))
+      expect((await reconcile(k)).phase).toBe('Installing')
+      expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-1', zone: 'pageserver-1' }])
+    })
+    test('no record on a platform that has run is refused, with the way on, and nothing is written; its pieces are left as they are', async () => {
+      await running('legacy')
+      const before = state()
+      k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${PLACEMENTS_CONFIG_MAP}`))!)
+      const r = await reconcile(k)
+      expect(r.phase).toBe('Failed')
+      expect(r.message).toContain('is missing on a platform that has run')
+      expect(r.message).toContain('kubectl -n peat create configmap peat-placements')
+      expect(k.get('v1', 'configmaps', 'peat', PLACEMENTS_CONFIG_MAP)).toBeUndefined()
+      expect([...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)).toEqual(JSON.parse(before).slice(1))
+    })
+    test('the same when the status is lost: the pageserver\'s StatefulSet says the platform has run', async () => {
+      await running('legacy')
+      const p = k.get('peat.zabaca.com/v1alpha1', 'platforms', null, 'peat')
+      delete p.status
+      k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${PLACEMENTS_CONFIG_MAP}`))!)
+      expect((await reconcile(k)).message).toContain('is missing on a platform that has run')
+    })
+    test('and when it is not Ready yet but its pageserver was made (a first install that stopped half way): refused too, since the pageserver may have data', async () => {
+      k.put(platform({ spread: 'none', pageservers: { count: 1 } }))
+      await reconcile(k)
+      k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|${PLACEMENTS_CONFIG_MAP}`))!)
+      expect((await reconcile(k)).message).toContain('is missing on a platform that has run')
+    })
+  })
+
+  test('a platform made with this release registers its pageserver under a zone of its own, so a machine change keeps it; none is the machine\'s name', async () => {
+    await running()
+    expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-1', zone: 'pageserver-1' }])
+    expect(envOf().find((e) => e.name === 'PEAT_ZONE')?.value).toBe('pageserver-1')
+    dropNode('machine-1')
+    await reconcile(k)
+    expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-2', zone: 'pageserver-1' }])
+    expect(envOf().find((e) => e.name === 'PEAT_ZONE')?.value).toBe('pageserver-1')
+  })
+
+  test('a platform running with no zone recorded is changed by nothing: its placement and its pod template are as they were', async () => {
+    await running('legacy')
+    const before = JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])
+    expect(scriptOf()).toContain("availability_zone='${NODE_NAME}'")
+    expect(envOf().find((e) => e.name === 'PEAT_ZONE')).toBeUndefined()
+    await reconcile(k)
+    expect(JSON.stringify([placements(), ...[...k.all('deployments'), ...k.all('statefulsets')].map((o) => o.spec.template)])).toBe(before)
+    expect(statusOf().upgrade).toBeUndefined()
+  })
+
+  test('the Platform names the zones of a platform made again over a store whose records are restored', async () => {
+    k.put(platform({ spread: 'none', pageservers: { count: 1, zones: ['machine-old'] }, gateways: { count: 1 }, control: { replicas: 1 } }))
+    await reconcile(k)
+    expect(placements().pageservers).toEqual([{ id: 1, node: 'machine-1', zone: 'machine-old' }])
+    expect(envOf().find((e) => e.name === 'PEAT_ZONE')?.value).toBe('machine-old')
   })
 })

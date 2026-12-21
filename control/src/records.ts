@@ -64,7 +64,7 @@ async function apply(d: Deps, collection: string, name: string, obj: any): Promi
 export function fromStatus(o: any): Db | null {
   const s = o?.status, r = s?.record
   if (!s?.tenant || !r) return null
-  return { name: o.metadata.name, namespace: o.metadata.namespace, tenant: s.tenant, timeline: s.timeline, parent: r.parent ?? '', from: r.from ?? '', root: r.root === true, mode: r.mode === 'replica' ? 'replica' : 'primary', port: Number(r.port ?? 0), created: s.createdAt ?? '', pg: pgVersionOf(s.pgVersion === undefined ? undefined : String(s.pgVersion)), closed: s.phase === 'Closed' || s.phase === 'Moving' }
+  return { name: o.metadata.name, namespace: o.metadata.namespace, tenant: s.tenant, timeline: s.timeline, parent: r.parent ?? '', from: r.from ?? '', root: r.root === true, mode: r.mode === 'replica' ? 'replica' : 'primary', port: Number(r.port ?? 0), created: s.createdAt ?? '', pg: pgVersionOf(s.pgVersion === undefined ? undefined : String(s.pgVersion)), closed: ['Closed', 'Moving', 'Resetting', 'Restoring'].includes(s.phase) }
 }
 /** The record in its ConfigMap. A record from before Database objects has no namespace (its object goes in the database namespace) and no `from`. */
 export function fromConfigMap(cm: any, dbNs: string): Db {
@@ -83,18 +83,47 @@ export async function readRecords(d: Deps): Promise<Map<string, { db: Db; cm: an
 }
 
 /** Writes a database's record: its ConfigMap first (the durable copy), then its object's status (its fields only). */
-export async function save(d: Deps, r: Db, more: Record<string, unknown> = {}): Promise<void> {
-  await writeRecord(d, r)
-  ok(await d.kube('PATCH', `${dbObjectPath(r.namespace, r.name)}/status`, { status: {
+export async function save(d: Deps, r: Db, more: Record<string, unknown> = {}, fence?: Fence): Promise<void> {
+  await writeRecord(d, r, fence)
+  const written = await d.kube('PATCH', `${dbObjectPath(r.namespace, r.name)}/status`, { ...(fence ? { metadata: { resourceVersion: fence.object } } : {}), status: {
     tenant: r.tenant, timeline: r.timeline, pgVersion: r.pg, createdAt: r.created,
     record: { mode: r.mode, root: r.root, parent: r.parent, from: r.from, port: r.port },
     // the address a client connects to: the platform's domain, else the name inside the cluster (what `kubectl get database` shows as Host)
     serviceHost: `${r.name}.${d.dbNs}.svc`, host: d.domain ? `${r.name}.${d.domain}` : `${r.name}.${d.dbNs}.svc`, port: 5432,
     ...more,
-  } }, 'application/merge-patch+json'), `record ${r.name}`)
+  } }, 'application/merge-patch+json')
+  if (fence && written.status === 409) throw new Fenced(`the status of ${r.name} was written by another control layer since it was read`)
+  ok(written, `record ${r.name}`)
 }
-/** Writes the record's ConfigMap alone (a record the status holds and the ConfigMaps lost). */
-export async function writeRecord(d: Deps, r: Db): Promise<void> {
+/**
+ * The versions of a database's two records as they were read, so that a write made on them is refused when anything wrote either since. A control layer that is about to write a record and may no longer be
+ * the acting one reads them, then proves it still holds the operation (writes its mark), then writes on them: whoever took the operation from it wrote one of the two after the read (see `fenceOut`).
+ */
+export interface Fence { record: { version: string; labels: Record<string, string> } | null; object: string }
+/** A record write that was refused because another control layer wrote the record since the fence was read: the write is not made, and nothing of it is gone on with. */
+export class Fenced extends Error {}
+export async function readFence(d: Deps, ns: string, name: string): Promise<Fence> {
+  const cm = await d.kube('GET', `${cms(d)}/db-${name}`)
+  const obj = ok(await d.kube('GET', dbObjectPath(ns, name)), `read ${name}`)
+  return { record: cm.status === 200 ? { version: String(cm.json.metadata.resourceVersion), labels: cm.json.metadata?.labels ?? {} } : (ok(cm, `read db-${name}`, [404]), null), object: String(obj.json.metadata.resourceVersion) }
+}
+/**
+ * Writes the version of both records forward, so that a write made on a fence read before this is refused: the other half of the fence. Called by whoever takes an operation from another control layer
+ * (a give-up), after it holds the operation's mark and before it reads the records and removes anything.
+ */
+export async function fenceOut(d: Deps, ns: string, name: string, why: string): Promise<void> {
+  ok(await d.kube('PATCH', `${cms(d)}/db-${name}`, { metadata: { annotations: { [`${GROUP}/fenced`]: new Date().toISOString() } } }, 'application/merge-patch+json'), `fence the stored record of ${name}`, [404])
+  ok(await d.kube('PATCH', `${dbObjectPath(ns, name)}/status`, { status: { message: why } }, 'application/merge-patch+json'), `fence the status of ${name}`, [404])
+}
+/** Writes the record's ConfigMap alone (a record the status holds and the ConfigMaps lost). On a fence, only on the version it read. */
+export async function writeRecord(d: Deps, r: Db, fence?: Fence): Promise<void> {
+  if (fence) {
+    const body = { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `db-${r.name}`, namespace: d.ns, labels: { [RECORD_LABEL]: 'true', ...(fence.record?.labels ?? {}) } }, data: recordData(r) }
+    const written = fence.record ? await d.kube('PUT', `${cms(d)}/db-${r.name}`, { ...body, metadata: { ...body.metadata, resourceVersion: fence.record.version } }) : await d.kube('POST', cms(d), body)
+    if (written.status === 409) throw new Fenced(`the stored record of ${r.name} was written by another control layer since it was read`)
+    ok(written, `write the stored record of ${r.name}`)
+    return
+  }
   const live = await d.kube('GET', `${cms(d)}/db-${r.name}`)
   const labels = { [RECORD_LABEL]: 'true', ...(live.status === 200 ? live.json.metadata?.labels ?? {} : {}) }
   await apply(d, cms(d), `db-${r.name}`, { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `db-${r.name}`, namespace: d.ns, labels }, data: recordData(r) })

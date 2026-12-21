@@ -1,13 +1,14 @@
 // Part of the control layer's program (src/control.ts says what the program is): what is watched: computes that are lost, certificates renewed, storage nodes warming up.
-import { certInfo, certNeedsReload, tcpUp } from '../storage-spec'
+import { certInfo, certNeedsReload, givePlacement, judgeProbes, soleDeploymentPod, replaceAtOnce, replaceInOrder, tcpUp } from '../storage-spec'
 import { type Db, knownDb, readRecords } from '../records'
-import { CNS, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE } from './config'
+import { CNS, OFF_PLATFORM, NAMES, PEAT_LABEL, PEAT_LABEL_VALUE, WITNESS_MACHINES } from './config'
 import { kube, ok, pageserverHost, scoped, storcon } from './cluster'
-import { dbObjects, getDb, listDbs, RECORDS } from './db-records'
-import { adminToken, DEAD_AFTER, DEAD_TAINT, LIVE_NODE_UNREACHABLE_AFTER, podReady, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
+import { dbObjects, getDb, listDbs, recordObjects, RECORDS } from './db-records'
+import { computePlacementOps, DEAD_AFTER, DEAD_TAINT, depPath, LIVE_NODE_UNREACHABLE_AFTER, notReadyFor, podReady, podsOf, postStoredSpec, refreshSpec, START_GRACE_S, STUCK_S } from './compute'
 import { tlsSecret } from './database'
 import { isLeader, reapHaPods } from './leader'
 import { moveTargets } from './move-run'
+import { rolloverOwns } from '../rollover'
 
 // ---- the reconciler: a compute that is unknown, stuck or on a dead machine is gone, and is replaced
 // Two signals, both ours. (1) Each worker's kubelet port is dialed every PROBE_EVERY_MS; DEAD_AFTER failures in a row mean the machine is dead, and it gets the dead taint (DEAD_TAINT, NoSchedule)
@@ -16,6 +17,11 @@ import { moveTargets } from './move-run'
 // A control layer on the dead machine itself can do nothing: Kubernetes' own eviction (5 s toleration, after its 50 s) is the fallback.
 interface NodeState { name: string; ip: string; fails: number; oks: number; dead: boolean; tainted?: boolean }
 export const nodeStates = new Map<string, NodeState>()
+// The machines outside the platform's that are probed too (WITNESS_MACHINES: a keeper's outside machine, the controller's): they weigh in the rule below
+// and are never declared dead or tainted, and no other part of this layer reads them as machines of the platform (the replacement pools and the
+// gateway view read `nodeStates` alone).
+interface WitnessState { name: string; ip: string; fails: number; oks: number; down: boolean }
+export const witnessStates = new Map<string, WitnessState>()
 let nodesRead = 0
 export const counters: Record<string, number> = {}
 export const bump = (k: string, by = 1) => { counters[k] = (counters[k] ?? 0) + by }
@@ -28,8 +34,8 @@ const taintNode = async (name: string, on: boolean) => {
 }
 export async function probeNodes() {
   if (Date.now() - nodesRead > 10_000) {
-    // ONLY the platform's machines: nodes are listed by their label, so the probes, the "half the machines at once" rule and the dead taint below cover them and no other node (the main node, the database machine, the CI and sandbox machines
-    // are never listed, never probed and never tainted; the admission rule peat-control-keeps-to-peat-nodes refuses a change to any other node whatever this code does)
+    // The platform's machines: nodes are listed by their label, so what is declared dead and tainted below is these and no other node (the main node, the database machine, the CI and sandbox machines
+    // are never listed as one of them; the admission rule peat-control-keeps-to-peat-nodes refuses a change to any other node whatever this code does). The witnesses are read by name below.
     const r = await kube('GET', `/api/v1/nodes?labelSelector=${encodeURIComponent(`${PEAT_LABEL}=${PEAT_LABEL_VALUE}`)}`)
     if (r.status === 200) {
       nodesRead = Date.now()
@@ -43,36 +49,83 @@ export async function probeNodes() {
       }
       const listed = new Set((r.json.items as any[]).map((n) => n.metadata.name as string))
       for (const k of [...nodeStates.keys()]) if (!listed.has(k)) nodeStates.delete(k)
+      await readWitnesses()
     }
   }
   const all = [...nodeStates.values()]
-  const answers = await Promise.all(all.map((s) => tcpUp(s.ip, 10250, 1500)))
-  const failing = answers.filter((a) => !a).length
-  for (let i = 0; i < all.length; i++) {
-    const s = all[i]!
-    if (answers[i]) { s.fails = 0; s.oks++ } else { s.oks = 0; s.fails++ }
-    // "everything is down" is more likely this program's own network than every machine: nothing is declared dead when half or more of the machines fail at once
-    if (!s.dead && s.fails >= DEAD_AFTER && failing * 2 < all.length) {
-      s.dead = true
-      console.log(`reconcile: machine ${s.name} (${s.ip}) is dead: ${s.fails} probes of its kubelet failed`)
-      bump('machines_declared_dead_total')
-    } else if (s.dead && s.oks >= DEAD_AFTER) {
-      s.dead = false
-      console.log(`reconcile: machine ${s.name} answers again`)
-    }
+  const outside = [...witnessStates.values()]
+  const [platformAnswers, witnessAnswers] = await Promise.all([Promise.all(all.map((s) => tcpUp(s.ip, 10250, 1500))), Promise.all(outside.map((w) => tcpUp(w.ip, 10250, 1500)))])
+  // "everything is down" is more likely this program's own network than every machine: nothing is declared dead when half or more of the machines fail at once, read over the platform's alone or over all of them, the witnesses too (a witness can help a declaration, never stop one; a pod that is not on a platform machine counts them only while a platform machine answers it: OFF_PLATFORM)
+  const { declared, recovered, witnessesDown, witnessesUp } = judgeProbes(all, outside, { platform: platformAnswers, witnesses: witnessAnswers }, DEAD_AFTER, OFF_PLATFORM)
+  for (const s of declared) { console.log(`reconcile: machine ${s.name} (${s.ip}) is dead: ${s.fails} probes of its kubelet failed`); bump('machines_declared_dead_total') }
+  for (const s of recovered) console.log(`reconcile: machine ${s.name} answers again`)
+  // a witness is told when it stops answering and when it answers again (never each probe): one that is down is a reading the control layer cannot take, and says nothing else
+  for (const w of witnessesDown) { console.log(`reconcile: witness ${w.name} (${w.ip}) does not answer: ${w.fails} probes of its kubelet failed; it is never declared dead, and it counts against a declaration only where the platform's machines alone would not allow it${OFF_PLATFORM ? ' (and this pod is not on a platform machine, so it counts only while a platform machine answers it)' : ''}`); bump('witnesses_down_total') }
+  for (const w of witnessesUp) console.log(`reconcile: witness ${w.name} answers again`)
+  for (const s of all) {
     // only the acting control layer changes a machine's taints (it also repairs one a former leader left behind)
     if (isLeader && s.dead !== s.tainted) { s.tainted = s.dead; await taintNode(s.name, s.dead).catch((e) => { s.tainted = !s.dead; console.log(`taint ${s.name}: ${e}`) }) }
   }
 }
+/**
+ * The witnesses, read by name (they carry no platform label): a machine outside the platform's that is probed with it. One that is a platform
+ * machine is not a witness; one the cluster does not know (a 404) is dropped; a read that fails otherwise leaves what is known as it is.
+ */
+async function readWitnesses() {
+  for (const name of WITNESS_MACHINES) {
+    if (nodeStates.has(name)) { witnessStates.delete(name); continue }
+    const g = await kube('GET', `/api/v1/nodes/${encodeURIComponent(name)}`).catch(() => null)
+    if (!g) continue
+    if (g.status === 404) { witnessStates.delete(name); continue }
+    if (g.status !== 200) continue
+    const ip = ((g.json.status?.addresses ?? []) as any[]).find((a) => a.type === 'InternalIP')?.address
+    if (!ip) continue
+    const w = witnessStates.get(name)
+    if (w) w.ip = ip
+    else witnessStates.set(name, { name, ip, fails: 0, oks: 0, down: false })
+  }
+}
 
 export const podFails = new Map<string, number>() // pod uid -> consecutive failed probes of its Postgres port
-export async function replaceCompute(p: any, d: Db | null, reason: string) {
+/**
+ * Gives a compute's Deployment the placement of now (the one a replacement's caller has read, or it reads it); whether it is current. A
+ * refused patch throws. Only for a pod that is the Deployment's sole pod (soleDeploymentPod): a patch of the template rolls the pod its
+ * ReplicaSet has made, and a pod that is an ended leftover, terminating or ownerless is replaced while that one usually serves already.
+ */
+async function placeCompute(name: string, replacing: any, read?: any): Promise<boolean> {
+  const dep = read ?? await kube('GET', depPath(name)).then((r) => (r.status === 200 ? r.json : null))
+  return givePlacement(dep, computePlacementOps, async (ops) => {
+    ok(await kube('PATCH', depPath(name), ops, 'application/json-patch+json'), `place compute-${name}`)
+    console.log(`reconcile: compute-${name} given the machines' placement of now (its template had an older one)`)
+  }, async () => {
+    if (soleDeploymentPod(replacing, await podsOf(name))) return true
+    console.log(`reconcile: compute-${name} not given the machines' placement of now: ${replacing.metadata.name} is not its sole pod, and a patch would roll the pod that serves`)
+    return false
+  })
+}
+export const placementRefused = new Set<string>() // pod uid -> its Deployment could not be given the machines' placement: the at-once replacement does not try that pod again
+/**
+ * Whether the pod was deleted. `refused` is the Deployment of a pod the scheduler refused for its Deployment's old placement (reconcileComputes): its pod is then deleted only once the Deployment is current, and
+ * else kept for the ordinary checks (replaceAtOnce).
+ */
+export async function replaceCompute(p: any, d: Db | null, reason: string, refused?: any): Promise<boolean> {
   const name = p.metadata.labels?.compute as string
-  console.log(`reconcile: replacing compute pod ${p.metadata.name} of ${name} on ${p.spec?.nodeName ?? '?'}: ${reason}`)
-  bump('compute_replacements_total')
-  if (d) await refreshSpec(d).catch((e) => console.log(`refresh spec ${name}: ${e}`))
-  await kube('DELETE', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 0 })
-  podFails.delete(p.metadata.uid)
+  console.log(`reconcile: ${refused !== undefined ? 'trying to replace' : 'replacing'} compute pod ${p.metadata.name} of ${name} on ${p.spec?.nodeName ?? '?'}: ${reason}`)
+  // a Deployment made before the machines' label or taint changed would make the next pod where it cannot be placed (stuck, replaced, again): where it may run is brought current
+  // first, when the pod is the Deployment's sole pod (placeCompute); then the patch is no extra restart, the pod going anyway. Only that:
+  // its other parts wait for a wake from sleep (startCompute)
+  const deleted = await replaceInOrder({
+    name, log: (l) => console.log(l), placementRequired: refused !== undefined,
+    refresh: async () => { if (d) await refreshSpec(d) },
+    place: async () => (d ? await placeCompute(name, p, refused) : true),
+    remove: async () => {
+      bump('compute_replacements_total')
+      await kube('DELETE', `/api/v1/namespaces/${CNS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 0 })
+      podFails.delete(p.metadata.uid)
+    },
+  })
+  if (!deleted) console.log(`reconcile: compute pod ${p.metadata.name} of ${name} kept: its Deployment was not given the machines' placement (the patch was refused, or another pod of it is one its Deployment runs), so a pod made again would be refused as this one is; this is not tried again for this pod, and the stuck check replaces it once it is older than ${STUCK_S} s`)
+  return deleted
 }
 export async function reconcileComputes() {
   if (!isLeader) return
@@ -84,12 +137,15 @@ export async function reconcileComputes() {
   const recs = await readRecords(RECORDS)
   // and a move's own compute, by the move under way that made it
   const targets = moveTargets(await dbObjects())
+  // a rollover's standby and, while it switches, the old compute are the rollover's own: they are not Ready by design and are never judged stuck here
+  const rollovers = new Map((await recordObjects()).map((o) => [String(o.metadata.name), o.status?.rollover]))
   const live = new Set<string>()
   await Promise.all(pods.map(async (p) => {
     if (p.metadata.deletionTimestamp && !(p.spec?.nodeName && nodeStates.get(p.spec.nodeName)?.dead)) return
     live.add(p.metadata.uid)
     const name = p.metadata.labels?.compute as string
     const d = knownDb(name, dbs, recs) ?? targets.get(name) ?? null
+    if (d && rolloverOwns(p, rollovers.get(name))) return
     const age = (Date.now() - Date.parse(p.metadata.creationTimestamp)) / 1000
     try {
       if (!d) return await replaceCompute(p, null, 'unknown: no database record')
@@ -97,7 +153,12 @@ export async function reconcileComputes() {
       const phase = p.status?.phase
       if (phase === 'Failed' || phase === 'Succeeded' || phase === 'Unknown' || p.status?.reason === 'Evicted' || p.status?.reason === 'NodeLost') return await replaceCompute(p, d, `unknown: phase ${phase} ${p.status?.reason ?? ''}`)
       const node = nodeStates.get(p.spec?.nodeName)
-      if (!podReady(p) && age > STUCK_S) return await replaceCompute(p, d, `stuck: not Ready ${Math.round(age)} s after it was made`)
+      // at once, not after STUCK_S: the scheduler says it cannot place the pod, and the Deployment it came from has an older placement than the machines now have. A pod it could not help (the Deployment refused
+      // the patch) goes on to the checks below, the stuck one among them, and is not tried again
+      if (await replaceAtOnce(p, placementRefused, async () => { const dep = await kube('GET', depPath(name)); return dep.status === 200 ? dep.json : null }, computePlacementOps, (older) => replaceCompute(p, d, "unschedulable: its Deployment's placement is older than the machines' now", older)) === 'deleted') return
+      // not Ready for STUCK_S in a row, counted from when its Ready condition last turned: a pod that served and fails its readiness query for a moment is not stuck (replacing it ends every session it holds)
+      const notReady = notReadyFor(p)
+      if (notReady > STUCK_S) return await replaceCompute(p, d, `stuck: not Ready for ${Math.round(notReady)} s`)
       if (age <= START_GRACE_S || !p.status?.podIP) return
       const up = await tcpUp(p.status.podIP, 5432, 1500)
       const fails = up ? 0 : (podFails.get(p.metadata.uid) ?? 0) + 1
@@ -107,6 +168,7 @@ export async function reconcileComputes() {
     } catch (e) { console.log(`reconcile ${p.metadata.name}: ${e}`) }
   }))
   for (const uid of podFails.keys()) if (!live.has(uid)) podFails.delete(uid)
+  for (const uid of placementRefused) if (!live.has(uid)) placementRefused.delete(uid)
 }
 // ---- a running compute's certificate: Postgres reads ssl_cert_file only at start or on a reload, and nothing else asks it to (storage-spec.ts, `certNeedsReload`). Every five minutes the acting layer looks at each awake
 // compute's `tls-<name>` Secret; one that changed after its pod started (cert-manager renewed it) and has had five minutes to reach the pod's mounted file gets its stored spec posted to compute_ctl's /configure, which
@@ -128,12 +190,10 @@ export async function reloadRenewedCerts() {
     const startedAt = Date.parse(String((p.status?.containerStatuses ?? []).find((c: any) => c.name === 'compute')?.state?.running?.startedAt ?? ''))
     if (!cert || !certNeedsReload({ notBeforeMs: cert.notBeforeMs, startedAtMs: startedAt, nowMs: Date.now(), serial: cert.serial, reloadedFor: certReloaded.get(p.metadata.uid), settleMs: 300_000 })) continue
     try {
-      const d = await getDb(name)
-      if (!d) continue
-      await refreshSpec(d)
-      const cfg = JSON.parse(Buffer.from(ok(await kube('GET', `/api/v1/namespaces/${CNS}/secrets/compute-${name}`), 'read spec').json.data['config.json'], 'base64').toString())
-      const r = await fetch(`http://${p.status.podIP}:3080/configure`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await adminToken()}` }, body: JSON.stringify(cfg), signal: AbortSignal.timeout(20_000) })
-      if (!r.ok) { console.log(`cert-reload ${name}: configure answered ${r.status} ${(await r.text()).slice(0, 160)}: tried again at the next look`); bump('cert_reload_failures_total'); continue }
+      if (!(await getDb(name))) continue
+      // the stored spec, posted as it is (only the reload is wanted: the roles are not applied again, and a catalog step that outlasts the post's timeout cannot leave compute_ctl busy when a hook comes)
+      const r = await postStoredSpec(name, p.status.podIP, (stored) => ({ ...stored.cfg, spec: { ...stored.cfg.spec, skip_pg_catalog_updates: true } }))
+      if (r.posted && !r.ok) { console.log(`cert-reload ${name}: configure answered ${r.why}: tried again at the next look`); bump('cert_reload_failures_total'); continue }
       certReloaded.set(p.metadata.uid, cert.serial)
       bump('cert_reloads_total')
       console.log(`cert-reload: ${name} (${p.metadata.name}) asked to reload: its certificate (serial ${cert.serial}) was issued at ${new Date(cert.notBeforeMs).toISOString()}, after its container started`)

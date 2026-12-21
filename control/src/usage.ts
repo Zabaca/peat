@@ -33,8 +33,105 @@ export function usageLines(pods: any[]): string[] {
   ]
 }
 
-/** The size in MiB of the volume that holds a local cache of `mb` MiB: the cache and a little over (a tenth, at least 64 MiB), so the file's own bookkeeping never fills it. */
-export const cacheVolumeMi = (mb: number): number => mb + Math.max(64, Math.ceil(mb / 10))
+/**
+ * The limit in MiB of the volume that holds a local cache of `mb` MiB: twice the cache. Postgres keeps the file within the cache's size (file_cache.c makes a chunk only below its limit and reuses the holes it
+ * punches), so the limit is a tripwire for a file that runs away, not a bound a working cache meets. It was the cache and a tenth over, and the kubelet evicted a compute (the whole pod, with its sessions and its
+ * cache) for passing it, twice, under a 2.8 and a 3.8 GB load of a 1 GiB compute (release-day checks of release-2026-12-13). The file cannot have been larger than the cache, so the kubelet counted more than the
+ * file's size; the likeliest is blocks the node's file system gave the file ahead of its writes (the kubelet counts blocks). Not established without a real load: read the volume's used bytes as the guide's
+ * sizing page says. Twice the cache is above what a file system allocates ahead.
+ */
+export const cacheVolumeMi = (mb: number): number => 2 * mb
+
+/**
+ * The room, in MiB, for a compute's write-ahead log in its data directory, which the scratch volume holds besides temporary files: Postgres keeps the log there until a checkpoint, up to `max_wal_size` (1 GiB in
+ * the compute's settings, compute/manifest.yaml), and a write load can outrun a checkpoint, so the room is as much again. `computes.scratch` is the room for temporary files only. The same loads evicted a compute
+ * once for its whole 2 GiB of scratch; the temporary files of such a load are under 1 GiB (measured 2026-12-14 on Postgres 17.11 with `maintenance_work_mem` 64MB: 25,000,000 rows, a 3.2 GB table, left a temporary
+ * file of 350 MB in the `insert ... select from generate_series` and one of 501 MB in the primary key's sort), so what filled the rest was most likely the log (not observed).
+ */
+export const WAL_ROOM_MI = 2048
+/** The limit in MiB of a compute's data-directory volume: the room for temporary files (`computes.scratch`, a quantity; the default 2 GiB when it reads as none) and the room for the log. */
+export const dataVolumeMi = (scratch: unknown): number => Math.ceil((quantityBytes(scratch) ?? 2 * 2 ** 30) / 2 ** 20) + WAL_ROOM_MI
+/**
+ * What a compute asks of its machine's disk, in MiB (`ephemeral-storage`, a request and never a limit: the volumes' own limits are the bounds, and a limit on the pod would evict it for its logs and the container's
+ * own writes too): the cache at the size it starts with, which it fills in time, and the log's `max_wal_size`, which a write-heavy compute reaches. The scheduler counts it, so that a machine is not given more
+ * computes than its disk holds; temporary files and the rest of the log's room are bursts, not asked for. With no cache (`inUseMb` 0), the log's share alone.
+ */
+export const diskRequestMi = (inUseMb: number): number => Math.ceil(inUseMb) + 1024
+
+// ---- a compute's /dev/shm
+// Postgres keeps what parallel queries (a parallel hash join, say) and parallel index builds share in dynamic shared memory, files under /dev/shm; a container's own /dev/shm is a fixed 64 MiB whatever the
+// compute's memory, so a parallel HNSW build of pgvector with `maintenance_work_mem` above that failed with "could not resize shared memory segment ... No space left on device" (measured 2026-12-19). A compute
+// therefore mounts a memory-backed volume there. The pages of a memory-backed volume are the container's own memory (charged to its limit), so the default is the smaller of half the limit and the limit less
+// the step's buffer (`shared_buffers`, 128 MB at least) and a headroom for the backends and the page cache; and never under the container's own 64 MiB, which every compute has had, so no compute is worse
+// off than before (a lab on a 256Mi compute did not show a larger volume getting it killed). A full volume fails the one statement ("No space left on device").
+// The kubelet fixes a memory-backed volume's size when the pod starts, as the smaller of the volume's `sizeLimit` and the pod's memory limit at that moment, and a resize of the running pod does not
+// change it (read on Kubernetes 1.34, 2026-12-19): so the size follows the limit a compute STARTS with (a wake, a warm rollover's standby, a step change), not an autoscale growth or a resize after, and a
+// shrink does not shrink it.
+/** What a compute's /dev/shm is made from when nobody says: this part of its memory limit, and no more than what is left of it after the buffer and the headroom. */
+export const SHM_DEFAULT_PERCENT = 50
+/** The container's own /dev/shm: a default is never under it (cut to the limit, as the kubelet cuts any size). */
+export const SHM_FLOOR_MI = 64
+/** What the compute's backends, its session memory and the machine's page cache need beside the buffer, in MiB. */
+export const SHM_HEADROOM_MI = 128
+/** The least a compute's `shared_buffers` is (steps.ts: 128MB), which the default assumes when the plan does not say. */
+export const SHM_BUFFER_MI = 128
+/** The rule's name in the settings stamp: a compute made under another rule is stale. Change it when the default or the way the size is read changes. */
+export const SHM_RULE = 'memory-backed, least 64MiB, else the less of half the start limit and the limit less buffer and headroom'
+/** What `computes.shm` and a Database's `shm` may hold: a percentage of the memory limit (1% to 100%) or a Kubernetes quantity. */
+export const SHM_SETTING = /^(?:(?:100|[1-9][0-9]?)%|[0-9]+(?:\.[0-9]+)?(?:Ki|Mi|Gi|Ti|k|M|G|T)?)$/
+/**
+ * The size in MiB of a compute's /dev/shm for a compute that starts with `limitBytes` of memory and `bufferMb` of buffer, and the setting in force (the database's own, else the platform's; none: the default).
+ * The default is the larger of 64 MiB and the smaller of half the limit and what the limit leaves after the buffer and the headroom, cut to the limit. A setting is the owner's own choice and is not cut to
+ * the room: a percentage is of the limit, a quantity is its size, either cut to the limit (the kubelet cuts it there too) and at least 1 MiB. A limit that cannot be read gives the container's 64 MiB.
+ */
+export function shmMi(limitBytes: number | undefined, setting?: string, bufferMb: number = SHM_BUFFER_MI): number {
+  const limitMi = limitBytes && limitBytes > 0 ? Math.floor(limitBytes / 2 ** 20) : undefined
+  if (limitMi === undefined) return SHM_FLOOR_MI
+  const s = setting !== undefined && SHM_SETTING.test(setting) ? setting : undefined
+  if (s === undefined) {
+    const room = limitMi - Math.max(SHM_BUFFER_MI, Math.floor(bufferMb)) - SHM_HEADROOM_MI
+    return Math.max(1, Math.min(limitMi, Math.max(SHM_FLOOR_MI, Math.min(Math.floor(limitMi * SHM_DEFAULT_PERCENT / 100), room))))
+  }
+  const asked = s.endsWith('%') ? Math.floor(limitMi * Number(s.slice(0, -1)) / 100) : Math.ceil((quantityBytes(s) ?? 0) / 2 ** 20)
+  return Math.max(1, Math.min(limitMi, asked))
+}
+
+// ---- the local cache follows a compute's memory
+// A compute starts with the cache's largest size (`neon.max_file_cache_size`, read by Postgres only at start) at its database's ceiling (the most of its range, or a fixed size's step top; within the Platform's `computes.cacheMax`, steps.ts: `cacheCeilingMb`; it also sizes the cache's volume) and the size in use
+// (`neon.file_cache_size_limit`, changed by a reload) at the memory it has: a compute given more memory, in place or by autoscale, gets a larger cache in use by a reload, with no restart. The cache is a file on disk
+// and the machine's page cache holds as much of it as the memory leaves room for, so the size in use is the memory itself; the file is never larger than the volume made for it.
+/** The cache size in use, in MiB, for a compute with `limitBytes` of memory whose cache may be as large as `ceilingMb`: the memory, whole MiB, never past the ceiling. */
+export const cacheInUseMb = (limitBytes: number, ceilingMb: number): number => Math.max(0, Math.min(Math.floor(ceilingMb), Math.floor(limitBytes / MI)))
+/** The memory limit a compute pod has in bytes: the one its kubelet applied (the pod's own word), else the one it asks for; undefined when it has none. */
+export function appliedLimit(pod: any): number | undefined {
+  const asked = (pod?.spec?.containers ?? []).find((x: any) => x.name === 'compute')?.resources?.limits?.memory
+  const applied = (pod?.status?.containerStatuses ?? []).find((x: any) => x.name === 'compute')?.resources?.limits?.memory
+  return quantityBytes(applied ?? asked)
+}
+/**
+ * A line in the Postgres settings of a compute started by a release in which the cache follows the memory (its largest size is the platform's maximum, its size in use is the memory). A compute started before has
+ * its largest equal to its size in use and no mark: it is never changed, whatever its memory (a lowered memory would otherwise cut its cache below the size it was made with). One with the mark may have its size in
+ * use equal to its largest (it is at the platform's maximum) and still shrink with its memory.
+ */
+export const CACHE_FOLLOWS_MARK = '# peat: the local cache follows the memory'
+/**
+ * The change a running compute's cache needs to follow its memory, or null: `conf` is the compute's stored Postgres settings (what it holds now), `pod` the compute's pod. A compute started with no cache has no
+ * size lines, and one from before the cache followed memory has no mark (CACHE_FOLLOWS_MARK), so each comes out null. A size may be smaller than before: the cache shrinks with the memory.
+ */
+export function cacheFollowStep(pod: any, conf: string): { from: number; to: number } | null {
+  if (!conf.includes(CACHE_FOLLOWS_MARK)) return null
+  const limit = appliedLimit(pod), ceiling = confMb(conf, 'neon.max_file_cache_size'), from = confMb(conf, 'neon.file_cache_size_limit')
+  if (limit === undefined || ceiling === undefined || from === undefined) return null
+  const to = cacheInUseMb(limit, ceiling)
+  return to === from ? null : { from, to }
+}
+/** A size line of a compute's Postgres settings (`key=1024MB`), in MiB; undefined when the settings have none. */
+export function confMb(conf: string, key: string): number | undefined {
+  const m = new RegExp(`^${key.replace(/\./g, '\\.')}=([0-9]+)MB$`, 'm').exec(conf)
+  return m ? Number(m[1]) : undefined
+}
+/** The settings with the size line of `key` set to `mb` MiB (the line is where it was); unchanged when the settings have no such line. */
+export const withConfMb = (conf: string, key: string, mb: number): string => conf.replace(new RegExp(`^${key.replace(/\./g, '\\.')}=[0-9]+MB$`, 'm'), `${key}=${mb}MB`)
 
 // ---- a compute's memory: what a database asks for, and what its pod has
 
@@ -120,6 +217,11 @@ export interface ScaleSample {
   limit: number
   /** What it holds that cannot be given back at once (the kubelet's working set: its processes' memory and the cache pages in use), in bytes. */
   working: number
+  /**
+   * The size of the data it has read in the last 15 minutes (its cache's working set estimate), in bytes; undefined when not known. Data it reads is not memory its sessions hold,
+   * but a database whose cache cannot hold what it reads goes back to the storage for it, so the memory counts as much as what the sessions hold, whichever is more.
+   */
+  reads?: number
   /** What its machine has free, in bytes; undefined when not known. */
   machineFree?: number
   now: number
@@ -139,19 +241,25 @@ const wholeMi = (bytes: number) => Math.ceil(bytes / (64 * MI)) * 64 * MI
  */
 export function scaleStep(s: ScaleSample, a: { min: number; max: number }, state: ScaleState, quietMs: number): { limit: number; state: ScaleState; why: string } {
   const min = wholeMi(a.min), max = Math.max(min, wholeMi(a.max))
+  // what it needs: what its sessions hold, or the data it reads when that is more (the limit is then what lets its cache hold it)
+  const byReads = (s.reads ?? 0) > s.working
+  const need = byReads ? (s.reads as number) : s.working
+  const share = `${Math.round((need / s.limit) * 100)}% of its limit`
+  const held = byReads ? `the data it read in 15 minutes was ${share}` : `it held ${share}`
   if (s.limit < min) return { limit: min, state: {}, why: 'below its least' }
+  // above its most: brought down unless its sessions hold what the most could not give (the data it reads is no reason to stay above the owner's cap: the cache holds what fits)
   if (s.limit > max && s.working < max * SCALE_GROW_AT) return { limit: max, state: {}, why: 'above its most' }
-  if (s.working >= s.limit * SCALE_GROW_AT && s.limit < max) {
+  if (need >= s.limit * SCALE_GROW_AT && s.limit < max) {
     const step = Math.max(256 * MI, Math.floor(s.limit / 2))
     const next = Math.min(max, wholeMi(s.limit + step))
     if (s.machineFree !== undefined && s.machineFree < (next - s.limit) * 1.1) return { limit: s.limit, state: {}, why: 'its machine has no room to grow it' }
-    return { limit: next, state: {}, why: `it held ${Math.round((s.working / s.limit) * 100)}% of its limit` }
+    return { limit: next, state: {}, why: held }
   }
-  if (s.working < s.limit * SCALE_QUIET_AT && s.limit > min) {
+  if (need < s.limit * SCALE_QUIET_AT && s.limit > min) {
     const since = state.quietSince ?? s.now
     if (s.now - since < quietMs) return { limit: s.limit, state: { quietSince: since }, why: '' }
-    const next = Math.max(min, wholeMi(s.working * 2))
-    if (next < s.limit) return { limit: next, state: {}, why: `quiet for ${Math.round(quietMs / 60_000)} min at ${Math.round((s.working / s.limit) * 100)}% of its limit` }
+    const next = Math.max(min, wholeMi(need * 2))
+    if (next < s.limit) return { limit: next, state: {}, why: `quiet for ${Math.round(quietMs / 60_000)} min at ${Math.round((need / s.limit) * 100)}% of its limit` }
   }
   return { limit: s.limit, state: {}, why: '' }
 }

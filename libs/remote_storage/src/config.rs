@@ -1,5 +1,5 @@
 use std::fmt::Debug;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -55,6 +55,27 @@ impl RemoteStorageConfig {
             RemoteStorageKind::GCS(c) => c.concurrency_limit.into(),
             RemoteStorageKind::AzureContainer(c) => c.concurrency_limit.into(),
         }
+    }
+
+    /// The most requests that write (uploads above all) that run at once. A queue of uploads
+    /// holds no more tasks than this: more would only wait for the limit, and an upload that
+    /// must come after the others (a timeline's index) would wait behind all of them.
+    pub fn write_concurrency_limit(&self) -> usize {
+        match &self.storage {
+            RemoteStorageKind::AwsS3(c) => c.write_concurrency_limit(),
+            _ => self.concurrency_limit(),
+        }
+    }
+}
+
+impl S3Config {
+    /// The most requests that write that run at once: `write_concurrency_limit` when it is set,
+    /// and never more than `concurrency_limit`, which bounds the requests that read.
+    pub fn write_concurrency_limit(&self) -> usize {
+        self.write_concurrency_limit.map_or_else(
+            || self.concurrency_limit.get(),
+            |limit| limit.get().min(self.concurrency_limit.get()),
+        )
     }
 }
 
@@ -134,6 +155,16 @@ pub struct S3Config {
     /// See [`DEFAULT_REMOTE_STORAGE_S3_CONCURRENCY_LIMIT`] for more details.
     #[serde(default = "default_remote_storage_s3_concurrency_limit")]
     pub concurrency_limit: NonZeroUsize,
+    /// The most requests that write (uploads, copies, deletes) in flight at once, when that is to be
+    /// fewer than `concurrency_limit`, which then bounds the reads alone. Uploads that start from their
+    /// first byte when they fail want few at a time on a slow link: each is slowed by the others, and
+    /// a failure of one loses all it had sent. Default: `concurrency_limit`.
+    #[serde(default)]
+    pub write_concurrency_limit: Option<NonZeroUsize>,
+    /// The most bytes a second all uploads of this client send together; they share it. Default: no
+    /// limit, an upload sends as fast as the link lets it.
+    #[serde(default)]
+    pub upload_bytes_per_second: Option<NonZeroU64>,
     #[serde(default = "default_max_keys_per_list_response")]
     pub max_keys_per_list_response: Option<i32>,
     #[serde(
@@ -173,6 +204,8 @@ impl Debug for S3Config {
             .field("bucket_region", &self.bucket_region)
             .field("prefix_in_bucket", &self.prefix_in_bucket)
             .field("concurrency_limit", &self.concurrency_limit)
+            .field("write_concurrency_limit", &self.write_concurrency_limit)
+            .field("upload_bytes_per_second", &self.upload_bytes_per_second)
             .field(
                 "max_keys_per_list_response",
                 &self.max_keys_per_list_response,
@@ -379,6 +412,8 @@ timeout = '5s'";
                     prefix_in_bucket: None,
                     endpoint: None,
                     concurrency_limit: default_remote_storage_s3_concurrency_limit(),
+                    write_concurrency_limit: None,
+                    upload_bytes_per_second: None,
                     max_keys_per_list_response: DEFAULT_MAX_KEYS_PER_LIST_RESPONSE,
                     upload_storage_class: Some(StorageClass::IntelligentTiering),
                 }),
@@ -386,6 +421,48 @@ timeout = '5s'";
                 small_timeout: RemoteStorageConfig::DEFAULT_SMALL_TIMEOUT
             }
         );
+    }
+
+    /// The two limits that keep uploads from swamping a slow link are read from the same TOML as
+    /// Neon's own settings, and a configuration without them means what it always meant.
+    #[test]
+    fn test_s3_upload_limits_parsing() {
+        let toml = "\
+    bucket_name = 'foo-bar'
+    bucket_region = 'auto'
+    concurrency_limit = 16
+    write_concurrency_limit = 4
+    upload_bytes_per_second = 2500000
+    ";
+
+        let config = parse(toml).unwrap();
+        let RemoteStorageKind::AwsS3(s3) = config.storage else {
+            panic!("not S3")
+        };
+        assert_eq!(s3.concurrency_limit.get(), 16);
+        assert_eq!(s3.write_concurrency_limit.unwrap().get(), 4);
+        assert_eq!(s3.upload_bytes_per_second.unwrap().get(), 2_500_000);
+        // what the upload queues keep to
+        let config = parse(toml).unwrap();
+        assert_eq!(config.concurrency_limit(), 16);
+        assert_eq!(config.write_concurrency_limit(), 4);
+        // and without the setting, the one limit, as in Neon
+        let config =
+            parse("bucket_name = 'b'\nbucket_region = 'auto'\nconcurrency_limit = 16\n").unwrap();
+        assert_eq!(config.write_concurrency_limit(), 16);
+        let config = parse("bucket_name = 'b'\nbucket_region = 'auto'\nconcurrency_limit = 2\nwrite_concurrency_limit = 8\n").unwrap();
+        assert_eq!(config.write_concurrency_limit(), 2);
+
+        // zero is no limit that means anything; the kinds are tried in turn, so a refused S3
+        // setting is never read as S3 (the platform's own schema keeps zero out before it gets here)
+        for zero in ["write_concurrency_limit = 0", "upload_bytes_per_second = 0"] {
+            let toml = format!("bucket_name = 'b'\nbucket_region = 'auto'\n{zero}\n");
+            let kind = parse(&toml).map(|c| c.storage);
+            assert!(
+                !matches!(kind, Ok(RemoteStorageKind::AwsS3(_))),
+                "{zero} was accepted"
+            );
+        }
     }
 
     #[test]

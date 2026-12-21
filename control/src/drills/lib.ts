@@ -86,6 +86,38 @@ export function analyzeReader(log: string, fault: number, expect = READER_EXPECT
   }
 }
 
+// ---- a load's numbers (pure)
+/** The transactions per second pgbench ends its report with (`tps = 1234.5 (without initial connection time)`); null when the report has none (a run that did not finish). */
+export function pgbenchTps(log: string): number | null {
+  const m = /^tps = ([0-9]+(?:\.[0-9]+)?) \(without initial connection time\)$/m.exec(log)
+  return m ? Number(m[1]) : null
+}
+/** The middle of the numbers given (the mean of the two in the middle when there are an even count); null for none. */
+export function median(xs: number[]): number | null {
+  if (!xs.length) return null
+  const v = [...xs].sort((a, b) => a - b), i = Math.floor(v.length / 2)
+  return v.length % 2 ? v[i]! : (v[i - 1]! + v[i]!) / 2
+}
+/**
+ * Whether a load has settled, from its rounds so far (each round's transactions per second, in order): at least three, and the last two within `within` (a share, 0.05) of each other. A buffer or a cache fills while
+ * a load runs, and a number taken before it has filled says what a cold one gives, not what a warm one does.
+ */
+export function settled(rounds: number[], within = 0.05): boolean {
+  if (rounds.length < 3) return false
+  const a = rounds[rounds.length - 2]!, b = rounds[rounds.length - 1]!
+  return a > 0 && Math.abs(b - a) / a <= within
+}
+/** The share by which `tps` is more than `base`, in per cent, one decimal; null when either is missing or the base is nothing. */
+export const gainPercent = (base: number | null, tps: number | null): number | null => (base && base > 0 && tps !== null ? Math.round(((tps - base) / base) * 1000) / 10 : null)
+/** The bar the problem sets for growing a buffer: a buffer of a quarter of the compute's memory must give at least this many per cent more read-heavy transactions per second than the platform's 128MB (the cache already following memory). */
+export const BUFFER_BAR_PERCENT = 20
+/** What the measurement says of the bar, in words, from the medians of the read-heavy runs at 128MB and at a quarter of the memory; it is never "met" on a missing number. */
+export function barVerdict(base: number | null, quarter: number | null): string {
+  const gain = gainPercent(base, quarter)
+  if (gain === null) return 'NOT JUDGED: a figure is missing'
+  return gain >= BUFFER_BAR_PERCENT ? `MET: ${gain}% more (the bar is ${BUFFER_BAR_PERCENT}%)` : `NOT MET: ${gain}% more (the bar is ${BUFFER_BAR_PERCENT}%)`
+}
+
 // ---- the snapshot around each drill (what must not move)
 
 export interface PodRow { ns: string; name: string; uid: string; node: string; restarts: number; job: boolean }
@@ -114,6 +146,17 @@ export function diffSnapshots(a: Snapshot, b: Snapshot, o: { platform: readonly 
 // ---- the context a drill runs in
 
 export interface Placement { attached: number; secondary: number[] }
+/**
+ * Whether the platform should hold a secondary copy of each tenant: it should for any count but one (a count of none is a fault to show, not a platform that needs no secondary), and it cannot when the controller lists one (a `spread: none` platform has one pageserver, and a
+ * secondary needs another to sit on). An unreadable count (null) is read as "should", so the check stays as strict as it was wherever it cannot tell.
+ */
+export const secondaryExpected = (pageservers: number | null): boolean => pageservers !== 1
+/** The known-good-state check's line for a tenant's placement, and whether it passes: a tenant with no secondary fails where the platform should hold one, and reads plainly where it cannot. */
+export function placementLine(db: string, p: Placement, pageservers: number | null): { line: string; ok: boolean } {
+  if (p.secondary.length > 0) return { line: `tenant ${db} attached ${p.attached}, secondary ${p.secondary.join(',')}`, ok: true }
+  if (secondaryExpected(pageservers)) return { line: `tenant ${db} attached ${p.attached}, secondary none (the platform has ${pageservers ?? 'an unknown number of'} pageservers: it should hold one)`, ok: false }
+  return { line: `tenant ${db} attached ${p.attached}, no secondary (one pageserver: there is none to hold one)`, ok: true }
+}
 export interface PodInfo { name: string; node: string; ip: string; ready: boolean }
 export interface Ctx {
   readonly g: Guard
@@ -152,6 +195,8 @@ export interface Ctx {
   /** Has the attached pageserver uploaded everything of the database's timeline (remote_consistent_lsn = last_record_lsn)? */
   flushed(db: string): Promise<boolean>
   waitReady(ns: string, selector: string, seconds: number): Promise<boolean>
+  /** How many pageservers the storage controller lists (null when it cannot be read). */
+  pageserverCount(): Promise<number | null>
   /** Alerts firing or pending now: names with their state. */
   alerts(): Promise<{ name: string; state: string }[]>
   /** The drill's own result rows, written to its record. */
@@ -172,7 +217,7 @@ const clientPolicy = (n: Names) => ({
     ],
   },
 })
-const loop = (label: string, sql: string, timeout: number) => `while true; do t=$(date +%s%3N); out=$(timeout ${timeout} psql -qAtX -c "${sql}" 2>&1); rc=$?; t2=$(date +%s%3N); if [ $rc -eq 0 ]; then echo "ok $t $t2 $out"; else echo "err $t $t2 rc=$rc $(echo $out | tr '\\n' ' ' | cut -c1-200)"; fi; sleep 1; done`
+export const loop = (label: string, sql: string, timeout: number) => `while true; do t=$(date +%s%3N); out=$(timeout ${timeout} psql -qAtX -c "${sql}" 2>&1); rc=$?; t2=$(date +%s%3N); if [ $rc -eq 0 ]; then echo "ok $t $t2 $out"; else echo "err $t $t2 rc=$rc $(echo $out | tr '\\n' ' ' | cut -c1-200)"; fi; sleep 1; done`
 function clientPod(n: Names, image: string, name: string, node: string, db: string, password: string, command: string, extra: Record<string, string> = {}): any {
   const p = placement(n)
   return {
@@ -262,7 +307,7 @@ export class LiveCtx implements Ctx {
   }
   async startWriter(node: string, db = DB) { await this.startClientPod('drill-writer', node, db, loop('writer', 'insert into proof_rows default values returning n, ts', 40)) }
   async startReader(node: string, db = DB) { await this.startClientPod('drill-reader', node, db, loop('reader', READER_SQL, 60)) }
-  async stopClients() { for (const p of ['drill-writer', 'drill-reader', 'drill-sql', 'drill-session', 'drill-fence-old', 'drill-fence-new']) await this.g.deleteObject(this.n.computeNamespace, 'Pod', p) }
+  async stopClients() { for (const p of ['drill-writer', 'drill-reader', 'drill-sql', 'drill-session', 'drill-session-1', 'drill-session-2', 'drill-session-3', 'drill-pooled-writer', 'drill-pooled-session', 'drill-fence-old', 'drill-fence-new']) await this.g.deleteObject(this.n.computeNamespace, 'Pod', p) }
   async clientClock() { return Number((await this.g.clientClock('drill-writer')).trim()) }
   async clientLog(pod: string) { return this.g.kread(['-n', this.n.computeNamespace, 'logs', pod]) }
   sqlClientOn(node: string) { this.clientHome = node }
@@ -289,6 +334,9 @@ export class LiveCtx implements Ctx {
   async waitReady(ns: string, selector: string, seconds: number) {
     const end = this.g.now() + seconds * 1000
     for (;;) { const p = await this.pods(ns, selector).catch(() => []); if (p.length > 0 && p.every((x) => x.ready)) return true; if (this.g.now() > end) return false; await this.g.sleep(3000) }
+  }
+  async pageserverCount() {
+    try { return ((await this.g.storage('admin', `http://storage-controller.${this.n.namespace}.svc:1234/control/v1/node`)) as unknown[]).length } catch { return null }
   }
   async alerts() {
     if (!this.g.settings.prometheus) return []
@@ -337,15 +385,18 @@ export class LiveCtx implements Ctx {
     }
     const gw = await this.pods(this.n.gatewayNamespace, 'app=peat-gateway')
     lines.push(`gateways: ${gw.map((g) => `${g.name}${g.ready ? '' : ' NOT READY'}`).join(' ')}`); if (gw.length < 1 || gw.some((g) => !g.ready)) ok = false
+    let pageservers: number | null = null
     try {
       const nodes = await this.g.storage('admin', `http://storage-controller.${ns}.svc:1234/control/v1/node`)
+      pageservers = (nodes as any[]).length
       lines.push(`storage controller nodes: ${(nodes as any[]).map((n) => `${n.id}:${n.availability}/${n.scheduling}`).join(' ')}`)
       if ((nodes as any[]).some((n) => n.availability !== 'Active' || n.scheduling !== 'Active')) ok = false
     } catch (e) { lines.push(`storage controller: UNREACHABLE (${e})`); ok = false }
     try {
       const { tenant, timeline } = await this.dbInfo(DB)
       const pl = await this.placement(tenant)
-      lines.push(`tenant ${DB} attached ${pl.attached}, secondary ${pl.secondary.join(',') || 'none'}`); if (pl.secondary.length === 0) ok = false
+      const pLine = placementLine(DB, pl, pageservers)
+      lines.push(pLine.line); if (!pLine.ok) ok = false
       // the safekeepers are the ones the controller lists as Active (a replaced one has a new id)
       const sks = await this.g.storage('admin', `http://storage-controller.${ns}.svc:1234/control/v1/safekeeper`).catch(() => [] as any[])
       const active = (sks as any[]).filter((x) => x.scheduling_policy === 'Active')

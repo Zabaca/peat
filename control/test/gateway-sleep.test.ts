@@ -641,7 +641,7 @@ describe('the two stages of sleep, decided by the gateway', () => {
       release()
       await tick
       expect(annotationsOf(api)[FENCED_INSTANCES_ANNOTATION]).toBeUndefined()
-      expect(lines.some((l) => l.includes('changed since it was read'))).toBe(true)
+      expect(lines.some((l) => l.includes('not put to sleep now'))).toBe(true)
       // the caller was held for the sleep, found the database awake, and was served by the hold
       expect((await c.hears(1)).toString()).toBe('x')
       expect(sample(gateway, 'pg_gateway_api_errors_total', '')).toBe(0)
@@ -931,6 +931,28 @@ describe('the two stages of sleep, decided by the gateway', () => {
       for (const stage of ['light', 'full'] as const) expect(refusedOf(gateway, stage)).toBe(0)
     })
 
+    test('a sleep refused at look after look for the same reason is counted each time and logged once', async () => {
+      const { api, clock, gateway, lines } = await world()
+      api.clusters.set(DB, sleeper())
+      await gateway.tick()
+      clock.advance(31)
+      for (let i = 0; i < 3; i++) {
+        const started = api.patchStarted
+        const release = gated(api)
+        const tick = gateway.tick()
+        while (api.patchStarted === started) await sleep(2)
+        const row = api.clusters.get(DB) as ClusterRow
+        api.clusters.set(DB, { ...row, metadata: { ...row.metadata, annotations: { ...row.metadata!.annotations, 'a-label': `x${i}` } } })
+        release()
+        await tick
+      }
+      expect(refusedOf(gateway, 'light')).toBe(3)
+      expect(lines.filter((l) => l.includes('not put to sleep now')).length).toBe(1)
+      // a sleep that is made ends the silence: the next refusal is said again
+      await gateway.tick()
+      expect(sleeps(gateway, 'light')).toBe(1)
+    })
+
     test('a light sleep the API server refused (the Cluster changed since it was read) is counted in the light stage, is not counted as a sleep, and is decided again at the next look, which makes it', async () => {
       const { api, clock, gateway, lines } = await world()
       api.clusters.set(DB, sleeper())
@@ -945,7 +967,7 @@ describe('the two stages of sleep, decided by the gateway', () => {
       expect(refusedOf(gateway, 'light')).toBe(1)
       expect(refusedOf(gateway, 'full')).toBe(0)
       expect(sleeps(gateway, 'light')).toBe(0)
-      expect(lines.some((l) => l.includes('changed since it was read'))).toBe(true)
+      expect(lines.some((l) => l.includes('not put to sleep now'))).toBe(true)
       expect(annotationsOf(api)[FENCED_INSTANCES_ANNOTATION]).toBeUndefined()
       await gateway.tick()
       expect(annotationsOf(api)[FENCED_INSTANCES_ANNOTATION]).toBe(FENCE_ALL)

@@ -2,7 +2,7 @@
 //
 //   bun src/drills/run.ts list                                     # the drills, their groups and durations
 //   bun src/drills/run.ts plan <drill> [--want with-gateway]       # every guarded step the drill would take, against a fake world: changes nothing, reads nothing from the cluster
-//   bun src/drills/run.ts run <drill> --kubeconfig <file> --yes [--run N] [--want ...] [--gb N]
+//   bun src/drills/run.ts run <drill> --kubeconfig <file> --yes [--run N] [--want ...] [--gb N] [--mem-mb N] [--buffers 128,1024,2048]
 //   bun src/drills/run.ts recover --kubeconfig <file>             # after a run that was killed or could not undo: replays the pending file, sweeps the drills' objects, starts stopped platform machines
 //
 // What the drills are told about the install (environment values; see guard.ts, `drillSettings`): the platform's names (NAMESPACE, MACHINE_LABEL and the rest of src/names.ts), the machine command
@@ -19,7 +19,7 @@
 // state directory.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DRILLS, byName, type DrillSpec, type Opts } from './drills'
+import { DRILLS, byName, secondaryGate, type DrillSpec, type Opts } from './drills'
 import { FakeClock, FakeCtx, PlanExec, fakeSettings } from './fake'
 import { Guard, RealExec, Refusal, assertNoPending, drillSettings, namespacesOf } from './guard'
 import { LiveCtx, diffSnapshots, type Ctx } from './lib'
@@ -27,7 +27,7 @@ import { LiveCtx, diffSnapshots, type Ctx } from './lib'
 const argv = process.argv.slice(2)
 const flag = (n: string) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] : undefined }
 const has = (n: string) => argv.includes(`--${n}`)
-const opts = (): Opts => ({ want: flag('want') as Opts['want'], gb: flag('gb') ? Number(flag('gb')) : undefined })
+const opts = (): Opts => ({ want: flag('want') as Opts['want'], gb: flag('gb') ? Number(flag('gb')) : undefined, memMb: flag('mem-mb') ? Number(flag('mem-mb')) : undefined, buffers: flag('buffers') ? flag('buffers')!.split(',').map(Number) : undefined })
 /** The cluster a drill acts on: the file `--kubeconfig` names, never the shell's; and that file's API server, printed before anything is done. */
 function target(): { kubeconfig: string; server: string } {
   const file = flag('kubeconfig')
@@ -96,6 +96,9 @@ async function runLive(spec: DrillSpec): Promise<void> {
   const started = new Date().toISOString()
   g.log(`== ${spec.name} run ${runNo}: ${spec.title}`)
   if (spec.group !== 'setup') {
+    // before the state check: a drill that needs a second pageserver says so plainly, whatever else is the matter with the platform
+    const noSecondary = secondaryGate(spec, await c.pageserverCount())
+    if (noSecondary) throw new Refusal(noSecondary)
     const s0 = await c.state()
     for (const l of s0.lines) g.log(`state: ${l}`)
     if (!s0.ok) throw new Error('the platform is not in a known good state: nothing was changed')
@@ -154,7 +157,7 @@ if (import.meta.main) {
   const [cmd, name] = argv
   try {
     if (cmd === 'list' || cmd === undefined) {
-      for (const d of DRILLS) console.log(`${d.name.padEnd(16)} ${d.group.padEnd(8)} ~${String(d.minutes).padStart(3)} min ${d.clear ? 'clear-of-quiet-hours ' : ''}${d.machineCut ? 'machine-cut ' : ''}${d.alerts ? `alerts:${d.alerts.tested.join(',')}${d.alerts.notify ? ' (let through)' : ''} ` : ''}\n    ${d.title}`)
+      for (const d of DRILLS) console.log(`${d.name.padEnd(16)} ${d.group.padEnd(8)} ~${String(d.minutes).padStart(3)} min ${d.clear ? 'clear-of-quiet-hours ' : ''}${d.machineCut ? 'machine-cut ' : ''}${d.needsSecondary ? 'needs-second-pageserver ' : ''}${d.alerts ? `alerts:${d.alerts.tested.join(',')}${d.alerts.notify ? ' (let through)' : ''} ` : ''}\n    ${d.title}`)
     } else if (cmd === 'recover') {
       await runRecover()
     } else if (cmd === 'plan' || cmd === 'run') {

@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): the safekeepers: owned, replaced and seeded by this layer.
-import { closeDecision, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, seedGroup, seedIds, type SkRecord, type TimelineRead } from '../storage-spec'
+import { NO_REPLACEMENT_MACHINE, closeDecision, retirementWait, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, machineGone, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, staleNewMember, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
 import { GROUP } from '../names'
 import { CONTROL_URL, KEEPER, KEEPER_LABEL, KEEPER_MACHINES, KEEPER_PLACEMENT, NS, PLACEMENT, S3_PREFIX, SK_RESOURCES, SK_SECRETS, SK_SUFFIX, SK_VOLUME, SK_VOLUME_CREATE, SK_ZONE_LABEL, SPREAD } from './config'
 import { kube, ok, scoped, storcon } from './cluster'
@@ -37,7 +37,7 @@ const RELEASE = process.env['RELEASE'] ?? ''
 export const skStatefulSet = (id: number, node: string) => {
   const o = safekeeperStatefulSet({
     id, node, namespace: NS, image: STORAGE_IMAGE, controlUrl: CONTROL_URL,
-    remote: { endpoint: process.env['S3_ENDPOINT'] ?? '', bucket: process.env['S3_BUCKET'] ?? '', region: process.env['S3_REGION'] ?? 'auto', prefix: S3_PREFIX },
+    remote: { endpoint: process.env['S3_ENDPOINT'] ?? '', bucket: process.env['S3_BUCKET'] ?? '', region: process.env['S3_REGION'] ?? 'auto', prefix: S3_PREFIX, uploads: { concurrency: Number(process.env['SK_UPLOAD_CONCURRENCY'] || DEFAULT_UPLOAD_CONCURRENCY), maxMbit: Number(process.env['SK_UPLOAD_MAX_MBIT']) || undefined, requests: Number(process.env['S3_CONCURRENCY']) || undefined }, ...(process.env['S3_CA_CONFIGMAP'] ? { ca: { configMap: process.env['S3_CA_CONFIGMAP'], key: process.env['S3_CA_KEY'] || 'ca.crt' } } : {}) },
     secrets: SK_SECRETS,
     placement: placementFor(node, { keeperMachines: KEEPER_MACHINES, platform: PLACEMENT, keeper: KEEPER_PLACEMENT }), volumeRoot: SK_VOLUME, volumeCreate: SK_VOLUME_CREATE, walBackupParallelJobs: Number(process.env['SK_WAL_BACKUP_JOBS'] ?? '2'),
     resources: SK_RESOURCES,
@@ -46,9 +46,66 @@ export const skStatefulSet = (id: number, node: string) => {
   if (RELEASE) o.metadata.annotations = { ...(o.metadata.annotations ?? {}), [`${GROUP}/release`]: RELEASE }
   return o
 }
+/** The machine a member is pinned to: its pod's (placed or waiting), else its StatefulSet's template (a pod the cluster removed with its machine is made again from it), or null. */
+export async function memberMachine(id: number, k: typeof kube = kube): Promise<string | null> {
+  const m = await skMachine(id, k)
+  if (m) return m
+  const s = await k('GET', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${id}`)
+  return s.status === 200 ? ((s.json?.spec?.template?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? null) as string | null) : null
+}
+/**
+ * A member whose machine's Node is gone (deleted: the one way to say a machine is lost) stays Pending on it for ever, and nothing says it is lost (its pod never started, so it never refused an empty disk). A Node can be
+ * deleted while its machine and disk are fine, so this is NOT the lost-disk mark (`sk-lost-<id>`, which says the disk is gone and counts as evidence of it in `totalLossEvidence` and `lostEverywhere`): it is its own mark,
+ * `sk-nodegone-<id>` (label `peat-sk-nodegone`), which starts the replacement on an allowed machine with no hand edit of selectors and is evidence of nothing: retiring such a member, when no surviving quorum holds its
+ * timelines, needs `force=1` and says the disks on that machine may still hold the newest writes (`decommissionDecision`). A machine that is unreachable, rebooting, NotReady, or whose label was removed is still a Node and is never marked (`machineGone`).
+ */
+const NODE_GONE_S = Number(process.env['SK_NODE_GONE_S'] ?? '60')
+const SK_NEW_READY_S = Number(process.env['SK_NEW_READY_S'] ?? '600')
+const nodeAbsent = new Map<string, number>()
+/** Whether the Node of `machine` is gone now (`machineGone`: a 404 on the Node read by name, unbroken for NODE_GONE_S). A read that fails any other way never says gone. */
+async function nodeGone(machine: string): Promise<boolean> {
+  const n = await kube('GET', `/api/v1/nodes/${encodeURIComponent(machine)}`).catch(() => null)
+  const v = machineGone({ nodeStatus: n ? n.status : null, absentSince: nodeAbsent.get(machine), now: Date.now(), afterS: NODE_GONE_S })
+  if (v.absentSince === undefined) nodeAbsent.delete(machine); else nodeAbsent.set(machine, v.absentSince)
+  return v.gone
+}
+async function markMembersOnGoneMachines(list: any[]) {
+  for (const sk of list) {
+    if (sk.scheduling_policy !== 'Active') continue
+    const machine = await memberMachine(sk.id)
+    if (!machine) continue
+    const mark = `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${sk.id}`
+    if (!(await nodeGone(machine))) {
+      // the machine came back (a Node of its name again) before a replacement was made: the member is not lost and its mark is taken away; a replacement already begun is finished by the member answering again
+      if ((await kube('GET', mark)).status === 200 && (await kube('GET', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${sk.id}`)).status === 404) {
+        await kube('DELETE', mark)
+        console.log(`sk-replace: the Node of ${machine} is back before a replacement of safekeeper ${sk.id} began: its mark is removed`)
+      }
+      continue
+    }
+    const made = await kube('POST', `/api/v1/namespaces/${NS}/configmaps`, { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `sk-nodegone-${sk.id}`, namespace: NS, labels: { 'peat-sk-nodegone': 'true', 'peat-sk-open': 'true' } }, data: { id: String(sk.id), machine, at: new Date().toISOString() } })
+    if (made.status < 300) console.log(`sk-replace: safekeeper ${sk.id} is pinned to ${machine}, whose Node is gone: its replacement is started (its disk is not taken to be lost)`)
+  }
+}
+/**
+ * Whether a member that does not answer may be retired now (`retirementWait`, with `force=1` too): its machine is read from its pod, else from its StatefulSet's selector (`memberMachine`: between the cluster
+ * removing the pod of a deleted Node and the StatefulSet making the next one there is no pod, and the machine must not read as none), and is gone when its `sk-nodegone-<id>` mark is there or its Node is absent now.
+ * A member with neither a pod nor a StatefulSet (the old members of a rebuilt cluster) has no machine, and is never held.
+ */
+export async function retirementGate(id: number, k: typeof kube = kube) {
+  const machine = await memberMachine(id, k)
+  const marked = (await k('GET', `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${id}`)).status === 200
+  const absent = machine ? (await k('GET', `/api/v1/nodes/${encodeURIComponent(machine)}`)).status === 404 : false
+  const memo = await k('GET', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${id}`)
+  const newId = memo.status === 200 ? Number(memo.json?.data?.newId) : NaN
+  const newPod = Number.isInteger(newId) ? await k('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${newId}-0`) : null
+  const ready = Boolean(newPod && newPod.status === 200 && (newPod.json?.status?.conditions ?? []).some((c: any) => c.type === 'Ready' && c.status === 'True'))
+  const lastJobNote = [...skJobHistory, ...(skJob ? [skJob] : [])].filter((j) => j.lost === id).pop()?.note
+  return retirementWait({ id, machineGone: marked || absent, replacement: Number.isInteger(newId) ? { newId, ready } : null, lastJobNote })
+}
 /** The machine a safekeeper's pod is on (or pinned to while it waits), or null when it has no pod. */
-export async function skMachine(id: number): Promise<string | null> {
-  const p = await kube('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${id}-0`)
+export async function skMachine(id: number, k: typeof kube = kube): Promise<string | null> {
+  const p = await k('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${id}-0`)
   if (p.status !== 200) return null
   return (p.json?.spec?.nodeName ?? p.json?.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? null) as string | null
 }
@@ -136,6 +193,7 @@ export async function seedSafekeepers() {
   for (const m of group) await makeOne(m.id, m.node, formatSeedGroup(group))
 }
 export async function skWatch() {
+  if (!isLeader) nodeAbsent.clear() // what this pod saw as absent while it was not acting says nothing about now: a Node's absence is timed anew by the pod that acts
   if (!isLeader || !SK_REPLACE) return
   const list = await storcon('GET', '/control/v1/safekeeper')
   if (list.status !== 200 || !Array.isArray(list.json)) return
@@ -153,7 +211,7 @@ export async function skWatch() {
   for (const id of openReported) if (!nowOpen.has(id)) bump_gauge(`sk_replacement_open_seconds{id="${id}"}`, 0)
   openReported = nowOpen
   // the replacement marks of the whole cluster (not this pod's skJob): a job starts only when no other member's replacement is open, and a rerun keeps the move's target the mark recorded
-  const replacementMarks: ReplacementMark[] = openMarks.filter((m) => String(m.metadata.name).startsWith('sk-replacement-')).map((m) => ({ id: Number(m.data?.id), at: Date.parse(m.metadata.creationTimestamp) || 0, moveTo: String(m.data?.moveTo ?? '') }))
+  const replacementMarks: ReplacementMark[] = openMarks.filter((m) => String(m.metadata.name).startsWith('sk-replacement-')).map((m) => ({ id: Number(m.data?.id), at: Date.parse(m.metadata.creationTimestamp) || 0, moveTo: String(m.data?.moveTo ?? ''), settled: m.data?.settled === 'true' }))
   const replacementIds = new Set(replacementMarks.map((m) => m.id))
   // a member that answers again has not been lost for good: the keeper machine is not given up on for it (the mark is for one loss)
   const triedMarks = ((await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-sk-keeper-tried`)).json?.items ?? []) as any[]
@@ -181,23 +239,80 @@ export async function skWatch() {
       }
     }
   }
+  await markMembersOnGoneMachines(list.json as any[]).catch((e) => console.log(`sk-replace: machines of the members: ${e}`))
   // a safekeeper that refused to start empty (the guard above) left a mark: it is lost now, whatever its pod does
   if (!skJob) {
-    const marks = await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-sk-lost`)
-    for (const m of (marks.json?.items ?? []) as any[]) {
-      const id = Number(m.data?.id)
-      if (!id || !(list.json as any[]).some((x) => x.id === id && x.scheduling_policy === 'Active')) { await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/${m.metadata.name}`); continue }
+    const lost = ((await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-sk-lost`)).json?.items ?? []) as any[]
+    const goneNode = ((await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-sk-nodegone`)).json?.items ?? []) as any[]
+    for (const m of [...lost.map((x) => ({ m: x, why: 'it refused to start on an empty disk' })), ...goneNode.map((x) => ({ m: x, why: `its machine ${x.data?.machine} is gone: its Node was deleted` }))]) {
+      const id = Number(m.m.data?.id)
+      if (!id || !(list.json as any[]).some((x) => x.id === id && x.scheduling_policy === 'Active')) { await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/${m.m.metadata.name}`); continue }
       if (otherReplacementOpen(replacementMarks, id) !== null) continue // another member's replacement is open: this one waits for it
       if (Date.now() - (markTried.get(id) ?? 0) < 60_000) continue // a replacement that could not be made (no machine free of another member) is tried again each minute, not each tick
       markTried.set(id, Date.now())
-      console.log(`sk-replace: safekeeper ${id} refused to start on an empty disk: replacing it now`)
-      void replaceSafekeeper(id, list.json as any[], true)
+      console.log(`sk-replace: safekeeper ${id} is lost (${m.why}): replacing it now`)
+      void replaceSafekeeper(id, list.json as any[], true, undefined, m.why)
       break
     }
   }
+  await topUpSafekeepers(list.json as any[], replacementMarks)
 }
 export const gauges: Record<string, number> = {}
 const bump_gauge = (k: string, v: number) => { gauges[k] = v }
+// ---- the set's size: members a person retired that no replacement stood in for are made again
+// A person retires lost members in any order and at any moment (`POST /sk/<id>/decommission`). A member retired before its replacement began, or while it was being made, leaves the set short, and no seeding makes one while a
+// StatefulSet exists (it is not this layer's to recreate what a person removed from a set that still has members). So the set is brought back to its size (the length of SAFEKEEPER_SEED) here: the members the platform has are every
+// listed one that is not decommissioned and every StatefulSet the controller does not list yet (a member being made); a StatefulSet that is Ready and not listed is registered. Nothing is made while a job runs or a replacement is
+// open that is not settled (its job would share the ids), nor while a seeding is half way (its own pass finishes it). A member that is lost and not yet retired counts as a member: it is replaced by its own job.
+let topUpBusy = false
+let topUpShortLogged = 0
+async function topUpSafekeepers(listed: any[], marks: ReplacementMark[]) {
+  if (!isLeader || SAFEKEEPER_SEED.length === 0 || skJob || topUpBusy || marks.some((m) => !m.settled)) return
+  topUpBusy = true
+  try {
+    const sts = ok(await kube('GET', `/apis/apps/v1/namespaces/${NS}/statefulsets`), 'list statefulsets').json.items as any[]
+    const names = sts.map((x) => String(x.metadata.name))
+    const made = names.map((n) => /^safekeeper-w(\d+)$/.exec(n)?.[1]).filter((x): x is string => x !== undefined).map(Number)
+    if (made.length === 0) return // none exists: the seeding's
+    const group = parseSeedGroup(sts.map((x) => x.metadata.annotations?.[SEED_GROUP_ANNOTATION] as string | undefined).find(Boolean))
+    const listedIds = listed.map((x) => x.id as number)
+    if (seedCompletion(group, names, listedIds).length > 0) return // a seeding that stopped half way is finished by its own pass
+    const unlisted: number[] = []
+    for (const id of made.filter((x) => !listedIds.includes(x))) {
+      const p = await kube('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${id}-0`)
+      const set = sts.find((x) => x.metadata.name === `safekeeper-w${id}`)
+      // A member that was made and never registered holds no timeline (only a registered member is given one), so one that never becomes Ready is only removed, as the job's own cleanup does: its machine's Node is gone,
+      // or it is older than SK_NEW_READY_S and not Ready (a seeding's own members are left to its pass). It then stops counting, and the next pass makes another on an allowed machine.
+      const ready = p.status === 200 && podReady(p.json)
+      const machine = set?.spec?.template?.spec?.nodeSelector?.['kubernetes.io/hostname'] as string | undefined
+      const age = (Date.now() - Date.parse(set?.metadata?.creationTimestamp ?? '')) / 1000
+      if (staleNewMember({ ready, seeded: Boolean(set?.metadata?.annotations?.[SEED_GROUP_ANNOTATION]), machineGone: Boolean(machine && (await nodeGone(machine))), ageS: age, boundS: SK_NEW_READY_S })) {
+        await kube('DELETE', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${id}`)
+        console.log(`sk-topup: safekeeper ${id} was made and never became Ready (${machine && age <= SK_NEW_READY_S ? `its machine ${machine} is gone` : `${Math.round(age)} s`}): removed, it held nothing`)
+        continue
+      }
+      unlisted.push(id)
+      if (ready) { await registerSafekeeper(id).then(() => console.log(`sk-topup: safekeeper ${id} was made and not registered: registered`)).catch((e) => console.log(`sk-topup: register ${id}: ${e}`)) }
+    }
+    const members = [...listed.filter((x) => !/^decom/i.test(String(x.scheduling_policy))).map((x) => ({ id: x.id as number, scheduling_policy: String(x.scheduling_policy) })), ...unlisted.map((id) => ({ id, scheduling_policy: 'Active' }))]
+    if (members.length >= SAFEKEEPER_SEED.length) { bump_gauge('sk_topup_short', 0); return }
+    const pods = ok(await kube('GET', `/api/v1/namespaces/${NS}/pods?labelSelector=app%3Dsafekeeper`), 'list safekeepers').json.items as any[]
+    const podRecords = pods.map((p) => ({ nodeId: String(p.metadata.labels?.['node-id']), node: (p.spec?.nodeName ?? p.spec?.nodeSelector?.['kubernetes.io/hostname'] ?? '') as string }))
+    const alive = [...nodeStates.values()].filter((m) => !m.dead).map((m) => m.name)
+    const free = SPREAD === 'none' ? alive : replacementMachines(0, members, podRecords, [...nodeStates.keys()].map((n) => ({ name: n, dead: Boolean(nodeStates.get(n)?.dead) })))
+    const onKeeper = podRecords.some((p) => KEEPER_MACHINES.includes(p.node) && members.some((m) => String(m.id) === p.nodeId))
+    const keeper = onKeeper ? null : (await keepersReady())[0] ?? null
+    const plan = topUpPlan({ target: SAFEKEEPER_SEED.length, have: members.length, topId: Math.max(0, ...listedIds, ...made), free, keeper, spreadNone: SPREAD === 'none' })
+    bump_gauge('sk_topup_short', plan.short)
+    if (plan.short > 0 && Date.now() - topUpShortLogged > 300_000) { topUpShortLogged = Date.now(); console.log(`sk-topup: ${members.length} of ${SAFEKEEPER_SEED.length} members exist and no machine without another member is free for ${plan.short} more: waiting`) }
+    if (plan.make.length === 0) return
+    console.log(`sk-topup: ${members.length} of ${SAFEKEEPER_SEED.length} members exist (a member was retired and none stood in for it): making ${plan.make.map((x) => `${x.id} on ${x.node}`).join(', ')}`)
+    for (const m of plan.make) {
+      ok(await kube('POST', `/apis/apps/v1/namespaces/${NS}/statefulsets`, skStatefulSet(m.id, m.node)), `make safekeeper ${m.id}`, [409])
+      void registerWhenReady(m.id)
+    }
+  } finally { topUpBusy = false }
+}
 /** The machines a replacement may go to (`storage-spec.ts`, `replacementMachines`, which a test judges): from the live pods and the machines this layer knows. */
 /** Why a keeper machine cannot hold a member now, or null when it can: it must carry the keeper label (a hand step: `kubectl label node <machine> <KEEPER_LABEL>`) and be Ready, its directory must exist (the Job keeper-prep completed) and the storage image must already be on the node (a first pull over a slow link inside the three minutes a new member is given would fail). */
 export async function keeperProblem(machine: string): Promise<string | null> {
@@ -242,7 +357,7 @@ async function replacementMachinesNow(lost: number, all: any[]): Promise<string[
 }
 async function pickNode(lost: number, all: any[]): Promise<string> {
   const where = await replacementMachinesNow(lost, all)
-  if (!where.length) throw new Error('no machine without another member of the set is alive: waiting')
+  if (!where.length) throw new Error(`${NO_REPLACEMENT_MACHINE}: waiting`)
   return where[0]!
 }
 /**
@@ -341,7 +456,29 @@ async function startOnceIfNeverWritten(tenant: string, timeline: string, set: nu
   firstStartChain = run
   return run
 }
-export async function replaceSafekeeper(lost: number, all: any[], immediate = false, moveTo?: string) {
+/** What a recovery that was asked too early is waiting for (`recoveryWaitingFor`): the members as the storage controller lists them (with whether each answered), the lost-disk marks and the StatefulSets not listed yet. */
+export async function recoveryWaiting(members: { id: number; active: boolean; answers: boolean }[]): Promise<string> {
+  const marks = (await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-sk-lost`)).json?.items as any[] | undefined
+  const lostIds = new Set((marks ?? []).map((m) => Number(m.data?.id)))
+  const gone = ((await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-sk-nodegone`)).json?.items ?? []) as any[]
+  const goneOf = new Map<number, string>(gone.map((m) => [Number(m.data?.id), String(m.data?.machine ?? '')]))
+  const sts = await kube('GET', `/apis/apps/v1/namespaces/${NS}/statefulsets`)
+  const made = ((sts.json?.items ?? []) as any[]).map((x) => /^safekeeper-w(\d+)$/.exec(String(x.metadata.name))?.[1]).filter((x): x is string => x !== undefined).map(Number)
+  const starting = made.filter((id) => !members.some((m) => m.id === id))
+  return recoveryWaitingFor({ target: SAFEKEEPER_SEED.length || 3, members: members.map((m) => ({ ...m, lostMark: lostIds.has(m.id), nodeGone: goneOf.get(m.id) })), starting })
+}
+/** The listed members and, beside them, the StatefulSets the controller does not list yet (members being made, as the top-up counts them): ids and machines are chosen over both. */
+async function withUnlisted(all: any[]): Promise<any[]> {
+  const sts = await kube('GET', `/apis/apps/v1/namespaces/${NS}/statefulsets`)
+  const ids = ((sts.json?.items ?? []) as any[]).map((x) => /^safekeeper-w(\d+)$/.exec(String(x.metadata?.name))?.[1]).filter((x): x is string => x !== undefined).map(Number)
+  return [...all, ...ids.filter((id) => !all.some((x) => x.id === id)).map((id) => ({ id, scheduling_policy: 'Active' }))]
+}
+/** Whether a person (or an earlier job) retired the member in the storage controller: a job that finds its lost member retired makes nothing more for it, whatever phase it is in. */
+async function retiredNow(id: number): Promise<boolean> {
+  const l = await storcon('GET', '/control/v1/safekeeper').catch(() => null)
+  return l?.status === 200 && Array.isArray(l.json) && (l.json as any[]).some((x) => x.id === id && /^decom/i.test(String(x.scheduling_policy)))
+}
+export async function replaceSafekeeper(lost: number, all: any[], immediate = false, moveTo?: string, reason = 'empty disk') {
   const job: SkJob = { lost, phase: 'starting', startedAt: Date.now(), total: 0, done: 0, failed: 0, inFlight: 0, maxInFlight: 0, parallel: SK_MIGRATE_PARALLEL, durationsMs: [], nodeBlips: 0, levels: {} }
   skJob = job
   let keeperAbandoned = false, tryBoxAtOnce = false
@@ -349,11 +486,14 @@ export async function replaceSafekeeper(lost: number, all: any[], immediate = fa
   let monitor: ReturnType<typeof setInterval> | undefined // the migrations' monitor: cleared in the `finally` too, so a throw cannot leave it running (and holding the job) for the life of the pod
   const finish = (note?: string) => { job.endedAt = Date.now(); job.note = note ?? job.note; skJobHistory.push(job); skJob = null; skSeen.set(lost, Date.now()) }
   try {
-    console.log(moveTo ? `sk-move: safekeeper ${lost} moves to ${moveTo}, ${SK_MIGRATE_PARALLEL} migrations at a time` : `sk-replace: safekeeper ${lost} ${immediate ? 'is lost (empty disk)' : `has not answered for ${SK_GONE_S} s`}: replacing it, ${SK_MIGRATE_PARALLEL} migrations at a time`)
+    // the members a top-up made and has not registered yet are members too: the new id is after every one, and their machines are taken (after `skJob` is set, so that a top-up in the same pass waits)
+    all = await withUnlisted(all)
+    console.log(moveTo ? `sk-move: safekeeper ${lost} moves to ${moveTo}, ${SK_MIGRATE_PARALLEL} migrations at a time` : `sk-replace: safekeeper ${lost} ${immediate ? `is lost (${reason})` : `has not answered for ${SK_GONE_S} s`}: replacing it, ${SK_MIGRATE_PARALLEL} migrations at a time`)
     // an earlier job for this safekeeper may have made its replacement already (it left a ConfigMap): that one is used, so that a job that ended with failures does not leave a new safekeeper behind each time it runs
     const memo = await kube('GET', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${lost}`)
     if (memo.status === 200) {
       job.newId = Number(memo.json.data.newId)
+      if (memo.json.data.settled === 'true') await kube('PATCH', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${lost}`, { data: { settled: 'false' } }, 'application/merge-patch+json') // a rerun is a job again: it holds the others back until it ends
       moveTo ??= (memo.json.data.moveTo as string | undefined) || undefined // a rerun keeps the target the first job was given
       if (moveTo) job.node = moveTo
       if (memo.json.data.created !== 'false') { madeEarlier = true; job.node = moveTo ?? memo.json.data.node; job.note = 'reused the replacement an earlier job made'; job.created = true } // marks made before `created` existed were made after the replacement
@@ -378,6 +518,13 @@ export async function replaceSafekeeper(lost: number, all: any[], immediate = fa
     // The replacement is made first, whether or not any timeline is found to need it: a set must not shrink because nothing was found to move (when every member lost its disk no safekeeper knows a timeline, and a replacement that waited for
     // one to move would be skipped while the lost members were decommissioned, leaving none).
     if (!job.created) {
+      // retired by a person since the job began (the route runs at any moment): nothing is made for it, and the mark is removed; the set is brought back to its size by `topUpSafekeepers`
+      if (await retiredNow(lost)) {
+        await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${lost}`)
+        job.phase = 'done'; finish(`safekeeper ${lost} was retired by a person before its replacement was made: nothing was made for it`)
+        console.log(`sk-replace: safekeeper ${lost} was retired before its replacement was made: nothing made for it`)
+        return
+      }
       job.created = true
       if (!job.node) job.node = await pickNode(lost, all).catch(async (e) => { await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${lost}`); throw e }) // nothing was made: nothing is open
       job.phase = 'creating'
@@ -392,10 +539,12 @@ export async function replaceSafekeeper(lost: number, all: any[], immediate = fa
       await registerSafekeeper(job.newId)
       // The lost one is NOT paused here: the controller panics (safekeeper_reconciler.rs:69, an unwrap on a missing reconciler) when it schedules the exclusion of a paused safekeeper from a timeline that is being
       // moved off it (seen 2026-11-19, the first fleet run: the controller exited and restarted at the first migrations). It is decommissioned after the last timeline has left it.
-      ok(await kube('PATCH', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${lost}`, { data: { created: 'true', node: job.node } }, 'application/merge-patch+json'), 'record the replacement')
+      // a 404 is the lost member retired by a person while the new one was made (the route deletes the mark): the new member is registered and stands, and the passes below stop at once
+      ok(await kube('PATCH', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${lost}`, { data: { created: 'true', node: job.node } }, 'application/merge-patch+json'), 'record the replacement', [404])
     }
     for (let pass = 1; pass <= 4; pass++) {
       if (!isLeader) throw new Error('this pod is no longer the acting control layer: the acting one finishes the replacement from its mark')
+      if (await retiredNow(lost)) break
       job.phase = pass === 1 ? 'finding the timelines' : `finding what is left (pass ${pass})`
       const { todo, pairs } = await findTodo()
       if (todo.length === 0) break
@@ -430,6 +579,13 @@ export async function replaceSafekeeper(lost: number, all: any[], immediate = fa
       if (pass > 1) await new Promise((res) => setTimeout(res, 5000))
     }
     clearInterval(monitor)
+    if (await retiredNow(lost)) {
+      // retired by a person while the job ran: its marks are gone with it (the route removes them); what was made for it stands, registered, and nothing is moved off a member that no longer exists
+      for (const m of [`sk-replacement-${lost}`, `sk-lost-${lost}`, `sk-nodegone-${lost}`, `sk-keeper-tried-${lost}`]) await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/${m}`)
+      job.phase = 'done'; finish(`safekeeper ${lost} was retired by a person while its replacement ran: the new member ${job.newId} stands`)
+      console.log(`sk-replace: safekeeper ${lost} was retired while its replacement ran: member ${job.newId} stands`)
+      return
+    }
     // what is left after the passes is counted from the safekeepers themselves: a move that was reported failed may have gone through. The lost member is closed only when every timeline was answered about and none lists it
     const fin = await findTodo()
     job.failed = fin.todo.length
@@ -439,6 +595,7 @@ export async function replaceSafekeeper(lost: number, all: any[], immediate = fa
       await kube('DELETE', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${lost}`)
       await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${lost}`)
       await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-lost-${lost}`)
+      await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${lost}`)
       await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-keeper-tried-${lost}`)
     } else if (keeperReplacementVerdict({ onKeeper: KEEPER_MACHINES.includes(job.node ?? ''), operatorMove, failed: job.failed, referencingNew: fin.onNew, unknown: fin.unknown, done: job.done }) === 'abandon') {
       // the keeper machine took the member and not a single timeline could be moved onto it (the machine is cordoned, under pressure, or cannot be reached from the platform's machines): the member is retired (it holds nothing), the machine is
@@ -449,7 +606,11 @@ export async function replaceSafekeeper(lost: number, all: any[], immediate = fa
       await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${lost}`)
       job.note = `the keeper machine ${job.node} did not work: safekeeper ${job.newId} on it was retired (nothing had moved to it), the next attempt goes to the platform's machines`
       keeperAbandoned = true
-    } else if (fin.unknown > 0) job.note = `${fin.unknown} timelines were not answered about: safekeeper ${lost} is kept (decommission it by hand, POST /sk/${lost}/decommission, when they are known)`
+    } else if (fin.unknown > 0) {
+      job.note = `${fin.unknown} timelines were not answered about: safekeeper ${lost} is kept (decommission it by hand, POST /sk/${lost}/decommission, when they are known)`
+      // nothing is left to move and its new member is made and registered: the mark no longer holds back the replacement of another lost member (a total loss has every member in this state)
+      if (job.failed === 0) await kube('PATCH', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${lost}`, { data: { settled: 'true' } }, 'application/merge-patch+json')
+    }
     job.phase = keeperAbandoned ? 'done with failures' : fin.close ? 'done' : fin.unknown > 0 && job.failed === 0 ? 'done with unknowns' : 'done with failures'
     console.log(`sk-replace: ${job.phase} in ${Math.round((Date.now() - job.startedAt) / 1000)} s: ${job.done} moved, ${job.failed} failed, ${fin.unknown} unknown`)
     finish()
