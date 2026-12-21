@@ -684,9 +684,6 @@ jobs:
           rules=$(cat Makefile postgres.mk .github/peat/install-deps.sh | sha256sum | cut -c1-16)
           compiler=$( (cc --version | head -1; mold --version) | sha256sum | cut -c1-12)
           echo "key=postgres-18and19full-hdr14to17-$BUILD_TYPE-${ImageOS:-unknown}-${ImageVersion:-unknown}-$(uname -m)-$compiler-$trees-$rules" >> "$GITHUB_OUTPUT"
-          # 19 with assertions: its tree, the build rules and what else decides the build.
-          tree19=$(git submodule status vendor/postgres-v19 | sha256sum | cut -c1-16)
-          echo "key19=postgres19-cassert-${ImageOS:-unknown}-${ImageVersion:-unknown}-$(uname -m)-$compiler-$tree19-$rules" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: pg-cache
@@ -708,30 +705,17 @@ jobs:
       - name: Take out the release Postgres 19
         run: rm -rf pg_install/v19 build/v19
 
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: pg19-cache
-        with:
-          path: pg_install/v19
-          key: ${{ steps.pg.outputs.key19 }}
-
-      # Not when cached: make would compile all of it again, since a checkout's files are
-      # newer than the objects it finds (the cache holds the install, not the build tree).
+      # About a minute and a half on a hosted runner at -O0, so no cache of its own.
       - name: Build Postgres 19 with assertions
-        if: steps.pg19-cache.outputs.cache-hit != 'true'
         run: |
           mold -run make -j"$(nproc)" BUILD_TYPE=debug postgres-install-v19
           pg_install/v19/bin/pg_config --configure
-
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.pg19-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          path: pg_install/v19
-          key: ${{ steps.pg.outputs.key19 }}
 
       # The Rust programs: release, as the build job. Its extension for 18 comes with them (the
       # walproposer library is made from it); then Neon's extensions for 19 in the assertion build
       # (BUILD_TYPE=debug: Postgres's flags; the Rust library they link is the release one).
       - name: Build (Neon, its extension for 18, then its extension for 19 with assertions)
+        id: build
         run: |
           mold -run make -j"$(nproc)" PG_INSTALL_CACHED=1 neon CARGO_BUILD_FLAGS="$CARGO_FLAGS"
           mold -run make -j"$(nproc)" PG_INSTALL_CACHED=1 BUILD_TYPE=debug \
@@ -752,11 +736,15 @@ jobs:
         if: always()
         run: sccache --show-stats || true
 
+      # These run after the walredo tests even when those failed (a job that stops at its
+      # first red step shows one assertion at a time), but not when the build failed.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:
           python-version: '3.11'
 
       - name: Install the test suite's dependencies
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
             libreadline8 libicu74 libseccomp2 libpq5 zstd lsof
@@ -765,9 +753,11 @@ jobs:
           .github/peat/install-sql-exporter.sh
 
       - name: A filesystem of its own for the test output
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/peat/test-filesystem.sh 11G /mnt/test-output
 
       - name: Run the tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           TEST_OUTPUT: /mnt/test-output/out
         run: .github/peat/run-assertions.sh "$RUNNER_TEMP/junit.xml"
