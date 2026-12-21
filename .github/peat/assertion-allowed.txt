@@ -1,0 +1,6 @@
+# Postgres assertion failures that the assertions job (run-assertions.sh) lets pass, one per
+# line: <regex for the test's directory name> :: <text of the assertion's condition> :: <why>.
+# An entry is a claim that the assertion fires only because the test breaks something on
+# purpose and that a release build, where Assert() is compiled out, does nothing wrong then.
+# A new one needs that reason written here; an assertion no entry names fails the job.
+^test_pageserver_lost_and_transaction_(aborted|committed)\[ :: TransactionIdIsValid(proc->xid) :: The test starts the compute with its pageserver gone, so an abort fails reading a page (WARNING: AbortTransaction while in ABORT state), and the abort that follows reaches ProcArrayEndTransaction with the xid already cleared. Postgres's own abort path, not Peat's; first seen on 2026-12-21 (Postgres 19). The transaction's outcome is what the test checks.

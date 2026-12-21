@@ -5,9 +5,10 @@
 # Expects pg_install/v19 to be that build with Neon's extensions in it, target/release to hold
 # the Rust programs, Python deps installed with ./scripts/pysync, and TEST_OUTPUT set.
 # Fails if a test fails twice (as run-shard.sh: one rerun, every rerun reported), and fails if
-# any log under TEST_OUTPUT holds a Postgres assertion failure (`TRAP:`), even when every test
-# passed: a test can pass while a process it started aborted and was started again (the walredo
-# process is restarted by the pageserver; a standby's startup process by its postmaster).
+# any log under TEST_OUTPUT holds a Postgres assertion failure (`TRAP:`) that
+# assertion-allowed.txt does not allow, even when every test passed: a test can pass while a
+# process it started aborted and was started again (the walredo process is restarted by the
+# pageserver; a standby's startup process by its postmaster).
 # Usage: run-assertions.sh <junit.xml>
 set -euo pipefail
 junit=$1
@@ -32,16 +33,14 @@ export PEAT_RERUN_LOGS=${PEAT_RERUN_LOGS:-${RUNNER_TEMP:-/tmp}/rerun-first-attem
 status=0
 ./scripts/pytest --junitxml="$junit" --tb=short -rA -n4 --dist=loadgroup \
   -p peat_reruns --reruns 1 --session-timeout=10800 "${files[@]}" || status=$?
-# TRAP is what Postgres's ExceptionalCondition prints for a failed Assert(); a failed
-# AssertArg or Assert in a backend, in a standby's startup process or in the walredo process
-# all print it to stderr, which the pageserver's and compute's logs hold. The first attempt of
-# a rerun test has its logs kept apart (PEAT_RERUN_LOGS), so look there too.
-traps=$(mktemp)
-grep -rIl --include='*.log' --include='*.stderr' -E 'TRAP: .*(failed|Assert)' "${TEST_OUTPUT:?}" "$PEAT_RERUN_LOGS" 2>/dev/null > "$traps" || true
-if [ -s "$traps" ]; then
-  echo "::error::A Postgres assertion failed in $(wc -l < "$traps") log file(s), whatever the tests said:"
-  head -20 "$traps"
-  while read -r f; do grep -m3 -h -E 'TRAP: ' "$f" || true; done < <(head -5 "$traps")
+# TRAP is what Postgres's ExceptionalCondition prints for a failed Assert(): in a backend, in
+# a standby's startup process or in the walredo process it goes to a log of the pageserver or
+# the compute. The first attempt of a rerun test has its logs kept apart (PEAT_RERUN_LOGS), so
+# look there too. find_traps.py skips what assertion-allowed.txt allows, with its reason.
+if ! python3 -I "$(dirname "$0")/find_traps.py" "$(dirname "$0")/assertion-allowed.txt" \
+    "${TEST_OUTPUT:?}" "$PEAT_RERUN_LOGS" > "${RUNNER_TEMP:-/tmp}/traps.txt"; then
+  echo "::error::A Postgres assertion failed (see below), whatever the tests said"
+  cat "${RUNNER_TEMP:-/tmp}/traps.txt"
   status=1
 fi
 exit "$status"

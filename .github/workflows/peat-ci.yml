@@ -69,6 +69,7 @@ jobs:
       packages: read
     outputs:
       code: ${{ steps.files.outputs.code }}
+      assertions: ${{ steps.files.outputs.assertions }}
       source: ${{ steps.files.outputs.source }}
     steps:
       - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
@@ -89,11 +90,22 @@ jobs:
           code=true
           if [[ "$EVENT" == pull_request || ( "$EVENT" == push && "$GITHUB_REF" == refs/heads/main ) ]]; then
             if files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[] | .filename, (.previous_filename // empty)'); then
+              changed=$files
               count=$(grep -c . <<<"$files" || true)
               other=$(grep -cvE '(^[^/]+\.md$|^docs/|^control/.*\.md$|^LICENSE$|^NOTICE$|^guide/|^control/examples/)' <<<"$files" || true)
               echo "$count files changed, $other of them not prose"
               if (( count > 0 && count < 300 && other == 0 )); then code=false; fi
             fi
+          fi
+          # The assertion build (the assertions job) is slower than the build, so a pull request
+          # runs it only when it touches what Postgres's assertions can see: the Postgres trees
+          # and Neon's extensions, the WAL redo process and the code that feeds it, the build
+          # rules, the Python tests, the CI itself. Every push to main runs it. In doubt it runs.
+          assertions=$code
+          if [[ "$EVENT" == pull_request && "$code" == true && -n "${changed:-}" ]]; then
+            near=$(grep -cE '^(pgxn/|vendor/|libs/postgres_ffi/|libs/walproposer/|libs/wal_decoder/|pageserver/src/walredo|compute_tools/|test_runner/|Makefile$|postgres\.mk$|\.gitmodules$|\.github/)' <<<"$changed" || true)
+            echo "$near of $count files are where the assertion build looks"
+            if (( count > 0 && count < 300 && near == 0 )); then assertions=false; fi
           fi
           source=
           if [[ "$EVENT" == push && "$GITHUB_REF" == refs/tags/release-* ]]; then
@@ -114,8 +126,11 @@ jobs:
             done
             if [[ -n "$source" ]]; then echo "the release is made from the published images of $source"; else echo "no commit with published images matches this tag: building"; fi
           fi
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "source=$source" >> "$GITHUB_OUTPUT"
+          {
+            echo "code=$code"
+            echo "assertions=$assertions"
+            echo "source=$source"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: build and Rust tests (${{ matrix.arch }}, release)
@@ -624,12 +639,14 @@ jobs:
   # amd64 only: what it checks is C code that does not differ by architecture here, and a pair
   # of runners would double the flakes of a job that is read by a person.
   # Not a dependency of any other job: the publish job does not wait for it. It runs on every
-  # change the build runs on (a pull request, a push to main, a manual run), in parallel with
-  # the build job, so a pull request waits for it only as long as it takes more than the build.
+  # push to main and manual run that builds, and on a pull request that touches what the
+  # assertions can see (the changes job's `assertions`), in parallel with the build job. On a
+  # warm cache it takes about as long as the build job; on a cold one (a pull request before
+  # main has written this job's Rust cache) 40 minutes, against the build job's 24.
   assertions:
     name: assertion build and tests (Postgres 19, amd64)
     needs: [ changes ]
-    if: needs.changes.outputs.code == 'true' && !startsWith(github.ref, 'refs/tags/')
+    if: needs.changes.outputs.assertions == 'true' && !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
