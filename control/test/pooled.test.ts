@@ -383,8 +383,8 @@ describe('the front door at a pooled name', () => {
       return tls
     }
     // Direct TLS (sslnegotiation=direct): the ClientHello is the first thing sent, with ALPN `postgresql`, and there is no SSLRequest and no `S`
-    const direct = (name: string, alpn: string[] | undefined = ['postgresql']) => {
-      const tls = tlsConnect({ host: '127.0.0.1', port: frontPort, servername: name, ca: ca.certPem, ...(alpn ? { ALPNProtocols: alpn } : {}) })
+    const direct = (name: string) => {
+      const tls = tlsConnect({ host: '127.0.0.1', port: frontPort, servername: name, ca: ca.certPem, ALPNProtocols: ['postgresql'] })
       tls.on('error', () => {})
       closers.push(() => tls.destroy())
       return tls

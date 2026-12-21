@@ -144,7 +144,7 @@ export function startFront(o: FrontOptions) {
   const log = o.log ?? ((l: string) => console.log(l))
   let pooledOpen = 0
   const handshaking = new Map<number, ReturnType<typeof setTimeout>>() // the loopback port of a pooled connection's inner leg -> its handshake's timer
-  const counts = { accepted: 0, routed: 0, pooled: 0, refusedFull: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, direct: 0, failed: 0 }
+  const counts = { accepted: 0, routed: 0, pooled: 0, refusedFull: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, directTls: 0, failed: 0 }
   // ---- the pooled names: TLS ends in a server of this program's own, on the loopback, one for each database (its certificate is the database's: Bun's TLS server takes no per-name certificate callback)
   const servers = new Map<string, { at: number; port: Promise<number>; server: ReturnType<typeof createTlsServer> | undefined }>()
   const poolTlsPort = (database: string): Promise<number> => {
@@ -231,7 +231,7 @@ export function startFront(o: FrontOptions) {
       const first = await rd.take(1, 10_000)
       let rec: Buffer
       if (first[0] === 0x16) {
-        counts.direct++
+        counts.directTls++
         rec = Buffer.concat([first, await rd.take(4, 10_000)])
       } else {
         let head: Buffer = Buffer.concat([first, await rd.take(7, 10_000)])
