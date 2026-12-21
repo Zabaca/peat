@@ -631,6 +631,10 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
         }) },
       },
     },
+    // A drain or any other eviction may take one gateway at a time, never both: the front door is every database's way in. maxUnavailable (not minAvailable) so that a lone gateway is never held
+    // forever: with one, it allows the eviction (a budget of minAvailable 1 would stop every drain of its machine), and with more it still keeps all but one up. None is made for a lone gateway, where
+    // it would protect nothing. A pod that is not Ready may always be evicted (AlwaysAllow), so that gateways that are down do not hold a drain. The Deployment's own rollouts are not evictions and do not read it.
+    ...(r.spec.gateways.count > 1 ? [{ apiVersion: 'policy/v1', kind: 'PodDisruptionBudget', metadata: meta(r, 'peat-gateway', n.gatewayNamespace), spec: { maxUnavailable: 1, unhealthyPodEvictionPolicy: 'AlwaysAllow', selector: { matchLabels: labels } } }] : []),
     // In: the front door's 5432 from any pod, and from outside from gateways.allowFrom (all by default; a client is a pod of the cluster or comes through the Service; the databases' own logins keep the wrong caller out: TLS and a password),
     // the other gateway's and a scraper's 9090. Out: DNS, the control layer, the computes' 5432 and the other gateway's 9090.
     policy(r, n.gatewayNamespace, 'peat-gateway', [{ from: [{ namespaceSelector: {} }, ...r.spec.gateways.allowFrom.map((cidr) => ({ ipBlock: { cidr } }))], ports: tcp(PORTS.gatewayPg) }, { from: [SCRAPER, piece(n.gatewayNamespace, 'peat-gateway'), piece(n.namespace, 'peat-control')], ports: tcp(PORTS.gatewayMetrics) }],

@@ -13,7 +13,8 @@ A new database reads `Creating` (its message says its login is being published) 
 
 Every connection is over TLS and goes through the front door, which reads the database's name from the connection and routes on it.
 So a client must connect **by the database's name**, not by an IP address, and should check the certificate with
-`sslmode=verify-full`.
+`sslmode=verify-full`. Both ways a client starts TLS work: the usual one (an SSLRequest first), and Postgres 17's direct TLS
+(`sslnegotiation=direct`, which sends the TLS handshake first and saves a round trip).
 
 ## From a pod in the cluster
 

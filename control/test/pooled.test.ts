@@ -382,7 +382,14 @@ describe('the front door at a pooled name', () => {
       closers.push(() => tls.destroy())
       return tls
     }
-    return { client, received, asked, front, ca, handed, raws }
+    // Direct TLS (sslnegotiation=direct): the ClientHello is the first thing sent, with ALPN `postgresql`, and there is no SSLRequest and no `S`
+    const direct = (name: string) => {
+      const tls = tlsConnect({ host: '127.0.0.1', port: frontPort, servername: name, ca: ca.certPem, ALPNProtocols: ['postgresql'] })
+      tls.on('error', () => {})
+      closers.push(() => tls.destroy())
+      return tls
+    }
+    return { client, direct, received, asked, front, ca, handed, raws }
   }
   const secure = (tls: ReturnType<typeof tlsConnect>) => new Promise<void>((resolve, reject) => { tls.once('secureConnect', () => resolve()); tls.once('error', reject) })
   const answer = (tls: ReturnType<typeof tlsConnect>) => new Promise<Buffer>((resolve) => tls.once('data', (d) => resolve(Buffer.from(d))))
@@ -397,6 +404,19 @@ describe('the front door at a pooled name', () => {
     expect(d.asked).toEqual(['orders'])
     expect(parseStartup(d.received[0]!).params.find(([k]) => k === 'database')![1]).toBe('orders')
     expect(d.front.counts.pooled).toBe(1)
+  })
+  test('a client in direct TLS (the ClientHello first, ALPN postgresql, no SSLRequest) ends its TLS at the door too, and the pooler gets the startup with the database changed', async () => {
+    const d = await door()
+    const tls = d.direct('orders-pooled.peat-db.svc')
+    await secure(tls)
+    expect(tls.authorized).toBe(true)
+    expect(tls.alpnProtocol).toBe('postgresql')
+    tls.write(startup('app', 'app', [['application_name', 'psql']]))
+    await answer(tls)
+    expect(d.asked).toEqual(['orders'])
+    expect(parseStartup(d.received[0]!).params.find(([k]) => k === 'database')![1]).toBe('orders')
+    expect(d.front.counts.pooled).toBe(1)
+    expect(d.front.counts.refusedPlain).toBe(0)
   })
   test('what the client sends after the startup reaches the pooler as it was, and the pooler\'s answer reaches the client', async () => {
     const d = await door()

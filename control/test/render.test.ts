@@ -563,6 +563,32 @@ describe('the storage pieces', () => {
   })
 })
 
+describe('the gateways\' disruption budget', () => {
+  const budget = (ms: Manifest[]) => ms.find((m) => m.kind === 'PodDisruptionBudget' && m.metadata.namespace === 'peat-gateway')
+  test('with two gateways (the default) a drain may take one at a time, and a gateway that is not Ready may always be evicted: maxUnavailable 1, over the gateways\' own pods', () => {
+    const b = budget(all)!
+    expect(b.apiVersion).toBe('policy/v1')
+    expect(b.metadata.name).toBe('peat-gateway')
+    expect(b.spec).toEqual({ maxUnavailable: 1, unhealthyPodEvictionPolicy: 'AlwaysAllow', selector: { matchLabels: { app: 'peat-gateway' } } })
+    // it selects the Deployment's pods, and only those (the control layer's pods do not carry the label)
+    const d = named(all, 'Deployment', 'peat-gateway', 'peat-gateway')
+    for (const [k, v] of Object.entries(b.spec.selector.matchLabels)) expect(d.spec.template.metadata.labels[k]).toBe(v)
+    expect(named(all, 'Deployment', 'peat-control', 'peat').spec.template.metadata.labels.app).not.toBe('peat-gateway')
+    // made by the operator like every object of the platform: labelled, so that a prune finds it
+    expect(b.metadata.labels).toMatchObject({ 'app.kubernetes.io/managed-by': 'peat-operator' })
+  })
+  test('more gateways keep the same rule: one at a time', () => {
+    expect(budget(render(resolved({ gateways: { count: 5 } }), KEPT))!.spec.maxUnavailable).toBe(1)
+  })
+  test('a single gateway has none: a budget that kept it up would stop every drain of its machine for good', () => {
+    expect(budget(trialAll)).toBeUndefined()
+    expect(budget(render(resolved({ gateways: { count: 1 } }), KEPT))).toBeUndefined()
+  })
+  test('no other object of the platform is a budget (the computes\' are the control layer\'s)', () => {
+    expect(all.filter((m) => m.kind === 'PodDisruptionBudget')).toHaveLength(1)
+  })
+})
+
 describe('the guards', () => {
   const policies = all.filter((m) => m.kind === 'ValidatingAdmissionPolicy')
   const bindings = all.filter((m) => m.kind === 'ValidatingAdmissionPolicyBinding')

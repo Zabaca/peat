@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { type Server, type Socket, connect, createServer } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 import { startFront } from '../src/gateway/front'
@@ -134,4 +134,153 @@ test('a caller whose compute does not answer `S` counts as failed, not routed', 
   while (front.counts.failed === 0 && Date.now() - t0 < 3000) await new Promise((res) => setTimeout(res, 20))
   expect(front.counts.failed).toBe(1)
   expect(front.counts.routed).toBe(0)
+})
+
+// Direct TLS (Postgres 17's sslnegotiation=direct): the ClientHello is the first thing sent, with ALPN `postgresql`, and no SSLRequest comes before it. The door takes it as it takes
+// the SSLRequest path from the ClientHello on, and answers nothing before the ClientHello's own server name is read (an `S` would be bytes the client's TLS cannot read).
+describe('direct TLS', () => {
+  const tlsDirect = (port: number, servername?: string) => {
+    const tls = tlsConnect({ host: '127.0.0.1', port, ...(servername ? { servername } : {}), ALPNProtocols: ['postgresql'], rejectUnauthorized: false })
+    tls.on('error', () => {})
+    closers.push(() => tls.destroy())
+    return tls
+  }
+  const wait = async (ok: () => boolean, ms = 3000) => { const t0 = Date.now(); while (!ok() && Date.now() - t0 < ms) await new Promise((res) => setTimeout(res, 20)) }
+
+  test('a ClientHello sent first is handed to the database\'s route like the SSLRequest path: the compute is sent the SSLRequest, then the ClientHello, and the caller was told nothing in between', async () => {
+    const [frontPort, dbPort] = [await freePort(), await freePort()]
+    const handed: { port: number; hello: Hello; written: number }[] = []
+    const front = startFront({ port: frontPort, routePort: async (db) => (db === 'orders' ? dbPort : null), log: () => {}, handoff: (port, client, hello) => { handed.push({ port, hello, written: client.bytesWritten }); return true } })
+    closers.push(() => front.server.close())
+    await new Promise((res) => setTimeout(res, 50))
+    tlsDirect(frontPort, 'orders.db.example.com')
+    await wait(() => handed.length > 0)
+    expect(handed.length).toBe(1)
+    expect(handed[0]!.port).toBe(dbPort)
+    // what the compute is sent first is the SSLRequest (its Postgres answers it `S`, then takes the ClientHello, ALPN `postgresql` and all)
+    expect(handed[0]!.hello.request.equals(SSL_REQUEST)).toBe(true)
+    // the ClientHello is whole, from its record header on, and carries the ALPN the compute needs
+    expect(handed[0]!.hello.after[0]).toBe(0x16)
+    expect(handed[0]!.hello.after.readUInt16BE(3)).toBe(handed[0]!.hello.after.length - 5)
+    expect(handed[0]!.hello.after.includes(Buffer.from('postgresql'))).toBe(true)
+    // the door wrote nothing to the caller: an `S` would be read by its TLS as a bad record ("wrong version number")
+    expect(handed[0]!.written).toBe(0)
+    expect(front.counts.routed).toBe(1)
+    expect(front.counts.refusedPlain).toBe(0)
+    expect(front.counts.directTls).toBe(1)
+  })
+
+  /** A real client's ClientHello (a TLS client's first flight, ALPN `postgresql`, a server name if one is given), as bytes: what a client in direct TLS sends the door first. */
+  const clientHello = async (servername?: string) => {
+    const sink = createServer((s) => { s.on('error', () => {}); s.once('data', (d) => { got(Buffer.from(d)); s.destroy() }) })
+    let got!: (b: Buffer) => void
+    const hello = new Promise<Buffer>((resolve) => { got = resolve })
+    await new Promise<void>((resolve) => sink.listen(0, '127.0.0.1', () => resolve()))
+    closers.push(() => sink.close())
+    const tls = tlsConnect({ host: '127.0.0.1', port: (sink.address() as { port: number }).port, ...(servername ? { servername } : {}), ALPNProtocols: ['postgresql'], rejectUnauthorized: false })
+    tls.on('error', () => {})
+    closers.push(() => tls.destroy())
+    return hello
+  }
+  /** What the door answers a ClientHello sent first (raw), and whether it then closes the connection. */
+  const askRaw = async (frontPort: number, bytes: Buffer) => {
+    const raw = connect({ host: '127.0.0.1', port: frontPort })
+    raw.on('error', () => {})
+    closers.push(() => raw.destroy())
+    await new Promise<void>((resolve) => raw.once('connect', () => resolve()))
+    const heard: Buffer[] = []
+    const closed = new Promise<void>((resolve) => raw.once('close', () => resolve()))
+    raw.on('data', (d) => heard.push(Buffer.from(d)))
+    raw.write(bytes)
+    await closed
+    return Buffer.concat(heard)
+  }
+  const ALERT_UNRECOGNIZED_NAME = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70])
+
+  test('a ClientHello sent first with no server name gets the unrecognized_name alert (and nothing before it)', async () => {
+    const frontPort = await freePort()
+    const front = startFront({ port: frontPort, routePort: async () => 1, log: () => {}, handoff: () => true })
+    closers.push(() => front.server.close())
+    await new Promise((res) => setTimeout(res, 50))
+    const heard = await askRaw(frontPort, await clientHello())
+    expect(heard.equals(ALERT_UNRECOGNIZED_NAME)).toBe(true)
+    expect(front.counts.refusedNoName).toBe(1)
+    expect(front.counts.routed).toBe(0)
+  })
+
+  test('a ClientHello sent first for a database that does not exist gets the unrecognized_name alert too, and is not handed over', async () => {
+    const frontPort = await freePort()
+    let handed = 0
+    const front = startFront({ port: frontPort, routePort: async () => null, log: () => {}, handoff: () => (handed++, true) })
+    closers.push(() => front.server.close())
+    await new Promise((res) => setTimeout(res, 50))
+    const heard = await askRaw(frontPort, await clientHello('nobody.db.example.com'))
+    expect(heard.equals(ALERT_UNRECOGNIZED_NAME)).toBe(true)
+    expect(front.counts.refusedUnknown).toBe(1)
+    expect(handed).toBe(0)
+  })
+
+  test('the headers that are not a ClientHello are handled as before: GSSENCRequest then SSLRequest, an SSLRequest sent a byte at a time, and a CancelRequest (whole or in two parts)', async () => {
+    const frontPort = await freePort()
+    const front = startFront({ port: frontPort, routePort: async () => 1, log: () => {}, handoff: () => true })
+    closers.push(() => front.server.close())
+    await new Promise((res) => setTimeout(res, 50))
+    const GSSENC = Buffer.from([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x30])
+    const CANCEL = Buffer.from([0, 0, 0, 16, 0x04, 0xd2, 0x16, 0x2e, 0, 0, 4, 210, 0, 0, 0, 99])
+    const session = async (parts: Buffer[]) => {
+      const raw = connect({ host: '127.0.0.1', port: frontPort })
+      raw.on('error', () => {})
+      closers.push(() => raw.destroy())
+      await new Promise<void>((resolve) => raw.once('connect', () => resolve()))
+      const heard: Buffer[] = []
+      raw.on('data', (d) => heard.push(Buffer.from(d)))
+      for (const p of parts) { raw.write(p); await new Promise((res) => setTimeout(res, 30)) }
+      await new Promise((res) => setTimeout(res, 100))
+      return { heard: Buffer.concat(heard).toString('latin1'), closed: raw.destroyed || raw.readableEnded }
+    }
+    expect((await session([GSSENC, SSL_REQUEST])).heard).toBe('NS')
+    expect((await session([GSSENC.subarray(0, 3), GSSENC.subarray(3), SSL_REQUEST])).heard).toBe('NS')
+    expect((await session([...SSL_REQUEST].map((b) => Buffer.from([b])))).heard).toBe('S')
+    expect(await session([CANCEL])).toEqual({ heard: '', closed: true })
+    expect(await session([CANCEL.subarray(0, 1), CANCEL.subarray(1)])).toEqual({ heard: '', closed: true })
+  })
+
+  test('a caller that sent a cut-short record is closed, and the next caller is served', async () => {
+    const [frontPort, dbPort] = [await freePort(), await freePort()]
+    const handed: number[] = []
+    const front = startFront({ port: frontPort, routePort: async () => dbPort, log: () => {}, handoff: (port) => (handed.push(port), true) })
+    closers.push(() => front.server.close())
+    await new Promise((res) => setTimeout(res, 50))
+    const raw = connect({ host: '127.0.0.1', port: frontPort })
+    raw.on('error', () => {})
+    closers.push(() => raw.destroy())
+    await new Promise<void>((resolve) => raw.once('connect', () => resolve()))
+    raw.end(Buffer.from([0x16, 0x03, 0x01, 0x00, 200, 1, 2, 3]))
+    await wait(() => front.counts.failed === 1)
+    tlsDirect(frontPort, 'orders.db.example.com')
+    await wait(() => handed.length === 1)
+    expect(front.counts.failed).toBe(1)
+    expect(handed).toEqual([dbPort])
+  })
+
+  test('a plain startup message (no TLS at all) is still told what is needed, and an SSLRequest is still answered `S`', async () => {
+    const frontPort = await freePort()
+    const front = startFront({ port: frontPort, routePort: async () => 1, log: () => {}, handoff: () => true })
+    closers.push(() => front.server.close())
+    await new Promise((res) => setTimeout(res, 50))
+    const ask = async (bytes: Buffer) => {
+      const raw = connect({ host: '127.0.0.1', port: frontPort })
+      raw.on('error', () => {})
+      closers.push(() => raw.destroy())
+      await new Promise<void>((resolve) => raw.once('connect', () => resolve()))
+      raw.write(bytes)
+      return new Promise<Buffer>((resolve) => raw.once('data', (d) => resolve(Buffer.from(d))))
+    }
+    const startup = Buffer.concat([Buffer.from([0, 0, 0, 21, 0, 3, 0, 0]), Buffer.from('user\0app\0\0')])
+    const plain = await ask(startup)
+    expect(plain[0]).toBe(0x45)
+    expect(plain.toString()).toContain('needs TLS')
+    expect((await ask(SSL_REQUEST)).toString('latin1')).toBe('S')
+    expect(front.counts.refusedPlain).toBe(1)
+  })
 })

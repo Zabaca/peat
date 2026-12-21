@@ -42,6 +42,7 @@ export const RENDERED_KINDS: { apiVersion: string; kind: string; namespaced: boo
   { apiVersion: 'apps/v1', kind: 'StatefulSet', namespaced: true },
   { apiVersion: 'batch/v1', kind: 'Job', namespaced: true },
   { apiVersion: 'networking.k8s.io/v1', kind: 'NetworkPolicy', namespaced: true },
+  { apiVersion: 'policy/v1', kind: 'PodDisruptionBudget', namespaced: true },
   { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'Role', namespaced: true },
   { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'RoleBinding', namespaced: true },
   { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', namespaced: false },

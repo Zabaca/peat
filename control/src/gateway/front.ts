@@ -1,12 +1,15 @@
 // The one front door. One Service leads to every gateway pod; this program, run by each gateway pod beside the gateway program (gateway.ts), listens on 5432 and sends each
 // connection to the database named by the TLS server name, with no Service per database.
 //
-// What a client sends: an SSLRequest, then (after the answer `S`) a TLS ClientHello that carries the server name (libpq sends it by default: sslsni=1, for a host name that is not an address). This program
-//   1. answers the SSLRequest with `S` itself (the databases' Postgres takes TLS, and the name has not arrived yet),
+// What a client sends: an SSLRequest, then (after the answer `S`) a TLS ClientHello that carries the server name (libpq sends it by default: sslsni=1, for a host name that is not an address).
+// A client in direct TLS (Postgres 17's sslnegotiation=direct) sends the ClientHello first, with the ALPN `postgresql`, and no SSLRequest; its first byte, 0x16, tells it from a startup message.
+// This program
+//   1. answers the SSLRequest with `S` itself (the databases' Postgres takes TLS, and the name has not arrived yet); a direct client is told nothing, its ClientHello is already here,
 //   2. reads the first TLS record (the ClientHello) WITHOUT decrypting anything and takes the server name out of it: "<database>.<anything>", the database being the first label,
 //   3. hands the connection to the gateway program in this process, at that database's own route (the program listens on one local port per database and does the waking, holding and counting of
 //      sessions). It sends the compute the SSLRequest the client sent (waking it if it sleeps), reads the compute's answer, and
-//   4. replays the ClientHello to it and passes the bytes both ways untouched. TLS therefore ends at the compute.
+//   4. replays the ClientHello to it and passes the bytes both ways untouched. TLS therefore ends at the compute. A direct client's ClientHello is replayed after the SSLRequest too (the compute's
+//      Postgres takes a ClientHello that carries ALPN `postgresql` after an SSLRequest as it takes one sent first), so the gateway program is the same for both and the client is never told `S`.
 // The hand-over is a call, not a loopback connection: a second socket pair here cost every message a second read and write in the one thread that serves every database, and was
 // the limit of a database's throughput (about 35k statements per second on a quiet machine, against about 63k for one hop).
 // A client that sends no server name, or a name that is no database, gets a TLS alert `unrecognized_name` (the client reports "tlsv1 unrecognized name"); a client that does not use TLS gets a Postgres error saying
@@ -141,7 +144,7 @@ export function startFront(o: FrontOptions) {
   const log = o.log ?? ((l: string) => console.log(l))
   let pooledOpen = 0
   const handshaking = new Map<number, ReturnType<typeof setTimeout>>() // the loopback port of a pooled connection's inner leg -> its handshake's timer
-  const counts = { accepted: 0, routed: 0, pooled: 0, refusedFull: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, failed: 0 }
+  const counts = { accepted: 0, routed: 0, pooled: 0, refusedFull: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, directTls: 0, failed: 0 }
   // ---- the pooled names: TLS ends in a server of this program's own, on the loopback, one for each database (its certificate is the database's: Bun's TLS server takes no per-name certificate callback)
   const servers = new Map<string, { at: number; port: Promise<number>; server: ReturnType<typeof createTlsServer> | undefined }>()
   const poolTlsPort = (database: string): Promise<number> => {
@@ -223,18 +226,27 @@ export function startFront(o: FrontOptions) {
     counts.accepted++
     const rd = new Reader(c)
     try {
-      let head = await rd.take(8, 10_000)
-      for (let i = 0; i < 2 && head.readUInt32BE(4) === 80877104; i++) { c.write('N'); head = await rd.take(8, 10_000) } // GSSENCRequest: no
-      const code = head.readUInt32BE(4)
-      if (code === 80877102) { c.destroy(); return } // CancelRequest: carries no name
-      if (code !== 80877103 || head.readUInt32BE(0) !== 8) {
-        counts.refusedPlain++
-        c.end(pgError('this front door needs TLS: connect with sslmode=require (or verify-full) and a host name of the form <database>.<domain>, which is sent as the TLS server name'))
-        return
+      // The first byte tells the two ways in apart. A startup message begins with its length, which is never as large as 0x16000000 (Postgres itself refuses such a length), so a first byte
+      // of 0x16 (a TLS handshake record) is the ClientHello of a client in direct TLS (Postgres 17's sslnegotiation=direct): it sends no SSLRequest and waits for no `S`.
+      const first = await rd.take(1, 10_000)
+      let rec: Buffer
+      if (first[0] === 0x16) {
+        counts.directTls++
+        rec = Buffer.concat([first, await rd.take(4, 10_000)])
+      } else {
+        let head: Buffer = Buffer.concat([first, await rd.take(7, 10_000)])
+        for (let i = 0; i < 2 && head.readUInt32BE(4) === 80877104; i++) { c.write('N'); head = await rd.take(8, 10_000) } // GSSENCRequest: no
+        const code = head.readUInt32BE(4)
+        if (code === 80877102) { c.destroy(); return } // CancelRequest: carries no name
+        if (code !== 80877103 || head.readUInt32BE(0) !== 8) {
+          counts.refusedPlain++
+          c.end(pgError('this front door needs TLS: connect with sslmode=require (or verify-full) and a host name of the form <database>.<domain>, which is sent as the TLS server name'))
+          return
+        }
+        c.write('S')
+        rec = await rd.take(5, 10_000)
+        if (rec[0] !== 0x16) { c.destroy(); return }
       }
-      c.write('S')
-      const rec = await rd.take(5, 10_000)
-      if (rec[0] !== 0x16) { c.destroy(); return }
       const body = await rd.take(rec.readUInt16BE(3), 10_000)
       const name = serverNameOf(body)
       const database = name?.split('.')[0] ?? ''

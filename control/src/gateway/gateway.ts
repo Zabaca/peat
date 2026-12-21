@@ -223,7 +223,7 @@ const MAX_PENDING_BYTES = 1024 * 1024
 const S_BYTE = 0x53
 /**
  * A caller the front door (front.ts) hands to the gateway inside this process, in place of a loopback connection to the route's listener: a hop that cost every statement a second read and write
- * in the one thread that passes every database's bytes. `request` is the SSLRequest the caller sent (the door has answered it with `S` itself); `after` is what the caller sent next, from its
+ * in the one thread that passes every database's bytes. `request` is the SSLRequest the compute is sent: the one the caller sent (the door has answered it with `S` itself), or, for a caller in direct TLS (no SSLRequest, no `S`), the same eight bytes made here; `after` is what the caller sent next, from its
  * ClientHello on, which goes to the database only once the database has answered the SSLRequest. `refused` is called once if that answer never comes as `S`: the database said something else,
  * went, or did not answer within `answerMs`; and once if the gateway gives up on the caller before any database has it (the wake failed or ran out its limit). The door counts the
  * caller as failed then. A caller that leaves is not told, so it stays counted as routed.
@@ -1465,7 +1465,7 @@ export function createGateway(opts: Options) {
     sockets.add(upstream)
     upstream.on('error', noop)
     let full = false
-    // A caller the front door handed over (`Hello`) has been told `S` by the door itself, so the database's own answer to the SSLRequest is read here and not passed on, and only then is the
+    // A caller the front door handed over (`Hello`) has been told `S` by the door itself (or, in direct TLS, needs none: its ClientHello came first), so the database's own answer to the SSLRequest is read here and not passed on, and only then is the
     // ClientHello sent (Postgres refuses bytes that follow an SSLRequest before it has answered). What the caller sends meanwhile is kept (`gate`) and goes after the ClientHello. The caller
     // is still read meanwhile (up to MAX_PENDING_BYTES, then it is paused): under Bun a paused socket is not told of its peer's end or reset, and a caller that left would hold the pair until the answer.
     let answered = hello === undefined
