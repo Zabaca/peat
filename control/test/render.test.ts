@@ -565,11 +565,11 @@ describe('the storage pieces', () => {
 
 describe('the gateways\' disruption budget', () => {
   const budget = (ms: Manifest[]) => ms.find((m) => m.kind === 'PodDisruptionBudget' && m.metadata.namespace === 'peat-gateway')
-  test('with two gateways (the default) a drain may take one at a time: maxUnavailable 1, over the gateways\' own pods', () => {
+  test('with two gateways (the default) a drain may take one at a time, and a gateway that is not Ready may always be evicted: maxUnavailable 1, over the gateways\' own pods', () => {
     const b = budget(all)!
     expect(b.apiVersion).toBe('policy/v1')
     expect(b.metadata.name).toBe('peat-gateway')
-    expect(b.spec).toEqual({ maxUnavailable: 1, selector: { matchLabels: { app: 'peat-gateway' } } })
+    expect(b.spec).toEqual({ maxUnavailable: 1, unhealthyPodEvictionPolicy: 'AlwaysAllow', selector: { matchLabels: { app: 'peat-gateway' } } })
     // it selects the Deployment's pods, and only those (the control layer's pods do not carry the label)
     const d = named(all, 'Deployment', 'peat-gateway', 'peat-gateway')
     for (const [k, v] of Object.entries(b.spec.selector.matchLabels)) expect(d.spec.template.metadata.labels[k]).toBe(v)

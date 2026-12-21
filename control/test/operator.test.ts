@@ -552,7 +552,7 @@ describe('keeping it as declared', () => {
     expect(k.get('batch/v1', 'jobs', 'peat', 'keeper-prep')).toBeUndefined()
     expect(k.get('batch/v1', 'jobs', 'peat', 'someone-elses')).toBeDefined()
   })
-  test('the gateways\' disruption budget is made with them, kept as declared, and removed when one gateway is left (it is made by apply, which the operator\'s install ClusterRole allows)', async () => {
+  test('the gateways\' disruption budget is made with them and removed when one gateway is left (it is made by apply, which the operator\'s install ClusterRole allows)', async () => {
     const role = (installManifests('img') as any[]).find((x) => x.kind === 'ClusterRole' && x.metadata.name === 'peat-operator')
     const rule = (role.rules as any[]).find((x) => x.apiGroups.includes('policy') && x.resources.includes('poddisruptionbudgets'))
     for (const verb of ['get', 'list', 'create', 'patch', 'update', 'delete']) expect(rule.verbs).toContain(verb)
