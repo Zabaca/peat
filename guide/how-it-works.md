@@ -94,20 +94,24 @@ own restarts and replacements (an upgrade, a change of settings, a lost safekeep
   another safekeeper's machine waits too. A second one away could leave writes without their majority.
 - **A safekeeper's replacement is open:** no safekeeper is evicted until the old member is closed. That happens by itself once every
   timeline has moved, and the control layer tries again by itself once the old member answers, so bringing its machine back is enough.
-  While it is still moving timelines, wait: a decommission asked then answers that it is running, and the command below with the path
+  While it is still moving timelines, wait: a decommission asked then answers that it is running (a release up to `release-2026-12-22`
+  does not say so), and the command below with the path
   `/sk-replace` and no `method` shows the job (`current`) and how the earlier runs ended (`history`).
-  A replacement that ended with timelines it could not ask about or move, for a member that is not coming back, is closed by hand
+  A replacement that ended with timelines it could not ask about or move, for a member that is not coming back, is closed by hand.
+  **Only when its disk is known to be lost** ([Before you retire a safekeeper](../control/README.md#before-you-retire-a-safekeeper)):
+  when no other member answers either, the call can retire an intact one without `force`, so first make sure that the control pod is
+  not cut off and that no machine is merely away.
   (`<id>` is the old member's, the number in `sk-replacement-<id>` of `kubectl -n peat get configmaps -l peat-sk-open`):
   ```sh
   kubectl -n peat exec "$(kubectl -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}')" -c control -- \
     bun -e 'const r = await fetch("http://localhost:8080/sk/<id>/decommission", { method: "POST" }); console.log(r.status, await r.text())'
   ```
-  **Decommissioning is final:** no command brings the member back. A member that answers is always refused. A silent one is mostly
-  refused while it could lose writes, with one exception: when its own machine is still in the cluster, and every other member's pod is
-  on a Ready machine but stays silent for a minute too, it is taken for a total loss and the call is allowed without `force`. An answer
-  with `retryAfterS` is a wait: ask again, for as long as the count of timelines that still list the member falls. `force=1` overrides a
-  refusal of a silent member, and loses whatever only that member holds and the store does not have yet: it is for a disk that is gone,
-  once the replacement has ended, never for freeing a drain ([A machine lost](../control/README.md#a-machine-lost), step 4).
+  **Decommissioning is final:** no command brings the member back. A member that answers is always refused. A silent one is refused
+  while it could lose writes **only as long as other members answer**: when none does, the call can be allowed without `force` for a
+  member that is intact. An answer with `retryAfterS` is a wait: ask again, for as long as the count of timelines that still list the
+  member falls. `force=1` overrides a refusal of a silent member, and loses whatever only that member holds and the store does not have
+  yet: it is for a disk that is gone, once the replacement has ended, never for freeing a drain
+  ([A machine lost](../control/README.md#a-machine-lost), step 4).
 - **More control pods or gateways are asked for than can be placed:** lower `control.replicas` or `gateways.count`.
 
 Each pod may be under one budget only: with a budget of your own over these pods, the API server refuses every eviction of them.
