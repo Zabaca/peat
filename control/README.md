@@ -202,18 +202,22 @@ replacement open, a machine's replacement not running) is a 409 with `retryAfter
 
 ### Before you retire a safekeeper
 
-**Retire a member only when you know its disk is lost.** `POST /sk/<id>/decommission` is final, and it does not make sure of that for you: when no other member answers, it can retire an intact one, **without `force`**, and lose the
-newest writes. Before each call:
+**Retire a member only when you know its disk is lost.** `POST /sk/<id>/decommission` is final, and it cannot see a disk. Before each call:
 
 1. **See what is up:** `kubectl -n peat get pods -l app=safekeeper -o wide`. A member whose pod is `1/1` is serving: never retire it. If one is `1/1` and an answer says nobody answers, the control pod is cut off from it:
    stop, and find out why (the control pod's machine and its network, a network policy) before retiring anything.
 2. **A machine that is only away** (rebooting, `NotReady`, unreachable, or its Node deleted while the machine exists) still has its disk: bring it back, and its member starts on its data.
 3. **A disk is known lost** when the member has the mark `sk-lost-<id>` (it asked to start on an empty folder: `kubectl -n peat get cm -o name | grep sk-lost-`), its pod is not `1/1`, and you have seen on its machine that the
    disk is mounted (an unmounted one looks empty: mount it and delete the pod) and that its folder there, `sk-<id>`, holds no file `identity`; or when you know its machine or its disk is destroyed. **A folder with an `identity`
-   file has data: that member is intact**, whatever its mark says (a mark stays for a while after a disk is mounted again). Delete its pod and let it start.
+   file has data: that member is intact**, whatever its mark says (a mark can outlast a disk that was mounted again, by the time below). Delete its pod and let it start.
 
-**Why the call cannot tell.** A member that answers is refused. One that does not is asked once, for 3 seconds, and the others are taken for lost by their lost-disk marks, or by silence from pods on machines that are Ready. A control pod that is
-cut off from the safekeepers hears that silence from all of them, and three calls in a row retire all three. `force=1` checks less still. A call named in an answer (of `recover`, of `GET /sk-replace`) is under the same rule.
+**What the call checks itself.** A member that answers is refused. While other members answer, a silent one is retired without `force` only when they answered for every timeline and none lists it. When no other member answers, it is retired
+without `force` only when its own pod is not Ready and its mark is current (it asked to start on an empty disk in the last 10 minutes), and each other member carries such a mark, or has its pod not Ready on a Ready machine and stays silent for a
+minute. A member that is only silent is refused, so a control pod cut off from the safekeepers retires none. What is left: a disk mounted again counts as empty for up to 10 minutes after the member last asked, if the control pod never hears it
+and its pod is not Ready. `force=1` checks none of this. A call named in an answer (of `recover`, of `GET /sk-replace`) is under the same rule.
+
+**A release up to `release-2026-12-22` checks much less.** With no other member answering it asks the member once, for 3 seconds, and takes the others for lost by any lost-disk mark, or by silence from pods on machines that are Ready: a member
+that is intact and misses one answer can be retired without `force`, and a control pod cut off from three healthy safekeepers retires all three in three calls.
 
 **An answer that ends `(force=1 retires it anyway)` is not advice to do it.** A release up to `release-2026-12-22` gives that same answer while a replacement is still moving timelines off the member: `peatctl GET /sk-replace` shows
 the job (`current`, with `lost` the member and `done` of `total` moved); wait for it. Its `history` is kept in the control pod's memory and is empty after that pod restarts.
@@ -336,11 +340,11 @@ The machine is gone for good (with `spread: none` that is every piece; otherwise
    Expect a new pod (a new id) Running 1/1 on the new machine for each old member of the lost one, beside the old, Pending (about a minute and a half in the lab for one member; three more minutes for three).
 4. Retire each old member of the lost machine that is still there (the Pending pods' ids; the Zone column of `kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com` names the machine each was on; a replacement that moved
    every timeline has closed its old member itself). **First be sure the lost machine is destroyed, and retire only its members** (a machine that can come back still holds what its member wrote: bring it back). If the
-   members that were not on it do not answer either, stop and find out why: the call below can then retire an intact one ([Before you retire a safekeeper](#before-you-retire-a-safekeeper)). Ask without `force` first:
+   members that were not on it do not answer either, stop and find out why ([Before you retire a safekeeper](#before-you-retire-a-safekeeper)). Ask without `force` first:
    ```sh
    peatctl POST '/sk/<id>/decommission'
    ```
-   Expect `200 {"decommissioned":<id>}`. While other members answer, that says every timeline it was in is held by them; when none does, it says much less (the warning above). A 409 with `retryAfterS` is a wait: ask again after that many seconds. Its `waitingFor` is one of:
+   Expect `200 {"decommissioned":<id>}`. While other members answer, that says every timeline it was in is held by them; when none does, only that it was marked lost and each other was shown lost. A 409 with `retryAfterS` is a wait: ask again after that many seconds. Its `waitingFor` is one of:
    - `the control layer to make the replacement ...`: the control layer has not made it yet (it starts a minute or so after the Node was deleted);
    - `the replacement of safekeeper <id>, member <new id>, to be Ready`: it is being made;
    - `a machine that can take the replacement: label one ...`: **no machine can take it** (every labelled machine already holds a member, or is gone): label one with `kubectl label node <machine> peat.zabaca.com/machine=true`
@@ -694,8 +698,8 @@ The way on:
    runs: a job whose member was retired stops and keeps what it made, and whatever the retirements leave short of the Platform's
    number of members (the three, or five) the control layer makes itself, on machines that hold none, on its next pass (every 5 s, once no
    replacement is running; each new member then takes some seconds to start) (`sk-topup:` in its log). A timeline no member answers about counts as answered when
-   every member its set lists carries a lost-disk mark or is already retired; one member alive, or only silent with no mark, keeps
-   it unknown and refuses (`force=1` retires anyway). That refusal is what another member's answers give: when none answers, the call can retire a member that is only silent. A retirement removes the member's StatefulSet and marks it retired in the
+   every member its set lists carries a current lost-disk mark (and has no Ready pod) or is already retired; one member alive, or only silent with no mark, keeps
+   it unknown and refuses (`force=1` retires anyway). When no member answers, a silent one is refused all the same unless it is itself marked and each other is shown lost. A retirement removes the member's StatefulSet and marks it retired in the
    storage controller; its folder on the disk stays, but no command brings that member back.
    A member that is only Node-gone (step 1) is refused, whatever else answers, until the person has decided the machine is not coming
    back: `POST /sk/<id>/decommission?force=1` for each member of the destroyed machine (on `spread: none` all three), accepting the loss of what was not uploaded

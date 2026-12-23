@@ -26,7 +26,7 @@ import { makeLookups, poolerLogin, pooledCert, readyForPooling } from './control
 import { ClosedDb, GoneDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
 import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts, witnessStates } from './control/watch'
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
-import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, retirementGate, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
+import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, retirementGate, replaceSafekeeper, markLost, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
 import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, leaderTick, leaseHeld, leaseSeen, ME, releaseOnTerm } from './control/leader'
 import { notDeleting, reconcileNames, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
@@ -253,8 +253,7 @@ const server = Bun.serve({
           const list = await storcon('GET', '/control/v1/safekeeper')
           if (list.status !== 200 || !Array.isArray(list.json)) return json({ allowed: false, reason: 'the storage controller did not answer' })
           if (!(list.json as any[]).some((x) => x.id === id)) return json({ allowed: true, reason: 'a new id' })
-          const made = await kube('POST', `/api/v1/namespaces/${NS}/configmaps`, { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `sk-lost-${id}`, namespace: NS, labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: String(id), at: new Date().toISOString() } })
-          if (made.status < 300) console.log(`sk-replace: safekeeper ${id} asked to start on an empty disk: refused, marked lost`)
+          await markLost(id)
           return json({ allowed: false, reason: 'a registered member with an empty disk is lost' })
         }
         const up = path.match(/^\/sk-upgrade$/)

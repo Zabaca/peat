@@ -6614,14 +6614,14 @@ describe('a retirement of a safekeeper: what it takes for a member to be lost', 
   let decommission: (id: number, force?: boolean) => Promise<{ status: number; body: any }>
   let outside: typeof fetch
   const node = (id: number) => `machine-${id}`
-  type Member = { id: number; up?: boolean; ready?: boolean; lost?: boolean; rebooting?: boolean }
+  type Member = { id: number; up?: boolean; ready?: boolean; lost?: boolean; askedMinutesAgo?: number; rebooting?: boolean }
   /** The members the storage controller lists, each with its pod, its machine and, `lost`, its lost-disk mark. The one timeline is on `sets`. */
   const platformOf = (members: Member[]) => {
     for (const m of members) {
       api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: node(m.id) }, status: { conditions: [{ type: 'Ready', status: m.rebooting ? 'False' : 'True' }] } })
       api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `safekeeper-w${m.id}-0`, namespace: ns }, spec: { nodeName: node(m.id) }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: m.ready ? 'True' : 'False' }] } })
       api.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${m.id}`, namespace: ns }, spec: {} })
-      if (m.lost) api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `sk-lost-${m.id}`, namespace: ns, labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: String(m.id) } })
+      if (m.lost) api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `sk-lost-${m.id}`, namespace: ns, labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: String(m.id), at: new Date(Date.now() - (m.askedMinutesAgo ?? 1) * 60_000).toISOString() } })
       if (m.up) up.add(m.id)
     }
     const listed = members.map((m) => ({ id: m.id, host: `safekeeper-w${m.id}-0${suffix}`, http_port: 7676, scheduling_policy: 'Active' }))
@@ -6675,7 +6675,7 @@ describe('a retirement of a safekeeper: what it takes for a member to be lost', 
     platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, rebooting: true }])
     const r = await decommission(3)
     expect(r.status).toBe(409)
-    expect(r.body.error).toContain('no lost-disk mark of its own')
+    expect(r.body.error).toContain('no current lost-disk mark of its own')
     untouched(1, 2, 3)
   })
 
@@ -6694,6 +6694,35 @@ describe('a retirement of a safekeeper: what it takes for a member to be lost', 
     platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, ready: true }])
     for (const id of [1, 3]) expect((await decommission(id)).status).toBe(409)
     untouched(1, 2, 3)
+  })
+
+  test('a mark its member has not renewed counts for nothing: the disk was mounted again, and then its machine went away', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, askedMinutesAgo: 11, rebooting: true }])
+    const r = await decommission(3)
+    expect(r.status).toBe(409)
+    expect(r.body.error).toContain('no current lost-disk mark of its own')
+    expect(r.body.error).toContain('only for a member whose disk is known to be lost')
+    for (const id of [1, 2]) expect((await decommission(id)).status).toBe(409) // the third is not shown lost either
+    untouched(1, 2, 3)
+  })
+
+  test('with new members answering, a mark not renewed keeps the timeline unknown too', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, askedMinutesAgo: 11 }, { id: 4, up: true, ready: true }])
+    const r = await decommission(3)
+    expect(r.body).toMatchObject({ unknown: 1, close: false })
+    untouched(3)
+  })
+
+  test('each time a member asks to start on an empty disk its mark says when', async () => {
+    const { markLost } = await import('../src/control/safekeepers')
+    const log = console.log
+    console.log = () => {}
+    try {
+      await markLost(2)
+      api.get('v1', 'configmaps', ns, 'sk-lost-2').data.at = '2026-01-01T00:00:00.000Z'
+      await markLost(2)
+    } finally { console.log = log }
+    expect(Date.now() - Date.parse(api.get('v1', 'configmaps', ns, 'sk-lost-2').data.at)).toBeLessThan(60_000)
   })
 
   test('a true total loss with no room for new members: each is retired in turn without force, on its own mark', async () => {

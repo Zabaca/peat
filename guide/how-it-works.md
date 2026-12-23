@@ -99,19 +99,19 @@ own restarts and replacements (an upgrade, a change of settings, a lost safekeep
   `/sk-replace` and no `method` shows the job (`current`) and how the earlier runs ended (`history`).
   A replacement that ended with timelines it could not ask about or move, for a member that is not coming back, is closed by hand.
   **Only when its disk is known to be lost** ([Before you retire a safekeeper](../control/README.md#before-you-retire-a-safekeeper)):
-  when no other member answers either, the call can retire an intact one without `force`, so first make sure that the control pod is
-  not cut off and that no machine is merely away.
+  the call cannot see a disk, and a release up to `release-2026-12-22` can retire an intact member without `force` when no other one
+  answers, so first make sure that the control pod is not cut off and that no machine is merely away.
   In the command, `<id>` is the old member's: the number in `sk-replacement-<id>` of `kubectl -n peat get configmaps -l peat-sk-open`.
   ```sh
   kubectl -n peat exec "$(kubectl -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}')" -c control -- \
     bun -e 'const r = await fetch("http://localhost:8080/sk/<id>/decommission", { method: "POST" }); console.log(r.status, await r.text())'
   ```
   **Decommissioning is final:** no command brings the member back. A member that answers is always refused. A silent one is refused
-  while it could lose writes **only as long as other members answer**: when none does, the call can be allowed without `force` for a
-  member that is intact. An answer with `retryAfterS` is a wait: ask again, for as long as the count of timelines that still list the
-  member falls. `force=1` overrides a refusal of a silent member, and loses whatever only that member holds and the store does not have
-  yet: it is for a disk that is gone, once the replacement has ended, never for freeing a drain
-  ([A machine lost](../control/README.md#a-machine-lost), step 4).
+  while it could lose writes, and when no other member answers it is retired without `force` only if it refused to start on an empty
+  disk itself (a release up to `release-2026-12-22` asks less). An answer with `retryAfterS` is a wait: ask again, for as long as the
+  count of timelines that still list the member falls. `force=1` overrides a refusal of a silent member, and loses whatever only that
+  member holds and the store does not have yet: it is for a disk that is gone, once the replacement has ended, never for freeing a
+  drain ([A machine lost](../control/README.md#a-machine-lost), step 4).
 - **More control pods or gateways are asked for than can be placed:** lower `control.replicas` or `gateways.count`.
 
 Each pod may be under one budget only: with a budget of your own over these pods, the API server refuses every eviction of them.

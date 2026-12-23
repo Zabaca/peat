@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): an operator's retirement of a safekeeper (`POST /sk/<id>/decommission`).
-import { decommissionDecision, CONTROLLER_ASK_MS, controllerWait, refusalWhileMoving, totalLossEvidence } from '../storage-spec'
+import { decommissionDecision, CONTROLLER_ASK_MS, controllerWait, refusalWhileMoving, lostAskedLately, totalLossEvidence } from '../storage-spec'
 import { NS } from './config'
 import { kube, ok, scoped, storcon } from './cluster'
 import { podReady } from './compute'
@@ -8,7 +8,8 @@ import { readTimelines, retirementGate, skJob } from './safekeepers'
 const answers = (h: any) => fetch(`http://${h.host}:${h.http_port}/v1/status`, { headers: scoped('safekeeperdata'), signal: AbortSignal.timeout(3000) }).then((r) => r.ok).catch(() => false)
 /** What Kubernetes says of a member when this pod hears nothing from it. A pod that cannot be read ends the call: it is not taken for one that is gone. */
 async function evidenceOf(id: number) {
-  const lostMark = (await kube('GET', `/api/v1/namespaces/${NS}/configmaps/sk-lost-${id}`)).status === 200
+  const mark = await kube('GET', `/api/v1/namespaces/${NS}/configmaps/sk-lost-${id}`)
+  const lostMark = mark.status === 200 && lostAskedLately(mark.json?.data?.at, Date.now())
   const pod = ok(await kube('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${id}-0`), `read the pod of safekeeper ${id}`, [404])
   // its readiness is the same `/v1/status` call this pod makes, asked by its own machine: a Ready member that is silent here is one this pod does not reach, never a lost one
   const ready = pod.status === 200 && podReady(pod.json)
