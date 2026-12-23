@@ -6,8 +6,8 @@ import { type Db, dbObjectPath } from '../records'
 import { computeImageFor, startVerdict, within } from '../storage-spec'
 import { CA_DIR, CNS, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_DOMAIN, DB_NS, FRONT_DOOR, STEP_SETTINGS, certIssuer } from './config'
 import { apply, kube, ok } from './cluster'
-import { forgetDbs, freshDb, getDb, listDbs, markAwake, patchDbStatus, recordObjects, recordOf } from './db-records'
-import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, refreshSpec, replicaCatchup, sizeFor, startOf, storedTimeline, writeSpec } from './compute'
+import { freshDb, getDb, listDbs, markAwake, noteDbWrite, patchDbStatus, recordObjects, recordOf } from './db-records'
+import { commitLsnOf, computePlacementOps, computePodTemplate, computeSelector, depPath, livePod, podsOf, refreshSpec, replicaCatchup, sizeFor, startOf, storedTimeline, writeSpec } from './compute'
 import { bump, nodeStates } from './watch'
 import { isLeader, ME } from './leader'
 import { forgetAddrs, forgetClusters } from './gateway-view'
@@ -259,7 +259,11 @@ async function look(d: Db, name: string, requestAt: number): Promise<{ pod: stri
   const allComputes = async (): Promise<any[]> => (await bounded(kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`)).then((r) => ok(r, 'list pods'))).json.items as any[]
   let refusedLooks = 0
   while (Date.now() < lookEnds) {
-    const pods = await allComputes()
+    // its own pods; the others matter only to a pod the scheduler has refused (whether one of them is on its way out), and listing them at every look
+    // of every start of a wake storm is N pods listed N times
+    const own = await bounded(podsOf(d.name))
+    const unschedulable = startVerdict({ mine: own, pods: own, refusedLooks: 0, lookEnded: false, refuseAfter: REFUSE_AFTER_LOOKS }).refusedLooks > 0
+    const pods = unschedulable ? await allComputes() : own
     const mine = pods.filter((p) => p.metadata?.labels?.compute === d.name)
     const v = startVerdict({ mine, pods, refusedLooks, lookEnded: Date.now() + LOOK_EVERY_MS >= lookEnds, refuseAfter: REFUSE_AFTER_LOOKS })
     refusedLooks = v.refusedLooks
@@ -392,7 +396,7 @@ export async function shutTheDoor(name: string, opts: { waitIfJoined?: boolean }
     const marked = await kube('PATCH', `${dbObjectPath(d.namespace, name)}/status`, { metadata: { resourceVersion: fresh.json.metadata.resourceVersion }, status: { stopping: new Date().toISOString(), stoppingBy: token } }, 'application/merge-patch+json')
     if (marked.status === 409) continue
     ok(marked, `mark ${name} stopping`)
-    forgetDbs(); forgetAddrs(); forgetClusters()
+    noteDbWrite(marked); forgetAddrs()
     return { d, token }
   }
   throw new Error(`stop ${name}: the object kept changing as it was marked stopping`)

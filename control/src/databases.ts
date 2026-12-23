@@ -109,12 +109,14 @@ export function sharedBuffersOf(o: Pick<DbObject, 'metadata'> | undefined): stri
  */
 export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementOpen: string | null; records?: Map<string, { namespace: string }> }): Action {
   const name = o.metadata.name
-  const others = all.filter((x) => x !== o && !(x.metadata.name === name && x.metadata.namespace === o.metadata.namespace))
+  // gathered only where the answer needs them: the loop asks this of every object at every pass, so going through all the others for each is the square of their number
+  let rest: DbObject[] | undefined
+  const others = () => (rest ??= all.filter((x) => x !== o && !(x.metadata.name === name && x.metadata.namespace === o.metadata.namespace)))
   if (o.metadata.deletionTimestamp) {
     if (!(o.metadata.finalizers ?? []).includes(FINALIZER)) return { do: 'none' }
     const recorded = made(o) || ctx.records?.get(name)?.namespace === o.metadata.namespace
     if (recorded) {
-      const children = others.filter((x) => (x.spec?.parent === name || x.spec?.replicaOf === name) && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp)
+      const children = others().filter((x) => (x.spec?.parent === name || x.spec?.replicaOf === name) && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp)
       if (children.length) return { do: 'wait', why: `deleted, waiting for ${children.map((x) => x.metadata.name).join(', ')} (made from it) to be deleted first` }
     }
     return { do: 'delete', holdData: recorded && !isDrill(o) }
@@ -127,12 +129,12 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
     if (rec) return { do: 'refuse', why: `the name ${name} is taken by the database in ${rec.namespace}: a name is unique across the platform` }
     if (!NEW_DB_NAME.test(name)) return { do: 'refuse', why: `a database's name is 1 to 31 lowercase letters, digits or hyphens, starting with a letter, not ending in -pooled (that is the pooled address's) and not pgbouncer, not ${JSON.stringify(name)}` }
     if (name.startsWith('drill') && o.metadata.annotations?.[DRILL] !== 'true') return { do: 'refuse', why: 'names that begin with drill belong to the platform\'s drills' }
-    const holder = others.find((x) => x.metadata.name === name && (made(x) || older(x, o)))
+    const holder = others().find((x) => x.metadata.name === name && (made(x) || older(x, o)))
     if (holder) return { do: 'refuse', why: `the name ${name} is taken by the database in ${holder.metadata.namespace}: a name is unique across the platform` }
     if (o.spec?.parent && o.spec?.replicaOf) return { do: 'refuse', why: 'a database is made from a parent or is a replica of one, not both' }
     const from = o.spec?.parent ?? o.spec?.replicaOf
     if (from) {
-      const p = others.find((x) => x.metadata.name === from && x.metadata.namespace === o.metadata.namespace)
+      const p = others().find((x) => x.metadata.name === from && x.metadata.namespace === o.metadata.namespace)
       if (!p) return { do: 'wait', why: `no database ${from} in ${o.metadata.namespace} to make it from` }
       if (!made(p)) return { do: 'wait', why: `${from} is not made yet` }
       // a branch or a replica made now would be of the timeline a reset or a restore in place is leaving
@@ -167,12 +169,12 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
   if (mv.do === 'resume') return { do: 'move' }
   if (reset && restore && reset !== o.status?.answered?.reset && restore.id !== o.status?.answered?.restore) return { do: 'refuseRequest', request: reset, kind: 'reset', why: 'a reset and a restore cannot be requested at once' }
   // the copies its own restores kept are what it was, not what was made from it: they do not stop its next reset or restore
-  const descendants = others.filter((x) => (x.spec?.parent === name || x.spec?.replicaOf === name) && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp && !isBackupOf(x, name))
+  const descendants = () => others().filter((x) => (x.spec?.parent === name || x.spec?.replicaOf === name) && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp && !isBackupOf(x, name))
   if (reset && reset !== o.status?.answered?.reset) {
     if (!o.spec?.parent) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name} has no parent; only a child database can be reset` }
-    if (descendants.length) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name} has descendants (${descendants.map((x) => x.metadata.name).join(', ')}): delete them before the reset` }
+    if (descendants().length) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name} has descendants (${descendants().map((x) => x.metadata.name).join(', ')}): delete them before the reset` }
     if (mv.do !== 'none') return { do: 'refuseRequest', request: reset, kind: 'reset', why: 'a Postgres version move is in progress; try the reset after it finishes' }
-    const parent = others.find((x) => x.metadata.name === o.spec?.parent && x.metadata.namespace === o.metadata.namespace)
+    const parent = others().find((x) => x.metadata.name === o.spec?.parent && x.metadata.namespace === o.metadata.namespace)
     if (!parent || !made(parent)) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `its parent ${o.spec.parent} is not in ${o.metadata.namespace}` }
     // a branch is of its parent's version: a reset from a parent that has moved to another version takes that version, and is not done behind a spec that names one
     if (o.spec.pgVersion && parent.status?.pgVersion && o.spec.pgVersion !== parent.status.pgVersion) return { do: 'refuseRequest', request: reset, kind: 'reset', why: `${name}'s spec names Postgres ${o.spec.pgVersion} and its parent ${o.spec.parent} is on ${parent.status.pgVersion}: a reset takes the parent's version, so set its pgVersion to ${parent.status.pgVersion} (or remove it) and ask again` }
@@ -182,16 +184,16 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
     const refuse = (why: string): Action => ({ do: 'refuseRequest', request: restore.id, kind: 'restore', why })
     // its own history, or a copy one of its own restores kept (the way back from that restore: it is restored to as it stands, or to a moment of its history)
     const own = restore.source === name
-    if (!own && !others.some((x) => x.metadata.name === restore.source && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp && made(x) && isBackupOf(x, name))) {
+    if (!own && !others().some((x) => x.metadata.name === restore.source && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp && made(x) && isBackupOf(x, name))) {
       return refuse(`in-place restore takes the database's own history or a copy that one of its own restores kept (preserveAs), and ${restore.source} is neither`)
     }
     if (own && !restore.at) return refuse(`restoring ${name} to its own history needs a moment (at: a time or a log position)`)
     if (restore.preserveAs) {
-      const why = preserveAsRefusal(o, others, restore.preserveAs, ctx.records)
+      const why = preserveAsRefusal(o, others(), restore.preserveAs, ctx.records)
       if (why) return refuse(why)
     }
     if (o.spec?.replicaOf) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${name} is a replica; restore its primary instead` }
-    if (descendants.length) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${name} has descendants (${descendants.map((x) => x.metadata.name).join(', ')}): delete them before the restore` }
+    if (descendants().length) return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: `${name} has descendants (${descendants().map((x) => x.metadata.name).join(', ')}): delete them before the restore` }
     if (mv.do !== 'none') return { do: 'refuseRequest', request: restore.id, kind: 'restore', why: 'a Postgres version move is in progress; try the restore after it finishes' }
     // a moment before the database moved to a newer version is in its old copy's history, not its own (as for a restore into a new database, above)
     const moved = o.status?.move
@@ -211,7 +213,7 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
   if (mv.do === 'start') {
     // a replica is a second compute on its primary's timeline: it cannot move apart from it, and a primary cannot move from under it
     if (o.spec?.replicaOf) return { do: 'refuse', why: 'a replica runs its primary\'s version: move the primary (after deleting its replicas)' }
-    const replicas = others.filter((x) => x.spec?.replicaOf === name && x.metadata.namespace === o.metadata.namespace)
+    const replicas = others().filter((x) => x.spec?.replicaOf === name && x.metadata.namespace === o.metadata.namespace)
     if (replicas.length) return { do: 'refuse', why: `${replicas.map((x) => x.metadata.name).join(', ')} ${replicas.length === 1 ? 'is a replica' : 'are replicas'} on its timeline: delete ${replicas.length === 1 ? 'it' : 'them'} before the move, and make ${replicas.length === 1 ? 'it' : 'them'} again after` }
     return { do: 'move' }
   }

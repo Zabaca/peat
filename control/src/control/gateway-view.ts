@@ -1,9 +1,10 @@
 // Part of the control layer's program (src/control.ts says what the program is): what the gateway reads: a database as a Cluster.
 import { durationMs } from '../api/schema'
-import { type Db } from '../records'
+import { type Db, PORT_LABEL } from '../records'
+import { ROUTE_PORT_COUNT, routePortsUsed } from '../route-ports'
 import { CNS, HIBERNATION, IDLE_MINUTES, NS, ROUTE_ANNOTATION, SLEEP_ENABLED, SLEEP_IDLE_MINUTES } from './config'
 import { kube, ok } from './cluster'
-import { dbObjects, getDb, listDbs, recordObjects } from './db-records'
+import { dbObject, dbObjects, getDb, listDbs, recordObjects } from './db-records'
 import { computeSelector, depPath, podReady } from './compute'
 import { isStopping } from './database'
 import { nodeStates } from './watch'
@@ -52,7 +53,10 @@ export async function clusters(): Promise<any[]> {
     const pods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
     const deps = new Map((ok(await kube('GET', `/apis/apps/v1/namespaces/${CNS}/deployments?labelSelector=peat-compute-deploy`), 'list deployments').json.items as any[]).map((x) => [x.metadata.labels.compute as string, x.spec.replicas as number]))
     const objects = new Map((await recordObjects()).map((o) => [String(o.metadata.name), o]))
-    return dbs.map((d) => clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover))
+    // each row is handed its own database's pods: going through every pod for every database is the square of the number awake
+    const podsOf = new Map<string, any[]>()
+    for (const p of pods) { const of = String(p.metadata.labels?.compute); const had = podsOf.get(of); if (had) had.push(p); else podsOf.set(of, [p]) }
+    return dbs.map((d) => clusterRow(d, podsOf.get(d.name) ?? [], deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover))
   })()
   clustersCache = { at: Date.now(), rows }
   rows.catch(() => { if (clustersCache?.rows === rows) clustersCache = undefined })
@@ -67,6 +71,18 @@ export async function computeUsage(): Promise<string[]> {
   lines.catch(() => { if (usageCache?.lines === lines) usageCache = undefined })
   return lines
 }
+// How many of the gateway ports are taken, for /metrics: one list of the port claims, kept for 30 s.
+let portsCache: { at: number; lines: Promise<string[]> } | undefined
+export async function routePortUsage(): Promise<string[]> {
+  if (portsCache && Date.now() - portsCache.at < 30_000) return portsCache.lines
+  const lines = (async () => {
+    const claims = ok(await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=${PORT_LABEL}%3Dtrue`), 'list the port claims').json.items as any[]
+    return [`peat_control_route_ports_used ${routePortsUsed(claims, (await listDbs()).map((d) => d.port))}`, `peat_control_route_ports_total ${ROUTE_PORT_COUNT}`]
+  })()
+  portsCache = { at: Date.now(), lines }
+  lines.catch(() => { if (portsCache?.lines === lines) portsCache = undefined })
+  return lines
+}
 /** One database's row, without reading the others: what a gateway asks for each time a caller needs a wake or a look (with 1,001 databases the list took long enough under load that a replaced compute's callers waited 50 s). */
 export async function clusterOne(name: string): Promise<any | null> {
   const d = await getDb(name)
@@ -76,7 +92,7 @@ export async function clusterOne(name: string): Promise<any | null> {
     kube('GET', depPath(name)),
   ])
   ok(pods, 'list pods')
-  const o = (await dbObjects()).find((x) => x.metadata.name === name)
+  const o = await dbObject(name)
   return clusterRow(d, pods.json.items as any[], dep.status === 200 ? dep.json.spec.replicas : 0, idleMinutesFor(o), isStopping(o), o?.status?.rollover)
 }
 

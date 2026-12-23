@@ -8,7 +8,7 @@ import { cacheCeilingMb, type HeldState, heldNeed, heldSample, markOf, ownWithSt
 import { bytesPast, CONTROLLER_ASK_MS, controllerWait, type MemberProbe, ownMemberProbe, readReachesAt, refusedForMemory, recoverDecision, recoverStep, type RecoveryMark, recoveryLoss, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
 import { CACHE_RULE, CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE, STEP_SETTINGS } from './config'
 import { apply, hex32, kube, kubeletSummary, ok, scoped, storcon } from './cluster'
-import { dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordObjects, recordOf, RECORDS, saveDb } from './db-records'
+import { dbObject, dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordObjects, recordOf, RECORDS, saveDb } from './db-records'
 import { depPath, followCacheToMemory, livePod, notReadyFor, podReady } from './compute'
 import { applyNames, lowerStep, startCompute, stopCompute, stopThroughDoor } from './database'
 import { bump } from './watch'
@@ -457,7 +457,7 @@ export async function growCompute(name: string, podName: string, held: number, c
   const pod = await kube('GET', `/api/v1/namespaces/${CNS}/pods/${podName}`)
   if (pod.status !== 200 || pod.json.metadata?.labels?.compute !== name || pod.json.metadata?.deletionTimestamp) return { status: 404, body: { grown: false, why: 'no such compute' } }
   if (!callerIp || pod.json.status?.podIP !== callerIp.replace(/^::ffff:/, '')) return { status: 403, body: { grown: false, why: 'a compute asks for itself only' } }
-  const o = (await dbObjects()).find((x) => x.metadata.name === name)
+  const o = await dbObject(name)
   const scale = o && !o.metadata.deletionTimestamp ? autoscaleOf(o.spec) : undefined
   // `wait`: an answer that will not be another a second from now (its size is fixed, it is at its most, its machine is full): the watcher asks again after that many seconds
   if (!o || !scale) return { status: 200, body: { grown: false, why: 'its size is fixed', wait: 30 } }
