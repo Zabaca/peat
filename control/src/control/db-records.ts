@@ -18,14 +18,63 @@ export const RECORDS: Deps = {
   },
 }
 export const recordOf = fromStatus
-// Every Database of the cluster, read once a second at most: the gateways' rows, the hook and the loops all read the records
-let dbCache: { at: number; items: Promise<any[]> } | undefined
-export const dbObjects = (): Promise<any[]> => {
-  if (dbCache && Date.now() - dbCache.at < 1000) return dbCache.items
-  const items = (async () => ok(await kube('GET', `${DB_API}/databases`), 'list databases').json.items as any[])()
-  dbCache = { at: Date.now(), items }
-  items.catch(() => { if (dbCache?.items === items) dbCache = undefined })
-  return items
+// Every Database of the cluster, read once a second at most: the gateways' rows, the hook and the loops all read the records. A wake looks its
+// database up by name several times and a wake storm is one wake for every database, so what was read is indexed by name, and a status write of
+// this layer's is put into it: were it thrown away instead, N wakes would list the N objects and go through them again and again.
+interface Held {
+  items: any[]
+  /** namespace/name to the object's place in `items`. */
+  places: Map<string, number>
+  /** A name to the place of the object that holds the name's record, else of the first object under the name. */
+  names: Map<string, number>
+}
+let dbCache: { at: number; held: Promise<Held> } | undefined
+const placeOf = (o: any) => `${o.metadata.namespace}/${o.metadata.name}`
+const readHeld = async (): Promise<Held> => {
+  const items = ok(await kube('GET', `${DB_API}/databases`), 'list databases').json.items as any[]
+  const places = new Map<string, number>(), names = new Map<string, number>()
+  items.forEach((o, i) => {
+    places.set(placeOf(o), i)
+    const had = names.get(o.metadata.name)
+    if (had === undefined || (recordOf(items[had]) === null && recordOf(o) !== null)) names.set(o.metadata.name, i)
+  })
+  return { items, places, names }
+}
+const hold = (at: number, held: Promise<Held>) => {
+  dbCache = { at, held }
+  held.catch(() => { if (dbCache?.held === held) dbCache = undefined })
+  return held
+}
+const dbHeld = (): Promise<Held> => (dbCache && Date.now() - dbCache.at < 1000 ? dbCache.held : hold(Date.now(), readHeld()))
+export const dbObjects = async (): Promise<any[]> => (await dbHeld()).items
+/** A database's object by its name (where a name has more than one, the one that holds its record), without going through the others. */
+export const dbObject = async (name: string): Promise<any | undefined> => {
+  const h = await dbHeld(), i = h.names.get(name)
+  return i === undefined ? undefined : h.items[i]
+}
+/** Puts an object as a write answered it into what is held. False when it cannot be: an object not held, or versions that cannot be ordered. */
+const put = (h: Held, o: any): boolean => {
+  const i = h.places.get(placeOf(o))
+  if (i === undefined || h.items[i].metadata.uid !== o.metadata.uid) return false
+  const written = Number(o.metadata.resourceVersion), had = Number(h.items[i].metadata.resourceVersion)
+  if (!Number.isFinite(written) || !Number.isFinite(had)) return false
+  // what is held can be later than this write: listed after another writer's. A new array, so that who is going through the old one is not changed under them
+  if (written > had) {
+    h.items = h.items.with(i, o)
+    if (recordOf(o) !== null) h.names.set(o.metadata.name, i)
+  }
+  return true
+}
+/**
+ * After a write of a Database object, with the API server's answer: what is held is brought up to it, so that the next read sees the write, and
+ * is read again whole where it cannot be. A list on its way gets the write when it arrives, and keeps the list's own age.
+ */
+export const noteDbWrite = (answer: { status: number; json: any }) => {
+  const o = answer.status < 300 ? answer.json : undefined
+  if (!o?.metadata) return forgetDbs()
+  if (dbCache) hold(dbCache.at, dbCache.held.then((h) => (put(h, o) ? h : readHeld()), () => readHeld()))
+  forgetRoutes()
+  forgetClusters()
 }
 /**
  * The Database objects that hold a database's record: the one a name belongs to. A Database made under a name another namespace already owns is refused and stays as a Failed object with no record,
@@ -33,7 +82,7 @@ export const dbObjects = (): Promise<any[]> => {
  */
 export const recordObjects = async (): Promise<any[]> => (await dbObjects()).filter((o) => recordOf(o) !== null)
 export const forgetDbs = () => { dbCache = undefined; forgetRoutes(); forgetClusters() }
-export const getDb = async (name: string): Promise<Db | null> => (await dbObjects()).map(recordOf).find((d) => d?.name === name) ?? null
+export const getDb = async (name: string): Promise<Db | null> => recordOf(await dbObject(name))
 export const listDbs = async (): Promise<Db[]> => (await dbObjects()).map(recordOf).filter((d): d is Db => d !== null)
 /** The database as its object says now, past every cache (a start reads it so that a database closed a moment ago is not woken). */
 export const freshDb = async (d: Db): Promise<Db | null> => recordOf(ok(await kube('GET', dbObjectPath(d.namespace, d.name)), `read ${d.name}`, [404]).json)
@@ -42,8 +91,7 @@ export const saveDb = async (d: Db, more: Record<string, unknown> = {}, fence?: 
 /** Takes an operation's records from a control layer that may still be writing them: its next write on the versions it read is refused. */
 export const fenceDb = async (ns: string, name: string, why: string) => { try { await fenceOut(RECORDS, ns, name, why) } finally { forgetDbs() } }
 export const patchDbStatus = async (ns: string, name: string, status: Record<string, unknown>) => {
-  await kube('PATCH', `${dbObjectPath(ns, name)}/status`, { status }, 'application/merge-patch+json')
-  forgetDbs()
+  noteDbWrite(await kube('PATCH', `${dbObjectPath(ns, name)}/status`, { status }, 'application/merge-patch+json'))
 }
 /** Whether a compute runs, in the status: written as it starts or stops, never in the way of either. */
 export const markAwake = (d: { namespace: string; name: string }, awake: boolean) => { void patchDbStatus(d.namespace, d.name, { awake }).catch(() => {}) }

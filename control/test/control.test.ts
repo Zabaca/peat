@@ -293,7 +293,7 @@ describe("a database's own idle time", () => {
     expect(idle).toContain("if (typeof own !== 'string' || !own) return IDLE_MINUTES")
     expect(idle).toContain('return String(Math.max(1, Math.round(durationMs(own) / 60_000)))')
     expect(control).toContain('[SLEEP_IDLE_MINUTES]: idleMinutes,')
-    expect(control).toContain('clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover)')
+    expect(control).toContain('clusterRow(d, podsOf.get(d.name) ?? [], deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover)')
     expect(control).toContain('idleMinutesFor(o), isStopping(o), o?.status?.rollover)')
   })
 })

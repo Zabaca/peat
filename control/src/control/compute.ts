@@ -7,7 +7,7 @@ import { computePlacement } from '../names'
 import { computeImageFor, placementPatch } from '../storage-spec'
 import { CACHE_RULE, CNS, COMPUTE_IMAGES, COMPUTE_SHM, CONTROL_URL, LFC_STATE, COMPUTE_SETTINGS_STAMP, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, NAMES, NS, PEAT_LABEL, PEAT_LABEL_VALUE, PGDATA_LIMIT, REPLICA_CATCHUP_S, STEP_SETTINGS } from './config'
 import { apply, kube, observedNode, ok, pageserverHost, safekeepersOf, scoped, tenantToken } from './cluster'
-import { dbObjects, getDb, patchDbStatus } from './db-records'
+import { dbObject, getDb, patchDbStatus } from './db-records'
 import { rootOf, tlsSecret } from './database'
 import { CACHE_FOLLOWS_MARK, cacheFollowStep, cacheInUseMb, cacheVolumeMi, dataVolumeMi, diskRequestMi, type Memory, quantityBytes, watcherScript, withConfMb } from '../usage'
 import { planStart, type StartPlan, STEP_ANNOTATION } from '../steps'
@@ -125,7 +125,7 @@ export const DEAD_TAINT = NAMES.deadTaint.key
 export const podsOf = async (name: string): Promise<any[]> => ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=${encodeURIComponent(computeSelector(name))}`), 'list pods').json.items as any[]
 /** The newest compute pod of a database that is not on its way out, or null. */
 export async function livePod(name: string): Promise<any | null> {
-  const rollover = (await dbObjects()).find((o) => o.metadata.name === name)?.status?.rollover
+  const rollover = (await dbObject(name))?.status?.rollover
   // a rollover's standby (or a pod it left behind) is not the compute: it serves nothing until it is promoted, and the newest pod would be it
   const pods = (await podsOf(name)).filter((p) => !p.metadata.deletionTimestamp && !isNotCompute(p, rollover)).sort((a, b) => (a.metadata.creationTimestamp < b.metadata.creationTimestamp ? 1 : -1))
   return pods[0] ?? null
@@ -388,7 +388,7 @@ export async function replicaCatchup(d: Db, lsn: string | null): Promise<void> {
     const started = pod?.status?.containerStatuses?.find((c: any) => c.name === 'compute')?.state?.running?.startedAt
     if (ready && started) {
       const took = (Date.parse(ready.lastTransitionTime) - Date.parse(started)) / 1000
-      const o = (await dbObjects()).find((x) => x.metadata.name === d.name)
+      const o = await dbObject(d.name)
       const message = String(o?.status?.message ?? '')
       if (lsn && took >= REPLICA_CATCHUP_S) {
         console.log(`replica ${d.name}: Ready ${took} s after starting, at the bound, not seen caught up to ${lsn}`)

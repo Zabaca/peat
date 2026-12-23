@@ -20,7 +20,7 @@ import { DB_NAME, DRILL, NEW_DB_NAME } from './databases'
 import { GROUP } from './names'
 import { CNS, CONTROL_MACHINES, DB_NS, GW_NS, KEEPER_MACHINES, NS, SK_MAX_ID, SK_SUFFIX } from './control/config'
 import { hookTokenOk, kube, ok, scoped, storcon } from './control/cluster'
-import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './control/db-records'
+import { dbObject, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './control/db-records'
 import { depPath, livePod, PROBE_EVERY_MS } from './control/compute'
 import { makeLookups, poolerLogin, pooledCert, readyForPooling } from './control/pooling'
 import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
@@ -270,7 +270,7 @@ const server = Bun.serve({
         const dep = await kube('GET', depPath(name))
         const cur = await livePod(name)
         // during a rollover's switch the old compute is never current (its compute_ctl has ended or is ending, and is never started again: the standby takes over)
-        const rollover = (await dbObjects()).find((o) => o.metadata.name === name)?.status?.rollover
+        const rollover = (await dbObject(name))?.status?.rollover
         // newline-terminated: the pod's shell reads the answer with grep, which does not act on an unterminated last line until the connection closes
         return new Response(JSON.stringify({ current: dep.status === 200 && dep.json.spec.replicas === 1 && cur?.metadata?.name === pod && currentDuringRollover(cur, rollover) }) + '\n', { headers: { 'content-type': 'application/json' } })
       }
@@ -278,7 +278,7 @@ const server = Bun.serve({
         // which spec a pod made for a rollover starts from (standbyAnswer says what the answers mean); asked by the pod's own shell before compute_ctl, until it is told
         const name = url.searchParams.get('name') ?? '', roll = url.searchParams.get('roll') ?? ''
         if (!DB_NAME.test(name) || !ROLL_ID.test(roll)) return json({ as: 'hold' })
-        const o = (await dbObjects()).find((x) => x.metadata.name === name)
+        const o = await dbObject(name)
         return new Response(JSON.stringify({ as: standbyAnswer(roll, o?.status?.rollover, faultFor(process.env[FAULT_ENV], name)) }) + '\n', { headers: { 'content-type': 'application/json' } })
       }
       if (req.method === 'POST' && path === '/compute/grow') {
@@ -444,10 +444,10 @@ const server = Bun.serve({
         if (req.method === 'POST' && m[2] === 'stop') {
           // a move's copy needs its source awake: a stop asked meanwhile (the gateways' idle sleep included) waits for the move
           forgetDbs()
-          const mvState = (await dbObjects()).find((x) => x.metadata.name === name)?.status?.move?.state
+          const mvState = (await dbObject(name))?.status?.move?.state
           if (mvState && !MOVE_STATES_DONE.includes(mvState)) return json({ error: `${name} is being moved: it is stopped when the move ends` }, 409)
           // a rollover's switch needs its database's compute: a stop asked meanwhile waits for it (the gateways' idle sleep asks again)
-          if (rolloverActive((await dbObjects()).find((x) => x.metadata.name === name)?.status?.rollover)) return json({ error: `${name} is being rolled over: it is stopped when the rollover ends` }, 409)
+          if (rolloverActive((await dbObject(name))?.status?.rollover)) return json({ error: `${name} is being rolled over: it is stopped when the rollover ends` }, 409)
           // the gateway's sleep: the door is shut before the answer (no address, the row asleep); the stop goes on after it, within the gateway's 10 s limit or not
           // a gateway's stop that meets another's door answers at once: that stop goes on, and the gateway's sleep is under way
           const shut = await shutTheDoor(name, { waitIfJoined: false })

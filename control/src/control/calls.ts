@@ -8,7 +8,7 @@ import { windowAt } from '../quiet-hours'
 import { rolloverHandles } from '../rollover'
 import { CNS, COMPUTE_IMAGES, DB_NS, DEFAULT_PG, PORT_BASE, RESTART_HOURS, ROLLOVER, SECONDARIES } from './config'
 import { apply, attachedNode, del, hex32, kube, ok, pageserverHost, scoped, storcon } from './cluster'
-import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './db-records'
+import { dbObject, dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './db-records'
 import { depPath } from './compute'
 import { applyNames, startCompute, stopCompute, stopThroughDoor, tlsSecret } from './database'
 import { bump } from './watch'
@@ -191,7 +191,7 @@ export async function restartStaleComputes() {
     const d = await getDb(String(dep.metadata.labels?.compute ?? ''))
     if (!d || d.closed) continue
     // what the rollover is not to replace (an owner's opt-out, unlogged tables with rows) is restarted here, as before rollovers
-    if (ROLLOVER.enabled && d.mode === 'primary' && rolloverHandles((await dbObjects()).find((x) => x.metadata.name === d.name) ?? {})) continue
+    if (ROLLOVER.enabled && d.mode === 'primary' && rolloverHandles((await dbObject(d.name)) ?? {})) continue
     if (dep.spec.template.spec.containers[0].image === computeImageFor(d.pg, COMPUTE_IMAGES)) continue
     console.log(`restart hours: ${d.name} restarted onto the current compute image`)
     bump('compute_image_restarts_total')
