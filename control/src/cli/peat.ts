@@ -31,6 +31,7 @@ import { API_VERSION } from '../api/v1alpha1'
 import { DB_NAME } from '../databases'
 import { UNLOGGED_WORD } from '../rollover'
 import { fromKubeconfig, ok, type Kube } from '../kube'
+import { ROUTE_PORTS_LOW } from '../route-ports'
 
 export interface Out { line(s: string): void }
 export class Refused extends Error {}
@@ -390,6 +391,9 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
           const s = p.status ?? {}
           out.line(`${p.metadata.name}: ${s.phase ?? 'not read yet'}, release ${p.spec?.release}${s.release && s.release !== p.spec?.release ? ` (running ${s.release})` : ''}; survives ${s.survives ?? '?'}`)
           if (s.message) out.line(`  ${s.message}`)
+          // every database, replica and branch takes a gateway port of its own, and with none left none can be made: said before that
+          const ports = s.routePorts as { used: number; total: number } | undefined
+          if (ports) out.line(`  gateway ports: ${ports.used} of ${ports.total} taken${ports.used >= ports.total * ROUTE_PORTS_LOW ? ` (running out: ${ports.total - ports.used} left, and with none no database can be made; delete what is not used)` : ''}`)
           // a status the operator no longer writes is the last it wrote: a pass that ends moves this time within a minute
           const quiet = Date.now() - Date.parse(String(s.checkedAt ?? ''))
           if (Number.isFinite(quiet) && quiet > STALE_STATUS_MS) out.line(`  last checked ${s.checkedAt} (${Math.round(quiet / 60_000)} min ago): no pass of the operator has ended since: it is not running, cannot reach the cluster, or its passes keep failing (its log says which), so what is said here is what it last wrote`)

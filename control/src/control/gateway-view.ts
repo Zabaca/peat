@@ -1,7 +1,7 @@
 // Part of the control layer's program (src/control.ts says what the program is): what the gateway reads: a database as a Cluster.
 import { durationMs } from '../api/schema'
-import { type Db, PORT_LABEL } from '../records'
-import { ROUTE_PORT_COUNT, routePortsUsed } from '../route-ports'
+import { type Db } from '../records'
+import { ROUTE_PORT_COUNT, portClaimsPath, routePortsUsed } from '../route-ports'
 import { CNS, HIBERNATION, IDLE_MINUTES, NS, ROUTE_ANNOTATION, SLEEP_ENABLED, SLEEP_IDLE_MINUTES } from './config'
 import { kube, ok } from './cluster'
 import { dbObject, dbObjects, getDb, listDbs, recordObjects } from './db-records'
@@ -76,7 +76,7 @@ let portsCache: { at: number; lines: Promise<string[]> } | undefined
 export async function routePortUsage(): Promise<string[]> {
   if (portsCache && Date.now() - portsCache.at < 30_000) return portsCache.lines
   const lines = (async () => {
-    const claims = ok(await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=${PORT_LABEL}%3Dtrue`), 'list the port claims').json.items as any[]
+    const claims = ok(await kube('GET', portClaimsPath(NS)), 'list the port claims').json.items as any[]
     return [`peat_control_route_ports_used ${routePortsUsed(claims, (await listDbs()).map((d) => d.port))}`, `peat_control_route_ports_total ${ROUTE_PORT_COUNT}`]
   })()
   portsCache = { at: Date.now(), lines }

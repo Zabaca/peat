@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { DB_NAME, NEW_DB_NAME } from '../src/databases'
 import { newCa, newLeaf } from '../src/operator/keys'
 import { startFront } from '../src/gateway/front'
-import { adminQuery, clientsThatFit, DEFAULT_POOLER, iniOf, Pooler, type PoolerIo } from '../src/gateway/pgbouncer'
+import { adminQuery, clientsThatFit, ROUTE_BYTES, DEFAULT_POOLER, iniOf, Pooler, type PoolerIo } from '../src/gateway/pgbouncer'
 import { isPoolerUser, mayBePooled, pooledDatabase, poolerRoleOf } from '../src/pooling'
 import { CODE, buildStartup, fatal, parseStartup, pooledStartup } from '../src/gateway/pooled'
 
@@ -199,6 +199,12 @@ describe('the clients a gateway can hold', () => {
     expect(clientsThatFit(512 * MiB, 10_000)).toBe(10_000)
     expect(clientsThatFit(1024 * MiB, 10_000)).toBe(10_000)
     expect(clientsThatFit(512 * MiB, 500)).toBe(500)
+  })
+  test('the routes take their part of the limit: at 512 MiB the full range of them leaves room for fewer than the 10,000', () => {
+    expect(clientsThatFit(512 * MiB, 10_000, 4_989)).toBe(10_000)
+    expect(clientsThatFit(512 * MiB, 10_000, 17_758)).toBe(Math.floor((448 * MiB - 17_758 * ROUTE_BYTES) / 40_000))
+    expect(clientsThatFit(512 * MiB, 10_000, 17_758)).toBeLessThan(7_000)
+    expect(clientsThatFit(192 * MiB, 10_000, 17_758)).toBe(100)
   })
   test('no limit known, or one too small to say, leaves the setting (and never fewer than 100)', () => {
     expect(clientsThatFit(null, 10_000)).toBe(10_000)

@@ -40,13 +40,15 @@ const userlist = (passwords: ReadonlyMap<string, string>, adminPassword: string)
   [...passwords].sort(([a], [b]) => (a < b ? -1 : 1)).map(([database, password]) => `"${poolerRoleOf(database)}" "${password.replace(/"/g, '""')}"\n`).join('') + `"${ADMIN_USER}" "${adminPassword}"\n`
 
 /**
- * How many client connections a gateway of this memory limit can hold: the front door and the pooler take about 40 KB for each (measured: 10,000 clients on one gateway were 350 MB in all), and the
- * program itself about 64 MiB. A pooler told to take more would take them until the pod was killed for memory (and with it every direct connection the gateway holds); a client past the number is
- * refused at the pooler instead. No limit known: the setting stands.
+ * How many client connections a gateway of this memory limit can hold: the front door and the pooler take about 40 KB for each (measured: 10,000 clients on one gateway were 350 MB in all), the
+ * program itself about 64 MiB, and each route (a database's listener, its counts, its part of the lists read every few seconds) about `ROUTE_BYTES` (measured with no client connected and the
+ * metrics scraped: 127 MiB at 4,989 routes, 293 MiB at 17,758). A pooler told to take more would take them until the pod was killed for memory (and with it every direct connection the gateway
+ * holds); a client past the number is refused at the pooler instead. No limit known: the setting stands.
  */
-export function clientsThatFit(limitBytes: number | null, wanted: number): number {
+export const ROUTE_BYTES = 13 * 1024
+export function clientsThatFit(limitBytes: number | null, wanted: number, routes = 0): number {
   if (limitBytes === null || !Number.isFinite(limitBytes) || limitBytes <= 0) return wanted
-  return Math.max(100, Math.min(wanted, Math.floor((limitBytes - 64 * 1024 * 1024) / 40_000)))
+  return Math.max(100, Math.min(wanted, Math.floor((limitBytes - 64 * 1024 * 1024 - routes * ROUTE_BYTES) / 40_000)))
 }
 
 /** The pooler's configuration for these databases (each name and the port of its listener). */

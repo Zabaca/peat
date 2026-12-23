@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { connect } from 'node:net'
+import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gatewaySettings } from '../src/gateway/settings'
 import { ROUTE_PORTS } from '../src/route-ports'
 import { type ClusterRow, classify, fenceOf, kubeApi, readStartup } from '../src/gateway/gateway'
-import { cleanup, PG_ROUTE_ANNOTATION, SLEEP_ENABLED_ANNOTATION, SLEEP_IDLE_MINUTES_ANNOTATION, HIBERNATION_ANNOTATION, FENCED_INSTANCES_ANNOTATION, FENCE_ALL, GATEWAY_IDLE_SINCE_ANNOTATION, SUSPENDED_BY_ANNOTATION, names, sleep, freePort, route, awake, asleep, cleanups } from './gateway-harness'
+import { cleanup, PG_ROUTE_ANNOTATION, SLEEP_ENABLED_ANNOTATION, SLEEP_IDLE_MINUTES_ANNOTATION, HIBERNATION_ANNOTATION, FENCED_INSTANCES_ANNOTATION, FENCE_ALL, GATEWAY_IDLE_SINCE_ANNOTATION, SUSPENDED_BY_ANNOTATION, names, sleep, freePort, route, awake, asleep, cleanups, setup, DB } from './gateway-harness'
 
 // The Postgres gateway's tests, what it reads and calls, and the program on its own. The stand-ins they share, and what the tests are of, are in gateway-harness.ts.
 
@@ -292,6 +292,7 @@ describe('the program on its own, and the platform pod that runs it', () => {
     }
     expect(body).toContain('database="peat/orders"')
     expect((await fetch(`http://127.0.0.1:${metricsPort}/health`)).status).toBe(200)
+    expect((await fetch(`http://127.0.0.1:${metricsPort}/health?ready=1`)).status).toBe(200)
     expect(await (await fetch(`http://127.0.0.1:${metricsPort}/activity`)).json()).toEqual({})
     // the front door: an SSLRequest is answered with S by the door itself, before any server name has arrived
     const socket = connect({ host: '127.0.0.1', port: frontPort })
@@ -303,6 +304,76 @@ describe('the program on its own, and the platform pod that runs it', () => {
     socket.destroy()
     expect(answer).toBe('S')
   }, 20_000)
+})
+
+describe('the metrics page and the probes', () => {
+  const ask = (gateway: { handle(req: Request): Promise<Response> }, path: string) => gateway.handle(new Request(`http://gateway${path}`))
+
+  test('the metrics page of many routes is made a piece at a time, and the pieces are the page', async () => {
+    const { api, gateway } = await setup()
+    const ports = await Promise.all(Array.from({ length: 300 }, () => freePort()))
+    api.services = ports.map((port, i) => route(`db${i}`, port, `apps/db${i}`))
+    await gateway.refresh()
+    expect(gateway.routeCount()).toBe(300)
+    const chunks: Uint8Array[] = []
+    for await (const chunk of (await ask(gateway, '/metrics')).body!) chunks.push(chunk as Uint8Array)
+    const page = Buffer.concat(chunks).toString()
+    expect(page).toBe(gateway.metrics())
+    expect(page).toContain('pg_gateway_sessions_open{database="apps/db299"} 0\n')
+    expect(page.endsWith('pg_gateway_api_errors_total 0\n')).toBe(true)
+    // about 1.5 MiB of it: in many pieces, none of them a large part of it
+    expect(chunks.length).toBeGreaterThan(10)
+    expect(Math.max(...chunks.map((c) => c.length))).toBeLessThan(256 * 1024)
+  })
+
+  test('ready only once every route of a list has been tried; /health alone answers all along', async () => {
+    let release = () => {}
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const { api, gateway } = await setup({}, false)
+    // setup has read an empty list, which is a list: a second gateway is made that has read none yet
+    const listServices = api.listServices.bind(api)
+    api.listServices = async () => { await held; return listServices() }
+    api.services = [route('orders', await freePort(), DB)]
+    const { createGateway } = await import('../src/gateway/gateway')
+    const fresh = createGateway({ api, names, listenHost: '127.0.0.1', log: () => {} })
+    cleanups.push(() => fresh.stop(), () => gateway.stop())
+    const reading = fresh.refresh()
+    expect((await ask(fresh, '/health?ready=1')).status).toBe(503)
+    expect((await ask(fresh, '/health')).status).toBe(200)
+    release()
+    await reading
+    expect(fresh.routeCount()).toBe(1)
+    expect((await ask(fresh, '/health?ready=1')).status).toBe(200)
+  })
+
+  test('a route that cannot be listened on does not hold a gateway unready', async () => {
+    const taken = await freePort()
+    const holder = createServer()
+    await new Promise<void>((resolve) => holder.listen(taken, '127.0.0.1', resolve))
+    cleanups.push(() => void holder.close())
+    const { createGateway } = await import('../src/gateway/gateway')
+    const { api } = await setup({}, false)
+    api.services = [route('orders', taken)]
+    const fresh = createGateway({ api, names, listenHost: '127.0.0.1', log: () => {} })
+    cleanups.push(() => fresh.stop())
+    await fresh.refresh()
+    expect(fresh.routeCount()).toBe(0)
+    expect((await ask(fresh, '/health?ready=1')).status).toBe(200)
+  })
+
+  test('with no list to read, ready after the grace and not before', async () => {
+    const { createGateway } = await import('../src/gateway/gateway')
+    const { api } = await setup({}, false)
+    api.failServices = true
+    let at = 1_000_000
+    const fresh = createGateway({ api, names, listenHost: '127.0.0.1', log: () => {}, now: () => at, unreadGraceMs: 60_000 })
+    cleanups.push(() => fresh.stop())
+    await fresh.refresh()
+    at += 59_999
+    expect((await ask(fresh, '/health?ready=1')).status).toBe(503)
+    at += 1
+    expect((await ask(fresh, '/health?ready=1')).status).toBe(200)
+  })
 })
 
 describe('the folder`s own text', () => {

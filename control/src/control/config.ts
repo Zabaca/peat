@@ -1,7 +1,6 @@
 // Part of the control layer's program (src/control.ts says what the program is): its settings: the install's names and what the pod's environment says.
 import { controlUrl, fromEnv, frontDoor, GROUP, parseLabel, patienceSettings, placement, stayOnLostMachine } from '../names'
 import { SAFEKEEPER_RESOURCES } from '../storage-spec'
-import { ROUTE_PORTS } from '../route-ports'
 import { parseWindows } from '../quiet-hours'
 import { dataVolumeMi, quantityBytes, SHM_RULE } from '../usage'
 import { type CacheRule, cacheRuleOf, DEFAULT_STEP_SETTINGS, type StepSettings } from '../steps'
@@ -65,7 +64,6 @@ export const SLEEP_ENABLED = 'xata.io/scale-to-zero-enabled'
 export const SLEEP_IDLE_MINUTES = 'xata.io/scale-to-zero-inactivity-minutes'
 export const HIBERNATION = 'cnpg.io/hibernation'
 export const IDLE_MINUTES = process.env['IDLE_MINUTES'] ?? '30' // the full-sleep time: a database with no session for this long has its compute removed
-export const PORT_BASE = ROUTE_PORTS.first
 export const COMPUTE_MEMORY_REQUEST = process.env['COMPUTE_MEMORY_REQUEST'] ?? '512Mi'
 export const COMPUTE_MEMORY_LIMIT = process.env['COMPUTE_MEMORY_LIMIT'] ?? '1Gi'
 export const PGDATA_LIMIT = process.env['PGDATA_LIMIT'] ?? '2Gi'

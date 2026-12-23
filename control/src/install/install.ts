@@ -161,7 +161,7 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
             name: 'operator', image, args: ['operator'],
             env: [{ name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } }, { name: 'HOME', value: '/tmp' }, ...(map ? [{ name: RELEASE_IMAGES_ENV, value: JSON.stringify(map) }] : [])],
             ports: [{ name: 'metrics', containerPort: 8081 }],
-            resources: { requests: { cpu: '20m', memory: '64Mi' }, limits: { memory: '256Mi' } },
+            resources: { requests: { cpu: '20m', memory: '64Mi' }, limits: { memory: '512Mi' } },
             securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } },
             readinessProbe: { httpGet: { path: '/healthz', port: 8081 }, periodSeconds: 5 },
             volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }],

@@ -25,8 +25,7 @@ import { BUDGET_LABEL, platformStop, rolloverExecPods } from '../rollover'
 import { quantityBytes } from '../usage'
 import { durationMs } from '../api/schema'
 import { mayBePooled, poolerOffered, pooledName } from '../pooling'
-import { PORT_LABEL } from '../records'
-import { ROUTE_PORT_COUNT, routePortsUsed } from '../route-ports'
+import { ROUTE_PORT_COUNT, portClaimsPath, routePortsUsed } from '../route-ports'
 
 export const FIELD_MANAGER = OPERATOR
 /** How often the status's `checkedAt` moves while nothing else changes. */
@@ -865,7 +864,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   if (!rolloversStopped) toldStop = ''
   else if (!status.rollover?.stopped && toldStop !== rolloversStopped.message) { toldStop = rolloversStopped.message; await tellPlatform(k, p, 'RolloverStopped', rolloversStopped.message) }
   // how many of the gateway ports are taken, said before a make finds none left; a list that fails leaves the last reading
-  const claims = await k.request('GET', `/api/v1/namespaces/${r.names.namespace}/configmaps?labelSelector=${PORT_LABEL}%3Dtrue`)
+  const claims = await k.request('GET', portClaimsPath(r.names.namespace))
   const routePorts = claims.status === 200 ? { used: routePortsUsed(claims.json.items as any[], pub.dbs.map((d) => Number(d.status?.record?.port ?? 0))), total: ROUTE_PORT_COUNT } : undefined
   // the store recorded is the one the pieces run on: written while none is under way, and by the stop's own pass before a start begins (stop.ts, `begin`); a refused stop is said beside the status
   const more = { pieces: ps, survives: r.survives, ...(routePorts ? { routePorts } : {}), rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}), stop: stop.state ?? null, ...(stop.state ? {} : { store: storeIdentity(spec) }) }
