@@ -6277,3 +6277,26 @@ describe('the retirement gate reads the cluster', () => {
     expect((await gate(4, cluster({ maps: { 'sk-nodegone-4': { data: {} } } }))).allow).toBe(false)
   })
 })
+
+describe('the pod of a retired safekeeper left on a machine that does not answer', () => {
+  const NS = 'peat'
+  const long = new Date(Date.now() - 120_000).toISOString()
+  const pod = (id: number, deletionTimestamp?: string) => ({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `safekeeper-w${id}-0`, namespace: NS, labels: { app: 'safekeeper', 'node-id': String(id) }, ...(deletionTimestamp ? { deletionTimestamp } : {}) }, spec: { nodeName: 'm' } })
+  const listed = [{ id: 1, scheduling_policy: 'Active' }, { id: 2, scheduling_policy: 'Decomissioned' }, { id: 3, scheduling_policy: 'Active' }]
+
+  test('its object is removed once overdue, so that the disruption budget can count; no other pod is', async () => {
+    const { removeLeftoverPods } = await import('../src/control/safekeepers')
+    const k = new FakeKube()
+    // 2: retired, its StatefulSet gone. 4: never registered, its StatefulSet gone. 1: a member. 3: a member whose StatefulSet a person removed. 5: retired, but not yet overdue.
+    // 6: retired, its StatefulSet still there. 7: retired, not being deleted.
+    for (const p of [pod(1, long), pod(2, long), pod(3, long), pod(4, long), pod(5, new Date().toISOString()), pod(6, long), pod(7)]) k.put(p)
+    for (const id of [1, 6]) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${id}`, namespace: NS }, spec: {} })
+    await removeLeftoverPods(listed, (m, path, body) => k.request(m, path, body))
+    expect(k.all('pods').map((p) => p.metadata.name).sort()).toEqual([1, 3, 5, 6, 7].map((id) => `safekeeper-w${id}-0`))
+  })
+
+  test('the control layer looks for one at each safekeeper pass', () => {
+    const control = controlSource()
+    expect(control.slice(control.indexOf('async function skWatch'), control.indexOf('const gauges: Record'))).toContain('await removeLeftoverPods(list.json as any[])')
+  })
+})

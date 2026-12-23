@@ -7,7 +7,7 @@
 // Platform names is the one exception, as a person makes it first to hold the store's Secret), delete an object it did not make, delete a
 // namespace, or copy the Platform's labels onto anything.
 import { API_VERSION, GROUP, type Platform, type PlatformSpec } from '../api/v1alpha1'
-import { ok, pathOf, serverApply, serverApplyPreview, type Kube } from '../kube'
+import { ok, pathOf, serverApply, serverApplyPreview, type Answer, type Kube } from '../kube'
 import { NONCE_ANNOTATION, Owned } from './owned'
 import { issuerCaFindings, keyProblems, makeMissing, suppliedCaProblems, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
 import { issuerProblems, podReasons, secretProblems, storeProblems, type StoreProbe } from './prereqs'
@@ -57,6 +57,19 @@ const sel = (labels: Record<string, string>) => encodeURIComponent(Object.entrie
 const kindOf = (key: string) => RENDERED_KINDS.find((x) => x.kind === key.split('/')[0])
 
 export interface PassResult { platform?: string; phase: string; message: string; applied: number; pruned: number; refused: string[] }
+
+/**
+ * The kinds nothing applied after them rests on: when the API server refuses the operator one of these (403: its account lacks the right, as under an
+ * older install file), that is said and the pass goes on. A refusal of any other (a namespace, a network rule, a guard, an account or its rights, a
+ * Secret, a workload) ends the pass there: what comes after it could run without it.
+ */
+const NOTHING_RESTS_ON = new Set(['PodDisruptionBudget', 'Job'])
+/** What a refusal says: the API server's own words name the right. */
+const forbade = (what: string, a: Answer) => {
+  const why = String(a.json?.message ?? '')
+  return `${what}: the API server refused the operator (403: ${why})${/ cannot \w+ resource |not currently held/.test(why) ? ': apply the install file of the operator\'s release, which gives its account the right' : ''}`
+}
+class Forbidden extends Error {}
 
 /** The upgrade's optional fields: in a merge patch a field left out is kept, so a cleared one is written as null (which removes it). */
 const UPGRADE_CLEARABLE = ['step', 'phase', 'since', 'halted', 'lastCheck', 'retried', 'complete', 'refill', 'reason', 'earlierCompute'] as const
@@ -443,9 +456,9 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // a Platform just applied says at once that it is taken up (the first pass may take a while before it writes its outcome)
   if (!(p.status as any)?.phase && !p.spec?.suspend) await writeStatus(k, p, { phase: 'Installing', message: 'taken up: checking what it needs' })
   // a pass that stops before its prune still takes back the move grants no move needs now (they hang on no key and no placement)
-  const failed = async (message: string, computeNamespace: string | undefined): Promise<PassResult> => {
+  const failed = async (message: string, computeNamespace: string | undefined, counts?: { applied: number; pruned: number; refused: string[] }): Promise<PassResult> => {
     await pruneMoveGrants(k, computeNamespace, p.metadata.name).catch((e) => console.log(`move grants: ${String(e).slice(0, 200)}`))
-    return done('Failed', message)
+    return done('Failed', message, {}, counts)
   }
   const recordedComputes = ((p.status as any)?.namespaces?.computes as string | undefined)
   if (p.spec?.suspend) return done('Suspended', 'suspend is true: the operator changes nothing')
@@ -518,8 +531,26 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const owned = await Owned.load(k, k.namespace)
   const applied: string[] = []
   const refused: string[] = []
-  const applyOne = async (m: Manifest) => {
+  // what the API server refused the operator and the pass went on past: said with `refused`, and in the status whatever else it says
+  const forbidden: string[] = []
+  /** False when the answer is a refusal (403) the pass goes on past; one that what comes after rests on is thrown (NOTHING_RESTS_ON). */
+  const allowed = (m: Manifest, a: Answer): boolean => {
+    if (a.status !== 403) return true
+    const said = forbade(key(m), a)
+    if (!NOTHING_RESTS_ON.has(m.kind)) throw new Forbidden(said)
+    forbidden.push(said)
+    return false
+  }
+  const applyAll = async (ms: Manifest[], skip?: (m: Manifest) => Promise<boolean>): Promise<string | undefined> => {
+    try { for (const m of ms) if (!(await skip?.(m))) await applyOne(m) } catch (e) {
+      if (e instanceof Forbidden) return e.message
+      throw e
+    }
+    return undefined
+  }
+  const applyOne = async (m: Manifest): Promise<void> => {
     const live = await k.request('GET', pathOf(m))
+    if (!allowed(m, live)) return
     if (live.status === 200) {
       const ours = m.kind === 'Namespace' || (await owned.ours(key(m), live.json))
       // a namespace the Platform names is the platform's, made by the operator or beforehand by a person (to hold the store's Secret); any
@@ -530,7 +561,9 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
       }
       // a Job's template cannot change (the API server answers 422): a Job the operator made whose template differs is deleted and made again
       if (m.kind === 'Job' && differences((m as any).spec?.template, live.json.spec?.template).length) {
-        ok(await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', propagationPolicy: 'Background', preconditions: { uid: String(live.json.metadata.uid) } }), `remove ${key(m)} to make it again`, [404])
+        const gone = await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', propagationPolicy: 'Background', preconditions: { uid: String(live.json.metadata.uid) } })
+        if (!allowed(m, gone)) return
+        ok(gone, `remove ${key(m)} to make it again`, [404])
         await owned.forget(key(m))
         return applyOne(m)
       }
@@ -539,12 +572,18 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
         const stale = POOLED_LOGIN_KEYS.filter((x) => live.json.data?.[x] !== undefined && (m as any).stringData[x] === undefined)
         if (stale.length) ok(await k.request('PATCH', pathOf(m), { data: Object.fromEntries(stale.map((x) => [x, null])) }, 'application/merge-patch+json'), `take the pooled address out of ${key(m)}`)
       }
-      ok(await serverApply(k, m, FIELD_MANAGER), `apply ${key(m)}`)
+      const a = await serverApply(k, m, FIELD_MANAGER)
+      if (!allowed(m, a)) return
+      ok(a, `apply ${key(m)}`)
     } else {
       ok(live, `read ${key(m)}`, [404])
       // the intent first, then the object stamped with its nonce, then its UID: a pass that dies between them is recognised by the next
       const nonce = await owned.intend(key(m))
-      const a = ok(await serverApply(k, { ...m, metadata: { ...m.metadata, annotations: { ...(m.metadata.annotations ?? {}), [NONCE_ANNOTATION]: nonce } } } as Manifest, FIELD_MANAGER), `make ${key(m)}`)
+      const a = await serverApply(k, { ...m, metadata: { ...m.metadata, annotations: { ...(m.metadata.annotations ?? {}), [NONCE_ANNOTATION]: nonce } } } as Manifest, FIELD_MANAGER)
+      // refused: nothing was made, so no intent is left
+      if (a.status === 403) await owned.forget(key(m))
+      if (!allowed(m, a)) return
+      ok(a, `make ${key(m)}`)
       // an apply that made nothing answers 200, not 201: someone made the object between the read and the apply, so it is not recorded
       if (a.status === 200) {
         await owned.forget(key(m))
@@ -558,7 +597,8 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   }
   const rendered0 = render(r, {})
   // the namespaces, and the operator's own way out to the store, before what it needs from outside is checked (the bucket check calls the store)
-  for (const m of rendered0.filter((x) => x.kind === 'Namespace' || (x.kind === 'NetworkPolicy' && x.metadata.name === OPERATOR_STORE_POLICY))) await applyOne(m)
+  const early = await applyAll(rendered0.filter((x) => x.kind === 'Namespace' || (x.kind === 'NetworkPolicy' && x.metadata.name === OPERATOR_STORE_POLICY)))
+  if (early) return failed(early, spec.namespaces.computes, { applied: applied.length, pruned: 0, refused: [...refused, early] })
 
   // what it needs from outside, in the namespaces just made: the Secrets the pieces read, cert-manager and the issuer when one is named,
   // and, on a first install (never Ready: no first Ready time, no release recorded, no upgrade, which only starts from one), one request
@@ -741,11 +781,13 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   const rendered = [...render(r, keys, at, live ? [live.fromImages.storage, live.toImages.storage] : steady ? [steady.storage, r.images.storage] : [r.images.storage], computeImagesOf(upgrade ?? (status.upgrade as UpgradeState | undefined))), ...pub.manifests]
   // a piece whose pod template would change is left as it runs until its own step applies it (in an upgrade, or in a change of settings)
   const heldBack: string[] = []
-  for (const m of rendered.filter((x) => x.kind !== 'Namespace')) {
+  const stopped = await applyAll(rendered.filter((x) => x.kind !== 'Namespace'), async (m) => {
     const s = stepOfWorkload(m)
-    if (s && !stepApplies(live, s) && !atOnce.has(s) && (await templateChanges(m))) { heldBack.push(m.metadata.name); continue }
-    await applyOne(m)
-  }
+    if (!s || stepApplies(live, s) || atOnce.has(s) || !(await templateChanges(m))) return false
+    heldBack.push(m.metadata.name)
+    return true
+  })
+  if (stopped) return failed(stopped, r.names.computeNamespace, { applied: applied.length, pruned: 0, refused: [...refused, ...forbidden, stopped] })
   // A pageserver's pod that cannot run is deleted, to be made again from the StatefulSet's current template (an OnDelete StatefulSet makes
   // none again by itself): one bound to a machine the cluster no longer has (the cluster's own clean-up of it comes after a while), and one
   // no machine was found for that is of an older template than its StatefulSet's (made again when its machine went, from the template of
@@ -798,18 +840,23 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     const m = { apiVersion: known.apiVersion, kind, metadata: { name, ...(known.namespaced ? { namespace: ns } : {}) } }
     const live = await k.request('GET', pathOf(m))
     if (live.status === 404) { await owned.forget(k2); continue }
+    // one it may not read or remove stays, and stays on the record for the pass that may
+    if (live.status === 403) { forbidden.push(forbade(`remove ${k2}`, live)); continue }
     ok(live, `read ${k2}`)
     if (!(await owned.ours(k2, live.json))) continue
     if (!known.namespaced && !(live.json.metadata?.labels?.[MANAGED_BY] === OPERATOR && live.json.metadata?.labels?.[PLATFORM_LABEL] === r.name)) continue
     const uid = String(live.json.metadata.uid)
-    ok(await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid } }), `remove ${k2}`, [404, 409])
+    const gone = await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid } })
+    if (gone.status === 403) { forbidden.push(forbade(`remove ${k2}`, gone)); continue }
+    ok(gone, `remove ${k2}`, [404, 409])
     await owned.forget(k2)
     pruned++
   }
 
   const ps = await pieces(k, r, rendered)
   const notReady = ps.filter((x) => !x.ready)
-  const counts = { applied: applied.length, pruned, refused }
+  const counts = { applied: applied.length, pruned, refused: [...refused, ...forbidden] }
+  tail += forbidden.map((x) => `; ${x}`).join('')
   // every automatic rollover stopped for the platform (rollover.ts: platformStop) is said here, where a person looks first
   const rolloversStopped = platformStop(pub.dbs, Date.parse(String(r.spec.computes.rollover.resumeAfter ?? '')) || 0)
   // told when it trips, once (the status written below carries `stopped`, so the next pass does not tell it again): `kubectl describe platform` and `kubectl get events` show it
@@ -834,7 +881,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   if (decision.kind === 'pause' && live) return done('Paused', `the upgrade to ${live!.direction === 'forward' ? live!.to : live!.from} waits for the quiet hours (${decision.window}) to end: ${live!.moved.length} of ${live!.steps.length} steps moved`, { ...more, ...midway }, counts)
   if (live) return done('Upgrading', `${live.direction === 'forward' ? `${live.from} to ${live.to}` : `back from ${live.to} to ${live.from}`}: ${stepMessage}`, { ...more, ...midway }, counts)
   if (decision.kind === 'finish') return done(notReady.length ? 'Installing' : 'Ready', `the upgrade ${decision.state.direction === 'forward' ? 'to' : 'back to'} ${decision.release} is done: every piece runs it`, { ...more, release: decision.release, images: decision.images }, counts)
-  const phase = notReady.length || refused.length || unstartable ? 'Installing' : 'Ready'
+  const phase = notReady.length || refused.length || forbidden.length || unstartable ? 'Installing' : 'Ready'
   // an image map the operator was handed that is not of this Platform's release or registry (the install file of another release): said
   const map = deps.releaseImages
   const mapNote = map && (map.release !== spec.release || map.registry !== spec.images.registry.replace(/\/$/, '')) ? `; the operator's image map is of release ${map.release} on ${map.registry}, not ${spec.release} on ${spec.images.registry.replace(/\/$/, '')}: the images it does not pin are the registry's tags` : ''

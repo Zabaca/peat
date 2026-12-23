@@ -160,6 +160,15 @@ const RESTRICTED_CONTAINER = { allowPrivilegeEscalation: false, readOnlyRootFile
 const RESTRICTED_POD = { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: 'RuntimeDefault' } }
 const apart = (labels: Record<string, string>) => ({ podAntiAffinity: { requiredDuringSchedulingIgnoredDuringExecution: [{ labelSelector: { matchLabels: labels }, topologyKey: 'kubernetes.io/hostname' }] } })
 const twoMachines = (spread: string, labels: Record<string, string>) => spread === 'none' ? {} : { affinity: apart(labels) }
+/**
+ * A disruption budget over the pods labelled `app`: a drain, or any other eviction, may have one of them away at a time, never two. maxUnavailable (not
+ * minAvailable), so that Kubernetes counts from the replicas their controllers ask for: with a member away (not Ready, or a safekeeper's replacement
+ * open) no other may be evicted. A pod that is not Ready may always be evicted (AlwaysAllow), so that pods that are down do not hold a drain. None on
+ * one machine (spread none): an evicted pod cannot be placed again while its machine is cordoned, so the next eviction would be refused for as long as
+ * the drain lasts. The platform's own restarts and replacements delete pods, which no budget is asked about.
+ */
+const budget = (r: Resolved, name: string, namespace: string, app: string): Manifest[] =>
+  r.spec.spread === 'none' ? [] : [{ apiVersion: 'policy/v1', kind: 'PodDisruptionBudget', metadata: meta(r, name, namespace), spec: { maxUnavailable: 1, unhealthyPodEvictionPolicy: 'AlwaysAllow', selector: { matchLabels: { app } } } }]
 
 // ---- the base
 
@@ -395,6 +404,10 @@ export function storage(r: Resolved, at: ImagesAt = () => r.images): Manifest[] 
     ...controller(r, at('controller').storage),
     ...r.placements.pageservers.map((p) => pageserver(r, p, at(pageserverPiece(p.id)).storage)),
     ...storagePolicies(r),
+    // the safekeepers are a StatefulSet each, the control layer's: one budget over them all, or two drains at once could take two of a timeline's three
+    ...budget(r, 'safekeeper', r.names.namespace, 'safekeeper'),
+    // and the pageservers, or two drains at once would end every database's page reads
+    ...((r.spec.pageservers.count ?? 1) > 1 ? budget(r, 'pageserver', r.names.namespace, 'pageserver') : []),
   ]
 }
 
@@ -567,6 +580,8 @@ export function control(r: Resolved, images = r.images): Manifest[] {
         }) },
       },
     },
+    // none for a single pod, which it would hold on its machine for good
+    ...(r.spec.control.replicas > 1 ? budget(r, 'peat-control', n.namespace, 'peat-control') : []),
     ...controlPolicies(r),
   ]
 }
@@ -631,10 +646,8 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
         }) },
       },
     },
-    // A drain or any other eviction may take one gateway at a time, never both: the front door is every database's way in. maxUnavailable (not minAvailable) so that a lone gateway is never held
-    // forever: with one, it allows the eviction (a budget of minAvailable 1 would stop every drain of its machine), and with more it still keeps all but one up. None is made for a lone gateway, where
-    // it would protect nothing. A pod that is not Ready may always be evicted (AlwaysAllow), so that gateways that are down do not hold a drain. The Deployment's own rollouts are not evictions and do not read it.
-    ...(r.spec.gateways.count > 1 ? [{ apiVersion: 'policy/v1', kind: 'PodDisruptionBudget', metadata: meta(r, 'peat-gateway', n.gatewayNamespace), spec: { maxUnavailable: 1, unhealthyPodEvictionPolicy: 'AlwaysAllow', selector: { matchLabels: labels } } }] : []),
+    // the front door is every database's way in: a drain takes one gateway at a time. None for a lone gateway, which it would protect from nothing or hold for good
+    ...(r.spec.gateways.count > 1 ? budget(r, 'peat-gateway', n.gatewayNamespace, 'peat-gateway') : []),
     // In: the front door's 5432 from any pod, and from outside from gateways.allowFrom (all by default; a client is a pod of the cluster or comes through the Service; the databases' own logins keep the wrong caller out: TLS and a password),
     // the other gateway's and a scraper's 9090. Out: DNS, the control layer, the computes' 5432 and the other gateway's 9090.
     policy(r, n.gatewayNamespace, 'peat-gateway', [{ from: [{ namespaceSelector: {} }, ...r.spec.gateways.allowFrom.map((cidr) => ({ ipBlock: { cidr } }))], ports: tcp(PORTS.gatewayPg) }, { from: [SCRAPER, piece(n.gatewayNamespace, 'peat-gateway'), piece(n.namespace, 'peat-control')], ports: tcp(PORTS.gatewayMetrics) }],

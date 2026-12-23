@@ -20,6 +20,7 @@ kubectl get database -A              # every database and where to reach it
 | a pod that cannot be placed | Fewer labelled machines than the spread needs, or too little free memory on them. |
 | an object the operator did not make | Something else in the cluster already has that name. Peat leaves it alone; remove or rename it. |
 | cert-manager or an issuer | You set `certificates.issuer`: install cert-manager, or correct the issuer's name. |
+| `the API server refused the operator (403: ...)` | The operator's account lacks a right its image needs: the install file and the operator's image are of different releases. Apply the install file of the operator's release. Where nothing else depends on the object (a disruption budget, a removal), the rest of the platform is still looked after; otherwise the Platform is `Failed` until then. |
 
 The pods themselves are in the `peat` namespace: `kubectl -n peat get pods`, then `kubectl -n peat logs <pod>`.
 

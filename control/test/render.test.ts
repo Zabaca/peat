@@ -4,7 +4,7 @@ import { platformSpec, type Platform } from '../src/api/v1alpha1'
 import { controlUser, frontDoor } from '../src/names'
 import { AUTH_PRIVATE, makeMissing } from '../src/operator/keys'
 import { storageOf } from '../src/operator/storage'
-import { pageserverTuning, uploadLimitsProblem } from '../src/storage-spec'
+import { pageserverTuning, safekeeperStatefulSet, uploadLimitsProblem } from '../src/storage-spec'
 import { choosePlacements, resolve, specOf, type Resolved } from '../src/operator/platform'
 import { COMPUTE_POLICY, CONTROL_ACCOUNT, EXEC_SHAPE_POLICY, NODE_POLICY, SECRETS, SERVICE_POLICY, STATEFULSET_POLICY, controlEnv, moveExecGrant, pageserver, render, safekeeperPlacement, type Manifest } from '../src/operator/render'
 
@@ -584,8 +584,53 @@ describe('the gateways\' disruption budget', () => {
     expect(budget(trialAll)).toBeUndefined()
     expect(budget(render(resolved({ gateways: { count: 1 } }), KEPT))).toBeUndefined()
   })
-  test('no other object of the platform is a budget (the computes\' are the control layer\'s)', () => {
-    expect(all.filter((m) => m.kind === 'PodDisruptionBudget')).toHaveLength(1)
+  test('a one-machine platform (spread none) has none even with two gateways: the one evicted could not be placed again while its machine is drained, so the next eviction would be refused for ever', () => {
+    expect(render(resolved({ spread: 'none' }, ['machine-1']), KEPT).filter((m) => m.kind === 'PodDisruptionBudget')).toEqual([])
+  })
+})
+
+describe('the disruption budgets of the safekeepers, the pageservers and the control layer', () => {
+  const budgets = (ms: Manifest[]) => ms.filter((m) => m.kind === 'PodDisruptionBudget')
+  const of = (ms: Manifest[], name: string) => budgets(ms).find((m) => m.metadata.name === name && m.metadata.namespace === 'peat')
+  const rule = (app: string) => ({ maxUnavailable: 1, unhealthyPodEvictionPolicy: 'AlwaysAllow', selector: { matchLabels: { app } } })
+  /** The budgets of the platform namespace (or the gateways') whose selector takes a pod of these labels: Kubernetes refuses every eviction of a pod two budgets take. */
+  const taking = (ms: Manifest[], namespace: string, labels: Record<string, string>) => budgets(ms).filter((b) => b.metadata.namespace === namespace && Object.entries(b.spec.selector.matchLabels).every(([k, v]) => labels[k] === v)).map((b) => b.metadata.name)
+
+  test('one budget over every safekeeper, three or five of them: at most one away at a time, and one that is not Ready may always be evicted', () => {
+    for (const count of [3, 5] as const) {
+      const rr = resolved({ safekeepers: { count } }, ['m1', 'm2', 'm3', 'm4', 'm5'])
+      const ms = render(rr, KEPT)
+      expect(of(ms, 'safekeeper')!.spec).toEqual(rule('safekeeper'))
+      // the control layer makes the members, so the selector is judged against its own definition of one
+      for (const at of rr.placements.safekeepers) {
+        const sts = safekeeperStatefulSet({ id: at.id, node: at.node, namespace: 'peat', image: 'img', controlUrl: 'http://c', remote: { endpoint: 'https://s3.example.com', bucket: 'b', region: 'auto', prefix: 'sk', uploads: { concurrency: 1 } }, secrets: { store: 's', auth: 'a', tokens: 't' }, placement: { nodeSelector: {}, tolerations: [] }, volumeRoot: '/var/peat', volumeCreate: true, walBackupParallelJobs: 1, resources: {} })
+        expect(taking(ms, 'peat', sts['spec'].template.metadata.labels)).toEqual(['safekeeper'])
+      }
+    }
+  })
+  test('one budget over both pageservers, taking their pods by the label they have always had (no pod restarts for it)', () => {
+    expect(of(all, 'pageserver')!.spec).toEqual(rule('pageserver'))
+    for (const id of [1, 2]) expect(taking(all, 'peat', named(all, 'StatefulSet', `pageserver-w${id}`).spec.template.metadata.labels)).toEqual(['pageserver'])
+  })
+  test('a single pageserver has none', () => {
+    expect(of(render(resolved({ pageservers: { count: 1 } }), KEPT), 'pageserver')).toBeUndefined()
+  })
+  test('one budget over the control layer\'s pods, on the platform\'s machines or on machines of its own, and none for a single pod', () => {
+    for (const rr of [r, resolved({ control: { outside: { machines: ['outside-1', 'outside-2'] } } })]) {
+      const ms = render(rr, KEPT)
+      expect(of(ms, 'peat-control')!.spec).toEqual(rule('peat-control'))
+      expect(taking(ms, 'peat', named(ms, 'Deployment', 'peat-control', 'peat').spec.template.metadata.labels)).toEqual(['peat-control'])
+    }
+    expect(of(render(resolved({ control: { replicas: 1 } }), KEPT), 'peat-control')).toBeUndefined()
+  })
+  test('no pod of the platform is taken by two budgets, and there are no others (the computes\' are the control layer\'s)', () => {
+    expect(budgets(all).map((m) => `${m.metadata.namespace}/${m.metadata.name}`).sort()).toEqual(['peat-gateway/peat-gateway', 'peat/pageserver', 'peat/peat-control', 'peat/safekeeper'])
+    for (const m of workloads(all)) expect(taking(all, m.metadata.namespace!, m.spec.template.metadata.labels).length).toBeLessThanOrEqual(1)
+    for (const b of budgets(all)) expect(b.metadata.labels).toMatchObject({ 'app.kubernetes.io/managed-by': 'peat-operator' })
+  })
+  test('a one-machine platform has none at all, three safekeepers on the one machine among them, whatever its counts', () => {
+    expect(budgets(trialAll)).toEqual([])
+    expect(budgets(render(resolved({ spread: 'none' }, ['machine-1']), KEPT))).toEqual([])
   })
 })
 
