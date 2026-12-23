@@ -121,6 +121,10 @@ The same label applies as for the monitors. Each alert is something a person sho
 
 Where they are sent (a pager, chat, email) is your Alertmanager's own setting.
 
+One number worth watching has no alert: every database, replica and branch takes one of 17,758 gateway ports, and with none left no
+database can be made. `peat_control_route_ports_used` and `peat_control_route_ports_total` (the acting control layer) say how many are
+taken, as does `.status.routePorts` of the Platform.
+
 ## What is not covered
 
 - **The machines' disks.** Peat's pieces do not report how full the disk under `/var/lib/peat` is. Watch it with your node monitoring

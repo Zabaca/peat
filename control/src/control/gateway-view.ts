@@ -1,6 +1,7 @@
 // Part of the control layer's program (src/control.ts says what the program is): what the gateway reads: a database as a Cluster.
 import { durationMs } from '../api/schema'
-import { type Db } from '../records'
+import { type Db, PORT_LABEL } from '../records'
+import { ROUTE_PORT_COUNT, routePortsUsed } from '../route-ports'
 import { CNS, HIBERNATION, IDLE_MINUTES, NS, ROUTE_ANNOTATION, SLEEP_ENABLED, SLEEP_IDLE_MINUTES } from './config'
 import { kube, ok } from './cluster'
 import { dbObject, dbObjects, getDb, listDbs, recordObjects } from './db-records'
@@ -68,6 +69,18 @@ export async function computeUsage(): Promise<string[]> {
   const lines = (async () => usageLines(ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]))()
   usageCache = { at: Date.now(), lines }
   lines.catch(() => { if (usageCache?.lines === lines) usageCache = undefined })
+  return lines
+}
+// How many of the gateway ports are taken, for /metrics: one list of the port claims, kept for 30 s.
+let portsCache: { at: number; lines: Promise<string[]> } | undefined
+export async function routePortUsage(): Promise<string[]> {
+  if (portsCache && Date.now() - portsCache.at < 30_000) return portsCache.lines
+  const lines = (async () => {
+    const claims = ok(await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=${PORT_LABEL}%3Dtrue`), 'list the port claims').json.items as any[]
+    return [`peat_control_route_ports_used ${routePortsUsed(claims, (await listDbs()).map((d) => d.port))}`, `peat_control_route_ports_total ${ROUTE_PORT_COUNT}`]
+  })()
+  portsCache = { at: Date.now(), lines }
+  lines.catch(() => { if (portsCache?.lines === lines) portsCache = undefined })
   return lines
 }
 /** One database's row, without reading the others: what a gateway asks for each time a caller needs a wake or a look (with 1,001 databases the list took long enough under load that a replaced compute's callers waited 50 s). */

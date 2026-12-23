@@ -31,7 +31,7 @@ import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, 
 import { notDeleting, reconcileNames, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
 import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
-import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
+import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routePortUsage, routeRows } from './control/gateway-view'
 import { repoint, resafekeepers, HookRetry } from './control/hooks'
 import { reconcileRollovers } from './control/rollover'
 import { copyDeps, recordsCopy, recordsCopyCycle, recordsCopyMetrics } from './control/records-copy'
@@ -375,9 +375,9 @@ const server = Bun.serve({
         for (const [id, sec] of Object.entries(nodeWarming)) lines.push(`peat_control_node_warming_up_seconds{node="${id}"} ${sec}`)
         for (const s of nodeStates.values()) lines.push(`peat_control_machine_dead{machine="${s.name}"} ${s.dead ? 1 : 0}`)
         for (const s of witnessStates.values()) lines.push(`peat_control_witness_failing{machine="${s.name}"} ${s.down ? 1 : 0}`)
-        // the databases' computes, from the pod that acts only (a sum over the pods is then the platform's); a list that fails leaves them out of this reading
+        // the databases' computes and the gateway ports taken, from the pod that acts only (a sum over the pods is then the platform's); a list that fails leaves them out of this reading
         lines.push(...recordsCopyMetrics())
-        if (isLeader) lines.push(...await computeUsage().catch(() => []))
+        if (isLeader) lines.push(...await computeUsage().catch(() => []), ...await routePortUsage().catch(() => []))
         return new Response(lines.join('\n') + '\n', { headers: { 'content-type': 'text/plain' } })
       }
       if (req.method === 'GET' && path === '/clusters') return json(await clusters())

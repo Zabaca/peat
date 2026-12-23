@@ -2,6 +2,7 @@
 // gateway program shares with the control layer, the control layer's address, its own ports and the idle time. Read once at start by
 // main.ts; kept apart from it so that a test can read the settings without starting a gateway.
 import { GROUP, controlUrl, fromEnv } from '../names'
+import { ROUTE_PORTS } from '../route-ports'
 import type { Names } from './gateway'
 
 /**
@@ -63,7 +64,7 @@ export function gatewaySettings(env: Record<string, string | undefined> = proces
       idleSinceAnnotation: ANNOTATIONS.idleSince,
       suspendedByAnnotation: ANNOTATIONS.suspendedBy,
       // the control layer gives each database a port of its own in this range (inside the pod, behind the front door)
-      portRanges: [{ from: 15000, to: 19999 }],
+      portRanges: [{ from: ROUTE_PORTS.accepted, to: ROUTE_PORTS.last }],
       // no platform database has backup schedules for the gateway to keep: an empty range, so no route is a permanent database's
       permanentPorts: { from: 0, to: -1 },
     },
