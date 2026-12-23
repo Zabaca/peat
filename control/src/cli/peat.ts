@@ -378,7 +378,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         // the ConfigMap a database's status names, in its namespace; with no database, the platform's name for it in this namespace
         const o = a ? await find(checkName(a)) : null
         const inNs = o?.metadata.namespace ?? here, name = o?.status?.caConfigMap ?? 'peat-ca'
-        if (o && !o.status?.caConfigMap) throw new Refused(`${a}'s status names no authority's certificate: ${o.status?.message ?? 'it is being made, the platform publishes none (an issuer named without keys.caSecret), or a ConfigMap peat-ca not of its making is there'}`)
+        if (o && !o.status?.caConfigMap) throw new Refused(`${a}'s status names no authority's certificate: it is being made, the platform publishes none (an issuer named without keys.caSecret), or a ConfigMap peat-ca not of its making is there, holding another certificate${o.status?.message ? `. Its status says: ${o.status.message}` : ''}`)
         const r = await k.request('GET', `/api/v1/namespaces/${inNs}/configmaps/${name}`)
         if (r.status === 404) throw new Refused(`no authority's certificate ${name} in ${inNs}: it is published in each namespace that holds a database`)
         out.line(String(ok(r, `read ${name}`).json.data?.['ca.crt'] ?? '').trimEnd())

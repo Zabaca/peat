@@ -1296,3 +1296,52 @@ describe('a safekeeper\'s step does not restart a serving member onto a placemen
     expect(sts('safekeeper-w3').spec.template.spec.nodeSelector).toEqual({ ...KEEPER_LABEL, 'kubernetes.io/hostname': 'outside-1' })
   })
 })
+
+// a piece whose template change cannot be told is never applied out of its turn: the pass ends and says what it could not ask
+describe('a read or a preview of a piece that the API server fails', () => {
+  const gateway = '/apis/apps/v1/namespaces/peat-gateway/deployments/peat-gateway'
+  // a setting that changes the gateways' template beside the release: applied ahead of the gateways' step, it restarts them out of turn
+  const poolSize = () => k.get('apps/v1', 'deployments', 'peat-gateway', 'peat-gateway').spec.template.spec.containers[0].env.find((x: any) => x.name === 'POOLER_POOL_SIZE').value as string
+  const upgrade = () => respec('release-b', { gateways: { pooler: { poolSize: 7 } } })
+  /** Fails the preview (the server's dry run) of the gateways alone, their reads and applies answering; returns the way back. */
+  const failPreview = (status: number) => {
+    const request = k.request.bind(k)
+    k.request = async (method, path, body, contentType) => (path.startsWith(`${gateway}?`) && path.includes('dryRun=All') ? { status, json: { message: `no preview today (${status})` } } : request(method, path, body, contentType))
+    return () => { k.request = request }
+  }
+
+  test('a preview answered 403: the gateways keep their template, the Platform says what was refused, and the upgrade goes on once it answers', async () => {
+    upgrade()
+    const before = poolSize()
+    const mend = failPreview(403)
+    for (let i = 0; i < 3; i++) await pass()
+    expect(poolSize()).toBe(before)
+    expect(statusOf().phase).toBe('Failed')
+    expect(statusOf().message).toContain('preview Deployment/peat-gateway/peat-gateway: the API server refused the operator (403: no preview today (403))')
+    mend()
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf().phase).toBe('Ready')
+    expect(poolSize()).toBe('7')
+  })
+
+  test('a preview answered 500: the gateways keep their template and the pass fails, naming it', async () => {
+    upgrade()
+    const before = poolSize()
+    const mend = failPreview(500)
+    for (let i = 0; i < 3; i++) await expect(pass()).rejects.toThrow('preview Deployment/peat-gateway/peat-gateway: 500')
+    expect(poolSize()).toBe(before)
+    mend()
+    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
+    expect(statusOf().phase).toBe('Ready')
+    expect(poolSize()).toBe('7')
+  })
+
+  test('a read answered 500 is not taken for "nothing would change": the pass fails before anything moves', async () => {
+    upgrade()
+    const before = poolSize()
+    k.forcedOnce.set(`GET ${gateway}`, { status: 500, json: { message: 'not now' } })
+    await expect(pass()).rejects.toThrow('read Deployment/peat-gateway/peat-gateway: 500')
+    expect(statusOf().upgrade).toBeUndefined()
+    expect(poolSize()).toBe(before)
+  })
+})

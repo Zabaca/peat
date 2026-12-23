@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { decommissionDecision, lostEverywhere, machineGone, otherReplacementOpen, staleNewMember, recoverDecision, recoveryWaitingFor, topUpPlan, type MemberProbe, type ReplacementMark } from '../src/storage-spec'
+import { decommissionDecision, refusalWhileMoving, lostEverywhere, machineGone, otherReplacementOpen, staleNewMember, recoverDecision, recoveryWaitingFor, topUpPlan, type MemberProbe, type ReplacementMark } from '../src/storage-spec'
 import { controlSource } from './control-source'
 
 /**
@@ -174,5 +174,25 @@ describe('a Node that is gone is not evidence that a disk is lost', () => {
     expect(control).toContain("sk-nodegone-${id}`)") // removed with the member's retirement
     expect(control).toContain('goneMachine: nodeGone.status === 200')
     expect(control).toContain('is lost (${reason})')
+  })
+})
+
+describe('a decommission refused while the replacement still moves timelines', () => {
+  const why = '5 timelines still list it and 0 were not answered about'
+  test('says the job runs and is a wait, with what it waits for', () => {
+    const said = refusalWhileMoving({ id: 2, why, answers: false, moving: true })
+    expect(said.why).toStartWith(why)
+    expect(said.why).toContain('still moving timelines')
+    expect(said).toMatchObject({ waitingFor: 'the replacement of safekeeper 2 to end', retryAfterS: 30 })
+  })
+  test('is left as it is once no job runs for it, and for a member that answers', () => {
+    expect(refusalWhileMoving({ id: 2, why, answers: false, moving: false })).toEqual({ why })
+    expect(refusalWhileMoving({ id: 2, why: 'it answers', answers: true, moving: true })).toEqual({ why: 'it answers' })
+  })
+  test('the route asks whether the job is this member\'s before it counts, and says it in the refusal', () => {
+    const route = control.slice(control.indexOf('const decom = path.match('))
+    expect(route.indexOf('const moving = skJob?.lost === id')).toBeGreaterThan(0)
+    expect(route.indexOf('const moving = skJob?.lost === id')).toBeLessThan(route.indexOf('await readTimelines('))
+    expect(route).toContain('refusalWhileMoving({ id, why: verdict.why, answers: answersItself, moving })')
   })
 })

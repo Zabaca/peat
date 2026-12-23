@@ -558,8 +558,12 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   const copies = new Set<string>()
   /** The copies the operator was refused (their read or their making): no database is told it has them. */
   const notMade = new Set<string>()
-  /** What is under a rendered name and is somebody else's, left alone: a `peat-ca` among them is no database's certificate. */
+  /** What is under a rendered name and is somebody else's, left alone: a `peat-ca` among them is no database's certificate, unless it holds the very one published. */
   const notOurs = new Set<string>()
+  const theirs = (m: Manifest, held: any) => {
+    const same = m.kind === 'ConfigMap' && m.metadata.name === CA_CONFIG_MAP && String(held?.data?.['ca.crt'] ?? '').trim() === String((m as any).data?.['ca.crt']).trim()
+    if (!same) notOurs.add(key(m))
+  }
   /** True when the answer is a refusal (403), then said and gone past. */
   const passedOver = (what: string, a: Answer): boolean => {
     if (a.status !== 403) return false
@@ -579,7 +583,7 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
       // a namespace the Platform names is the platform's, made by the operator or beforehand by a person (to hold the store's Secret); any
       // other object the record does not hold is left alone: this release takes over nothing it did not make
       if (!ours) {
-        notOurs.add(key(m))
+        theirs(m, live.json)
         refused.push(`${key(m)} exists and was not made by the operator: left alone${owned.fresh ? " (the operator's record of what it made was made new on this pass: if it made this before, the record is lost, and this release has no way to take its objects back but by hand)" : ''}`)
         return
       }
@@ -614,7 +618,7 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
       ok(a, `make ${key(m)}`)
       // an apply that made nothing answers 200, not 201: someone made the object between the read and the apply, so it is not recorded
       if (a.status === 200) {
-        notOurs.add(key(m))
+        theirs(m, a.json)
         await owned.forget(key(m))
         refused.push(`${key(m)} was made by someone else as the operator made it: applied over once, left out of the record`)
         return
@@ -770,12 +774,13 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
     // runs no piece to move, so every piece starts on the template as it is now
     if (!status.firstReadyAt || stopActive) return false
     const now2 = await k.request('GET', pathOf(m))
-    if (now2.status !== 200) return false
+    if (now2.status === 404) return false
+    // a read or a preview that fails tells nothing of what the apply would change, and the piece must not be applied on that: the pass ends
+    ok(now2, `read ${key(m)}`)
     // an object the operator did not make is refused by the apply, whatever its template: never a piece to move
     if (!(await owned.ours(key(m), now2.json))) return false
-    const would = await serverApplyPreview(k, m, FIELD_MANAGER)
-    // a preview the API server refuses decides nothing: the apply itself says why
-    return would.status === 200 && canon(would.json?.spec?.template) !== canon(now2.json?.spec?.template)
+    const would = ok(await serverApplyPreview(k, m, FIELD_MANAGER), `preview ${key(m)}`)
+    return canon(would.json?.spec?.template) !== canon(now2.json?.spec?.template)
   }
   const under = status.upgrade && !status.upgrade.complete ? (status.upgrade as UpgradeState) : undefined
   // read while no upgrade of release is under way (it holds each piece to its own step by itself): the pieces rendered at what runs
@@ -847,7 +852,7 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
     // a database the control layer made and left `Creating` until its login is here is Ready now: on the version read, so that a close or a delete that came meanwhile is not written over
     // by its phase and its record, not its message: a stop's answer, a replica's catch-up note or a refusal written meanwhile replaces the message, and the database would stay Creating for good
     const waiting = d.status.phase === 'Creating' && Boolean(d.status.record)
-    // the certificate is named only while the `peat-ca` there is the operator's (a name it gave before is taken back)
+    // the certificate is named only while the `peat-ca` there is the operator's or holds the same certificate (a name it gave before is taken back)
     const certificate = caPublished && !notOurs.has(`ConfigMap/${d.metadata.namespace}/${CA_CONFIG_MAP}`)
     const listed = Boolean(d.status.loginSecret && (!caPublished || (certificate ? d.status.caConfigMap : !d.status.caConfigMap)))
     if (listed && !waiting) continue

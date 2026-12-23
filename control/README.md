@@ -316,16 +316,22 @@ The machine is gone for good (with `spread: none` that is every piece; otherwise
    ```sh
    peatctl POST '/sk/<id>/decommission'
    ```
-   Expect `200 {"decommissioned":<id>}`: every timeline it was in is held by members that answer. A 409 with `retryAfterS` is a wait: ask again after that many seconds. Its `waitingFor` is one of:
+   Expect `200 {"decommissioned":<id>}`: every timeline it was in is held by members that answer. (One other 200 comes without `force`: when no other member answers although each one's pod is on a Ready machine and stays
+   silent for a minute, or has a lost-disk mark, and this member's own Node is still there, it is taken for a total loss.) A 409 with `retryAfterS` is a wait: ask again after that many seconds. Its `waitingFor` is one of:
    - `the control layer to make the replacement ...`: the control layer has not made it yet (it starts a minute or so after the Node was deleted);
    - `the replacement of safekeeper <id>, member <new id>, to be Ready`: it is being made;
    - `a machine that can take the replacement: label one ...`: **no machine can take it** (every labelled machine already holds a member, or is gone): label one with `kubectl label node <machine> peat.zabaca.com/machine=true`
-     and the control layer makes the replacement within a minute.
+     and the control layer makes the replacement within a minute;
+   - `the replacement of safekeeper <id> to end`: it runs and is moving the timelines. The answer also counts the ones that still list the member (`todo`): **ask again while that count falls.**
    It never holds back a member whose machine is there (a disk that died: [Disks lost](#disks-lost); a machine that came back), nor the old members of a lost cluster, which have no pod.
 
    A 409 without `retryAfterS` is a refusal: it says that the disks of the lost machine may still hold the newest writes, or counts the timelines that still list the member or were not answered about. If the machine can come back,
    bring it back (its Node, and its platform label): the member answers again, and the control layer tries its replacement again by itself, within about five minutes, and closes it once every timeline has moved. A member that
-   answers is never decommissioned by hand, with `force=1` either. Only when the machine is not coming back (destroyed, or its disk gone):
+   answers is never decommissioned by hand, with `force=1` either.
+
+   **Do not force while the replacement still moves timelines:** `force=1` ends the job where it is. `peatctl GET /sk-replace` shows it: `current` is the job under way (`lost` is the member it replaces, `done` of `total`
+   timelines moved) or null, and `history` how the earlier runs ended (`phase`: `done`, `done with unknowns`, `done with failures` or `failed`). While the member is not retired the control layer may run the job again, so force
+   only once a run for this member has ended in `history` and the count is no lower than before that run, and only when the machine is not coming back (destroyed, or its disk gone):
    ```sh
    peatctl POST '/sk/<id>/decommission?force=1'
    ```

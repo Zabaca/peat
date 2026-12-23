@@ -14,7 +14,7 @@
 // namespace. Run by Bun from the control image, under the account `peat-control`.
 // The program is this file, which answers the calls and starts the loops, and the files of src/control/, one per part of the work.
 import { dryRefusal, restoreCopy } from './records-copy'
-import { callerVerdict, CONTROLLER_ASK_MS, controllerWait, decommissionDecision, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
+import { callerVerdict, CONTROLLER_ASK_MS, controllerWait, decommissionDecision, refusalWhileMoving, type MemberAt, memoryGauges, moveDecision, totalLossEvidence } from './storage-spec'
 import { copyRecords, type Db, DB_API, dbObjectPath, HELD_SELECTOR, purgeHeld } from './records'
 import { DB_NAME, DRILL, NEW_DB_NAME } from './databases'
 import { GROUP } from './names'
@@ -222,12 +222,17 @@ const server = Bun.serve({
             lossEvidenced = totalLossEvidence(info.map((i, k) => ({ ...i, silentAfterWait: !again[k] })))
           }
         }
+        // read before the count: a count taken while the job moves timelines is one that is still falling
+        const moving = skJob?.lost === id
         // the closing count is read only when it can decide (it is slow at many databases): not for a member that answers, nor when nobody does
         const count = answersItself || othersAnswering === 0 ? null : await readTimelines(id, sk.host, highestId, true).then((c) => ({ todo: c.todo.length, unknown: c.unknown, close: c.close })).catch(() => null)
         // a member only known to have lost its Node (`sk-nodegone-<id>`) may have its disk: that is never evidence of a loss (`decommissionDecision`)
         const nodeGone = await kube('GET', `/api/v1/namespaces/${NS}/configmaps/sk-nodegone-${id}`)
         const verdict = decommissionDecision({ answers: answersItself, othersAnswering, lossEvidenced, count, force: url.searchParams.get('force') === '1', goneMachine: nodeGone.status === 200 ? String(nodeGone.json?.data?.machine ?? 'its machine') : undefined })
-        if (!verdict.allow) return json({ error: `safekeeper ${id} is not decommissioned: ${verdict.why}`, ...(count ?? {}) }, 409)
+        if (!verdict.allow) {
+          const said = refusalWhileMoving({ id, why: verdict.why, answers: answersItself, moving })
+          return json({ error: `safekeeper ${id} is not decommissioned: ${said.why}`, waitingFor: said.waitingFor, retryAfterS: said.retryAfterS, ...(count ?? {}) }, 409)
+        }
         console.log(`sk-decommission: safekeeper ${id}: ${verdict.why}`)
         ok(await storcon('POST', `/control/v1/safekeeper/${id}/scheduling_policy`, { scheduling_policy: 'Decomissioned' }), 'decommission')
         await kube('DELETE', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${id}`)
