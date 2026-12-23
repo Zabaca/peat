@@ -139,7 +139,7 @@ export interface FrontOptions {
    * read of the routes (every few seconds), so a hand-over that finds no route asks for that read and tries again, for up to dialWaitMs. */
   refresh?: () => Promise<void>
   dialWaitMs?: number
-  /** How long a connection has to send its header: the eight bytes of an SSLRequest, or the record header of a ClientHello sent first (default 10 s). One limit for the whole of it. */
+  /** How long a connection has to send its header: the eight bytes of an SSLRequest (with the GSSENCRequest some clients send before it), or the record header of a ClientHello sent first (default 10 s). One limit for the whole of it. */
   headerMs?: number
   log?: (line: string) => void
   /** The pooled address (absent: no pooled name is served). */
@@ -245,7 +245,7 @@ export function startFront(o: FrontOptions) {
     try {
       // The first byte tells the two ways in apart. A startup message begins with its length, which is never as large as 0x16000000 (Postgres itself refuses such a length), so a first byte
       // of 0x16 (a TLS handshake record) is the ClientHello of a client in direct TLS (Postgres 17's sslnegotiation=direct): it sends no SSLRequest and waits for no `S`.
-      // The header is read in two parts and has one limit for both.
+      // The header is read in parts and has one limit for all of them.
       const headerBy = Date.now() + (o.headerMs ?? 10_000)
       const header = (n: number) => rd.take(n, Math.max(0, headerBy - Date.now()))
       const first = await header(1)
@@ -256,7 +256,7 @@ export function startFront(o: FrontOptions) {
         rec = Buffer.concat([first, await header(4)])
       } else {
         let head: Buffer = Buffer.concat([first, await header(7)])
-        for (let i = 0; i < 2 && head.readUInt32BE(4) === 80877104; i++) { c.write('N'); head = await rd.take(8, 10_000) } // GSSENCRequest: no
+        for (let i = 0; i < 2 && head.readUInt32BE(4) === 80877104; i++) { c.write('N'); head = await header(8) } // GSSENCRequest: no
         const code = head.readUInt32BE(4)
         if (code === 80877102) { c.destroy(); return } // CancelRequest: carries no name
         if (code !== 80877103 || head.readUInt32BE(0) !== 8) {
