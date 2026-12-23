@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test, setSystemTime } from 'bun:test'
 import { X509Certificate, generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { connect as tlsConnect, createServer as createTlsServer } from 'node:tls'
@@ -801,7 +801,7 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
   })
 })
 
-// ---- a start writes the compute's spec: its buffer and the cache it starts with
+// ---- the Database objects as they are held between lists (db-records.ts)
 describe('the records held, through the writes a storm makes', () => {
   const G = 'peat.zabaca.com/v1alpha1'
   const object = (name: string, namespace = 'peat-db', status: Record<string, unknown> | null = {}) => api.put({ apiVersion: G, kind: 'Database', metadata: { name, namespace }, status: status === null ? { phase: 'Failed' } : { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, port: 15010 }, ...status } })
@@ -895,8 +895,62 @@ describe('the records held, through the writes a storm makes', () => {
     await records.patchDbStatus('peat-db', 'making', { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), record: { mode: 'primary', root: true, port: 15011 } })
     expect((await records.getDb('making'))?.port).toBe(15011)
   })
+  const path = (name: string) => `/apis/${G}/namespaces/peat-db/databases/${name}`
+  /** A write of the status by someone else: not this layer's, so nothing held hears of it. */
+  const elsewhere = (name: string, status: Record<string, unknown>) => api.request('PATCH', `${path(name)}/status`, { status }, 'application/merge-patch+json')
+
+  test('a list that fails is let through: the writes queued behind it start none of their own, and the next read lists once', async () => {
+    let refusing = true, asked = 0
+    let release = () => {}
+    const gate = new Promise<void>((res) => { release = res })
+    const request = api.request.bind(api)
+    api.request = async (method, at, body, contentType) => {
+      if (method === 'GET' && at.endsWith('/databases')) {
+        asked++
+        if (refusing) { await gate; return { status: 429, json: { message: 'too many requests' } } }
+      }
+      return request(method, at, body, contentType)
+    }
+    const first = records.getDb('orders').then(() => 'read', () => 'refused')
+    await new Promise((res) => setTimeout(res, 5))
+    for (let i = 0; i < 40; i++) await records.patchDbStatus('peat-db', 'orders', { message: `write ${i}` })
+    const queued = records.getDb('orders').then(() => 'read', () => 'refused')
+    release()
+    expect(await first).toBe('refused')
+    expect(await queued).toBe('refused')
+    await new Promise((res) => setTimeout(res, 20))
+    expect(asked).toBe(1)
+    refusing = false
+    expect((await records.dbObject('orders'))?.status.message).toBe('write 39')
+    expect(asked).toBe(2)
+  })
+  test('what is held is read again once it is a second old, and a write of this layer\'s does not make it younger', async () => {
+    const t0 = 1_900_000_000_000
+    try {
+      setSystemTime(new Date(t0))
+      await records.getDb('orders')
+      await elsewhere('orders', { phase: 'Closed' })
+      api.calls.length = 0
+      setSystemTime(new Date(t0 + 900))
+      await records.patchDbStatus('peat-db', 'lake', { awake: true })
+      expect((await records.getDb('orders'))?.closed).toBe(false)
+      expect(lists()).toBe(0)
+      setSystemTime(new Date(t0 + 1000))
+      expect((await records.getDb('orders'))?.closed).toBe(true)
+      expect(lists()).toBe(1)
+    } finally { setSystemTime() }
+  })
+  test('a write answered by another object of the same name (made again meanwhile) has the objects read again', async () => {
+    await records.getDb('orders')
+    object('orders') // deleted and made again by someone else: another uid
+    api.calls.length = 0
+    await records.patchDbStatus('peat-db', 'orders', { awake: true })
+    await records.getDb('orders')
+    expect(lists()).toBe(1)
+  })
 })
 
+// ---- a start writes the compute's spec: its buffer and the cache it starts with
 describe('startCompute: the stored spec a new compute is started from', () => {
   let platformNs = ''
   beforeAll(async () => { platformNs = (await import('../src/control/config')).NS })
@@ -1205,6 +1259,50 @@ describe('startCompute: the stored spec a new compute is started from', () => {
       expect(everyCompute()).toBeGreaterThan(0)
     } finally { stop() }
   }, 20000)
+
+  test('a wake is not stepped down while another\'s compute is on its way out, whose memory is about to be free: a pod the scheduler refused has every compute looked at', async () => {
+    database('patient', {}, undefined, { spec: { autoscale: { min: '512Mi', max: '64Gi' } }, status: { step: { held: '5120Mi' } } })
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-other-x', namespace: cns, labels: { app: 'peat-compute', compute: 'other' }, deletionTimestamp: '2027-01-01T00:00:00Z' }, spec: { nodeName: 'machine-1' }, status: { phase: 'Running' } })
+    const stop = scheduler(100 * 2 ** 20)
+    try {
+      expect(await wake('patient')).toEqual({ pod: 'compute-patient' })
+      expect(statusOf('patient').step.cap).toBeUndefined()
+      expect(podSpec('patient').spec.containers[0].resources.requests.memory).toBe('2048Mi')
+    } finally { stop() }
+  }, 20000)
+
+  /** The database as this layer held it, then changed by someone else, then started. */
+  const startedAfter = async (name: string, change: () => unknown) => {
+    const { forgetDbs, getDb } = await import('../src/control/db-records')
+    const { startCompute } = await import('../src/control/database')
+    forgetDbs()
+    const d = (await getDb(name))!
+    await change()
+    const log = console.log; console.log = () => {}
+    try { return await startCompute(d) } finally { console.log = log }
+  }
+  const objectPath = (name: string) => `/apis/peat.zabaca.com/v1alpha1/namespaces/peat-db/databases/${name}`
+  const deploymentOf = (name: string) => api.all('deployments').find((x) => x.metadata.name === `compute-${name}`)
+  const removed = async (name: string, phase: string) => {
+    const o = api.get('peat.zabaca.com/v1alpha1', 'databases', 'peat-db', name)
+    api.put({ ...o, metadata: { ...o.metadata, deletionTimestamp: '2027-01-01T00:00:00Z' }, status: { ...o.status, phase } })
+  }
+
+  test('a database deleted elsewhere a moment ago is not started, and nothing is made for it', async () => {
+    const { GoneDb } = await import('../src/control/database')
+    database('gone', {}, undefined)
+    await expect(startedAfter('gone', () => api.request('DELETE', objectPath('gone')))).rejects.toBeInstanceOf(GoneDb)
+    database('leaving', {}, undefined)
+    await expect(startedAfter('leaving', () => removed('leaving', 'Deleting'))).rejects.toBeInstanceOf(GoneDb)
+    database('again', {}, undefined)
+    await expect(startedAfter('again', () => api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'again', namespace: 'peat-db' } }))).rejects.toBeInstanceOf(GoneDb)
+    expect([deploymentOf('gone'), deploymentOf('leaving'), deploymentOf('again')]).toEqual([undefined, undefined, undefined])
+  })
+  test('a deleted database that still waits for what was made from it to be deleted first is started as before', async () => {
+    database('parent', {}, undefined)
+    expect(await startedAfter('parent', () => removed('parent', 'Ready'))).toBe('compute-parent')
+    expect(deploymentOf('parent').spec.replicas).toBe(1)
+  })
 
   test('the next start is capped at the step below the one that could not be started, and a cap is the planner\'s only: the step of what the database held is taken once it is cleared', async () => {
     const { sizeFor } = await import('../src/control/compute')

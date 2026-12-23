@@ -67,12 +67,14 @@ const put = (h: Held, o: any): boolean => {
 }
 /**
  * After a write of a Database object, with the API server's answer: what is held is brought up to it, so that the next read sees the write, and
- * is read again whole where it cannot be. A list on its way gets the write when it arrives, and keeps the list's own age.
+ * is read again whole where it cannot be. A list on its way gets the write when it arrives, and keeps the list's own age. A list that fails is
+ * not tried again here: the failure reaches who waits and nothing is held, so the next read lists once (were each write queued behind it to
+ * list in turn, readers would wait for every one of them while the API server is refusing).
  */
 export const noteDbWrite = (answer: { status: number; json: any }) => {
   const o = answer.status < 300 ? answer.json : undefined
   if (!o?.metadata) return forgetDbs()
-  if (dbCache) hold(dbCache.at, dbCache.held.then((h) => (put(h, o) ? h : readHeld()), () => readHeld()))
+  if (dbCache) hold(dbCache.at, dbCache.held.then((h) => (put(h, o) ? h : readHeld())))
   forgetRoutes()
   forgetClusters()
 }
@@ -84,8 +86,16 @@ export const recordObjects = async (): Promise<any[]> => (await dbObjects()).fil
 export const forgetDbs = () => { dbCache = undefined; forgetRoutes(); forgetClusters() }
 export const getDb = async (name: string): Promise<Db | null> => recordOf(await dbObject(name))
 export const listDbs = async (): Promise<Db[]> => (await dbObjects()).map(recordOf).filter((d): d is Db => d !== null)
-/** The database as its object says now, past every cache (a start reads it so that a database closed a moment ago is not woken). */
-export const freshDb = async (d: Db): Promise<Db | null> => recordOf(ok(await kube('GET', dbObjectPath(d.namespace, d.name)), `read ${d.name}`, [404]).json)
+/**
+ * The database as its object says now, past every cache: a start reads it so that a database closed or deleted a moment ago is not woken. Null when
+ * there is none to start: no object, one under the name that holds no record (made again, its storage not yet), or one the platform is removing.
+ * (A deleted database that still waits for what was made from it to be deleted first is not being removed yet, and is served until it is.)
+ */
+export const freshDb = async (d: Db): Promise<Db | null> => {
+  const read = ok(await kube('GET', dbObjectPath(d.namespace, d.name)), `read ${d.name}`, [404])
+  if (read.status === 404 || (read.json.metadata?.deletionTimestamp && read.json.status?.phase === 'Deleting')) return null
+  return recordOf(read.json)
+}
 /** Writes a database's record (its ConfigMap, then its object's status). With a fence (records.ts), only on the versions of the two it read: a write another control layer fenced out is refused (`Fenced`). */
 export const saveDb = async (d: Db, more: Record<string, unknown> = {}, fence?: Fence) => { try { await saveRecord(RECORDS, d, more, fence) } finally { forgetDbs() } }
 /** Takes an operation's records from a control layer that may still be writing them: its next write on the versions it read is refused. */
