@@ -115,7 +115,7 @@ describe('a first install from one Platform', () => {
 
 describe('the status says Ready only while every piece is serving', () => {
   /** A first install made Ready: every workload ready, three safekeepers, and a pod of each pageserver on its machine. */
-  const ready = async () => {
+  const ready = async (phase = 'Ready') => {
     k.put(platform())
     await reconcile(k)
     for (const o of [...k.all('deployments'), ...k.all('statefulsets')]) o.status = { readyReplicas: o.spec.replicas, updatedReplicas: o.spec.replicas }
@@ -124,7 +124,7 @@ describe('the status says Ready only while every piece is serving', () => {
     k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'pageserver-w1-0', namespace: 'peat', labels: ps.spec.selector.matchLabels }, spec: { nodeName: 'machine-1' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } })
     k.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'safekeeper-w2-0', namespace: 'peat', labels: { app: 'safekeeper', 'peat-sk-id': '2' } }, spec: { nodeName: 'machine-2' }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } })
     const r = await pass()
-    expect(r.phase).toBe('Ready')
+    expect(r.phase).toBe(phase)
     return r
   }
   // The keepers made here are not the control layer's own, so a pass that knows the platform has been Ready would start a change of their settings; the
@@ -133,6 +133,15 @@ describe('the status says Ready only while every piece is serving', () => {
   const machineIs = (name: string, status: string) => k.put({ ...node(name), status: { conditions: [{ type: 'Ready', status, reason: status === 'Unknown' ? 'NodeStatusUnknown' : 'KubeletNotReady' }] } })
   /** Everything but the Platform's own status, as it is stored: what an honest status must leave alone. */
   const rest = () => JSON.stringify([...k.objects.entries()].filter(([key]) => !key.includes('|platforms|') && !key.includes('|nodes|')).map(([key, v]) => [key, { ...v, metadata: { ...v.metadata, resourceVersion: undefined, generation: undefined } }]))
+
+  test('a first install whose every piece is ready has run, though a budget was refused it: kept, or a later change would be applied as to a platform that serves nothing', async () => {
+    k.forced.set('PATCH /apis/policy/v1/namespaces/peat/poddisruptionbudgets/safekeeper', { status: 403, json: { message: 'cannot patch resource "poddisruptionbudgets"' } })
+    k.put(platform())
+    await reconcile(k)
+    expect(statusOf().firstReadyAt).toBeUndefined() // nothing serves yet
+    await ready('Installing')
+    expect(statusOf().firstReadyAt).toBeDefined()
+  })
 
   test('a machine under a piece that is not Ready, or that does not report, is said and named while the pod still reads ready; it is Ready again the pass after the machine is', async () => {
     await ready()
@@ -661,6 +670,87 @@ describe('a right the operator\'s ClusterRole lacks', () => {
       // the control layer is not started without it
       expect(k.get('apps/v1', 'deployments', 'peat', 'peat-control')).toBeUndefined()
     }
+  })
+})
+
+describe('a refusal in a database\'s namespace, and one in the pass\'s own writes', () => {
+  const refused = (message: string) => ({ status: 403, json: { message } })
+  const terminating = refused('configmaps "peat-ca" is forbidden: unable to create new content in namespace shop because it is being terminated')
+  const database = (ns: string, name: string) => ({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: ns }, spec: {},
+    status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Creating', record: { mode: 'primary', root: true, parent: '', port: 15010 } } })
+  const statusIn = (ns: string, name: string) => k.get('peat.zabaca.com/v1alpha1', 'databases', ns, name).status
+  /** A platform installed, then two databases made, each in a namespace of its own. */
+  const two = async () => {
+    k.put(platform())
+    await reconcile(k)
+    for (const [ns, name] of [['shop', 'orders'], ['work', 'tasks']] as const) {
+      k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${name}-login`, namespace: 'peat' }, data: { password: Buffer.from('s3cret').toString('base64') } })
+      k.put(database(ns, name))
+    }
+  }
+
+  test('peat-ca refused in one namespace is said, and the pass goes on: the other namespace gets its copies, the prune runs, and that database is not told it has a certificate', async () => {
+    await two()
+    k.forced.set('PATCH /api/v1/namespaces/shop/configmaps/peat-ca', terminating)
+    k.put(platform({ gateways: { count: 1 } }))
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Installing')
+    expect(r.refused).toHaveLength(1)
+    expect(r.refused[0]).toStartWith('ConfigMap/shop/peat-ca:')
+    expect(r.refused[0]).toContain('being terminated')
+    expect(r.refused[0]).not.toContain('install file')
+    expect(statusOf().message).toContain(r.refused[0]!)
+    expect(r.pruned).toBe(1)
+    expect(k.get('policy/v1', 'poddisruptionbudgets', 'peat-gateway', 'peat-gateway')).toBeUndefined()
+    expect(k.get('v1', 'configmaps', 'work', 'peat-ca')).toBeDefined()
+    expect(statusIn('work', 'tasks')).toMatchObject({ phase: 'Ready', loginSecret: 'tasks-login', caConfigMap: 'peat-ca' })
+    expect(statusIn('shop', 'orders').phase).toBe('Creating')
+    expect(statusIn('shop', 'orders').caConfigMap).toBeUndefined()
+    expect((k.get('v1', 'configmaps', 'peat-system', 'peat-owned').data as Record<string, string>)['ConfigMap.shop.peat-ca']).toBeUndefined()
+    k.forced.clear()
+    expect((await reconcile(k)).refused).toEqual([])
+    expect(statusIn('shop', 'orders')).toMatchObject({ phase: 'Ready', loginSecret: 'orders-login', caConfigMap: 'peat-ca' })
+  })
+
+  test('a login a namespace\'s quota refuses is said, and that database is not told it has one', async () => {
+    await two()
+    k.forced.set('PATCH /api/v1/namespaces/shop/secrets/orders-login', refused('secrets "orders-login" is forbidden: exceeded quota: few'))
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Installing')
+    expect(r.refused[0]).toStartWith('Secret/shop/orders-login:')
+    expect(statusIn('shop', 'orders').loginSecret).toBeUndefined()
+    expect(statusIn('work', 'tasks').loginSecret).toBe('tasks-login')
+  })
+
+  test('the pooled address it may not take out of a login is said too, and the pass goes on', async () => {
+    await two()
+    await reconcile(k)
+    k.forced.set('PATCH /api/v1/namespaces/shop/secrets/orders-login', refused('cannot patch resource "secrets"'))
+    k.put(platform({ gateways: { pooler: { enabled: false } } }))
+    const r = await reconcile(k)
+    expect(r.phase).not.toBe('Failed')
+    expect(r.refused[0]).toStartWith('Secret/shop/orders-login:')
+  })
+
+  test('a 403 on anything else the pass asks ends it Failed, naming what was asked: a list it reads, a write that is not of a rendered object', async () => {
+    // in the order the pass comes to them, so that each case still finds its write to be made
+    for (const [on, asked] of [['POST /api/v1/namespaces/peat/secrets', 'make the keys'], ['PATCH /api/v1/namespaces/peat/configmaps/peat-placements', 'keep the placements'], [`GET /apis/peat.zabaca.com/v1alpha1/databases`, 'list the Databases']] as const) {
+      k.forced.clear()
+      k.forced.set(on, refused('User "operator" cannot create resource "things"'))
+      k.put(platform())
+      const r = await reconcile(k)
+      expect(r.phase, asked).toBe('Failed')
+      expect(statusOf().message, asked).toContain(`${asked}: the API server refused the operator`)
+      expect(statusOf().message, asked).toContain('install file')
+      expect(r.refused.at(-1), asked).toStartWith(`${asked}:`)
+    }
+  })
+
+  test('any other answer that stops a pass still throws, and writes no Failed', async () => {
+    k.put(platform())
+    k.forced.set('POST /api/v1/namespaces/peat/secrets', { status: 500, json: { message: 'etcd is away' } })
+    await expect(reconcile(k)).rejects.toThrow('make the keys: 500')
+    expect(statusOf().phase).not.toBe('Failed')
   })
 })
 

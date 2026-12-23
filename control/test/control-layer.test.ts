@@ -6306,19 +6306,64 @@ describe('the retirement gate reads the cluster', () => {
 
 describe('the pod of a retired safekeeper left on a machine that does not answer', () => {
   const NS = 'peat'
-  const long = new Date(Date.now() - 120_000).toISOString()
-  const pod = (id: number, deletionTimestamp?: string) => ({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `safekeeper-w${id}-0`, namespace: NS, labels: { app: 'safekeeper', 'node-id': String(id) }, ...(deletionTimestamp ? { deletionTimestamp } : {}) }, spec: { nodeName: 'm' } })
-  const listed = [{ id: 1, scheduling_policy: 'Active' }, { id: 2, scheduling_policy: 'Decomissioned' }, { id: 3, scheduling_policy: 'Active' }]
+  const long = () => new Date(Date.now() - 120_000).toISOString()
+  /** A safekeeper's pod as the StatefulSet's controller makes it: owned by the StatefulSet of that UID. */
+  const pod = (id: number, o: { owner?: string | null; deleting?: string; uid?: string } = {}) => ({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `safekeeper-w${id}-0`, namespace: NS, uid: o.uid ?? `pod-${id}`, labels: { app: 'safekeeper', 'node-id': String(id) },
+    ...(o.owner === null ? {} : { ownerReferences: [{ apiVersion: 'apps/v1', kind: 'StatefulSet', name: `safekeeper-w${id}`, uid: o.owner ?? `sts-${id}`, controller: true, blockOwnerDeletion: true }] }), ...(o.deleting ? { deletionTimestamp: o.deleting } : {}) }, spec: { nodeName: 'm' } })
+  const sts = (id: number, uid = `sts-${id}`) => ({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${id}`, namespace: NS, uid }, spec: {} })
+  const member = (id: number, scheduling_policy = 'Active') => ({ id, scheduling_policy })
+  const sweep = async (k: FakeKube, list: object[], request: FakeKube['request'] = (m, path, body) => k.request(m, path, body)) =>
+    (await import('../src/control/safekeepers')).removeLeftoverPods(list, request)
+  const left = (k: FakeKube) => k.all('pods').map((p) => p.metadata.name).sort()
+  const names = (...ids: number[]) => ids.map((id) => `safekeeper-w${id}-0`)
 
   test('its object is removed once overdue, so that the disruption budget can count; no other pod is', async () => {
-    const { removeLeftoverPods } = await import('../src/control/safekeepers')
     const k = new FakeKube()
-    // 2: retired, its StatefulSet gone. 4: never registered, its StatefulSet gone. 1: a member. 3: a member whose StatefulSet a person removed. 5: retired, but not yet overdue.
-    // 6: retired, its StatefulSet still there. 7: retired, not being deleted.
-    for (const p of [pod(1, long), pod(2, long), pod(3, long), pod(4, long), pod(5, new Date().toISOString()), pod(6, long), pod(7)]) k.put(p)
-    for (const id of [1, 6]) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${id}`, namespace: NS }, spec: {} })
-    await removeLeftoverPods(listed, (m, path, body) => k.request(m, path, body))
-    expect(k.all('pods').map((p) => p.metadata.name).sort()).toEqual([1, 3, 5, 6, 7].map((id) => `safekeeper-w${id}-0`))
+    // 2: retired, its StatefulSet gone. 4: never registered, its StatefulSet gone. 5: retired, but not yet overdue. 6: retired, its own StatefulSet still there. 7: retired, not being deleted.
+    for (const p of [pod(2, { deleting: long() }), pod(4, { deleting: long() }), pod(5, { deleting: new Date().toISOString() }), pod(6, { deleting: long() }), pod(7)]) k.put(p)
+    k.put(sts(6))
+    await sweep(k, [member(2, 'Decomissioned'), member(5, 'Decomissioned'), member(6, 'Decomissioned'), member(7, 'Decomissioned')])
+    expect(left(k)).toEqual(names(5, 6, 7))
+  })
+
+  test('a replacement tried again takes the id and name of the attempt before: that attempt\'s pod, owned by the StatefulSet that was, is removed', async () => {
+    const k = new FakeKube()
+    k.put(pod(4, { owner: 'sts-first', deleting: long() }))
+    k.put(sts(4, 'sts-second'))
+    await sweep(k, [member(1), member(2), member(3)])
+    expect(left(k)).toEqual([])
+  })
+
+  test('a member that is healthy, activating or cut off is never touched', async () => {
+    const k = new FakeKube()
+    // 1: healthy. 2: activating, a member by the controller's list, cut off and evicted, its StatefulSet made again: the list alone keeps it. 3: cut off and evicted, its StatefulSet gone
+    // (a person removed it): the list alone. 4: paused, the same. 5: a new member, not listed yet, running. 6: the same, its pod being restarted under its own StatefulSet. 7: a new
+    // member not listed yet, its pod saying no owner while a StatefulSet of the name is there. 8: a pod orphaned and running, its StatefulSet made again.
+    for (const p of [pod(1), pod(2, { owner: 'sts-old', deleting: long() }), pod(3, { deleting: long() }), pod(4, { deleting: long() }), pod(5), pod(6, { deleting: long() }), pod(7, { owner: null, deleting: long() }), pod(8, { owner: 'sts-old' })]) k.put(p)
+    for (const id of [1, 2, 5, 6, 7, 8]) k.put(sts(id))
+    await sweep(k, [member(1), member(2, 'Activating'), member(3), member(4, 'Pause')])
+    expect(left(k)).toEqual(names(1, 2, 3, 4, 5, 6, 7, 8))
+    expect(k.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
+  })
+
+  test('a StatefulSet that cannot be read decides nothing', async () => {
+    const k = new FakeKube()
+    k.put(pod(4, { deleting: long() }))
+    for (const status of [403, 500]) {
+      k.forced.set(`GET /apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w4`, { status, json: {} })
+      await sweep(k, [])
+      expect(left(k)).toEqual(names(4))
+    }
+  })
+
+  test('the delete is of the very pod that was read: one made again under the name meanwhile stays', async () => {
+    const k = new FakeKube()
+    k.put(pod(4, { deleting: long() }))
+    await sweep(k, [], (m, path, body) => {
+      if (m === 'DELETE') k.put(pod(4, { uid: 'pod-4-again' }))
+      return k.request(m, path, body)
+    })
+    expect(k.get('v1', 'pods', NS, 'safekeeper-w4-0')?.metadata.uid).toBe('pod-4-again')
   })
 
   test('the control layer looks for one at each safekeeper pass', () => {
