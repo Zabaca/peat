@@ -67,6 +67,35 @@ stopped, but when the link returns its kubelet ends every pod that was removed a
 and are made again on another, and the pieces pinned to a machine keep the 300 seconds Kubernetes gives every pod. `unlimited` on several machines is
 allowed, and then only the control layer's own replacement of a machine it declares dead moves the computes and the pieces that are made again.
 
+## Draining a machine
+
+Peat's pieces have disruption budgets (`PodDisruptionBudget`), so that two drains at once, or an autoscaler removing two machines, cannot
+take what the platform needs. `kubectl drain` waits at a pod whose budget refuses it, and goes on by itself once it may:
+
+| Pods | A drain may take | Budget |
+|---|---|---|
+| The safekeepers (3 or 5) | one at a time: a write needs most of them | `safekeeper`, in the platform namespace |
+| The pageservers (2 or more) | one at a time: the other serves the page reads | `pageserver` |
+| The control layer (`control.replicas` 2 or more) | one at a time | `peat-control` |
+| The gateways (`gateways.count` 2 or more) | one at a time | `peat-gateway`, in the gateways' namespace |
+| Each awake database's compute | after it has rolled to another machine ([Drains](rollover.md#drains)) | `compute-<database>` |
+
+A pod that is not Ready may always be evicted. A safekeeper and a pageserver keep their data on their machine, so an evicted one waits,
+`Pending`, until that machine is uncordoned: drain one machine, do the work, uncordon it, then drain the next. A single pageserver,
+gateway or control pod has no budget, and a one-machine platform (`spread: none`) has none of the first four: a pod evicted there could
+not be placed again while the machine is cordoned, so the next eviction would be refused for as long as the drain lasted. The platform's
+own restarts and replacements (an upgrade, a change of settings, a lost safekeeper replaced) delete pods, which no budget is asked about.
+
+**A drain that does not go on** is waiting for a pod that is away. Bring it back, or say that it is not coming:
+
+- **A machine is down:** its safekeeper, pageserver or control pod counts as away. If the machine is gone for good, delete its Node
+  ([A machine is lost](troubleshooting.md#a-machine-is-lost)).
+- **A safekeeper's replacement is open**, or ended with timelines that could not be asked about or moved: no safekeeper is evicted until
+  the old member is closed or decommissioned.
+- **More control pods or gateways are asked for than can be placed:** lower `control.replicas` or `gateways.count`.
+
+Each pod may be under one budget only: with a budget of your own over these pods, the API server refuses every eviction of them.
+
 ## The control layer on machines of its own
 
 By default the two control layer pods run on two of the platform's machines, and one of them acts. That is the machines a drain, a

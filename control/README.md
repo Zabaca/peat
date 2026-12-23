@@ -504,6 +504,21 @@ is then refused and left alone, the status says the record was made new, and the
 UIDs, or the objects removed so the operator makes them again). Once any piece runs, a changed release goes through the ordered steps,
 from the images the live pieces run when no release has been recorded yet.
 
+## Disruption budgets
+
+The operator renders them (`render.ts`, `budget`) for the safekeepers (one over every member's StatefulSet), the pageservers, the control
+layer and the gateways: `maxUnavailable: 1`, `unhealthyPodEvictionPolicy: AlwaysAllow`, none for a single pod and none with `spread: none`
+([the guide](../guide/how-it-works.md#draining-a-machine)). `maxUnavailable` counts from the replicas of the pods' controllers, so a
+safekeeper being replaced (four StatefulSets, one member away) lets none be evicted, which a `minAvailable` would not. The other side of
+it: the count fails while any pod under the budget has no controller. A replaced safekeeper on a machine that is switched off leaves such a
+pod (`Terminating`, its StatefulSet gone), so the control layer removes its object (`removeLeftoverPods`, `control/safekeepers.ts`).
+
+## A right the operator lacks
+
+A 403 on a disruption budget or a Job, and on any removal, is listed in the pass's `refused` and in the status with the API server's words,
+and the pass goes on. On anything else (a namespace, a network rule, a guard, an account or its rights, a Secret, a workload) the pass
+ends there with the Platform `Failed`: what is applied after it could run without it (`NOTHING_RESTS_ON`, `reconcile.ts`).
+
 ## Databases
 
 A database is a Database object, in any namespace; its name is unique across the platform. The control layer makes the storage behind
