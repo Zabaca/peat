@@ -359,6 +359,27 @@ describe('the review\'s faults, each played', () => {
     expect(statusOf().upgrade.lastCheck.message).toContain('node 2 scheduling')
     unsettled = []
   })
+  test('a pod delete the operator is refused ends the pass Failed, naming it, and the upgrade goes on once the right is there', async () => {
+    k.forced.set('DELETE /api/v1/namespaces/peat/pods/pageserver-w1-0', { status: 403, json: { message: 'pods is forbidden: User "operator" cannot delete resource "pods"' } })
+    respec('release-b')
+    for (let i = 0; i < 40 && statusOf().phase !== 'Failed'; i++) await pass()
+    expect(statusOf().message).toContain('delete the pod of pageserver-w1: the API server refused the operator')
+    expect(statusOf().upgrade).toMatchObject({ step: 'pageserver-w1', phase: 'restarting' })
+    k.forced.clear()
+    for (let i = 0; i < 80 && statusOf().phase !== 'Ready'; i++) await pass()
+    expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-b' })
+  })
+  test('a safekeeper list the operator is refused starts no upgrade that would leave the safekeepers out', async () => {
+    const request = k.request.bind(k)
+    // only the first read of the list is refused: the pass must stop on it, whatever a later read of the same list would answer
+    let seen = 0
+    k.request = async (m: string, path: string, body?: unknown, ct?: string) => (m === 'GET' && path.includes('/statefulsets?labelSelector=peat-sk') && ++seen === 1 ? { status: 403, json: { message: 'cannot list resource "statefulsets"' } } : request(m, path, body, ct))
+    respec('release-b')
+    await pass()
+    expect(statusOf().phase).toBe('Failed')
+    expect(statusOf().upgrade).toBeUndefined()
+    expect(image('deployments', 'peat', 'storage-controller')).toBe('ghcr.io/zabaca/peat/storage:release-a')
+  })
   test('a pod is deleted for a restart only once its template carries the new image', async () => {
     respec('release-b')
     for (let i = 0; i < 30 && !(statusOf().upgrade?.step === 'pageserver-w1' && statusOf().upgrade?.phase === 'restarting'); i++) await pass()

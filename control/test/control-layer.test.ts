@@ -4760,7 +4760,8 @@ describe('a reset to the parent and a restore in place', () => {
 })
 
 describe('the machines probed with the platform\'s: witnesses', () => {
-  // The machines answer on 10250 of 127.0.0.1 (a listener here) or fail (127.0.0.2, where nothing listens). The nodes are read once in ten seconds,
+  // The machines answer on the kubelet's port of 127.0.0.1 (a listener here) or fail (127.0.0.2, where nothing listens). The listener takes a free port and the probe of 10250 is turned to it, so that two runs
+  // on one machine do not meet. The nodes are read once in ten seconds,
   // so one set of machines runs the whole test and a witness is made to fail by its address in the state the program keeps.
   const UP = '127.0.0.1', DOWN = '127.0.0.2'
   const nodeOf = (name: string, ip: string, labelled: boolean) => ({ apiVersion: 'v1', kind: 'Node', metadata: { name, labels: labelled ? { 'example.com/pool': 'db' } : {} }, spec: {}, status: { addresses: [{ type: 'InternalIP', address: ip }] } })
@@ -4768,7 +4769,10 @@ describe('the machines probed with the platform\'s: witnesses', () => {
   const lines: string[] = []
   const rounds = async (n: number) => { const log = console.log; console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')) }; try { for (let i = 0; i < n; i++) await watch.probeNodes() } finally { console.log = log } }
   test('the keeper\'s machine and the controller\'s are read by name and counted, never declared dead and never tainted; a platform machine is, once two machines and two witnesses weigh it', async () => {
-    const listener = Bun.listen({ hostname: UP, port: 10250, socket: { open() {}, data() {}, close() {}, error() {} } })
+    const listener = Bun.listen({ hostname: UP, port: 0, socket: { open() {}, data() {}, close() {}, error() {} } })
+    const spec = await import('../src/storage-spec')
+    const real = { ...spec }
+    mock.module('../src/storage-spec', () => ({ ...real, tcpUp: (host: string, port: number, ms: number) => real.tcpUp(host, port === 10250 ? listener.port : port, ms) }))
     try {
       const config = await import('../src/control/config')
       expect(config.WITNESS_MACHINES).toEqual(['outside-1', 'control-plane-1'])
@@ -4802,7 +4806,7 @@ describe('the machines probed with the platform\'s: witnesses', () => {
       expect(lines.filter((l) => l.includes('witness control-plane-1') && l.includes('does not answer'))).toHaveLength(1)
       expect(lines.filter((l) => l.includes('witness outside-1'))).toEqual([])
       expect(patches().filter((c) => c.includes('outside-1') || c.includes('control-plane-1'))).toEqual([])
-    } finally { listener.stop(true); for (const n of [...watch.nodeStates.keys()]) watch.nodeStates.delete(n); for (const n of [...watch.witnessStates.keys()]) watch.witnessStates.delete(n) }
+    } finally { mock.module('../src/storage-spec', () => real); listener.stop(true); for (const n of [...watch.nodeStates.keys()]) watch.nodeStates.delete(n); for (const n of [...watch.witnessStates.keys()]) watch.witnessStates.delete(n) }
   }, 30_000)
 })
 
