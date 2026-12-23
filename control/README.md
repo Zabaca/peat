@@ -689,6 +689,12 @@ is `guide/rollover.md`; this is how it keeps one writer.
   that it can be granted (and, with update and patch, to make the gateways' own budget).
 - **The start path** reads where the tenant is attached from the pageservers (`observedNode`: every node the controller names, asked at once; the intended node's answer is the answer when it serves, so a secondary's machine that is off is not waited for, and the others are waited for only when it does not; a node counts as serving only when the pageserver says the tenant is
   Active and attached), not the storage controller's intent, which differs while a storage migration is in flight.
+- **Gateway ports** (`src/route-ports.ts`, the one setting the control layer, the gateways and the operator share): every database, replica and branch has a port of its own behind the front door, from 15010
+  to 32767 (17,758 ports; a deleted database's stays taken while its data is held). The range ends below 32768, where the kernel's ephemeral range starts in a pod, so an outbound dial can never hold a
+  route's port: a change that widens the gateway pods' `ip_local_port_range` downward breaks that. A new one is the first free, so a port above 19998 is handed out only when every one below it is taken.
+  A gateway of an earlier release listens only up to 19999: an upgrade restarts the gateways before the control layer, so none is handed a port its gateway refuses, but going back to such a release leaves
+  the databases whose port is above 19999 unreachable until the platform is on the later release again (only a platform with more than 4,989 ports taken has any). `.status.routePorts` of the Platform and
+  the metrics `peat_control_route_ports_used` and `peat_control_route_ports_total` say how many are taken.
 - **Drills** may inject a fault into a rollover of their own database: the control layer's own environment variable `ROLLOVER_DRILL_FAULT` (`<database>=<fault>`, set on its Deployment by the drills'
   guard and put back by its undo log; `standby-stuck`, `promote`, `crash-preparing`, `crash-after-terminate`), honoured only for a database named `drill*`. Nothing in a Database object turns a fault on.
 

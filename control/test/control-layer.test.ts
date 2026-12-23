@@ -6277,3 +6277,15 @@ describe('the retirement gate reads the cluster', () => {
     expect((await gate(4, cluster({ maps: { 'sk-nodegone-4': { data: {} } } }))).allow).toBe(false)
   })
 })
+
+describe('the gateway ports taken, on /metrics', () => {
+  test('the claims and the records, each port once, of the whole range', async () => {
+    const { routePortUsage } = await import('../src/control/gateway-view')
+    ;(await import('../src/control/db-records')).forgetDbs()
+    api = new FakeKube()
+    const claim = (port: number) => api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `port-${port}`, namespace: 'peat', labels: { 'peat-port': 'true' } }, data: { owner: 'x', timeline: 'b'.repeat(32) } })
+    claim(15010); claim(20000)
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'peat-db' }, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, record: { mode: 'primary', root: true, port: 20000 } } })
+    expect(await routePortUsage()).toEqual(['peat_control_route_ports_used 2', 'peat_control_route_ports_total 17758'])
+  })
+})

@@ -111,6 +111,18 @@ describe('a first install from one Platform', () => {
     expect(statusOf()).toMatchObject({ phase: 'Ready', release: 'release-2026-12-01' })
     expect((statusOf().pieces as any[]).length).toBe(2 + 2 + 2 + 3) // the controller and broker, two pageservers, the control layer and gateways, three safekeepers
   })
+
+  test('the status says how many gateway ports are taken out of the range: the claims and the records, each port once', async () => {
+    k.put(platform())
+    await reconcile(k)
+    expect(statusOf().routePorts).toEqual({ used: 0, total: 17758 })
+    const claim = (port: number) => k.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `port-${port}`, namespace: 'peat', labels: { 'peat-port': 'true' } }, data: { owner: 'x', timeline: 'b'.repeat(32) } })
+    claim(15010); claim(15011)
+    // one claimed and recorded, and one recorded before claims: counted once each
+    for (const [name, port] of [['orders', 15011], ['old', 15012]] as const) k.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: 'shop' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, record: { mode: 'primary', root: true, parent: '', port } } })
+    await reconcile(k)
+    expect(statusOf().routePorts).toEqual({ used: 3, total: 17758 })
+  })
 })
 
 describe('the status says Ready only while every piece is serving', () => {
