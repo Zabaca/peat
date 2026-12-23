@@ -124,7 +124,7 @@ const describe = (o: any): string => {
     `${o.metadata.namespace}/${o.metadata.name}: ${s.phase ?? 'Creating'}${s.awake ? ', awake' : ''}${s.pgVersion ? `, Postgres ${s.pgVersion}` : ''}`,
     ...(s.host ? [`  connect to ${s.host}:${s.port ?? 5432}`] : []),
     ...(s.serviceHost && s.serviceHost !== s.host ? [`  inside the cluster: ${s.serviceHost}:${s.port ?? 5432}`] : []),
-    ...(s.loginSecret ? [`  login: Secret ${s.loginSecret}; authority's certificate: ConfigMap ${s.caConfigMap ?? 'peat-ca'} (sslmode=verify-full)`] : []),
+    ...(s.loginSecret ? [`  login: Secret ${s.loginSecret}${s.caConfigMap ? `; authority's certificate: ConfigMap ${s.caConfigMap} (sslmode=verify-full)` : ''}`] : []),
     ...(o.spec?.parent ? [`  made from ${o.spec.parent}${o.spec.at ? ` at ${o.spec.at}` : ''}`] : []),
     ...(o.spec?.replicaOf ? [`  a replica of ${o.spec.replicaOf}`] : []),
     ...(s.message ? [`  ${s.message}`] : []),
@@ -377,7 +377,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
         // the ConfigMap a database's status names, in its namespace; with no database, the platform's name for it in this namespace
         const o = a ? await find(checkName(a)) : null
         const inNs = o?.metadata.namespace ?? here, name = o?.status?.caConfigMap ?? 'peat-ca'
-        if (o && !o.status?.caConfigMap) throw new Refused(`${a}'s status names no authority's certificate: ${o.status?.message ?? 'it is being made, or the platform publishes none (an issuer named without keys.caSecret)'}`)
+        if (o && !o.status?.caConfigMap) throw new Refused(`${a}'s status names no authority's certificate: ${o.status?.message ?? 'it is being made, the platform publishes none (an issuer named without keys.caSecret), or a ConfigMap peat-ca not of its making is there'}`)
         const r = await k.request('GET', `/api/v1/namespaces/${inNs}/configmaps/${name}`)
         if (r.status === 404) throw new Refused(`no authority's certificate ${name} in ${inNs}: it is published in each namespace that holds a database`)
         out.line(String(ok(r, `read ${name}`).json.data?.['ca.crt'] ?? '').trimEnd())

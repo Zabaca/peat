@@ -136,6 +136,12 @@ export function ok(r: Answer, what: string, also: number[] = []): Answer {
   return r
 }
 
+/** A refusal (403) becomes the error `ok` would make of it, so that it is said; any other answer is the caller's to judge (a read or a delete that otherwise only waits). */
+export function notRefused(r: Answer, what: string): Answer {
+  if (r.status === 403) throw new KubeError(what, r)
+  return r
+}
+
 /** The API path of an object or of its collection, from its apiVersion and kind (the plural is the kind's, lower-cased, as for every kind here). */
 const PLURALS: Record<string, string> = { NetworkPolicy: 'networkpolicies', ValidatingAdmissionPolicy: 'validatingadmissionpolicies', ValidatingAdmissionPolicyBinding: 'validatingadmissionpolicybindings', Ingress: 'ingresses' }
 export const pluralOf = (kind: string): string => PLURALS[kind] ?? `${kind.toLowerCase()}s`
