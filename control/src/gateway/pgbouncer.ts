@@ -9,10 +9,10 @@
 //     control/pooling.ts). The client is then checked against that, and the pooler logs in to the compute as the client with the proof the client sent (SCRAM passthrough). No file holds the
 //     passwords of the databases' own users; the pooler's passwords (one for each database) are in a file only this program reads. The lookup is asked at every login, on purpose: it takes about a
 //     quarter of what a login costs the gateway, and a verifier kept here would let an old password go on logging in until something copied the change.
-//   - **What limits it** is the gateway program's one JavaScript thread, not PgBouncer. That thread passes a pooled message on three times (the client's bytes to the TLS server on the loopback,
-//     that server to the pooler, the pooler to the database's listener) where a direct one is passed once. In the lab, when the thread was full PgBouncer used about half a core, so a second
-//     PgBouncer process would add nothing; a login took the thread about 1 ms. Load-test logins with several client processes: one `pgbench -C` process makes only a few hundred a second at most,
-//     against plain Postgres too, which reads as a limit of the pooler.
+//   - **What was measured.** A pooled message passes the gateway program's one JavaScript thread three times (the client's bytes to the TLS server on the loopback, that server to the pooler, the
+//     pooler to the database's listener) where a direct one passes once. In the lab that thread used 0.67 to 0.99 of a core for pooled statements, and why throughput stops rising while it
+//     still has room is not known; PgBouncer itself used at most half a core, so a second PgBouncer process would add nothing there. A new pooled login took the thread 0.5 to 1 ms. Load-test logins with several
+//     client processes: one `pgbench -C` process makes only a few hundred a second at most, against plain Postgres too, which reads as a limit of the client, not the pooler.
 //   - **A rollover** pauses one database (`pause`): new transactions wait, running ones finish, and those still running when the wait is over are ended. `resume` lets them go on.
 //   - **Sleep.** The pooler closes a database's idle server connections after a minute, so a database whose clients are quiet has no session at its listener and sleeps at its idle time;
 //     the next query of a pooled client opens a connection, which wakes it.

@@ -95,8 +95,8 @@ the direct name for a tool that needs the rest (a migration tool that takes a lo
 (`certificates.issuer`), `keys.caSecret` gives the issuer's certificate; each pooled name's certificate is then asked of the same issuer, as a database's own is. A [replica](replicas.md) has no pooled address, and a database with `spec.pooled: false` has none (see [upgrading](upgrading.md) for what the pooled address writes into a database, and what a platform with it off or a database kept out of it does not).
 
 **What it costs the gateway.** A direct connection is only passed through; for a pooled one the gateway also ends the client's encryption and takes each message to the pooler and back. In the lab a pooled
-statement took the gateway's one thread about two to two and a half times as long as a direct one, so where that thread is the limit the pooled address does about half the statements a second, or fewer. A new pooled
-login took it about 1 ms: on the order of a thousand a second for each gateway, over all its databases together.
+statement took the gateway's one thread about two to two and a half times as long as a direct one, so where that thread is the limit the pooled address does about two-fifths to a half the statements a second.
+A new pooled login took it 0.5 to 1 ms, on a shared arm64 machine; amd64 was not measured. That is about a thousand such logins a second for one gateway in the lab, over all its databases together.
 
 A database cannot be made with a name that ends in `-pooled` (that is the pooled address of the database before it) or is `pgbouncer` (the pooler's console). A database made before that rule keeps its name and its
 direct address; it has no pooled address, and a database whose pooled name it has as its own name has none either.
@@ -107,8 +107,7 @@ pooler itself holds open to it (an idle pooled client holds none), not as a sess
 
 **How a pooled login works, and what a gateway that is taken over would gain.** The pooler does not hold the databases' passwords. When a client logs in, it asks the database for the stored SCRAM verifier of that user
 (a function the control layer makes in each database, `peat_pool.lookup`, and a user of the pooler's own in that database, `peat_pool_<database>`, whose password is that database's alone and is sent to the database only as
-a verifier), checks the client against it, and logs in to the database as the client with the proof the client sent. It asks again at every login, so a password that is changed, and a role that is made, dropped or set
-`NOLOGIN`, count at the next login. Nothing is written to a database for a client that has not logged in. A gateway
+a verifier), checks the client against it, and logs in to the database as the client with the proof the client sent. Nothing is written to a database for a client that has not logged in. A gateway
 that an attacker took over would hold, while its pooler runs: the keys the logins of its pooled clients proved (which log in to those clients' databases as them, until the client's password is changed), the pooler's
 password for every database (see below), the key of the control layer's pause calls, and the certificates for the pooled names (which make a pooled name look genuine to a client that does not check it). The gateway
 already passes every direct connection through, and holds no database's password, no authority key and no storage credential. Use `sslmode=verify-full` with the platform's authority on both addresses, so that a
