@@ -96,6 +96,10 @@ by a connection are not safe on it, as with any PgBouncer in transaction mode. P
 the direct name for a tool that needs the rest (a migration tool that takes a lock for its whole run, `pg_dump`, logical replication). The pooled address is offered when `gateways.pooler.enabled` is not `false` and, on a platform whose certificates come from an issuer
 (`certificates.issuer`), `keys.caSecret` gives the issuer's certificate; each pooled name's certificate is then asked of the same issuer, as a database's own is. A [replica](replicas.md) has no pooled address, and a database with `spec.pooled: false` has none (see [upgrading](upgrading.md) for what the pooled address writes into a database, and what a platform with it off or a database kept out of it does not).
 
+**What it costs the gateway.** A direct connection is only passed through; for a pooled one the gateway also ends the client's encryption and takes each message to the pooler and back. In the lab a pooled
+statement took the gateway's one thread about two to two and a half times as long as a direct one, so where that thread is the limit the pooled address does about two-fifths to a half the statements a second.
+A new pooled login took it 0.5 to 1 ms, on a shared arm64 machine; amd64 was not measured. That is about a thousand such logins a second for one gateway in the lab, over all its databases together.
+
 A database cannot be made with a name that ends in `-pooled` (that is the pooled address of the database before it) or is `pgbouncer` (the pooler's console). A database made before that rule keeps its name and its
 direct address; it has no pooled address, and a database whose pooled name it has as its own name has none either.
 

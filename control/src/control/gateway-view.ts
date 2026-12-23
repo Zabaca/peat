@@ -54,9 +54,9 @@ export async function clusters(): Promise<any[]> {
     const deps = new Map((ok(await kube('GET', `/apis/apps/v1/namespaces/${CNS}/deployments?labelSelector=peat-compute-deploy`), 'list deployments').json.items as any[]).map((x) => [x.metadata.labels.compute as string, x.spec.replicas as number]))
     const objects = new Map((await recordObjects()).map((o) => [String(o.metadata.name), o]))
     // each row is handed its own database's pods: going through every pod for every database is the square of the number awake
-    const podsOf = new Map<string, any[]>()
-    for (const p of pods) { const of = String(p.metadata.labels?.compute); const had = podsOf.get(of); if (had) had.push(p); else podsOf.set(of, [p]) }
-    return dbs.map((d) => clusterRow(d, podsOf.get(d.name) ?? [], deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover))
+    const byCompute = new Map<string, any[]>()
+    for (const p of pods) { const of = String(p.metadata.labels?.compute); const had = byCompute.get(of); if (had) had.push(p); else byCompute.set(of, [p]) }
+    return dbs.map((d) => clusterRow(d, byCompute.get(d.name) ?? [], deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover))
   })()
   clustersCache = { at: Date.now(), rows }
   rows.catch(() => { if (clustersCache?.rows === rows) clustersCache = undefined })

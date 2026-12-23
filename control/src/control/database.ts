@@ -139,12 +139,15 @@ export async function recordStep(d: Db, size: StartPlan, carryHeld = false): Pro
 }
 /** A start refused because the database is closed (its object, read past every cache, says so). */
 export class ClosedDb extends Error {}
+/** A start refused because there is no such database any more (the same read): what was held of it a moment ago makes nothing. */
+export class GoneDb extends Error {}
 /** A start refused because the record it was handed names a timeline the database has left since it was read (a reset, a restore in place, a recovery under its name): the caller reads again. */
 export class StaleDb extends Error {}
 /**
  * Make the database's compute exist: the spec Secret current, the Service, and the Deployment at one replica (made if it is not there).
- * Returns the pod's name when a pod already exists, else the Deployment's. A closed database is refused, except for the platform's own
- * one-off start (`evenClosed`: a safekeeper replacement's first start of a timeline never written, which no client reaches).
+ * Returns the pod's name when a pod already exists, else the Deployment's. A closed database is refused, and one that is deleted, except for the
+ * platform's own starts (`evenClosed`: a move's copy and its target, which has no Database, a reset's or a restore's, and a safekeeper
+ * replacement's first start of a timeline never written).
  */
 export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarget?: boolean; maxStep?: number } = {}): Promise<string> {
   // a stop under way (its door, stopThroughDoor) runs to its end first, so the start makes a fresh compute, never takes the one that is ending
@@ -157,6 +160,7 @@ export async function startCompute(d: Db, opts: { evenClosed?: boolean; moveTarg
   const dep = await kube('GET', depPath(d.name))
   if (existing && dep.status === 200 && dep.json.spec.replicas === 1) return existing.metadata.name
   const fresh = opts.evenClosed ? null : await freshDb(d)
+  if (!opts.evenClosed && !fresh) throw new GoneDb(`${d.name} is deleted: nothing is started for it`)
   if (fresh?.closed) throw new ClosedDb(`${d.name} is closed: it is opened before anything connects`)
   // the same read says whether the record handed here is still the database's: a compute is never made for a timeline the database has left
   if (fresh && fresh.timeline !== d.timeline) throw new StaleDb(`${d.name} was read before its timeline changed (${d.timeline}, now ${fresh.timeline}): it is read again and started on the one it names now`)
