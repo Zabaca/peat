@@ -79,7 +79,7 @@ export function installManifests(image: string, ns: InstallNamespaces = DEFAULT_
         // an event on a Database (the control layer's, when a rollover fails or stops): held so that it can be given
         { apiGroups: [''], resources: ['events'], verbs: ['create'] },
         // a disruption budget on each awake compute, so that a drain waits for its rollover (the control layer's grant, held so it can be given); an event on the Platform, when every automatic rollover stops.
-        // And the gateways' own budget, which the operator makes by server-side apply (so it also patches and updates).
+        // And the budgets the operator makes itself (safekeepers, pageservers, control layer, gateways) by server-side apply (so it also patches and updates).
         { apiGroups: ['policy'], resources: ['poddisruptionbudgets'], verbs: ['get', 'list', 'create', 'update', 'patch', 'delete'] },
         { apiGroups: ['apps'], resources: ['deployments', 'statefulsets'], verbs: ALL },
         { apiGroups: ['batch'], resources: ['jobs'], verbs: ALL },

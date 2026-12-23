@@ -126,9 +126,13 @@ export function fromKubeconfig(opts: { path?: string; context?: string; namespac
   })
 }
 
+/** An answer that was not a success, as an error: what was asked, and the answer itself. */
+export class KubeError extends Error {
+  constructor(readonly what: string, readonly answer: Answer) { super(`${what}: ${answer.status} ${answer.json?.message ?? JSON.stringify(answer.json).slice(0, 300)}`) }
+}
 /** An answer that is not a success becomes an error naming what was asked, unless its status is one of `also`. */
 export function ok(r: Answer, what: string, also: number[] = []): Answer {
-  if (r.status >= 300 && !also.includes(r.status)) throw new Error(`${what}: ${r.status} ${r.json?.message ?? JSON.stringify(r.json).slice(0, 300)}`)
+  if (r.status >= 300 && !also.includes(r.status)) throw new KubeError(what, r)
   return r
 }
 
