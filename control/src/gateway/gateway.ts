@@ -193,10 +193,10 @@ export interface Options {
   /** How long the second side of a pair is given to finish once the first has gone, before it is cut (default 5 s). */
   closeGraceMs?: number
   /**
-   * How long a database is given to close first once its caller has gone, before the gateway ends its side (default 1 s; never past `closeGraceMs`). The end of a TCP connection that sends the
-   * first FIN keeps it in TIME_WAIT for a minute, and on the gateway's side that holds one of its local ports toward that database: at a few hundred new connections a second to one compute
-   * the ports ran out and every dial of the gateway slowed. A server that was sent Terminate closes by itself at once, and the TIME_WAIT is then in its pod. One that was not (a caller that
-   * was killed) hears of it after this long.
+   * How long a database is given to close first once its caller has gone, before the gateway ends its side (default 100 ms; never past `closeGraceMs`). The end of a TCP connection that sends
+   * the first FIN can keep it in TIME_WAIT for a minute, and on the gateway's side that holds one of its local ports toward that database. A server that was sent Terminate closes by itself
+   * within milliseconds, so the close is its own. **Keep it short:** a database whose caller was killed, with no Terminate, hears of it only after this long, and its backend holds a
+   * connection slot until then (at 1 s, a few hundred such callers a second filled a compute's 100 slots).
    */
   computeCloseMs?: number
   /**
@@ -253,7 +253,7 @@ const ANSWER_MS = 125_000
 /** How long a side that is closing is given to finish what it was sent. */
 const CLOSE_GRACE_MS = 5_000
 /** How long a database whose caller has gone is given to close its connection first (`computeCloseMs`). */
-const COMPUTE_CLOSE_MS = 1_000
+const COMPUTE_CLOSE_MS = 100
 /**
  * How long a connection is idle before the kernel starts asking its peer whether it is there (TCP keepalive). A peer that vanishes without a word (a deleted pod sends no FIN and no
  * reset, and a connection the node forgot is answered by nothing) leaves a socket nobody reads or writes, which never learns of it; the probes do, and Bun then reports an error and

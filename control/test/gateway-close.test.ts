@@ -106,7 +106,8 @@ describe('a caller that goes leaves the database to close first', () => {
   test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('after many callers have come and gone, the TIME_WAIT sockets are the database\'s: the gateway holds no local port toward it', async () => {
     const CALLERS = 40
     const toldFirst: boolean[] = []
-    const { client, dbPort, dialled } = await database(polite(toldFirst))
+    // the stand-in takes 90 ms to close, so the wait is given room for a loaded machine
+    const { client, dbPort, dialled } = await database(polite(toldFirst), { computeCloseMs: 2000 })
     await Promise.all(
       Array.from({ length: CALLERS }, async () => {
         const c = client()
@@ -147,6 +148,22 @@ describe('a caller that goes leaves the database to close first', () => {
     await until(() => told !== undefined && gone(dialled), 2000)
     expect(told! - left).toBeGreaterThanOrEqual(350)
     expect(told! - left).toBeLessThan(1500)
+  })
+
+  test('the wait is short unless set: a dead caller\'s backend holds a connection slot until the database is told', async () => {
+    let told: number | undefined
+    const { client } = await database((socket) => {
+      socket.on('data', (d) => socket.write(d))
+      socket.on('end', () => (told = Date.now()))
+    })
+    const c = client()
+    c.write('q')
+    await c.hears(1)
+    const left = Date.now()
+    c.destroy()
+    await until(() => told !== undefined, 3000)
+    expect(told! - left).toBeGreaterThanOrEqual(80)
+    expect(told! - left).toBeLessThan(500)
   })
 
   test('a database that never closes: told after `computeCloseMs`, and no socket is left within the grace limit', async () => {
