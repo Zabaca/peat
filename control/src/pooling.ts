@@ -26,7 +26,7 @@ export const mayBePooled = (database: string): boolean => !database.endsWith(POO
 export const poolerOffered = (s: { gateways: { pooler: { enabled: boolean } }; certificates: { issuer?: unknown }; keys: { caSecret?: string } }): boolean =>
   s.gateways.pooler.enabled && (!s.certificates.issuer || Boolean(s.keys.caSecret))
 
-/** The schema and function the pooler calls in each database to look a verifier up (made there by the control layer, in control/pooling.ts). */
+/** The schema and function the pooler calls in each database to look a verifier up (made there by the control layer, in control/lookup.ts). */
 export const POOLER_SCHEMA = 'peat_pool'
 export const POOLER_LOOKUP = `${POOLER_SCHEMA}.lookup`
 /** The user the pooler logs in to one database as: one for each, with a password of its own, so that what one database learns opens no other (a database name has no `_`, so the names differ). */

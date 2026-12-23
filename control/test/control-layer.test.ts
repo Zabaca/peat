@@ -5298,6 +5298,7 @@ describe('the acting control layer: the renew deadline and the label the Service
 describe('the pooled address, on the control layer\'s side', () => {
   const tenant = 'e'.repeat(32), timeline = 'f'.repeat(32)
   let pooling: typeof import('../src/control/pooling')
+  let lookup: typeof import('../src/control/lookup')
   let database: typeof import('../src/control/database')
   let pooledSuffix = ''
   let platformNs = ''
@@ -5306,6 +5307,7 @@ describe('the pooled address, on the control layer\'s side', () => {
   beforeEach(async () => {
     api = new FakeKube()
     pooling = await import('../src/control/pooling')
+    lookup = await import('../src/control/lookup')
     database = await import('../src/control/database')
     pooledSuffix = (await import('../src/pooling')).POOLED_SUFFIX
     platformNs = (await import('../src/control/config')).NS
@@ -5358,7 +5360,7 @@ describe('the pooled address, on the control layer\'s side', () => {
     // the salt is not a function of the password: a stored verifier does not let a guess be checked in one step against a salt known beforehand, and two databases with one password differ
     expect(compute.scram('hunter2')).not.toBe(compute.scram('hunter2'))
     expect(compute.scram('hunter2', 4096, salt)).toMatch(/^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]{24}\$[A-Za-z0-9+/=]{44}:[A-Za-z0-9+/=]{44}$/)
-    expect(pooling.scramMatches('hunter2', compute.scram('hunter2', 4096, salt))).toBe(true)
+    expect(lookup.scramMatches('hunter2', compute.scram('hunter2', 4096, salt))).toBe(true)
     // a login Secret without a salt is given one, once; the salt it holds is the one every later start uses
     api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: 'db-saltless-login', namespace: platformNs }, data: { password: Buffer.from('pw').toString('base64') } })
     const first = await compute.loginSalt('saltless')
@@ -5370,33 +5372,61 @@ describe('the pooled address, on the control layer\'s side', () => {
 
   test('a stored verifier is matched to its password, a real one from Postgres; another password or a verifier of another kind is not', () => {
     const real = 'SCRAM-SHA-256$4096:Ti7ytHdbRBSfTm0nAQiVCQ==$SvVlcKJSBwM8kAo0DW29U8yHsRbzwe63Nw8D4FfUnC8=:UODPuP9UzwcDkND0mRGjmiZ4+cyaoeivOy7ulUd4wqM='
-    expect(pooling.scramMatches('hunter2', real)).toBe(true)
-    expect(pooling.scramMatches('hunter3', real)).toBe(false)
-    expect(pooling.scramMatches('hunter2', 'md5abcdef')).toBe(false)
+    expect(lookup.scramMatches('hunter2', real)).toBe(true)
+    expect(lookup.scramMatches('hunter3', real)).toBe(false)
+    expect(lookup.scramMatches('hunter2', 'md5abcdef')).toBe(false)
   })
 
   test('the lookup the database\'s own login makes: a role of that database that can only log in and call one function, which reads one user\'s verifier and is callable by no one else; its password is sent as a verifier, never as itself', async () => {
     const { scram } = await import('../src/control/compute')
     const password = pooling.poolerPasswordOf('secret', 'orders')
     const verifier = scram(password)
-    const sql = pooling.lookupSql('peat_pool_orders', verifier).join(';\n')
+    const sql = lookup.lookupSql('peat_pool_orders', verifier).join(';\n')
     expect(sql).toContain(`create role peat_pool_orders login password '${verifier}'`)
     expect(sql).toContain(`alter role peat_pool_orders login password '${verifier}'`)
     expect(sql).not.toContain(password)
     expect(sql).toContain('security definer')
     expect(sql).toContain('revoke all on function peat_pool.lookup(text) from public')
     expect(sql).toContain('grant execute on function peat_pool.lookup(text) to peat_pool_orders')
-    expect(sql).toContain('where s.usename = u')
+    expect(sql).toContain('where s.usename operator(pg_catalog.=) u')
     expect(sql).not.toMatch(/superuser|createrole|createdb/i)
     // a plain password, or anything that is not a verifier, is never put into a statement
-    expect(() => pooling.lookupSql('peat_pool_orders', password)).toThrow()
-    expect(() => pooling.lookupSql('peat_pool_orders', "SCRAM-SHA-256$4096:x$y:z'; drop table t; --")).toThrow()
+    expect(() => lookup.lookupSql('peat_pool_orders', password)).toThrow()
+    expect(() => lookup.lookupSql('peat_pool_orders', "SCRAM-SHA-256$4096:x$y:z'; drop table t; --")).toThrow()
+  })
+
+  test('an upgrade refuses no one: a database whose function an earlier release wrote is served as it is, and the next sweep writes this release\'s', async () => {
+    const name = 'earlier'
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name, namespace: dbNs }, spec: {}, status: { tenant, timeline, pgVersion: 19, awake: true, createdAt: new Date().toISOString(), record: { mode: 'primary', root: true, parent: '', from: '', port: 15080 } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${name}-login`, namespace: platformNs }, data: { password: Buffer.from('pw').toString('base64') } })
+    const cns = (await import('../src/control/config')).CNS
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `compute-${name}-x`, namespace: cns, labels: { app: 'peat-compute', compute: name } }, spec: {}, status: { phase: 'Running', podIP: '192.0.2.20', conditions: [{ type: 'Ready', status: 'True' }] } })
+    await pooling.poolerLogin()
+    const master = Buffer.from(api.get('v1', 'secrets', platformNs, pooling.POOLER_SECRET).data.password, 'base64').toString()
+    const { scram } = await import('../src/control/compute')
+    const verifier = scram(pooling.poolerPasswordOf(master, name))
+    // in place of the connection to the database: the check answers with a function that is there, is not this release's, and whose role is right (the statements themselves run in test/lookup-postgres.test.ts)
+    const ran: string[] = []
+    const real = Bun.SQL
+    ;(Bun as any).SQL = class {
+      async unsafe(q: string) { ran.push(q); return q === lookup.checkSql('peat_pool_earlier') ? [{ functions: 1, current: 0, verifier }] : [] }
+      async close() {}
+    }
+    try {
+      expect(await pooling.readyForPooling(name)).toMatchObject({ ok: true, port: 15080 })
+      expect(ran.some((q) => q.startsWith('create or replace function'))).toBe(false)
+      await Promise.all(await pooling.makeLookups())
+      expect(ran.filter((q) => q.startsWith('create or replace function'))).toHaveLength(1)
+    } finally { (Bun as any).SQL = real }
   })
 
   test('nothing is written to a database for a client that has not logged in: the readying a pooled client waits for only reads, and the lookup is made by the sweep alone', () => {
     expect(pooling.readyForPooling.toString()).not.toContain('ensureLookup')
-    expect(pooling.readyForPooling.toString()).toContain('lookupCurrent')
-    expect(pooling.lookupCurrent.toString()).not.toContain('lookupSql')
+    expect(pooling.readyForPooling.toString()).toContain('readLookup')
+    expect(pooling.readyForPooling.toString()).not.toContain('writeLookup')
+    expect(pooling.readLookup.toString()).not.toContain('writeLookup')
+    expect(lookup.lookupState.toString()).not.toContain('lookupSql')
     expect(pooling.makeLookups.toString()).toContain('ensureLookup')
   })
 
@@ -5406,11 +5436,11 @@ describe('the pooled address, on the control layer\'s side', () => {
     expect(src.indexOf('set search_path = pg_catalog')).toBeLessThan(src.indexOf('set lock_timeout'))
     expect(src.indexOf('set search_path = pg_catalog')).toBeLessThan(src.indexOf('run(sql)'))
     // no `=` between names in the check: each is `operator(pg_catalog.=)`, and every function and relation is in pg_catalog
-    const sql = pooling.checkSql('peat_pool_orders')
+    const sql = lookup.checkSql('peat_pool_orders')
     expect(sql).not.toMatch(/[^(]\s=\s/)
     expect(sql).toContain('operator(pg_catalog.=)')
     expect(sql).not.toMatch(/(?<!pg_catalog\.)\bcount\(/)
-    expect(pooling.lookupSql('peat_pool_orders', 'SCRAM-SHA-256$4096:c2FsdA==$a2V5:a2V5')[0]).toContain('operator(pg_catalog.=)')
+    expect(lookup.lookupSql('peat_pool_orders', 'SCRAM-SHA-256$4096:c2FsdA==$a2V5:a2V5')[0]).toContain('operator(pg_catalog.=)')
     expect(pooling.LOOKUP_BUDGET_MS).toBeLessThanOrEqual(10_000)
     // a database\'s lookup is a task started and not waited for in the loop over the databases
     const sweep = pooling.makeLookups.toString()

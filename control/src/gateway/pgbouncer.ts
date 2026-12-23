@@ -6,7 +6,7 @@
 //     (`ensure`), by a reload that touches no connection.
 //   - **Logins.** The pooler logs in to a database as a user of that database's own (`peat_pool_<database>`, with a password of that database's own, which the control layer gives with the
 //     database) to run one lookup there: the database's own stored verifier of the user who is connecting (`peat_pool.lookup`, a function the control layer makes in each database, in
-//     control/pooling.ts). The client is then checked against that, and the pooler logs in to the compute as the client with the proof the client sent (SCRAM passthrough). No file holds the
+//     control/lookup.ts). The client is then checked against that, and the pooler logs in to the compute as the client with the proof the client sent (SCRAM passthrough). No file holds the
 //     passwords of the databases' own users; the pooler's passwords (one for each database) are in a file only this program reads.
 //   - **A rollover** pauses one database (`pause`): new transactions wait, running ones finish, and those still running when the wait is over are ended. `resume` lets them go on.
 //   - **Sleep.** The pooler closes a database's idle server connections after a minute, so a database whose clients are quiet has no session at its listener and sleeps at its idle time;
