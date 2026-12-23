@@ -193,6 +193,13 @@ export interface Options {
   /** How long the second side of a pair is given to finish once the first has gone, before it is cut (default 5 s). */
   closeGraceMs?: number
   /**
+   * How long a database is given to close first once its caller has gone, before the gateway ends its side (default 1 s; never past `closeGraceMs`). The end of a TCP connection that sends the
+   * first FIN keeps it in TIME_WAIT for a minute, and on the gateway's side that holds one of its local ports toward that database: at a few hundred new connections a second to one compute
+   * the ports ran out and every dial of the gateway slowed. A server that was sent Terminate closes by itself at once, and the TIME_WAIT is then in its pod. One that was not (a caller that
+   * was killed) hears of it after this long.
+   */
+  computeCloseMs?: number
+  /**
    * How long bytes waiting to be written **to the client** may go with none accepted, before the pair is ended (default 300 s). A client that drops off the network in the middle of a large
    * read is not found by keepalive (Linux sends no probe while data is queued) but only by TCP's retransmission limit, about 15 minutes, and the database is held awake that long. A
    * session with nothing waiting is never cut, and a reader that is slow but moving is not: each accepted byte starts the time again. **Bytes waiting toward the database are never
@@ -245,6 +252,8 @@ const ANSWER_MS = 125_000
 
 /** How long a side that is closing is given to finish what it was sent. */
 const CLOSE_GRACE_MS = 5_000
+/** How long a database whose caller has gone is given to close its connection first (`computeCloseMs`). */
+const COMPUTE_CLOSE_MS = 1_000
 /**
  * How long a connection is idle before the kernel starts asking its peer whether it is there (TCP keepalive). A peer that vanishes without a word (a deleted pod sends no FIN and no
  * reset, and a connection the node forgot is answered by nothing) leaves a socket nobody reads or writes, which never learns of it; the probes do, and Bun then reports an error and
@@ -549,6 +558,7 @@ export function createGateway(opts: Options) {
   const stoppedWaitMs = opts.stoppedWaitMs ?? 3_000
   const refreshMs = opts.refreshMs ?? 5_000
   const closeGraceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS
+  const computeCloseMs = Math.min(opts.computeCloseMs ?? COMPUTE_CLOSE_MS, closeGraceMs)
   const answerMs = opts.answerMs ?? ANSWER_MS
   const keepAliveMs = opts.keepAliveMs ?? KEEPALIVE_MS
   const stallMs = opts.stallMs ?? STALL_MS
@@ -1483,6 +1493,8 @@ export function createGateway(opts: Options) {
       gate.early = early
       gate.bytes = early.reduce((n, b) => n + b.length, 0)
     }
+    // what the database said after its caller had gone, read and dropped
+    let dropped = 0
     for (const chunk of hello ? pending.slice(0, 1) : pending) if (!upstream.write(chunk)) full = true
     // A client held back while it waited goes on, unless the database's side is full: its drain goes on for it.
     if (full || (!answered && gate.bytes > MAX_PENDING_BYTES)) client.pause()
@@ -1504,32 +1516,63 @@ export function createGateway(opts: Options) {
         chunk = chunk.subarray(1)
         if (chunk.length === 0) return
       }
+      // A caller that has been ended is sent nothing more. What the database still says is read all the same, or its own close would not be seen behind it; one that goes on talking (it was in
+      // the middle of a result) is left unread past a limit, and cut at the grace limit.
+      if (client.writableEnded || client.destroyed) {
+        dropped += chunk.length
+        if (dropped > MAX_PENDING_BYTES) upstream.pause()
+        return
+      }
       if (!client.write(chunk)) upstream.pause()
     })
     client.on('drain', () => upstream.resume())
     upstream.on('drain', () => client.resume())
     // A side that goes lets the other finish what it was sent, then ends it; whatever has not closed after a few seconds is cut, both sides, however each is paused.
+    // When it is the caller that goes, the database is not ended at once: it is given `computeCloseMs` to close first, so that the TIME_WAIT is its own and not the gateway's (see that option).
+    // What the caller sent is already on its way to it. A database that has not yet answered the SSLRequest has nothing from the caller to close over, and is ended at once.
     // "Goes" is an end, an error or a close, not the close alone: under Bun a socket whose buffered writes cannot be sent (its peer has gone, or reset it, while the
     // other side's read filled that buffer) reports `end` and never `close`, so a pair that waited for `close` stayed open for good, and the database kept its backend and its
     // session count.
     const sides = [client, upstream]
     let cut: ReturnType<typeof setTimeout> | undefined
+    let wait: ReturnType<typeof setTimeout> | undefined
     let released = false
     let watch: ReturnType<typeof setInterval> | undefined
+    // the session is counted while its caller has it
+    let counted = true
+    const uncount = () => {
+      if (!counted) return
+      counted = false
+      s.sessions -= 1
+      watchOf(database).lastActive = now()
+    }
     const release = () => {
       if (released) return
       released = true
       clearTimeout(cut)
+      clearTimeout(wait)
       clearTimeout(answerTimer)
       clearInterval(watch)
-      s.sessions -= 1
-      watchOf(database).lastActive = now()
+      uncount()
       sockets.delete(upstream)
       sockets.delete(client)
     }
-    const over = () => {
+    const endDatabase = () => {
+      clearTimeout(wait)
+      if (!upstream.destroyed && !upstream.writableEnded) upstream.end()
+    }
+    /** `gone` is the side that went; none, when it is the gateway that ends the pair. */
+    const over = (gone?: Socket) => {
       if (cut) return
-      for (const side of sides) if (!side.destroyed) side.end()
+      if (!client.destroyed) client.end()
+      if (gone === client && answered && !upstream.destroyed) {
+        wait = setTimeout(endDatabase, computeCloseMs)
+        wait.unref()
+        // it may have been paused for the caller that has gone
+        upstream.resume()
+        // the caller's session is over now, though the connection to the database is not yet
+        uncount()
+      } else endDatabase()
       cut = setTimeout(() => {
         for (const side of sides) side.destroy()
         release()
@@ -1539,10 +1582,10 @@ export function createGateway(opts: Options) {
     // the caller's own end, error or close is read before the pair's ending (`over`) ends the database's side, whose close would otherwise be told to the door as a refusal
     for (const event of ['end', 'error', 'close'] as const) client.once(event, () => void (callerLeft = true))
     for (const side of sides) {
-      side.once('end', over)
-      side.once('error', over)
+      side.once('end', () => over(side))
+      side.once('error', () => over(side))
       side.once('close', () => {
-        over()
+        over(side)
         if (sides.every((other) => other.destroyed)) release()
       })
     }
