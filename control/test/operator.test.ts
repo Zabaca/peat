@@ -564,6 +564,15 @@ describe('keeping it as declared', () => {
     expect(r.pruned).toBe(1)
     expect(k.get('policy/v1', 'poddisruptionbudgets', 'peat-gateway', 'peat-gateway')).toBeUndefined()
   })
+  test('the safekeepers\', the pageservers\' and the control layer\'s budgets are made in the platform namespace; a count lowered to one takes its budget back', async () => {
+    k.put(platform())
+    await reconcile(k)
+    const names = () => k.all('poddisruptionbudgets').map((b: any) => `${b.metadata.namespace}/${b.metadata.name}`).sort()
+    expect(names()).toEqual(['peat-gateway/peat-gateway', 'peat/pageserver', 'peat/peat-control', 'peat/safekeeper'])
+    k.put(platform({ control: { replicas: 1 } }))
+    expect((await reconcile(k)).pruned).toBe(1)
+    expect(names()).toEqual(['peat-gateway/peat-gateway', 'peat/pageserver', 'peat/safekeeper'])
+  })
   test('a release changed before the platform was ever Ready still goes through the ordered upgrade: the pieces that run are where it starts', async () => {
     k.put(platform())
     await reconcile(k)
@@ -573,6 +582,85 @@ describe('keeping it as declared', () => {
     const r = await reconcile(k)
     expect(r.phase).toBe('Upgrading')
     expect(k.get('apps/v1', 'deployments', 'peat', 'peat-control').spec.template.spec.containers[0].image).toBe('ghcr.io/zabaca/peat/control:release-2026-12-01')
+  })
+})
+
+describe('a right the operator\'s ClusterRole lacks', () => {
+  const refusal = (verb: string, resource: string) => ({ status: 403, json: { message: `${resource} is forbidden: User "system:serviceaccount:peat-system:peat-operator" cannot ${verb} resource "${resource}"` } })
+  const budgetPath = (name: string, ns = 'peat') => `/apis/policy/v1/namespaces/${ns}/poddisruptionbudgets/${name}`
+  const record = () => k.get('v1', 'configmaps', 'peat-system', 'peat-owned').data as Record<string, string>
+  const budgetOf = (name: string, ns = 'peat') => k.get('policy/v1', 'poddisruptionbudgets', ns, name)
+
+  test('a budget it may not make is said in the refused list and the status, with the right; the rest of the pass goes on', async () => {
+    k.put(platform())
+    k.forced.set(`PATCH ${budgetPath('safekeeper')}`, refusal('patch', 'poddisruptionbudgets'))
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Installing')
+    expect(r.refused).toHaveLength(1)
+    expect(r.refused[0]).toStartWith('PodDisruptionBudget/peat/safekeeper:')
+    expect(r.refused[0]).toContain('cannot patch resource "poddisruptionbudgets"')
+    expect(r.refused[0]).toContain('install file')
+    expect(statusOf().message).toContain(r.refused[0]!)
+    expect(statusOf().pieces.length).toBeGreaterThan(0)
+    // what is rendered after it is still made
+    expect(budgetOf('safekeeper')).toBeUndefined()
+    expect(budgetOf('pageserver')).toBeDefined()
+    expect(k.get('apps/v1', 'deployments', 'peat', 'peat-control')).toBeDefined()
+    expect(k.get('apps/v1', 'deployments', 'peat-gateway', 'peat-gateway')).toBeDefined()
+    expect(record()['PodDisruptionBudget.peat.safekeeper']).toBeUndefined()
+    // the install file applied: the next pass makes it
+    k.forced.clear()
+    expect((await reconcile(k)).refused).toEqual([])
+    expect(budgetOf('safekeeper')).toBeDefined()
+  })
+
+  test('one it made and may no longer change stays as it is and stays its own; the prune still removes what is no longer rendered, and not this', async () => {
+    k.put(platform())
+    await reconcile(k)
+    const before = record()['PodDisruptionBudget.peat.safekeeper']
+    k.forced.set(`PATCH ${budgetPath('safekeeper')}`, refusal('patch', 'poddisruptionbudgets'))
+    k.put(platform({ gateways: { count: 1 } }))
+    const r = await reconcile(k)
+    expect(r.pruned).toBe(1)
+    expect(budgetOf('peat-gateway', 'peat-gateway')).toBeUndefined()
+    expect(budgetOf('safekeeper')).toBeDefined()
+    expect(record()['PodDisruptionBudget.peat.safekeeper']).toBe(before!)
+    // one it may not even read is left too
+    k.forced.set(`GET ${budgetPath('safekeeper')}`, refusal('get', 'poddisruptionbudgets'))
+    const again = await reconcile(k)
+    expect(again.pruned).toBe(0)
+    expect(again.refused[0]).toContain('cannot get resource')
+    expect(budgetOf('safekeeper')).toBeDefined()
+    expect(record()['PodDisruptionBudget.peat.safekeeper']).toBe(before!)
+  })
+
+  test('a removal it may not make is said and kept on the record; the other removals go on', async () => {
+    k.put(platform({ safekeepers: { outside: { machines: ['outside-1'] } } }))
+    await reconcile(k)
+    k.forced.set(`DELETE ${budgetPath('peat-gateway', 'peat-gateway')}`, refusal('delete', 'poddisruptionbudgets'))
+    k.put(platform({ gateways: { count: 1 }, control: { replicas: 1 } }))
+    const r = await reconcile(k)
+    expect(r.refused).toHaveLength(1)
+    expect(r.refused[0]).toContain('cannot delete resource')
+    expect(statusOf().message).toContain(r.refused[0]!)
+    expect(budgetOf('peat-gateway', 'peat-gateway')).toBeDefined()
+    expect(record()['PodDisruptionBudget.peat-gateway.peat-gateway']).toMatch(/^uid:/)
+    // the keeper's Job and the control layer's budget
+    expect(r.pruned).toBe(2)
+  })
+
+  test('a refusal that what comes after rests on (a guard, the control layer\'s Role) ends the pass there, and the status says which right', async () => {
+    for (const path of [`/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/peat-control-keeps-to-peat-nodes`, `/apis/rbac.authorization.k8s.io/v1/namespaces/peat/roles/peat-control`]) {
+      k.forced.clear()
+      k.forced.set(`PATCH ${path}`, refusal('patch', 'the-resource'))
+      k.put(platform())
+      const r = await reconcile(k)
+      expect(r.phase).toBe('Failed')
+      expect(statusOf().message).toContain('cannot patch resource "the-resource"')
+      expect(statusOf().message).toContain('install file')
+      // the control layer is not started without it
+      expect(k.get('apps/v1', 'deployments', 'peat', 'peat-control')).toBeUndefined()
+    }
   })
 })
 

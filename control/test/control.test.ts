@@ -376,7 +376,8 @@ describe('who may call which route', () => {
     const served = [...handler.matchAll(/path === '(\/[^']+)'/g)].map((m) => m[1]!).concat([...handler.matchAll(/path\.startsWith\('(\/[^']+)'\)/g)].map((m) => m[1]! + 'x'))
     expect(served.length).toBeGreaterThan(20)
     // a compute asks three things, each about itself: whether it is still its database's compute, (made for a rollover) which spec it starts from, and (its size left to its use) for room
-    for (const p of served.filter((p) => p !== '/compute/current' && p !== '/compute/standby' && p !== '/compute/grow')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('compute', method, p), `a compute may not ${method} ${p}`).toBe(false)
+    // (`/healthz` is left out: the program answers it before any caller is looked up, so what the table says of it holds for no one; control-layer.test.ts asks the program)
+    for (const p of served.filter((p) => p !== '/healthz' && p !== '/compute/current' && p !== '/compute/standby' && p !== '/compute/grow')) for (const method of ['GET', 'POST', 'PUT', 'DELETE']) expect(allowed('compute', method, p), `a compute may not ${method} ${p}`).toBe(false)
     expect(allowed('compute', 'GET', '/compute/current')).toBe(true)
     expect(allowed('compute', 'POST', '/compute/current')).toBe(false)
     expect(allowed('compute', 'GET', '/compute/standby')).toBe(true)

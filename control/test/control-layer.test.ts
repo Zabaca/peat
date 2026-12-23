@@ -4687,6 +4687,32 @@ describe('the machines probed with the platform\'s: witnesses', () => {
   }, 30_000)
 })
 
+describe('the kubelet\'s probe while the API server does not answer', () => {
+  // The program is loaded in a process of its own, with an API server that never answers, and its handler is asked as from a pod's or a
+  // machine's address (a call from loopback is not looked up at all). The probe gives 1 s to answer (timeoutSeconds, its default).
+  const script = `
+    const { mock } = require('bun:test')
+    const real = await import('./src/control/cluster')
+    mock.module('./src/control/cluster', () => ({ ...real, kube: () => new Promise(() => {}) }))
+    let handler
+    Bun.serve = (o) => { handler = o.fetch; return { stop() {}, pendingRequests: 0 } }
+    await import('./src/control')
+    const ask = (path, address) => Promise.race([
+      handler(new Request('http://peat-control:8080' + path), { requestIP: () => ({ address }) }).then(async (res) => res.status + ' ' + await res.text()),
+      Bun.sleep(1000).then(() => 'no answer in 1 s'),
+    ])
+    const got = await Promise.all([ask('/healthz', '192.0.2.7'), ask('/healthz', '::ffff:192.0.2.7'), ask('/clusters', '192.0.2.7')])
+    console.log(JSON.stringify(got))
+    process.exit(0)
+  `
+  test('/healthz is answered at once, before the caller is looked up; a route that needs the lookup waits for it', () => {
+    const vars = Object.fromEntries(controlEnv(r).filter((e) => e.value !== undefined).map((e) => [e.name, e.value!]))
+    const out = Bun.spawnSync([process.execPath, '-e', script], { cwd: join(import.meta.dir, '..'), env: { ...vars, KEY_DIR: dir }, stdout: 'pipe', stderr: 'pipe', timeout: 10_000 })
+    if (out.exitCode !== 0) throw new Error(out.stderr.toString())
+    expect(JSON.parse(out.stdout.toString().trim().split('\n').at(-1)!)).toEqual(['200 {"ok":true}', '200 {"ok":true}', 'no answer in 1 s'])
+  })
+})
+
 describe('the control layer on named machines: what each pod reads from its environment', () => {
   // The program is loaded as a pod loads it, in a process of its own: the environment the operator renders for the Deployment, and the machine
   // the scheduler put this pod on (NODE_NAME, which the pod's spec fills in from `spec.nodeName`).
@@ -6275,5 +6301,28 @@ describe('the retirement gate reads the cluster', () => {
     const waiting = await gate(4, cluster({ sts: { 'safekeeper-w4': stsOf('gone') }, nodes: [], maps, pods: notReady }))
     expect(!waiting.allow && waiting.waitingFor).toContain('member 7')
     expect((await gate(4, cluster({ maps: { 'sk-nodegone-4': { data: {} } } }))).allow).toBe(false)
+  })
+})
+
+describe('the pod of a retired safekeeper left on a machine that does not answer', () => {
+  const NS = 'peat'
+  const long = new Date(Date.now() - 120_000).toISOString()
+  const pod = (id: number, deletionTimestamp?: string) => ({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `safekeeper-w${id}-0`, namespace: NS, labels: { app: 'safekeeper', 'node-id': String(id) }, ...(deletionTimestamp ? { deletionTimestamp } : {}) }, spec: { nodeName: 'm' } })
+  const listed = [{ id: 1, scheduling_policy: 'Active' }, { id: 2, scheduling_policy: 'Decomissioned' }, { id: 3, scheduling_policy: 'Active' }]
+
+  test('its object is removed once overdue, so that the disruption budget can count; no other pod is', async () => {
+    const { removeLeftoverPods } = await import('../src/control/safekeepers')
+    const k = new FakeKube()
+    // 2: retired, its StatefulSet gone. 4: never registered, its StatefulSet gone. 1: a member. 3: a member whose StatefulSet a person removed. 5: retired, but not yet overdue.
+    // 6: retired, its StatefulSet still there. 7: retired, not being deleted.
+    for (const p of [pod(1, long), pod(2, long), pod(3, long), pod(4, long), pod(5, new Date().toISOString()), pod(6, long), pod(7)]) k.put(p)
+    for (const id of [1, 6]) k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${id}`, namespace: NS }, spec: {} })
+    await removeLeftoverPods(listed, (m, path, body) => k.request(m, path, body))
+    expect(k.all('pods').map((p) => p.metadata.name).sort()).toEqual([1, 3, 5, 6, 7].map((id) => `safekeeper-w${id}-0`))
+  })
+
+  test('the control layer looks for one at each safekeeper pass', () => {
+    const control = controlSource()
+    expect(control.slice(control.indexOf('async function skWatch'), control.indexOf('const gauges: Record'))).toContain('await removeLeftoverPods(list.json as any[])')
   })
 })
