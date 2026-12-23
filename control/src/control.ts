@@ -23,7 +23,7 @@ import { hookTokenOk, kube, ok, scoped, storcon } from './control/cluster'
 import { dbObject, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './control/db-records'
 import { depPath, livePod, PROBE_EVERY_MS } from './control/compute'
 import { makeLookups, poolerLogin, pooledCert, readyForPooling } from './control/pooling'
-import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
+import { ClosedDb, GoneDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
 import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts, witnessStates } from './control/watch'
 import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
 import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, retirementGate, replaceSafekeeper, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
@@ -437,18 +437,22 @@ const server = Bun.serve({
         if (req.method === 'DELETE') { ok(await kube('DELETE', dbObjectPath(d.namespace, name)), `delete ${name}`, [404]); forgetDbs(); return json({ deleted: name }) }
         if (req.method === 'POST' && m[2] === 'start') {
           if (d.closed) return json({ error: `${name} is closed: it is opened before anything connects` }, 409)
-          const r = await startPlaced(d, reqAt).catch((e) => { if (e instanceof ClosedDb) return { closed: e.message }; throw e })
+          const r = await startPlaced(d, reqAt).catch((e) => { if (e instanceof ClosedDb) return { closed: e.message }; if (e instanceof GoneDb) return { gone: e.message }; throw e })
+          if ('gone' in r) return json({ error: `no database ${name}` }, 404)
           if ('closed' in r) return json({ error: r.closed }, 409)
           if ('refused' in r) return json({ error: `cannot start ${name}: the machines are full: ${r.refused}`, refused: r.refused }, 503)
           return json(r)
         }
         if (req.method === 'POST' && m[2] === 'stop') {
+          // the database's own object, past every cache: another control pod may just have begun a move or a rollover of it. That one object and
+          // not the list of all of them: when many databases go to sleep at once, a list for each is the square of their number
+          const read = ok(await kube('GET', dbObjectPath(d.namespace, name)), `read ${name}`, [404])
+          const now = read.status === 404 ? undefined : read.json.status
           // a move's copy needs its source awake: a stop asked meanwhile (the gateways' idle sleep included) waits for the move
-          forgetDbs()
-          const mvState = (await dbObject(name))?.status?.move?.state
+          const mvState = now?.move?.state
           if (mvState && !MOVE_STATES_DONE.includes(mvState)) return json({ error: `${name} is being moved: it is stopped when the move ends` }, 409)
           // a rollover's switch needs its database's compute: a stop asked meanwhile waits for it (the gateways' idle sleep asks again)
-          if (rolloverActive((await dbObject(name))?.status?.rollover)) return json({ error: `${name} is being rolled over: it is stopped when the rollover ends` }, 409)
+          if (rolloverActive(now?.rollover)) return json({ error: `${name} is being rolled over: it is stopped when the rollover ends` }, 409)
           // the gateway's sleep: the door is shut before the answer (no address, the row asleep); the stop goes on after it, within the gateway's 10 s limit or not
           // a gateway's stop that meets another's door answers at once: that stop goes on, and the gateway's sleep is under way
           const shut = await shutTheDoor(name, { waitIfJoined: false })

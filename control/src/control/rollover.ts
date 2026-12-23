@@ -12,7 +12,7 @@ import { windowAt } from '../quiet-hours'
 import { PEAT_LABEL, PEAT_LABEL_VALUE, COMPUTE_IMAGES, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, COMPUTE_SETTINGS_STAMP, CACHE_RULE, CNS, QUIET_HOURS, RESTART_HOURS, ROLLOVER, STEP_SETTINGS } from './config'
 import { API, kube, ok, SA } from './cluster'
 import { GROUP } from '../names'
-import { dbObjects, forgetDbs, getDb, patchDbStatus, recordOf } from './db-records'
+import { dbObject, dbObjects, forgetDbs, getDb, patchDbStatus, recordOf } from './db-records'
 import { adminToken, buildSpec, commitLsnOf, computePodTemplate, depPath, notReadyFor, placeableBytes, podReady, podsOf, sizeFor, startOf, storeSpec, STUCK_S, withComputeLock } from './compute'
 import { isStopping, recordStep, startCompute, stopCompute, stopThroughDoor } from './database'
 import { forgetAddrs, forgetClusters } from './gateway-view'
@@ -593,7 +593,7 @@ async function switchOver(c: Ctx): Promise<void> {
   await refuseUnlogged(c)
   // a drain that went on past what a rollover waits for (a long transaction, unlogged rows) says so on the Database: its owner finds out what was cut without reading the status
   const cut = [...(q.oldestMs > ROLLOVER.longTransactionMs && forced(c) ? [`a transaction open for ${Math.round(q.oldestMs / 1000)} s was ended`] : []), ...(c.unlogged && c.unlogged > 0 && !c.allowUnlogged && forced(c) ? [`${c.unlogged} unlogged table(s) holding rows were emptied`] : [])]
-  if (cut.length) { const obj = (await dbObjects()).find((x) => x.metadata.name === name); if (obj) await raiseEvent(obj, 'DrainForced', `the machine is being removed and the drain waited ${Math.round(ROLLOVER.drainWaitMs / 60_000)} min for the compute: ${cut.join('; ')} by its rollover to another machine`) }
+  if (cut.length) { const obj = await dbObject(name); if (obj) await raiseEvent(obj, 'DrainForced', `the machine is being removed and the drain waited ${Math.round(ROLLOVER.drainWaitMs / 60_000)} min for the compute: ${cut.join('; ')} by its rollover to another machine`) }
   leading(`rollover ${ns}/${name}: the door`)
   c.switching = true
   // the door: no address is handed for the database while it switches (a connection waits at the gateway, as for a database that starts), and no hook touches its computes
@@ -740,7 +740,7 @@ async function putBack(c: Ctx, e: unknown): Promise<void> {
     cleanupFailed = String((x as any)?.message ?? x).slice(0, 200)
     console.log(`rollover ${ns}/${name}: cleanup: ${x}`)
   }
-  const obj = (await dbObjects()).find((o) => o.metadata.name === name)
+  const obj = await dbObject(name)
   const r: RolloverStatus = obj?.status?.rollover ?? {}
   const failed = !gone && !putOff
   // a standby that never ran (a compute image that cannot start) is no failure of a switch, so it is never the platform's, but it is this database's own: after `failuresPerDay` of them in a day it starts no more by itself
