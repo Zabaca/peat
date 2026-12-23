@@ -171,13 +171,13 @@ describe('direct TLS', () => {
   })
 
   /** A real client's ClientHello (a TLS client's first flight, ALPN `postgresql`, a server name if one is given), as bytes: what a client in direct TLS sends the door first. */
-  const clientHello = async (servername?: string) => {
+  const clientHello = async (servername?: string, protocols: string[] | null = ['postgresql']) => {
     const sink = createServer((s) => { s.on('error', () => {}); s.once('data', (d) => { got(Buffer.from(d)); s.destroy() }) })
     let got!: (b: Buffer) => void
     const hello = new Promise<Buffer>((resolve) => { got = resolve })
     await new Promise<void>((resolve) => sink.listen(0, '127.0.0.1', () => resolve()))
     closers.push(() => sink.close())
-    const tls = tlsConnect({ host: '127.0.0.1', port: (sink.address() as { port: number }).port, ...(servername ? { servername } : {}), ALPNProtocols: ['postgresql'], rejectUnauthorized: false })
+    const tls = tlsConnect({ host: '127.0.0.1', port: (sink.address() as { port: number }).port, ...(servername ? { servername } : {}), ...(protocols ? { ALPNProtocols: protocols } : {}), rejectUnauthorized: false })
     tls.on('error', () => {})
     closers.push(() => tls.destroy())
     return hello
@@ -219,6 +219,86 @@ describe('direct TLS', () => {
     expect(front.counts.refusedUnknown).toBe(1)
     expect(handed).toBe(0)
   })
+
+  // Postgres refuses a direct client that does not offer its ALPN (backend_startup.c), against a ClientHello of another protocol being passed to it.
+  const ALERT_NO_APPLICATION_PROTOCOL = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x78])
+  for (const [what, protocols] of [['no ALPN', null], ['another protocol', ['h2', 'http/1.1']]] as const) {
+    for (const name of ['orders.db.example.com', 'orders-pooled.db.example.com']) {
+      test(`a ClientHello sent first with ${what}, at ${name}, gets the no_application_protocol alert: no database is asked for, woken or given a byte`, async () => {
+        const frontPort = await freePort()
+        const asked: string[] = []
+        const front = startFront({
+          port: frontPort, log: () => {}, handoff: () => (asked.push('handoff'), true), routePort: async (db) => (asked.push(db), 1),
+          pooled: { ensure: async (db) => (asked.push(db), { ok: true }), cert: async (db) => (asked.push(db), null), upstream: { host: '127.0.0.1', port: 1 } },
+        })
+        closers.push(() => front.close())
+        await new Promise((res) => setTimeout(res, 50))
+        const heard = await askRaw(frontPort, await clientHello(name, protocols && [...protocols]))
+        expect(heard.equals(ALERT_NO_APPLICATION_PROTOCOL)).toBe(true)
+        expect(front.counts.refusedNoAlpn).toBe(1)
+        expect(front.counts.routed).toBe(0)
+        expect(asked).toEqual([])
+      })
+    }
+  }
+
+  test('`postgresql` among other protocols is offered, and the connection is handed over', async () => {
+    const frontPort = await freePort()
+    let handed = 0
+    const front = startFront({ port: frontPort, routePort: async () => 1, log: () => {}, handoff: () => (handed++, true) })
+    closers.push(() => front.server.close())
+    await new Promise((res) => setTimeout(res, 50))
+    const tls = tlsConnect({ host: '127.0.0.1', port: frontPort, servername: 'orders.db.example.com', ALPNProtocols: ['h2', 'postgresql'], rejectUnauthorized: false })
+    tls.on('error', () => {})
+    closers.push(() => tls.destroy())
+    await wait(() => handed === 1)
+    expect(handed).toBe(1)
+    expect(front.counts.refusedNoAlpn).toBe(0)
+  })
+
+  test('after an SSLRequest a ClientHello with no ALPN is passed on as before: clients older than direct TLS send none', async () => {
+    const frontPort = await freePort()
+    const handed: Hello[] = []
+    const front = startFront({ port: frontPort, routePort: async () => 1, log: () => {}, handoff: (_p, _c, h) => (handed.push(h), true) })
+    closers.push(() => front.server.close())
+    await new Promise((res) => setTimeout(res, 50))
+    const hello = await clientHello('orders.db.example.com', null)
+    expect(hello.includes(Buffer.from('postgresql'))).toBe(false)
+    const raw = connect({ host: '127.0.0.1', port: frontPort })
+    raw.on('error', () => {})
+    closers.push(() => raw.destroy())
+    await new Promise<void>((resolve) => raw.once('connect', () => resolve()))
+    raw.write(SSL_REQUEST)
+    await new Promise<void>((resolve) => raw.once('data', () => resolve()))
+    raw.write(hello)
+    await wait(() => handed.length === 1)
+    expect(handed.length).toBe(1)
+    expect(front.counts.refusedNoAlpn).toBe(0)
+  })
+
+  // The header comes in two reads (the first byte, then the rest), under one limit.
+  for (const [path, header] of [['an SSLRequest', SSL_REQUEST], ['a ClientHello sent first', Buffer.from([0x16, 0x03, 0x01, 0x01, 0x00])]] as const) {
+    test(`a caller slow to send ${path}: the limit is for the whole header, not for each part of it`, async () => {
+      const frontPort = await freePort()
+      const front = startFront({ port: frontPort, routePort: async () => 1, log: () => {}, handoff: () => true, headerMs: 1000 })
+      closers.push(() => front.server.close())
+      await new Promise((res) => setTimeout(res, 50))
+      const raw = connect({ host: '127.0.0.1', port: frontPort })
+      raw.on('error', () => {})
+      closers.push(() => raw.destroy())
+      await new Promise<void>((resolve) => raw.once('connect', () => resolve()))
+      let closedAt: number | undefined
+      raw.on('close', () => (closedAt = Date.now()))
+      const t0 = Date.now()
+      // the first byte late, and never the last one
+      await new Promise((res) => setTimeout(res, 700))
+      raw.write(header.subarray(0, 1))
+      raw.write(header.subarray(1, -1))
+      await wait(() => closedAt !== undefined)
+      expect(closedAt! - t0).toBeGreaterThanOrEqual(900)
+      expect(closedAt! - t0).toBeLessThan(1500)
+    })
+  }
 
   test('the headers that are not a ClientHello are handled as before: GSSENCRequest then SSLRequest, an SSLRequest sent a byte at a time, and a CancelRequest (whole or in two parts)', async () => {
     const frontPort = await freePort()
