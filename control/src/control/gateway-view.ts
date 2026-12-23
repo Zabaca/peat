@@ -3,7 +3,7 @@ import { durationMs } from '../api/schema'
 import { type Db } from '../records'
 import { CNS, HIBERNATION, IDLE_MINUTES, NS, ROUTE_ANNOTATION, SLEEP_ENABLED, SLEEP_IDLE_MINUTES } from './config'
 import { kube, ok } from './cluster'
-import { dbObjects, getDb, listDbs, recordObjects } from './db-records'
+import { dbObject, dbObjects, getDb, listDbs, recordObjects } from './db-records'
 import { computeSelector, depPath, podReady } from './compute'
 import { isStopping } from './database'
 import { nodeStates } from './watch'
@@ -52,7 +52,10 @@ export async function clusters(): Promise<any[]> {
     const pods = ok(await kube('GET', `/api/v1/namespaces/${CNS}/pods?labelSelector=app%3Dpeat-compute`), 'list pods').json.items as any[]
     const deps = new Map((ok(await kube('GET', `/apis/apps/v1/namespaces/${CNS}/deployments?labelSelector=peat-compute-deploy`), 'list deployments').json.items as any[]).map((x) => [x.metadata.labels.compute as string, x.spec.replicas as number]))
     const objects = new Map((await recordObjects()).map((o) => [String(o.metadata.name), o]))
-    return dbs.map((d) => clusterRow(d, pods, deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover))
+    // each row is handed its own database's pods: going through every pod for every database is the square of the number awake
+    const podsOf = new Map<string, any[]>()
+    for (const p of pods) { const of = String(p.metadata.labels?.compute); const had = podsOf.get(of); if (had) had.push(p); else podsOf.set(of, [p]) }
+    return dbs.map((d) => clusterRow(d, podsOf.get(d.name) ?? [], deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover))
   })()
   clustersCache = { at: Date.now(), rows }
   rows.catch(() => { if (clustersCache?.rows === rows) clustersCache = undefined })
@@ -76,7 +79,7 @@ export async function clusterOne(name: string): Promise<any | null> {
     kube('GET', depPath(name)),
   ])
   ok(pods, 'list pods')
-  const o = (await dbObjects()).find((x) => x.metadata.name === name)
+  const o = await dbObject(name)
   return clusterRow(d, pods.json.items as any[], dep.status === 200 ? dep.json.spec.replicas : 0, idleMinutesFor(o), isStopping(o), o?.status?.rollover)
 }
 
