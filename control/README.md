@@ -216,7 +216,7 @@ without `force` only when its own pod is not Ready and its mark is current (it a
 minute. A member that is only silent is refused, so a control pod cut off from the safekeepers retires none. What is left: a disk mounted again counts as empty for up to 10 minutes after the member last asked, if the control pod never hears it
 and its pod is not Ready. `force=1` checks none of this. A call named in an answer (of `recover`, of `GET /sk-replace`) is under the same rule.
 
-**A release up to `release-2026-12-22` checks much less.** With no other member answering it asks the member once, for 3 seconds, and takes the others for lost by any lost-disk mark, or by silence from pods on machines that are Ready: a member
+**A release up to `release-2026-12-22` checks much less.** With no other member answering it asks the member once, for 3 seconds, and takes the others for lost by any lost-disk mark, or by silence from pods on machines that are Ready. It removes a mark only when the member is retired, so a mark outlasts a disk mounted again. A member
 that is intact and misses one answer can be retired without `force`, and a control pod cut off from three healthy safekeepers retires all three in three calls.
 
 **An answer that ends `(force=1 retires it anyway)` is not advice to do it.** A release up to `release-2026-12-22` gives that same answer while a replacement is still moving timelines off the member: `peatctl GET /sk-replace` shows
