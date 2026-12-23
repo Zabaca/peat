@@ -612,8 +612,9 @@ describe('the safekeepers: closing, seeding, moving, deciding', () => {
     const closed = { todo: 0, unknown: 0, close: true }, listing = { todo: 3, unknown: 0, close: false }, unknown = { todo: 0, unknown: 2, close: false }
     const base = { answers: false, othersAnswering: 2, lossEvidenced: false, count: null as any, force: false }
     expect(decommissionDecision({ ...base, answers: true, force: true })).toMatchObject({ allow: false })
-    expect(decommissionDecision({ ...base, othersAnswering: 0, lossEvidenced: true })).toMatchObject({ allow: true })
-    const silence = decommissionDecision({ ...base, othersAnswering: 0, lossEvidenced: false })
+    expect(decommissionDecision({ ...base, othersAnswering: 0, ownLost: true, lossEvidenced: true })).toMatchObject({ allow: true })
+    expect(decommissionDecision({ ...base, othersAnswering: 0, lossEvidenced: true })).toMatchObject({ allow: false })
+    const silence = decommissionDecision({ ...base, othersAnswering: 0, ownLost: true, lossEvidenced: false })
     expect(silence.allow).toBe(false)
     expect(silence.why).toContain('not shown lost')
     expect(decommissionDecision({ ...base, othersAnswering: 0, lossEvidenced: false, force: true }).allow).toBe(true)
@@ -626,10 +627,10 @@ describe('the safekeepers: closing, seeding, moving, deciding', () => {
     const forced = decommissionDecision({ ...base, count: listing, force: true })
     expect(forced.allow).toBe(true)
     expect(forced.why).toContain('3 timelines still list it')
-    const handler = control.slice(control.indexOf('const decom = path.match'), control.indexOf("path === '/hook-log'"))
+    const handler = control.slice(control.indexOf('async function decommissionMember'), control.indexOf('return json({ decommissioned: id })'))
     expect(handler).toContain('decommissionDecision(')
     expect(handler).toContain('totalLossEvidence(')
-    expect(handler).toContain("searchParams.get('force') === '1'")
+    expect(control).toContain("decommissionMember(Number(decom[1]), url.searchParams.get('force') === '1')")
   })
 
   test('a member may be moved onto a keeper machine only when the set stays whole, and only one member is ever off the platform\'s machines', () => {
@@ -743,7 +744,7 @@ describe('the safekeepers: closing, seeding, moving, deciding', () => {
   test('decommissioning a safekeeper is an operator route: no caller class lists it, and a member that answers is refused', () => {
     const routes = control.slice(control.indexOf('const CALLER_ROUTES'), control.indexOf('let callerCache'))
     expect(routes).not.toContain('decommission')
-    const handler = control.slice(control.indexOf('const decom = path.match'), control.indexOf("path === '/hook-log'"))
+    const handler = control.slice(control.indexOf('async function decommissionMember'), control.indexOf('return json({ decommissioned: id })'))
     expect(handler).toContain('decommissionDecision(')
     expect(handler).toContain("'Decomissioned'")
   })

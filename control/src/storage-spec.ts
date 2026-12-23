@@ -409,8 +409,8 @@ export function staleNewMember(o: { ready: boolean; seeded: boolean; machineGone
 export function recoveryWaitingFor(o: { target: number; members: { id: number; active: boolean; answers: boolean; lostMark: boolean; nodeGone?: string }[]; starting: number[] }): string {
   const lost = o.members.filter((m) => !m.answers && !m.nodeGone).map((m) => m.id)
   const parts: string[] = []
-  for (const m of o.members.filter((x) => !x.answers && x.nodeGone)) parts.push(`safekeeper ${m.id} does not answer and its machine ${m.nodeGone} has no Node: its disk may still hold the newest writes, so bring the machine back, or retire it with POST /sk/${m.id}/decommission?force=1 to accept losing what was not uploaded`)
-  if (lost.length) parts.push(`safekeeper ${lost.join(', ')} ${lost.length === 1 ? 'does' : 'do'} not answer${o.members.some((m) => !m.answers && m.lostMark) ? ' (a lost disk is marked)' : ''} and ${lost.length === 1 ? 'is' : 'are'} not retired: when each one's disk is checked to be gone, retire it with POST /sk/<id>/decommission, in any order`)
+  for (const m of o.members.filter((x) => !x.answers && x.nodeGone)) parts.push(`safekeeper ${m.id} does not answer and its machine ${m.nodeGone} has no Node: its disk may still hold the newest writes, so bring the machine back; only if it is destroyed, retire it with POST /sk/${m.id}/decommission?force=1 to accept losing what was not uploaded`)
+  if (lost.length) parts.push(`safekeeper ${lost.join(', ')} ${lost.length === 1 ? 'does' : 'do'} not answer${o.members.some((m) => !m.answers && m.lostMark) ? ' (a lost disk is marked)' : ''} and ${lost.length === 1 ? 'is' : 'are'} not retired: when each one's disk is checked to be gone (a member that is only away, or that this pod does not reach, is not one), retire it with POST /sk/<id>/decommission, in any order`)
   if (o.starting.length) parts.push(`safekeeper ${o.starting.join(', ')} ${o.starting.length === 1 ? 'is' : 'are'} being made and ${o.starting.length === 1 ? 'is' : 'are'} not Ready and registered yet`)
   const answering = o.members.filter((m) => m.answers && m.active).length
   if (answering + o.starting.length < o.target && !parts.length) parts.push(`the control layer makes the missing members itself on its next pass (every 5 s; each then takes some seconds to start) (${answering} of ${o.target} exist)`)
@@ -435,22 +435,31 @@ export function totalLossEvidence(others: MemberEvidence[]): boolean {
   return others.every((m) => m.lostMark || (m.podRunningOnReadyNode && m.silentAfterWait))
 }
 /**
- * Whether an operator may decommission a silent safekeeper (`POST /sk/<id>/decommission`): refused when it answers (even forced); allowed in a total loss that is EVIDENCED (`totalLossEvidence`: no other member answers and each is shown
- * lost), or when the closing count for it says close (every timeline answered about, none lists it); otherwise refused with the counts, unless forced (which reports how many timelines still list it). A member whose machine is
- * rebooting looks lost for a minute; retiring it then would leave every timeline on two members of three with nothing to replace it.
+ * Whether an operator may decommission a silent safekeeper (`POST /sk/<id>/decommission`): refused when it answers (even forced); allowed when the closing count for it says close (every timeline answered about, none lists it), or
+ * in a total loss that is EVIDENCED (no other member answers, this one itself refused to start on an empty disk, `ownLost`, and each other is shown lost, `totalLossEvidence`); otherwise refused, unless forced. With no other member
+ * answering nothing says what this one holds: a member whose machine is rebooting, or that this pod does not reach, may be the only one with the newest writes.
  */
-export function decommissionDecision(o: { answers: boolean; othersAnswering: number; lossEvidenced: boolean; count: { todo: number; unknown: number; close: boolean } | null; force: boolean; goneMachine?: string }): { allow: boolean; why: string } {
+export function decommissionDecision(o: { answers: boolean; othersAnswering: number; ownLost?: boolean; ready?: number[]; lossEvidenced: boolean; count: { todo: number; unknown: number; close: boolean } | null; force: boolean; goneMachine?: string; moving?: boolean }): { allow: boolean; why: string } {
   if (o.answers) return { allow: false, why: 'it answers' }
-  if (o.othersAnswering === 0 && o.lossEvidenced && !o.goneMachine) return { allow: true, why: 'a total loss: no other member answers and each is shown lost' }
+  if (o.othersAnswering === 0 && o.ownLost && o.lossEvidenced && !o.goneMachine) return { allow: true, why: 'a total loss: no other member answers, it refused to start on an empty disk and each other is shown lost' }
   if (o.count?.close) return { allow: true, why: 'every timeline was answered about and none lists it' }
+  // while the replacement job moves its timelines the answer is a wait: it does not point at force
+  const force = (advice: string) => (o.moving ? '' : advice)
   // a member known only to have lost its Node: its disk may be whole and hold the newest writes, which no surviving quorum is shown to hold (a closing count that says close is the way without force, and when every timeline was answered about by a surviving member the usual refusal stands: the replacement is moving them)
   if (o.goneMachine && !(o.count && o.count.unknown === 0)) {
-    const m = `the disks on ${o.goneMachine} may still hold the newest writes: bring the machine back (its Node, and its label if it is a platform machine), or add force=1 to accept losing what was not uploaded`
-    return o.force ? { allow: true, why: `forced; ${m}` } : { allow: false, why: m }
+    const m = `the disks on ${o.goneMachine} may still hold the newest writes: bring the machine back (its Node, and its label if it is a platform machine)`
+    return o.force ? { allow: true, why: `forced; ${m}` } : { allow: false, why: m + force(', or add force=1 to accept losing what was not uploaded') }
   }
-  const c = o.othersAnswering === 0 ? 'nobody answers, which a reboot or a blip also causes, and the other members are not shown lost' : o.count ? `${o.count.todo} timelines still list it and ${o.count.unknown} were not answered about` : 'the timelines could not be read'
+  if (o.othersAnswering === 0) {
+    const silent = o.ready?.length
+      ? `no member answers, yet Kubernetes shows safekeeper ${o.ready.join(', ')} Ready, on the same call this pod makes: this control pod does not reach ${o.ready.length > 1 ? 'them' : 'it'}, so nothing is taken for lost. Find out why before retiring any member`
+      : `no member answers, which a reboot or a cut-off control pod also causes, and ${o.ownLost ? 'the other members are not shown lost' : 'this one has no lost-disk mark of its own, so its disk may hold the newest writes'}`
+    if (o.force) return { allow: true, why: `forced; ${silent}` }
+    return { allow: false, why: o.ready?.length ? silent : silent + force(' (force=1 retires it anyway: only for a disk that is gone)') }
+  }
+  const c = o.count ? `${o.count.todo} timelines still list it and ${o.count.unknown} were not answered about` : 'the timelines could not be read'
   if (o.force) return { allow: true, why: `forced; ${c}` }
-  return { allow: false, why: `${c} (force=1 retires it anyway)` }
+  return { allow: false, why: c + force(' (force=1 retires it anyway)') }
 }
 /**
  * A refusal given while the replacement job is still moving the member's timelines is of this moment, not the last word: it says so and says to ask again, so that nobody forces a member whose timelines are on

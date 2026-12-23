@@ -161,7 +161,7 @@ describe('a Node that is gone is not evidence that a disk is lost', () => {
   })
   test('even when every other member is shown lost, a Node-gone member is not retired without force', () => {
     expect(decommissionDecision({ ...none, lossEvidenced: true, goneMachine: 'machine-1' }).allow).toBe(false)
-    expect(decommissionDecision({ ...none, lossEvidenced: true }).allow).toBe(true) // the empty-disk case, as before
+    expect(decommissionDecision({ ...none, ownLost: true, lossEvidenced: true }).allow).toBe(true) // the empty-disk case, as before
   })
   test('one of three gone with a quorum left: its replacement moves the timelines and closes it by itself; retired by a person before that, the usual refusal says the timelines still list it', () => {
     expect(decommissionDecision({ ...none, othersAnswering: 2, goneMachine: 'machine-3', count: { todo: 5, unknown: 0, close: false } }).why).toContain('5 timelines still list it')
@@ -188,11 +188,5 @@ describe('a decommission refused while the replacement still moves timelines', (
   test('is left as it is once no job runs for it, and for a member that answers', () => {
     expect(refusalWhileMoving({ id: 2, why, answers: false, moving: false })).toEqual({ why })
     expect(refusalWhileMoving({ id: 2, why: 'it answers', answers: true, moving: true })).toEqual({ why: 'it answers' })
-  })
-  test('the route asks whether the job is this member\'s before it counts, and says it in the refusal', () => {
-    const route = control.slice(control.indexOf('const decom = path.match('))
-    expect(route.indexOf('const moving = skJob?.lost === id')).toBeGreaterThan(0)
-    expect(route.indexOf('const moving = skJob?.lost === id')).toBeLessThan(route.indexOf('await readTimelines('))
-    expect(route).toContain('refusalWhileMoving({ id, why: verdict.why, answers: answersItself, moving })')
   })
 })

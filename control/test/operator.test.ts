@@ -877,11 +877,11 @@ describe('a refusal in a database\'s namespace, and one in the pass\'s own write
     await expect(reconcile(k)).rejects.toThrow('write the status of the Platform: 403')
   })
 
-  test('any other answer that stops a pass still throws, and writes no Failed', async () => {
+  test('a failure of the API server that stops a pass still throws, and the Platform says it', async () => {
     k.put(platform())
     k.forced.set('POST /api/v1/namespaces/peat/secrets', { status: 500, json: { message: 'etcd is away' } })
     await expect(reconcile(k)).rejects.toThrow('make the keys: 500')
-    expect(statusOf().phase).not.toBe('Failed')
+    expect(statusOf()).toMatchObject({ phase: 'Failed', message: 'the pass failed and is tried again: make the keys: 500 etcd is away' })
   })
 })
 
@@ -1451,11 +1451,11 @@ describe('the release\'s image map: every piece by digest', () => {
 
 describe('what a first install needs from outside, said with what to do', () => {
   const nothingMade = () => expect([...k.all('statefulsets'), ...k.all('deployments')]).toEqual([])
-  test('a Platform just applied says Installing at once, even when its first pass goes no further', async () => {
+  test('a Platform just applied says at once that it is taken up, and then what stopped its first pass', async () => {
     k.put(platform())
     k.forced.set('GET /api/v1/nodes', { status: 500, json: { message: 'the API server is busy' } })
     await expect(reconcile(k)).rejects.toThrow()
-    expect(statusOf()).toMatchObject({ phase: 'Installing', message: 'taken up: checking what it needs' })
+    expect(statusOf()).toMatchObject({ phase: 'Failed', message: expect.stringContaining('the API server is busy') })
   })
   test('no labelled machine: the command that labels one', async () => {
     for (const n of ['machine-1', 'machine-2', 'machine-3']) k.put({ ...node(n, false) })
