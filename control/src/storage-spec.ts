@@ -452,6 +452,17 @@ export function decommissionDecision(o: { answers: boolean; othersAnswering: num
   if (o.force) return { allow: true, why: `forced; ${c}` }
   return { allow: false, why: `${c} (force=1 retires it anyway)` }
 }
+/**
+ * A refusal given while the replacement job is still moving the member's timelines is of this moment, not the last word: it says so and says to ask again, so that nobody forces a member whose timelines are on
+ * their way (`force=1` ends the job where it is). A member that answers is never decommissioned by hand, so its refusal stays as it is.
+ */
+export function refusalWhileMoving(o: { id: number; why: string; answers: boolean; moving: boolean }): { why: string; waitingFor?: string; retryAfterS?: number } {
+  if (o.answers || !o.moving) return { why: o.why }
+  return {
+    why: `${o.why}. Its replacement is still moving timelines: ask again in about ${CONTROLLER_ASK_AGAIN_S} seconds, and do not force while the number that lists it falls (GET /sk-replace shows the job)`,
+    waitingFor: `the replacement of safekeeper ${o.id} to end`, retryAfterS: CONTROLLER_ASK_AGAIN_S,
+  }
+}
 /** Whether a member that answers again should have its replacement finished: it has a replacement mark (a replacement that ended with failures or unknowns), no job runs, and it was last tried over the bound ago. */
 export function reopenDecision(o: { answers: boolean; hasReplacementMark: boolean; jobRunning: boolean; sinceLastTryS: number; everyS: number }): 'rerun' | 'nothing' {
   return o.answers && o.hasReplacementMark && !o.jobRunning && o.sinceLastTryS >= o.everyS ? 'rerun' : 'nothing'

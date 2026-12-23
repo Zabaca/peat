@@ -710,6 +710,19 @@ describe('a refusal in a database\'s namespace, and one in the pass\'s own write
     }
   }
 
+  test('a peat-ca somebody else made is the database\'s certificate while it holds the platform\'s own: named, and taken back once it holds another', async () => {
+    await two()
+    const own = k.get('v1', 'configmaps', 'peat-db', 'peat-ca').data['ca.crt'] as string
+    k.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'peat-ca', namespace: 'shop' }, data: { 'ca.crt': own } })
+    const r = await reconcile(k)
+    // still theirs, and said: only what the database's status says of it differs
+    expect(r.refused[0]).toContain('ConfigMap/shop/peat-ca exists and was not made by the operator')
+    expect(statusIn('shop', 'orders')).toMatchObject({ phase: 'Ready', loginSecret: 'orders-login', caConfigMap: 'peat-ca' })
+    k.get('v1', 'configmaps', 'shop', 'peat-ca').data = { 'ca.crt': 'another authority' }
+    await reconcile(k)
+    expect(statusIn('shop', 'orders').caConfigMap).toBeUndefined()
+  })
+
   test('peat-ca refused in one namespace is said, and the pass goes on: the other namespace gets its copies, the prune runs, and that database is not told it has a certificate', async () => {
     await two()
     k.forced.set('PATCH /api/v1/namespaces/shop/configmaps/peat-ca', terminating)
