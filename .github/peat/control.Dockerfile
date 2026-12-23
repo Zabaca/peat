@@ -3,8 +3,8 @@
 # this image carries: built from the release's source (pinned by its checksum) in a first stage, so that the final image holds the
 # program and its one runtime library, not a compiler. Only the program is built (the documentation's tools are not in the builder). Built from the control folder: docker build -f .github/peat/control.Dockerfile control
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS pgbouncer
-ARG PGBOUNCER_VERSION=1.26.1
-ARG PGBOUNCER_SHA256=00886a2994b4844cd37110970df777772cfc42a74c400522c82fba509a3f42d9
+ARG PGBOUNCER_VERSION=1.26.2
+ARG PGBOUNCER_SHA256=bc3c7241160cda1648d34a89bea317b2a0be5db0a276b4232b4a880d603956d7
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config libevent-dev libssl-dev \
  && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL -o /tmp/pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" \

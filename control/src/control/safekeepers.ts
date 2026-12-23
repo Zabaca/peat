@@ -212,7 +212,7 @@ export async function removeLeftoverPods(list: any[], k: typeof kube = kube): Pr
     const replaced = set.status === 200 && Boolean(owner && set.json?.metadata?.uid) && set.json.metadata.uid !== owner
     if (set.status !== 404 && !replaced) continue
     const gone = await k('DELETE', `/api/v1/namespaces/${NS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 0, preconditions: { uid: p.metadata.uid } })
-    if (gone.status < 300) console.log(`sk-replace: ${p.metadata.name} of the retired safekeeper ${id} was still terminating on ${p.spec?.nodeName ?? 'its machine'}: its pod object is removed`)
+    if (gone.status < 300) console.log(`sk-replace: ${p.metadata.name}, left over (${replaced ? 'its StatefulSet has been made again since' : 'its StatefulSet is gone'}), was still terminating on ${p.spec?.nodeName ?? 'its machine'}: its pod object is removed`)
   }
 }
 export async function skWatch() {

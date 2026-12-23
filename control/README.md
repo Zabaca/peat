@@ -311,17 +311,25 @@ The machine is gone for good (with `spread: none` that is every piece; otherwise
    kubectl -n peat get pods -l app=safekeeper -o wide
    ```
    Expect a new pod (a new id) Running 1/1 on the new machine for each old member of the lost one, beside the old, Pending (about a minute and a half in the lab for one member; three more minutes for three).
-4. Retire each old member of the lost machine (the Pending pods' ids; the Zone column of `kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com` names the machine each was on) with `force=1`: its disk is not known to be
-   lost, so a retirement without it is refused, saying so; `force=1` accepts the loss of what was not uploaded:
+4. Retire each old member of the lost machine that is still there (the Pending pods' ids; the Zone column of `kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com` names the machine each was on; a replacement that moved
+   every timeline has closed its old member itself). Ask without `force` first:
    ```sh
-   peatctl POST '/sk/<id>/decommission?force=1'
+   peatctl POST '/sk/<id>/decommission'
    ```
-   Expect `200 {"decommissioned":<id>}`. A 409 with `retryAfterS` is a wait: ask again after that many seconds. Its `waitingFor` is one of:
+   Expect `200 {"decommissioned":<id>}`: every timeline it was in is held by members that answer. A 409 with `retryAfterS` is a wait: ask again after that many seconds. Its `waitingFor` is one of:
    - `the control layer to make the replacement ...`: the control layer has not made it yet (it starts a minute or so after the Node was deleted);
    - `the replacement of safekeeper <id>, member <new id>, to be Ready`: it is being made;
    - `a machine that can take the replacement: label one ...`: **no machine can take it** (every labelled machine already holds a member, or is gone): label one with `kubectl label node <machine> peat.zabaca.com/machine=true`
      and the control layer makes the replacement within a minute.
    It never holds back a member whose machine is there (a disk that died: [Disks lost](#disks-lost); a machine that came back), nor the old members of a lost cluster, which have no pod.
+
+   A 409 without `retryAfterS` is a refusal: it says that the disks of the lost machine may still hold the newest writes, or counts the timelines that still list the member or were not answered about. If the machine can come back,
+   bring it back (its Node, and its platform label): the member answers again, and the control layer tries its replacement again by itself, within about five minutes, and closes it once every timeline has moved. A member that
+   answers is never decommissioned by hand, with `force=1` either. Only when the machine is not coming back (destroyed, or its disk gone):
+   ```sh
+   peatctl POST '/sk/<id>/decommission?force=1'
+   ```
+   `force=1` retires the member whatever it alone holds. Lost with it: what was written and not yet uploaded to the store, for every timeline whose newest writes are only on members that are gone. No command brings the member back.
 5. Wait for the platform, and recover only what the answer says is lost:
    ```sh
    kubectl wait --for=jsonpath='{.status.phase}'=Ready platform/peat --timeout=900s
@@ -517,10 +525,13 @@ pod (`Terminating`, its StatefulSet gone, or made again under its name), so the 
 ## A right the operator lacks
 
 A 403 on a disruption budget, on a Job, on a copy published into a database's namespace (`peat-ca`, a login; a namespace being deleted or
-over its quota answers 403 too) or on removing what is no longer rendered is listed in the pass's `refused` and in the status with the API
-server's words, and the pass goes on; a database whose copy was not made is not told it has it. A 403 on anything else the pass asks, once
-it has read the Platform, ends it there with the Platform `Failed`, naming what was asked: what comes after could run without it
-(`NOTHING_RESTS_ON`, `reconcile.ts`).
+over its quota answers 403 too), on a Database's status, on the count of the gateway ports taken or on removing what is no longer rendered
+is listed in the pass's `refused` and in the status with the API server's words, and the pass goes on; a database whose copy was refused is
+not told it has it. A 403 on anything else the pass reads or writes, once it has read the Platform, ends it there with the Platform
+`Failed`, naming what was asked: what comes after could run without it (`NOTHING_RESTS_ON`, `reconcile.ts`). A refused write of the
+Platform's own status is only in the operator's log. What is done on the side is best effort and may fail unsaid on the Platform: its
+events, why a piece's pods are not ready, the move grants taken back by a pass that stops early, the budgets lifted for an absent control
+layer.
 
 ## Databases
 
@@ -851,8 +862,9 @@ Otherwise the tag builds and runs everything itself, about an hour. So: let main
 says what it waits for. What it needs from outside is checked first, and each is Failed with what to do, before any piece is made: no
 machine labelled (the `kubectl label node` command); the store's Secret missing or without `AWS_ACCESS_KEY_ID` or
 `AWS_SECRET_ACCESS_KEY` (the `kubectl create secret` command); with `records: postgres`, the records' Secret; with
-`certificates.issuer`, cert-manager not installed or the issuer not there. On a first install (a platform never yet Ready: its status has
-no `firstReadyAt`), the operator also makes one request to the store for each bucket, all at once; a platform that has been Ready asks the
+`certificates.issuer`, cert-manager not installed or the issuer not there. On a first install (its status has
+no `firstReadyAt`, which is written when every piece is first ready, the platform then reading `Ready`, or `Installing` over a refusal its
+message names), the operator also makes one request to the store for each bucket, all at once; a platform that has run asks the
 store nothing, whatever its phase later (a piece restarting, an upgrade): a bucket the store does not have, or credentials it refuses, fail the Platform with the endpoint,
 the bucket and the store's own error (never the key); a store that does not answer is only logged. A piece that is not ready says why
 its pods are not: an image that cannot be pulled (the image and the pull's error, as for a `release` whose images are not published), a

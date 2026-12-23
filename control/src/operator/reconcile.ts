@@ -7,7 +7,7 @@
 // Platform names is the one exception, as a person makes it first to hold the store's Secret), delete an object it did not make, delete a
 // namespace, or copy the Platform's labels onto anything.
 import { API_VERSION, GROUP, type Platform, type PlatformSpec } from '../api/v1alpha1'
-import { KubeError, ok, pathOf, serverApply, serverApplyPreview, type Answer, type Kube } from '../kube'
+import { KubeError, notRefused, ok, pathOf, serverApply, serverApplyPreview, type Answer, type Kube } from '../kube'
 import { NONCE_ANNOTATION, Owned } from './owned'
 import { issuerCaFindings, keyProblems, makeMissing, suppliedCaProblems, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
 import { issuerProblems, podReasons, secretProblems, storeProblems, type StoreProbe } from './prereqs'
@@ -83,7 +83,8 @@ async function writeStatus(k: Kube, p: Platform, status: Record<string, unknown>
   const now = (p.status ?? {}) as Record<string, unknown>
   const bare = (v: unknown): unknown => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v as Record<string, unknown>).filter(([, x]) => x !== null && x !== undefined).map(([a, x]) => [a, bare(x)])) : v)
   if (Object.entries(next).every(([key2, v]) => JSON.stringify(bare(v) ?? null) === JSON.stringify(bare(now[key2]) ?? null))) return
-  await k.request('PATCH', `${platformsPath}/${p.metadata.name}/status`, { status: next }, 'application/merge-patch+json')
+  // refused, there is nowhere on the Platform to say it: it is thrown, for the operator's log
+  notRefused(await k.request('PATCH', `${platformsPath}/${p.metadata.name}/status`, { status: next }, 'application/merge-patch+json'), 'write the status of the Platform')
 }
 
 /** An event on the Platform (it has no namespace, so the event is in `default`): best effort, never a reason for a pass to fail. */
@@ -230,7 +231,7 @@ async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = fal
   const podsOf = async (o: any, ns: string): Promise<any[]> => {
     const labels = (o?.spec?.selector?.matchLabels ?? {}) as Record<string, string>
     if (!Object.keys(labels).length) return [] // a selector that names nothing would take every pod of the namespace for this piece's
-    if (!podsIn.has(ns)) { const l = await k.request('GET', `/api/v1/namespaces/${ns}/pods`); podsIn.set(ns, l.status === 200 ? ((l.json.items ?? []) as any[]) : []) }
+    if (!podsIn.has(ns)) { const l = notRefused(await k.request('GET', `/api/v1/namespaces/${ns}/pods`), `list the pods of ${ns}`); podsIn.set(ns, l.status === 200 ? ((l.json.items ?? []) as any[]) : []) }
     return podsIn.get(ns)!.filter((p) => !p.metadata?.deletionTimestamp && Object.entries(labels).every(([a, b]) => p.metadata?.labels?.[a] === b))
   }
   const machines = new Map<string, string | undefined>()
@@ -247,7 +248,7 @@ async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = fal
   const lost = new Map<string, string>()
   if (!forStart) {
     for (const [label, why] of [['peat-sk-lost', 'it refused to start on an empty disk: its disk is lost'], ['peat-sk-nodegone', 'its machine is gone from the cluster']] as const) {
-      const marks = await k.request('GET', `/api/v1/namespaces/${r.names.namespace}/configmaps?labelSelector=${label}`)
+      const marks = notRefused(await k.request('GET', `/api/v1/namespaces/${r.names.namespace}/configmaps?labelSelector=${label}`), "read the control layer's marks")
       for (const x of (marks.status === 200 ? ((marks.json.items ?? []) as any[]) : [])) if (x.data?.id) lost.set(`safekeeper-w${x.data.id}`, `${why} (the control layer's mark ${x.metadata?.name})`)
     }
   }
@@ -265,10 +266,10 @@ async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = fal
     return bad.length ? { ready: false, message: [...new Set(bad)].join('; ') } : j
   }
   for (const m of rendered.filter((x) => x.kind === 'Deployment' || x.kind === 'StatefulSet')) {
-    const live = await k.request('GET', pathOf(m))
+    const live = notRefused(await k.request('GET', pathOf(m)), `read ${key(m)}`)
     if (live.status !== 200) { out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(m), ready: false, message: 'not made yet' }); continue }
     if (forStart && r.spec.control.outside && m.kind === 'Deployment' && m.metadata.name === 'peat-control') {
-      const actors = await k.request('GET', `/api/v1/namespaces/${m.metadata.namespace}/pods?labelSelector=${sel({ app: 'peat-control', [ACTING_LABEL]: 'true' })}`)
+      const actors = notRefused(await k.request('GET', `/api/v1/namespaces/${m.metadata.namespace}/pods?labelSelector=${sel({ app: 'peat-control', [ACTING_LABEL]: 'true' })}`), 'list the control layer\'s pods')
       const ready = actors.status === 200 && (actors.json.items as any[]).some((p) => !p.metadata?.deletionTimestamp && podReady(p))
       const why = ready ? undefined : await podReasons(k, m.metadata.namespace!, live.json)
       out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ready, message: ready ? undefined : `no ready pod carries the label ${ACTING_LABEL} yet (${live.json.status?.readyReplicas ?? 0} of ${live.json.spec?.replicas ?? 1} ready)${why ? `: ${why}` : ''}` })
@@ -276,9 +277,10 @@ async function pieces(k: Kube, r: Resolved, rendered: Manifest[], forStart = fal
     }
     out.push({ kind: m.kind, namespace: m.metadata.namespace!, name: m.metadata.name, release: releaseOf(live.json), ...(await troubled(live.json, m.metadata.namespace!, await judged(live.json, m.metadata.namespace!))) })
   }
-  const sks = await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`)
-  for (const s of (sks.status === 200 ? sks.json.items : []) as any[]) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: s.metadata.name, release: releaseOf(s), ...(await troubled(s, r.names.namespace, await judged(s, r.names.namespace))) })
-  if (sks.status === 200 && (sks.json.items as any[]).length < r.spec.safekeepers.count) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: 'safekeepers', release: r.images.release, ready: false, message: `${(sks.json.items as any[]).length} of ${r.spec.safekeepers.count} safekeepers made (the control layer makes them once it runs)` })
+  // a list that fails stops the pass: it never reads as no safekeeper, which would be a platform Ready without them
+  const sks = ok(await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`), 'list the safekeepers')
+  for (const s of sks.json.items as any[]) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: s.metadata.name, release: releaseOf(s), ...(await troubled(s, r.names.namespace, await judged(s, r.names.namespace))) })
+  if ((sks.json.items as any[]).length < r.spec.safekeepers.count) out.push({ kind: 'StatefulSet', namespace: r.names.namespace, name: 'safekeepers', release: r.images.release, ready: false, message: `${(sks.json.items as any[]).length} of ${r.spec.safekeepers.count} safekeepers made (the control layer makes them once it runs)` })
   return out
 }
 
@@ -516,7 +518,8 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   // records kubernetes needs the storage controller's record kinds, which come with the storage image that keeps them
   if (spec.controller.records === 'kubernetes') {
     const served = await k.request('GET', `/apis/${RECORDS_GROUP}/v1alpha1`)
-    if (served.status !== 200) return failed(`controller.records kubernetes needs the storage controller's record kinds (${RECORDS_GROUP}), which this cluster does not serve: apply an install file and storage images of a release that has them, or set records postgres`, spec.namespaces.computes)
+    ok(served, `ask whether the cluster serves ${RECORDS_GROUP}`, [404])
+    if (served.status === 404) return failed(`controller.records kubernetes needs the storage controller's record kinds (${RECORDS_GROUP}), which this cluster does not serve: apply an install file and storage images of a release that has them, or set records postgres`, spec.namespaces.computes)
   }
   const machines = await labelledMachines(k, spec.machines.label)
   const placementRead = await readPlacements(k, spec.namespaces.platform)
@@ -554,8 +557,10 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   computeNamespace = r.names.computeNamespace
   /** The keys of the copies published into the databases' namespaces, once known: nothing rests on one either. */
   const copies = new Set<string>()
-  /** The copies refused at their making: they are not there, so no database is told it has them. */
+  /** The copies the operator was refused (their read or their making): no database is told it has them. */
   const notMade = new Set<string>()
+  /** What is under a rendered name and is somebody else's, left alone: a `peat-ca` among them is no database's certificate. */
+  const notOurs = new Set<string>()
   /** True when the answer is a refusal (403), then said and gone past. */
   const passedOver = (what: string, a: Answer): boolean => {
     if (a.status !== 403) return false
@@ -569,12 +574,13 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   }
   const applyOne = async (m: Manifest): Promise<void> => {
     const live = await k.request('GET', pathOf(m))
-    if (!allowed(m, live)) return
+    if (!allowed(m, live)) { notMade.add(key(m)); return }
     if (live.status === 200) {
       const ours = m.kind === 'Namespace' || (await owned.ours(key(m), live.json))
       // a namespace the Platform names is the platform's, made by the operator or beforehand by a person (to hold the store's Secret); any
       // other object the record does not hold is left alone: this release takes over nothing it did not make
       if (!ours) {
+        notOurs.add(key(m))
         refused.push(`${key(m)} exists and was not made by the operator: left alone${owned.fresh ? " (the operator's record of what it made was made new on this pass: if it made this before, the record is lost, and this release has no way to take its objects back but by hand)" : ''}`)
         return
       }
@@ -609,6 +615,7 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
       ok(a, `make ${key(m)}`)
       // an apply that made nothing answers 200, not 201: someone made the object between the read and the apply, so it is not recorded
       if (a.status === 200) {
+        notOurs.add(key(m))
         await owned.forget(key(m))
         refused.push(`${key(m)} was made by someone else as the operator made it: applied over once, left out of the record`)
         return
@@ -687,8 +694,9 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   r.halted = haltedAt(stop.state?.phase)
   tail = stop.refusal ? `; ${stop.refusal}` : ''
   const stopActive = stop.state !== undefined || stop.finishedStart === true
-  const sks = await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`)
-  const skNames = sks.status === 200 ? (sks.json.items as any[]).map((x) => String(x.metadata.name)) : []
+  // a list that fails stops the pass: read as none, an upgrade would leave the safekeepers out of its steps
+  const sks = ok(await k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets?labelSelector=${sel({ 'peat-sk': 'true' })}`), 'list the safekeepers')
+  const skNames = (sks.json.items as any[]).map((x) => String(x.metadata.name))
   // a safekeeper is the control layer's StatefulSet, made once from the placement of its day: one made before the machines' label or taint
   // changed keeps the old one, and its pod made again could not be placed. A safekeeper whose pod is not placed (Pending where it is no
   // longer tolerated, or not made yet) serves nothing, so it is given the new one at once, as the step that would give it would wait behind
@@ -699,9 +707,9 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   // step (a change of settings starts only once a platform has been Ready, as for every piece), so it keeps the one it has until the
   // platform reads Ready and its step comes, a release upgrade reaches it, or its pod is made again and cannot be placed
   const skToPlace: any[] = []
-  for (const x of sks.status === 200 ? (sks.json.items as any[]) : []) {
+  for (const x of sks.json.items as any[]) {
     const podPath = `/api/v1/namespaces/${r.names.namespace}/pods/${x.metadata.name}-0`
-    const pod = await k.request('GET', podPath)
+    const pod = notRefused(await k.request('GET', podPath), `read the pod of ${x.metadata.name}`)
     // a pod that could not be read (the API server busy: the answer is an error, not a throw) decides nothing: it is neither unplaced nor
     // known to be serving, so the safekeeper is left for the next pass. Were it given a step, the step's own checks would hold it, but a
     // safekeeper that is in fact unplaced is mended at once, not queued behind them; a change of settings between steps that loses its last
@@ -815,7 +823,7 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   // that day, and Pending for ever: it asks for the machine that is gone). A pod that runs is never touched here.
   for (const x of r.placements.pageservers) {
     const name = pageserverPiece(x.id)
-    const [sts, pod] = await Promise.all([k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets/${name}`), k.request('GET', `/api/v1/namespaces/${r.names.namespace}/pods/${name}-0`)])
+    const [sts, pod] = (await Promise.all([k.request('GET', `/apis/apps/v1/namespaces/${r.names.namespace}/statefulsets/${name}`), k.request('GET', `/api/v1/namespaces/${r.names.namespace}/pods/${name}-0`)])).map((a) => notRefused(a, `read ${name} and its pod`)) as [Answer, Answer]
     if (sts.status !== 200 || pod.status !== 200 || pod.json.metadata?.deletionTimestamp) continue
     const bound = String(pod.json.spec?.nodeName ?? '')
     const revision = sts.json.status?.updateRevision
@@ -840,9 +848,13 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
     // a database the control layer made and left `Creating` until its login is here is Ready now: on the version read, so that a close or a delete that came meanwhile is not written over
     // by its phase and its record, not its message: a stop's answer, a replica's catch-up note or a refusal written meanwhile replaces the message, and the database would stay Creating for good
     const waiting = d.status.phase === 'Creating' && Boolean(d.status.record)
-    const listed = Boolean(d.status.loginSecret && (d.status.caConfigMap || !caPublished))
+    // the certificate is named only while the `peat-ca` there is the operator's (a name it gave before is taken back)
+    const certificate = caPublished && !notOurs.has(`ConfigMap/${d.metadata.namespace}/${CA_CONFIG_MAP}`)
+    const listed = Boolean(d.status.loginSecret && (!caPublished || (certificate ? d.status.caConfigMap : !d.status.caConfigMap)))
     if (listed && !waiting) continue
-    await k.request('PATCH', `/apis/${API_VERSION}/namespaces/${d.metadata.namespace}/databases/${d.metadata.name}/status`, { ...(waiting ? { metadata: { resourceVersion: d.metadata.resourceVersion } } : {}), status: { loginSecret: `${d.metadata.name}-login`, ...(caPublished ? { caConfigMap: CA_CONFIG_MAP } : {}), ...(waiting ? { phase: 'Ready', ...(d.status.message === LOGIN_WAIT ? { message: READY_ASLEEP } : {}) } : {}) } }, 'application/merge-patch+json')
+    const told = await k.request('PATCH', `/apis/${API_VERSION}/namespaces/${d.metadata.namespace}/databases/${d.metadata.name}/status`, { ...(waiting ? { metadata: { resourceVersion: d.metadata.resourceVersion } } : {}), status: { loginSecret: `${d.metadata.name}-login`, ...(caPublished ? { caConfigMap: certificate ? CA_CONFIG_MAP : null } : {}), ...(waiting ? { phase: 'Ready', ...(d.status.message === LOGIN_WAIT ? { message: READY_ASLEEP } : {}) } : {}) } }, 'application/merge-patch+json')
+    // refused: said, and the pass goes on. Any other answer (the object changed or gone meanwhile) is the next pass's
+    passedOver(`write the status of Database/${d.metadata.namespace}/${d.metadata.name}`, told)
   }
 
   // what the operator made and no longer renders, by its record: removed only inside the platform's namespaces, or cluster-scoped and still
@@ -873,6 +885,10 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
     pruned++
   }
 
+  // how many of the gateway ports are taken, said before a make finds none left; a list that fails leaves the last reading
+  const claims = await k.request('GET', `/api/v1/namespaces/${r.names.namespace}/configmaps?labelSelector=${PORT_LABEL}%3Dtrue`)
+  passedOver('count the gateway ports taken', claims)
+  const routePorts = claims.status === 200 ? { used: routePortsUsed(claims.json.items as any[], pub.dbs.map((d) => Number(d.status?.record?.port ?? 0))), total: ROUTE_PORT_COUNT } : undefined
   const ps = await pieces(k, r, rendered)
   const notReady = ps.filter((x) => !x.ready)
   const counts = { applied: applied.length, pruned, refused: [...refused, ...forbidden] }
@@ -882,9 +898,6 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   // told when it trips, once (the status written below carries `stopped`, so the next pass does not tell it again): `kubectl describe platform` and `kubectl get events` show it
   if (!rolloversStopped) toldStop = ''
   else if (!status.rollover?.stopped && toldStop !== rolloversStopped.message) { toldStop = rolloversStopped.message; await tellPlatform(k, p, 'RolloverStopped', rolloversStopped.message) }
-  // how many of the gateway ports are taken, said before a make finds none left; a list that fails leaves the last reading
-  const claims = await k.request('GET', `/api/v1/namespaces/${r.names.namespace}/configmaps?labelSelector=${PORT_LABEL}%3Dtrue`)
-  const routePorts = claims.status === 200 ? { used: routePortsUsed(claims.json.items as any[], pub.dbs.map((d) => Number(d.status?.record?.port ?? 0))), total: ROUTE_PORT_COUNT } : undefined
   // the store recorded is the one the pieces run on: written while none is under way, and by the stop's own pass before a start begins (stop.ts, `begin`); a refused stop is said beside the status
   const more = { pieces: ps, survives: r.survives, ...(routePorts ? { routePorts } : {}), rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}), stop: stop.state ?? null, ...(stop.state ? {} : { store: storeIdentity(spec) }) }
   // while an upgrade is under way no one release is what every piece runs: status.release is cleared until it ends (the upgrade holds both ends)

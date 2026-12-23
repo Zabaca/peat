@@ -350,6 +350,15 @@ describe('the review\'s rules', () => {
     expect((statusOf().pieces as any[]).find((x) => x.name === 'storage-controller').release).toBe('release-2026-12-01')
     expect(k.get('apps/v1', 'deployments', 'peat', 'peat-control').metadata.annotations['peat.zabaca.com/release']).toBe('release-2026-12-01')
   })
+  test('records kubernetes, the question whether the record kinds are served refused: said as a refusal, not as a cluster without them', async () => {
+    k.forced.set('GET /apis/storagecontroller.peat.zabaca.com/v1alpha1', { status: 403, json: { message: 'forbidden: User "operator" cannot get path' } })
+    k.put(platform({ controller: { records: 'kubernetes' } }))
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Failed')
+    expect(r.message).toContain('the API server refused the operator')
+    expect(r.message).not.toContain('does not serve')
+  })
+
   test('records kubernetes on a cluster that does not serve the record kinds: refused with why', async () => {
     k.forced.set('GET /apis/storagecontroller.peat.zabaca.com/v1alpha1', { status: 404, json: {} })
     k.put(platform())
@@ -756,6 +765,103 @@ describe('a refusal in a database\'s namespace, and one in the pass\'s own write
       expect(statusOf().message, asked).toContain('install file')
       expect(r.refused.at(-1), asked).toStartWith(`${asked}:`)
     }
+  })
+
+  test('a Database\'s status it may not write is said, and the pass goes on: the other database is told', async () => {
+    await two()
+    k.forced.set('PATCH /apis/peat.zabaca.com/v1alpha1/namespaces/shop/databases/orders/status', refused('User "operator" cannot patch resource "databases/status"'))
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Installing')
+    expect(r.refused).toHaveLength(1)
+    expect(r.refused[0]).toStartWith('write the status of Database/shop/orders:')
+    expect(statusOf().message).toContain(r.refused[0]!)
+    expect(statusIn('shop', 'orders').phase).toBe('Creating')
+    expect(statusIn('work', 'tasks').phase).toBe('Ready')
+  })
+
+  test('a peat-ca it may not read counts as not made: that database is not told', async () => {
+    await two()
+    k.forced.set('GET /api/v1/namespaces/shop/configmaps/peat-ca', refused('User "operator" cannot get resource "configmaps"'))
+    const r = await reconcile(k)
+    expect(r.refused[0]).toStartWith('ConfigMap/shop/peat-ca:')
+    expect(statusIn('shop', 'orders').loginSecret).toBeUndefined()
+    expect(statusIn('shop', 'orders').phase).toBe('Creating')
+    expect(statusIn('work', 'tasks').caConfigMap).toBe('peat-ca')
+  })
+
+  test('a peat-ca the operator did not make is not named as a database\'s certificate, and a name given before is taken back', async () => {
+    await two()
+    const theirs = (ns: string) => k.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'peat-ca', namespace: ns }, data: { 'ca.crt': 'another authority' } })
+    theirs('shop')
+    await reconcile(k)
+    expect(statusIn('shop', 'orders')).toMatchObject({ phase: 'Ready', loginSecret: 'orders-login' })
+    expect(statusIn('shop', 'orders').caConfigMap).toBeUndefined()
+    expect(k.get('v1', 'configmaps', 'shop', 'peat-ca').data['ca.crt']).toBe('another authority')
+    // one that was the operator's, replaced by a person's own
+    expect(statusIn('work', 'tasks').caConfigMap).toBe('peat-ca')
+    k.objects.delete([...k.objects.keys()].find((x) => x.endsWith('|work|configmaps|peat-ca'))!)
+    theirs('work')
+    await reconcile(k)
+    expect(statusIn('work', 'tasks').caConfigMap).toBeUndefined()
+    // and it is settled: the next pass writes neither status again
+    k.calls.length = 0
+    await reconcile(k)
+    expect(k.calls.filter((c) => c.startsWith('PATCH') && c.includes('/databases/'))).toEqual([])
+  })
+
+  /** The API server, refusing (or failing) what `on` matches, from the nth such request on. */
+  const answering = (on: (method: string, path: string) => boolean, answer = refused('User "operator" cannot list resource "statefulsets"'), from = 1) => {
+    const request = k.request.bind(k)
+    let seen = 0
+    k.request = async (m: string, path: string, body?: unknown, ct?: string) => (on(m, path) && ++seen >= from ? answer : request(m, path, body, ct))
+    return () => { k.request = request }
+  }
+  const safekeeper = () => k.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: 'safekeeper-w1', namespace: 'peat', labels: { 'peat-sk': 'true' } }, spec: { replicas: 1, template: { spec: { containers: [{ image: 'ghcr.io/zabaca/peat/storage:release-2026-12-01' }] } } } })
+  const keepers = (m: string, path: string) => m === 'GET' && path.includes('/statefulsets?labelSelector=peat-sk')
+
+  test('a safekeeper list it is refused is never read as none, at either place it is read: the pass ends Failed', async () => {
+    for (const from of [1, 2]) {
+      k.put(platform())
+      await reconcile(k)
+      const back = answering(keepers, undefined, from)
+      const r = await reconcile(k)
+      back()
+      expect(r.phase, `from the ${from}. read`).toBe('Failed')
+      expect(statusOf().message).toContain('list the safekeepers: the API server refused the operator')
+    }
+    // a list that fails any other way stops the pass too, with the status as it was
+    const back = answering(keepers, { status: 500, json: { message: 'etcd is away' } })
+    await expect(reconcile(k)).rejects.toThrow('list the safekeepers: 500')
+    back()
+  })
+
+  test('a safekeeper\'s or a pageserver\'s pod, and the control layer\'s marks, that it may not read end the pass Failed rather than count for nothing', async () => {
+    for (const [on, asked] of [['/api/v1/namespaces/peat/pods/safekeeper-w1-0', 'read the pod of safekeeper-w1'], ['/api/v1/namespaces/peat/pods/pageserver-w1-0', 'read pageserver-w1 and its pod'], ['/api/v1/namespaces/peat/configmaps?labelSelector=peat-sk-lost', "read the control layer's marks"]] as const) {
+      k.put(platform())
+      await reconcile(k)
+      safekeeper()
+      const back = answering((m, path) => m === 'GET' && path === on)
+      const r = await reconcile(k)
+      back()
+      expect(r.phase, asked).toBe('Failed')
+      expect(statusOf().message, asked).toContain(`${asked}: the API server refused the operator`)
+    }
+  })
+
+  test('the count of the gateway ports it is refused is said, and the pass goes on', async () => {
+    k.put(platform())
+    await reconcile(k)
+    answering((m, path) => m === 'GET' && path.includes('configmaps?labelSelector=peat-port'))
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Installing')
+    expect(r.refused[0]).toStartWith('count the gateway ports taken:')
+    expect(statusOf().pieces.length).toBeGreaterThan(0)
+  })
+
+  test('the Platform\'s own status refused has nowhere to be said but the log: the pass throws', async () => {
+    k.put(platform())
+    k.forced.set('PATCH /apis/peat.zabaca.com/v1alpha1/platforms/peat/status', refused('User "operator" cannot patch resource "platforms/status"'))
+    await expect(reconcile(k)).rejects.toThrow('write the status of the Platform: 403')
   })
 
   test('any other answer that stops a pass still throws, and writes no Failed', async () => {
