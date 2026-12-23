@@ -101,7 +101,7 @@ own restarts and replacements (an upgrade, a change of settings, a lost safekeep
   **Only when its disk is known to be lost** ([Before you retire a safekeeper](../control/README.md#before-you-retire-a-safekeeper)):
   when no other member answers either, the call can retire an intact one without `force`, so first make sure that the control pod is
   not cut off and that no machine is merely away.
-  (`<id>` is the old member's, the number in `sk-replacement-<id>` of `kubectl -n peat get configmaps -l peat-sk-open`):
+  In the command, `<id>` is the old member's: the number in `sk-replacement-<id>` of `kubectl -n peat get configmaps -l peat-sk-open`.
   ```sh
   kubectl -n peat exec "$(kubectl -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}')" -c control -- \
     bun -e 'const r = await fetch("http://localhost:8080/sk/<id>/decommission", { method: "POST" }); console.log(r.status, await r.text())'

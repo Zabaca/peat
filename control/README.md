@@ -202,16 +202,18 @@ replacement open, a machine's replacement not running) is a 409 with `retryAfter
 
 ### Before you retire a safekeeper
 
-**`POST /sk/<id>/decommission` is final, and it does not make sure the member's disk is lost.** A member that answers is refused. But when no other member answers either, the call can retire an intact one **without `force`**: it
-asks that member once, for 3 seconds, and takes the others for lost by their lost-disk marks, or by silence from pods on machines that are Ready. A control pod that is cut off from the safekeepers hears that silence from all
-of them, and three calls in a row retire all three. The newest writes may be on nothing but their disks. `force=1` checks less still. A call named in an answer (of `recover`, of `GET /sk-replace`) is under the same rule. So
-retire a member only when you know its disk is lost:
+**Retire a member only when you know its disk is lost.** `POST /sk/<id>/decommission` is final, and it does not make sure of that for you: when no other member answers, it can retire an intact one, **without `force`**, and lose the
+newest writes. Before each call:
 
 1. **See what is up:** `kubectl -n peat get pods -l app=safekeeper -o wide`. A member whose pod is `1/1` is serving: never retire it. If one is `1/1` and an answer says nobody answers, the control pod is cut off from it:
    stop, and find out why (the control pod's machine and its network, a network policy) before retiring anything.
 2. **A machine that is only away** (rebooting, `NotReady`, unreachable, or its Node deleted while the machine exists) still has its disk: bring it back, and its member starts on its data.
 3. **A disk is known lost** when the member has the mark `sk-lost-<id>` (it asked to start on an empty folder: `kubectl -n peat get cm -o name | grep sk-lost-`), its pod is not `1/1`, and you have seen on its machine that the
-   disk is mounted (an unmounted one looks empty: mount it and delete the pod); or when you know its machine or its disk is destroyed. A mark alone is not enough: it stays for a while after a disk is mounted again.
+   disk is mounted (an unmounted one looks empty: mount it and delete the pod) and that its folder there, `sk-<id>`, holds no file `identity`; or when you know its machine or its disk is destroyed. **A folder with an `identity`
+   file has data: that member is intact**, whatever its mark says (a mark stays for a while after a disk is mounted again). Delete its pod and let it start.
+
+**Why the call cannot tell.** A member that answers is refused. One that does not is asked once, for 3 seconds, and the others are taken for lost by their lost-disk marks, or by silence from pods on machines that are Ready. A control pod that is
+cut off from the safekeepers hears that silence from all of them, and three calls in a row retire all three. `force=1` checks less still. A call named in an answer (of `recover`, of `GET /sk-replace`) is under the same rule.
 
 **An answer that ends `(force=1 retires it anyway)` is not advice to do it.** A release up to `release-2026-12-22` gives that same answer while a replacement is still moving timelines off the member: `peatctl GET /sk-replace` shows
 the job (`current`, with `lost` the member and `done` of `total` moved); wait for it. Its `history` is kept in the control pod's memory and is empty after that pod restarts.
@@ -283,15 +285,16 @@ cd "$HOME" && rm -r "$HOME/peat-work"
 The machine is back (or never left), its pageserver and safekeeper disks are empty, and the platform's pods are running. The store holds everything up to the pageserver's last upload.
 
 1. Check the loss is real: the safekeepers' data disk is mounted on the machine where the Platform's safekeeper `hostPath` points (on Talos `talosctl -n <machine> get mountstatus`, elsewhere
-   `findmnt -T <path>`, whose TARGET column must be the mount you expect for that folder, not `/`: plain `findmnt <path>` prints nothing when the folder is not a mount of its own, which says nothing about the disk). A member that started empty only because its disk was not mounted is not lost: mount it and delete its pod.
+   `findmnt -T <path>`, whose TARGET column must be the mount you expect for that folder, not `/`: plain `findmnt <path>` prints nothing when the folder is not a mount of its own, which says nothing about the disk). A member that started empty only because its disk was not mounted is not lost: mount it and delete its pod. Then look in each member's folder there, `sk-<id>`: one with a file `identity` has its data and is not lost.
 2. See which members the control layer found empty (each has a mark), and wait for its replacements to start:
    ```sh
    kubectl -n peat get cm -o name | grep 'sk-lost-'
    kubectl -n peat get pods -l app=safekeeper
    ```
    Expect one `configmap/sk-lost-<id>` per empty member, and new pods `safekeeper-w<n>-0` (new ids) running 1/1; the control layer says "done with unknowns" in its log when it has made them and kept the lost ones.
-3. Retire each lost member, and no other, with the `peatctl` above. **Each id in the loop** has its `sk-lost-<id>` mark (step 2), a pod that is not `1/1`, and a disk you checked (step 1); a member whose disk is intact is
-   left out, even when it does not answer ([Before you retire a safekeeper](#before-you-retire-a-safekeeper)):
+3. Retire each lost member, and no other, with the `peatctl` above. **Each id in the loop** has a pod that is not `1/1`, and either its `sk-lost-<id>` mark (step 2) and a disk you checked (step 1), or a disk you know is
+   destroyed. **If one member's disk is intact, stop here and bring that member back first:** it may hold the only copy of the newest writes. Leave it out of the loop, and retire none of the others until it answers
+   ([Before you retire a safekeeper](#before-you-retire-a-safekeeper)):
    ```sh
    for id in 4 5 6; do peatctl POST "/sk/$id/decommission"; done   # your lost ids, not these
    ```
