@@ -293,7 +293,7 @@ describe("a database's own idle time", () => {
     expect(idle).toContain("if (typeof own !== 'string' || !own) return IDLE_MINUTES")
     expect(idle).toContain('return String(Math.max(1, Math.round(durationMs(own) / 60_000)))')
     expect(control).toContain('[SLEEP_IDLE_MINUTES]: idleMinutes,')
-    expect(control).toContain('clusterRow(d, podsOf.get(d.name) ?? [], deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover)')
+    expect(control).toContain('clusterRow(d, byCompute.get(d.name) ?? [], deps.get(d.name), idleMinutesFor(objects.get(d.name)), isStopping(objects.get(d.name)), objects.get(d.name)?.status?.rollover)')
     expect(control).toContain('idleMinutesFor(o), isStopping(o), o?.status?.rollover)')
   })
 })
@@ -324,6 +324,12 @@ describe('a stop through a door: no connection is handed to a compute that is en
     expect(control).toContain('await del(path)\n        await forgetLfcState(old)')
     // and a young compute's prewarm is held to its time by the sizes' loop
     expect(control).toContain('for (const p of pods) void limitPrewarm(p)')
+  })
+  test('a stop asks one object whether a move or a rollover is under way, past every cache, never the list of all of them: many databases going to sleep at once would list them all once each', () => {
+    const asked = control.slice(control.indexOf("if (req.method === 'POST' && m[2] === 'stop')"), control.indexOf('const shut = await shutTheDoor(name, { waitIfJoined: false })'))
+    expect(asked).toContain("kube('GET', dbObjectPath(d.namespace, name))")
+    expect(asked).not.toContain('forgetDbs()')
+    expect(asked).not.toContain('dbObject(')
   })
   test('while marked: no address, the row asleep, and a start waits for the stop to end', () => {
     expect(control).toContain('!stopping.has(p.metadata.labels.compute)) out[p.metadata.labels.compute] = p.status.podIP')
