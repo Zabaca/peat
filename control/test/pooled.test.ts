@@ -201,9 +201,10 @@ describe('the clients a gateway can hold', () => {
     expect(clientsThatFit(512 * MiB, 500)).toBe(500)
   })
   test('the routes take their part of the limit: at 512 MiB the full range of them leaves room for fewer than the 10,000', () => {
-    expect(clientsThatFit(512 * MiB, 10_000, 4_989)).toBe(10_000)
+    expect(clientsThatFit(512 * MiB, 10_000, 4_000)).toBe(10_000)
+    expect(clientsThatFit(512 * MiB, 10_000, 4_989)).toBeGreaterThan(9_500)
     expect(clientsThatFit(512 * MiB, 10_000, 17_758)).toBe(Math.floor((448 * MiB - 17_758 * ROUTE_BYTES) / 40_000))
-    expect(clientsThatFit(512 * MiB, 10_000, 17_758)).toBeLessThan(7_000)
+    expect(clientsThatFit(512 * MiB, 10_000, 17_758)).toBeLessThan(5_000)
     expect(clientsThatFit(192 * MiB, 10_000, 17_758)).toBe(100)
   })
   test('no limit known, or one too small to say, leaves the setting (and never fewer than 100)', () => {

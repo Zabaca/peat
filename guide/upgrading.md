@@ -70,7 +70,7 @@ Each root database's SCRAM verifier changes once, at its next start: the platfor
 
 The gateways' memory limit stays what your Platform holds: the default was raised for the pooler (to 512 MiB, which holds the 10,000 clients), but a Platform made before keeps the 192 MiB it was given until `gateways.memory.limit` is raised. That limit holds about 3,300 pooled clients per gateway.
 A gateway takes only as many pooled clients as its limit holds (it says so in its log, and refuses the next before any TLS is made for it); set `gateways.memory.limit` to `512Mi` (or more) to take the 10,000.
-Each database takes about 13 KB of the limit too, so with many of them a gateway holds fewer pooled clients. **With more than 5,000 databases**, raise the control layer's limit (`control.memory.limit`) to `512Mi`,
+Each database takes about 16 KB of the limit too, so with many of them a gateway holds fewer pooled clients. **With more than 5,000 databases**, raise the control layer's limit (`control.memory.limit`) to `512Mi`,
 and see that `gateways.memory.limit` is at least `512Mi`: [memory with many databases](monitoring.md#memory-with-many-databases).
 
 A gateway is ready once it listens on the port of every database, so an upgrade does not stop the second one before the first can take its callers. That check is part of the gateway's pod, so the new

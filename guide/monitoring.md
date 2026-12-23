@@ -135,8 +135,8 @@ Three pieces hold something for every database. The limits to set, by the number
 kubectl patch platform peat --type merge -p '{"spec":{"control":{"memory":{"limit":"512Mi"}}}}'
 ```
 
-- **Gateways.** About 13 KB a database. A gateway with 17,758 used 306 MiB with its metrics read every 15 seconds. The pooled clients take what is left: 512 MiB holds the 10,000 up to about 5,000
-  databases and about 5,800 at 17,758 (`768Mi` holds 10,000 there). A Platform that still has the earlier default of `192Mi` should raise it before it passes 5,000 databases.
+- **Gateways.** Up to about 16 KB a database. A gateway with 17,758 used 326 MiB at most with its metrics read every 15 seconds. The pooled clients take what is left: 512 MiB holds the 10,000 up to about
+  4,000 databases, about 9,700 at 5,000 and about 4,500 at 17,758 (`768Mi` holds 10,000 there). A Platform that still has the earlier default of `192Mi` should raise it before it passes 5,000 databases.
 - **Control layer.** At 17,758 databases it was killed again and again at `256Mi`. At `512Mi` it held 1,000 databases waking at once (384 MiB at most), not 5,000 (which took 696 MiB).
 - **Operator.** Its limit of 512 MiB is set in the install file; it used 259 MiB at most with 17,758.
 - **Prometheus.** Each gateway's page has about 60 series a database: over a million for each gateway at 17,758. Size your Prometheus for it.
