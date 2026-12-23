@@ -90,8 +90,14 @@ own restarts and replacements (an upgrade, a change of settings, a lost safekeep
 
 - **A machine is down:** its safekeeper, pageserver or control pod counts as away. If the machine is gone for good, delete its Node
   ([A machine is lost](troubleshooting.md#a-machine-is-lost)).
-- **A safekeeper's replacement is open**, or ended with timelines that could not be asked about or moved: no safekeeper is evicted until
-  the old member is closed or decommissioned.
+- **A safekeeper is down** (its machine, or its pod not Ready): no other safekeeper is evicted until it is back or replaced, so a drain of
+  another safekeeper's machine waits too. A second one away could leave writes without their majority.
+- **A safekeeper's replacement is open:** no safekeeper is evicted until the old member is closed. That happens by itself once every
+  timeline has moved. A replacement that ended with timelines it could not ask about or move leaves the old member to you: decommission
+  it once you know what it holds ([A machine lost](../control/README.md#a-machine-lost), step 4, called as in
+  [Reaching the control layer's own routes](../control/README.md#reaching-the-control-layers-own-routes)). **Decommissioning is final:** no
+  command brings the member back. The call is refused while it could lose writes; do not add `force=1` just to free a drain, as that
+  accepts the loss of whatever only that member holds and the store does not have yet. Put the maintenance off instead.
 - **More control pods or gateways are asked for than can be placed:** lower `control.replicas` or `gateways.count`.
 
 Each pod may be under one budget only: with a budget of your own over these pods, the API server refuses every eviction of them.
