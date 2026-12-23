@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { COPYING } from '../src/databases'
 import { TENANT_ANNOTATION, beginMaking, knownDb, claimPort, copyRecords, endMaking, ensureLogin, fromConfigMap, fromStatus, hold, orphanedTenant, purgeHeld, readRecords, save, unfinishedMake, type Db, type Deps } from '../src/records'
+import { ROUTE_PORTS } from '../src/route-ports'
 import { FakeKube } from './fake-kube'
 
 // A database's record kept twice (its object's status and a ConfigMap in the platform namespace), the hold of a deleted one's data, its
@@ -122,6 +123,13 @@ describe('making', () => {
     expect(await claimPort(deps, 'orders', hex('b'), 15010, new Set([15010]))).toBe(15011)
     expect(await claimPort(deps, 'orders-dev', hex('c'), 15010, new Set([15010]))).toBe(15012)
     expect(cm('port-15011').data).toEqual({ owner: 'orders', timeline: hex('b') })
+  })
+  test('the ports go on past 19998 to the last of the range, and a full range is said with its bounds', async () => {
+    // every port below `end` is a database's already
+    const taken = (end: number) => new Set(Array.from({ length: end - ROUTE_PORTS.first }, (_, i) => ROUTE_PORTS.first + i))
+    expect(await claimPort(deps, 'past', hex('b'), ROUTE_PORTS.first, taken(19999))).toBe(19999)
+    expect(await claimPort(deps, 'last', hex('c'), ROUTE_PORTS.first, taken(ROUTE_PORTS.last))).toBe(ROUTE_PORTS.last)
+    await expect(claimPort(deps, 'over', hex('d'), ROUTE_PORTS.first, taken(ROUTE_PORTS.last + 1))).rejects.toThrow('no gateway port left (15010 to 32767 are all taken)')
   })
 })
 

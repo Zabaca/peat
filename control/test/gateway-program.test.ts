@@ -4,6 +4,7 @@ import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gatewaySettings } from '../src/gateway/settings'
+import { ROUTE_PORTS } from '../src/route-ports'
 import { type ClusterRow, classify, fenceOf, kubeApi, readStartup } from '../src/gateway/gateway'
 import { cleanup, PG_ROUTE_ANNOTATION, SLEEP_ENABLED_ANNOTATION, SLEEP_IDLE_MINUTES_ANNOTATION, HIBERNATION_ANNOTATION, FENCED_INSTANCES_ANNOTATION, FENCE_ALL, GATEWAY_IDLE_SINCE_ANNOTATION, SUSPENDED_BY_ANNOTATION, names, sleep, freePort, route, awake, asleep, cleanups } from './gateway-harness'
 
@@ -251,6 +252,13 @@ describe('the program on its own, and the platform pod that runs it', () => {
     expect(gatewaySettings({ CONTROL_URL: 'http://192.0.2.5:8080' }).controlUrl).toBe('http://192.0.2.5:8080')
     expect(() => gatewaySettings({ FRONT_PORT: 'x' })).toThrow('FRONT_PORT')
     expect(() => gatewaySettings({ IDLE_MINUTES: '0' })).toThrow('IDLE_MINUTES')
+  })
+
+  test('the gateway listens on every port the control layer may hand out, none of them one the kernel gives an outbound dial', () => {
+    const { portRanges } = gatewaySettings({}).names
+    for (const port of [ROUTE_PORTS.first, ROUTE_PORTS.last]) expect(portRanges.some((r) => port >= r.from && port <= r.to), String(port)).toBe(true)
+    // a pod's network namespace starts with ip_local_port_range 32768 60999
+    expect(ROUTE_PORTS.last).toBeLessThan(32768)
   })
 
   test('the pod`s entry, started against a stand-in control layer, serves its route, answers /health and /activity, and its front door answers an SSLRequest with S', async () => {

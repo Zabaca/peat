@@ -504,6 +504,24 @@ is then refused and left alone, the status says the record was made new, and the
 UIDs, or the objects removed so the operator makes them again). Once any piece runs, a changed release goes through the ordered steps,
 from the images the live pieces run when no release has been recorded yet.
 
+## Disruption budgets
+
+The operator renders them (`render.ts`, `budget`) for the safekeepers (one over every member's StatefulSet), the pageservers, the control
+layer and the gateways: `maxUnavailable: 1`, `unhealthyPodEvictionPolicy: AlwaysAllow`, none for a single pod and none with `spread: none`
+([the guide](../guide/how-it-works.md#draining-a-machine)). `maxUnavailable` counts from the replicas of the pods' controllers, so a
+safekeeper being replaced (four StatefulSets, one member away) lets none be evicted, which a `minAvailable` would not. The other side of
+it: the count fails while any pod under the budget has no controller. A replaced safekeeper on a machine that is switched off leaves such a
+pod (`Terminating`, its StatefulSet gone, or made again under its name), so the control layer removes its object (`removeLeftoverPods`,
+`control/safekeepers.ts`).
+
+## A right the operator lacks
+
+A 403 on a disruption budget, on a Job, on a copy published into a database's namespace (`peat-ca`, a login; a namespace being deleted or
+over its quota answers 403 too) or on removing what is no longer rendered is listed in the pass's `refused` and in the status with the API
+server's words, and the pass goes on; a database whose copy was not made is not told it has it. A 403 on anything else the pass asks, once
+it has read the Platform, ends it there with the Platform `Failed`, naming what was asked: what comes after could run without it
+(`NOTHING_RESTS_ON`, `reconcile.ts`).
+
 ## Databases
 
 A database is a Database object, in any namespace; its name is unique across the platform. The control layer makes the storage behind
@@ -686,9 +704,15 @@ is `guide/rollover.md`; this is how it keeps one writer.
   `DRAIN_RETRY_MS` (a minute while the wait lasts, the normal put-off after it for a drain nothing forces: each try makes a standby), and after `computes.rollover.drainWait` it also ignores a long transaction and unlogged rows (`forced`) **only when a removal tool marked the machine** (`drainIsRemoval`: the autoscaler's or Karpenter's taint; a cordon is also the taint `node.kubernetes.io/unschedulable`, and an eviction cannot be seen coming, so a cordon is never forced); what was forced is told as `DrainForced`. The budget is lifted (deleted, an event `DrainGoesOn`) at `drainSince + drainWait` once no rollover of
   that database is active, and at twice the wait whatever; it is not made again while the wait is over, and made again when the drain is. A budget of a database that is gone, or of one the rollover no longer handles, is deleted by the loop; it is owned by the compute's Deployment; and the operator (`liftBudgetsOfAbsentControl`) deletes them all when the Lease `peat-control-leader`'s resourceVersion has not changed for `CONTROL_DOWN_MS` (3 minutes) on the operator's own clock (never by its `renewTime`, which another machine's clock wrote). The trigger `resize` is a pod whose
   `PodResizePending` condition says `Infeasible`: the standby is made at the size now asked for, on a machine that can hold it. The control layer's namespace Role holds `poddisruptionbudgets` (get, list, create, delete) and the operator's install ClusterRole holds it so
-  that it can be granted (and, with update and patch, to make the gateways' own budget).
+  that it can be granted (and, with update and patch, to make its [own budgets](#disruption-budgets)).
 - **The start path** reads where the tenant is attached from the pageservers (`observedNode`: every node the controller names, asked at once; the intended node's answer is the answer when it serves, so a secondary's machine that is off is not waited for, and the others are waited for only when it does not; a node counts as serving only when the pageserver says the tenant is
   Active and attached), not the storage controller's intent, which differs while a storage migration is in flight.
+- **Gateway ports** (`src/route-ports.ts`, the one setting the control layer, the gateways and the operator share): every database, replica and branch has a port of its own behind the front door, from 15010
+  to 32767 (17,758 ports; a deleted database's stays taken while its data is held). The range ends below 32768, where the kernel's ephemeral range starts in a pod, so an outbound dial can never hold a
+  route's port: a change that widens the gateway pods' `ip_local_port_range` downward breaks that. A new one is the first free, so a port above 19998 is handed out only when every one below it is taken.
+  A gateway of an earlier release listens only up to 19999: an upgrade restarts the gateways before the control layer, so none is handed a port its gateway refuses, but going back to such a release leaves
+  the databases whose port is above 19999 unreachable until the platform is on the later release again (only a platform with more than 4,989 ports taken has any). `.status.routePorts` of the Platform and
+  the metrics `peat_control_route_ports_used` and `peat_control_route_ports_total` say how many are taken.
 - **Drills** may inject a fault into a rollover of their own database: the control layer's own environment variable `ROLLOVER_DRILL_FAULT` (`<database>=<fault>`, set on its Deployment by the drills'
   guard and put back by its undo log; `standby-stuck`, `promote`, `crash-preparing`, `crash-after-terminate`), honoured only for a database named `drill*`. Nothing in a Database object turns a fault on.
 

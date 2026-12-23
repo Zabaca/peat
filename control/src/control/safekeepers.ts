@@ -192,11 +192,35 @@ export async function seedSafekeepers() {
   console.log(`sk-seed: no safekeeper exists${listed.length ? ` (every listed one is decommissioned: a total loss)` : ''}: making ${group.map((x) => `${x.id} on ${x.node}`).join(', ')}`)
   for (const m of group) await makeOne(m.id, m.node, formatSeedGroup(group))
 }
+/**
+ * A retired member's pod on a machine that does not answer stays `Terminating` for as long as that machine is in the cluster, since its kubelet never says it ended,
+ * and by then its StatefulSet is gone. The safekeepers' disruption budget counts from the replicas of its pods' StatefulSets, and counts nothing at all while one
+ * of them has none: no safekeeper could be evicted until that machine came back or its Node was deleted. So such a pod's object is removed, its disk untouched:
+ * only a pod overdue past its grace, of a member retired or never registered (`list`, the storage controller's), whose StatefulSet is gone: none of its name, or one
+ * that is not the pod's owner (a replacement tried again takes the id and the name of the attempt before, whose pod then also holds the new one's name).
+ */
+export async function removeLeftoverPods(list: any[], k: typeof kube = kube): Promise<void> {
+  const pods = ((await k('GET', `/api/v1/namespaces/${NS}/pods?labelSelector=app%3Dsafekeeper`)).json?.items ?? []) as any[]
+  for (const p of pods) {
+    // `deletionTimestamp` is when the grace ends
+    if (!p.metadata.deletionTimestamp || Date.now() - Date.parse(p.metadata.deletionTimestamp) < 30_000) continue
+    const id = Number(p.metadata.labels?.['node-id'])
+    if (!Number.isInteger(id) || list.some((x) => x.id === id && !/^decom/i.test(String(x.scheduling_policy)))) continue
+    const set = await k('GET', `/apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w${id}`)
+    const owner = (p.metadata.ownerReferences ?? []).find((o: any) => o.controller && o.kind === 'StatefulSet')?.uid
+    // any other answer, and a pod or a StatefulSet that does not say which it is, decide nothing
+    const replaced = set.status === 200 && Boolean(owner && set.json?.metadata?.uid) && set.json.metadata.uid !== owner
+    if (set.status !== 404 && !replaced) continue
+    const gone = await k('DELETE', `/api/v1/namespaces/${NS}/pods/${p.metadata.name}`, { gracePeriodSeconds: 0, preconditions: { uid: p.metadata.uid } })
+    if (gone.status < 300) console.log(`sk-replace: ${p.metadata.name} of the retired safekeeper ${id} was still terminating on ${p.spec?.nodeName ?? 'its machine'}: its pod object is removed`)
+  }
+}
 export async function skWatch() {
   if (!isLeader) nodeAbsent.clear() // what this pod saw as absent while it was not acting says nothing about now: a Node's absence is timed anew by the pod that acts
   if (!isLeader || !SK_REPLACE) return
   const list = await storcon('GET', '/control/v1/safekeeper')
   if (list.status !== 200 || !Array.isArray(list.json)) return
+  await removeLeftoverPods(list.json as any[]).catch((e) => console.log(`sk-replace: leftover pods: ${e}`))
   const machines = await ensureSkZones(list.json as any[]).catch((e) => { console.log(`sk-zone: ${e}`); return new Map<number, string | null>() })
   // how many members sit on a keeper machine: 1 is the design (two on the platform's machines, one on the keeper machine); 0 after the keeper's member was replaced onto the platform's machines (a person moves one back)
   if (KEEPER_MACHINES.length > 0 && machines.size > 0) bump_gauge('sk_members_off_box', membersOffBox((list.json as any[]).map((x) => ({ id: x.id, scheduling_policy: x.scheduling_policy, machine: machines.get(x.id) ?? null, answers: true })), KEEPER_MACHINES))

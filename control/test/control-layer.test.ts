@@ -802,6 +802,101 @@ describe('reconcileSizes: a running compute\'s local cache follows the memory it
 })
 
 // ---- a start writes the compute's spec: its buffer and the cache it starts with
+describe('the records held, through the writes a storm makes', () => {
+  const G = 'peat.zabaca.com/v1alpha1'
+  const object = (name: string, namespace = 'peat-db', status: Record<string, unknown> | null = {}) => api.put({ apiVersion: G, kind: 'Database', metadata: { name, namespace }, status: status === null ? { phase: 'Failed' } : { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, port: 15010 }, ...status } })
+  const lists = () => api.calls.filter((c) => c === 'GET /apis/peat.zabaca.com/v1alpha1/databases').length
+  let records: typeof import('../src/control/db-records')
+  beforeEach(async () => {
+    records = await import('../src/control/db-records')
+    records.forgetDbs()
+    api = new FakeKube()
+    object('orders'); object('lake')
+  })
+  /** Every list of the Database objects is taken when asked and answered only when `release` is called: a list on its way. */
+  const slowList = () => {
+    let release = () => {}
+    const gate = new Promise<void>((res) => { release = res })
+    const request = api.request.bind(api)
+    api.request = async (method, path, body, contentType) => {
+      const answer = await request(method, path, body, contentType)
+      if (method === 'GET' && path.endsWith('/databases')) await gate
+      return answer
+    }
+    return release
+  }
+
+  test('a status write is seen by the next read, and no Database is read again for it: a database closed a moment ago reads closed', async () => {
+    expect((await records.getDb('orders'))?.closed).toBe(false)
+    api.calls.length = 0
+    await records.patchDbStatus('peat-db', 'orders', { phase: 'Closed' })
+    await records.patchDbStatus('peat-db', 'lake', { awake: true })
+    expect((await records.getDb('orders'))?.closed).toBe(true)
+    expect((await records.listDbs()).find((d) => d.name === 'orders')?.closed).toBe(true)
+    expect((await records.dbObject('lake'))?.status.awake).toBe(true)
+    expect(lists()).toBe(0)
+  })
+  test('a timeline written is the one read next', async () => {
+    await records.getDb('orders')
+    await records.patchDbStatus('peat-db', 'orders', { timeline: 'c'.repeat(32) })
+    expect((await records.getDb('orders'))?.timeline).toBe('c'.repeat(32))
+  })
+  test('a write made while the list is on its way is in it for whoever asks after the write, with no second list', async () => {
+    const release = slowList()
+    const before = records.getDb('orders')
+    await new Promise((res) => setTimeout(res, 5))
+    await records.patchDbStatus('peat-db', 'orders', { phase: 'Closed' })
+    const after = records.getDb('orders')
+    release()
+    expect((await after)?.closed).toBe(true)
+    await before
+    expect(lists()).toBe(1)
+  })
+  test('a list that holds a later version than the write keeps it', async () => {
+    const request = api.request.bind(api)
+    let release = () => {}
+    const gate = new Promise<void>((res) => { release = res })
+    // the write is made, another writer writes after it, then the list is taken, and only then does this layer get its write's answer
+    api.request = async (method, path, body, contentType) => {
+      const answer = await request(method, path, body, contentType)
+      if (method === 'PATCH') await gate
+      return answer
+    }
+    const write = records.patchDbStatus('peat-db', 'orders', { message: 'ours' })
+    await new Promise((res) => setTimeout(res, 5))
+    await request('PATCH', `/apis/${G}/namespaces/peat-db/databases/orders/status`, { status: { message: 'theirs, later' } }, 'application/merge-patch+json')
+    const list = records.dbObjects()
+    await list
+    release()
+    await write
+    expect((await records.dbObject('orders'))?.status.message).toBe('theirs, later')
+  })
+  test('a write of an object the list does not hold, and a write that was refused, have the objects read again', async () => {
+    await records.getDb('orders')
+    object('new')
+    await records.patchDbStatus('peat-db', 'new', { awake: true })
+    expect((await records.getDb('new'))?.name).toBe('new')
+    api.calls.length = 0
+    api.forcedOnce.set(`PATCH /apis/${G}/namespaces/peat-db/databases/orders/status`, { status: 409, json: { message: 'the object has been modified' } })
+    await records.patchDbStatus('peat-db', 'orders', { awake: true })
+    await records.getDb('orders')
+    expect(lists()).toBe(1)
+  })
+  test('a name is the database that holds its record, not an object another namespace made under it and was refused', async () => {
+    api = new FakeKube()
+    records.forgetDbs()
+    object('orders', 'other', null); object('orders', 'peat-db')
+    expect((await records.getDb('orders'))?.namespace).toBe('peat-db')
+    expect((await records.dbObject('orders'))?.metadata.namespace).toBe('peat-db')
+  })
+  test('an object that gains its record by a write is found by name', async () => {
+    object('making', 'peat-db', null)
+    expect(await records.getDb('making')).toBeNull()
+    await records.patchDbStatus('peat-db', 'making', { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), record: { mode: 'primary', root: true, port: 15011 } })
+    expect((await records.getDb('making'))?.port).toBe(15011)
+  })
+})
+
 describe('startCompute: the stored spec a new compute is started from', () => {
   let platformNs = ''
   beforeAll(async () => { platformNs = (await import('../src/control/config')).NS })
@@ -816,8 +911,9 @@ describe('startCompute: the stored spec a new compute is started from', () => {
     api.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${name}-login`, namespace: platformNs }, data: { password: Buffer.from('s3cret').toString('base64') } })
   }
   const start = async (name: string) => {
-    const { getDb } = await import('../src/control/db-records')
+    const { forgetDbs, getDb } = await import('../src/control/db-records')
     const { startCompute } = await import('../src/control/database')
+    forgetDbs() // the test made the object itself, a moment ago: not a write of the layer's, so the list it holds may not have it yet
     const d = await getDb(name)
     expect(d, name).not.toBeNull()
     const log = console.log; console.log = () => {}
@@ -1084,6 +1180,29 @@ describe('startCompute: the stored spec a new compute is started from', () => {
       const r = await wake('tainted')
       expect('refused' in r).toBe(true)
       expect(statusOf('tainted').step.cap).toBeUndefined()
+    } finally { stop() }
+  }, 20000)
+
+  const everyCompute = () => api.calls.filter((c) => c === `GET /api/v1/namespaces/${cns}/pods?labelSelector=app%3Dpeat-compute`).length
+
+  test('a wake whose pod is placed reads that database\'s own pods and never every compute: a storm of N wakes would else list N pods N times', async () => {
+    database('placed', {}, undefined)
+    const stop = scheduler(64 * 2 ** 30)
+    try {
+      api.calls.length = 0
+      expect(await wake('placed')).toEqual({ pod: 'compute-placed' })
+      expect(everyCompute()).toBe(0)
+    } finally { stop() }
+  })
+
+  test('a wake whose pod cannot be placed reads every compute, and is not refused while another\'s pod is on its way out', async () => {
+    database('waits', {}, undefined)
+    api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'compute-other-x', namespace: cns, labels: { app: 'peat-compute', compute: 'other' }, deletionTimestamp: '2027-01-01T00:00:00Z' }, spec: { nodeName: 'machine-1' }, status: { phase: 'Running' } })
+    const stop = scheduler(100 * 2 ** 20, '0/1 nodes are available: 1 node(s) had untolerated taint {peat: only}.')
+    try {
+      api.calls.length = 0
+      expect(await wake('waits')).toEqual({ pod: 'compute-waits' })
+      expect(everyCompute()).toBeGreaterThan(0)
     } finally { stop() }
   }, 20000)
 
@@ -4687,6 +4806,32 @@ describe('the machines probed with the platform\'s: witnesses', () => {
   }, 30_000)
 })
 
+describe('the kubelet\'s probe while the API server does not answer', () => {
+  // The program is loaded in a process of its own, with an API server that never answers, and its handler is asked as from a pod's or a
+  // machine's address (a call from loopback is not looked up at all). The probe gives 1 s to answer (timeoutSeconds, its default).
+  const script = `
+    const { mock } = require('bun:test')
+    const real = await import('./src/control/cluster')
+    mock.module('./src/control/cluster', () => ({ ...real, kube: () => new Promise(() => {}) }))
+    let handler
+    Bun.serve = (o) => { handler = o.fetch; return { stop() {}, pendingRequests: 0 } }
+    await import('./src/control')
+    const ask = (path, address) => Promise.race([
+      handler(new Request('http://peat-control:8080' + path), { requestIP: () => ({ address }) }).then(async (res) => res.status + ' ' + await res.text()),
+      Bun.sleep(1000).then(() => 'no answer in 1 s'),
+    ])
+    const got = await Promise.all([ask('/healthz', '192.0.2.7'), ask('/healthz', '::ffff:192.0.2.7'), ask('/clusters', '192.0.2.7')])
+    console.log(JSON.stringify(got))
+    process.exit(0)
+  `
+  test('/healthz is answered at once, before the caller is looked up; a route that needs the lookup waits for it', () => {
+    const vars = Object.fromEntries(controlEnv(r).filter((e) => e.value !== undefined).map((e) => [e.name, e.value!]))
+    const out = Bun.spawnSync([process.execPath, '-e', script], { cwd: join(import.meta.dir, '..'), env: { ...vars, KEY_DIR: dir }, stdout: 'pipe', stderr: 'pipe', timeout: 10_000 })
+    if (out.exitCode !== 0) throw new Error(out.stderr.toString())
+    expect(JSON.parse(out.stdout.toString().trim().split('\n').at(-1)!)).toEqual(['200 {"ok":true}', '200 {"ok":true}', 'no answer in 1 s'])
+  })
+})
+
 describe('the control layer on named machines: what each pod reads from its environment', () => {
   // The program is loaded as a pod loads it, in a process of its own: the environment the operator renders for the Deployment, and the machine
   // the scheduler put this pod on (NODE_NAME, which the pod's spec fills in from `spec.nodeName`).
@@ -5586,6 +5731,18 @@ describe('the pooled address, on the control layer\'s side', () => {
 })
 
 // ---- the cache's hot set across a sleep (src/lfc.ts, src/control/lfc.ts), over the same API server in memory; the calls to a pod's compute_ctl are replaced
+describe('the gateway ports taken, on /metrics', () => {
+  test('the claims and the records, each port once, of the whole range', async () => {
+    const { routePortUsage } = await import('../src/control/gateway-view')
+    ;(await import('../src/control/db-records')).forgetDbs()
+    api = new FakeKube()
+    const claim = (port: number) => api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `port-${port}`, namespace: 'peat', labels: { 'peat-port': 'true' } }, data: { owner: 'x', timeline: 'b'.repeat(32) } })
+    claim(15010); claim(20000)
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'peat-db' }, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, record: { mode: 'primary', root: true, port: 20000 } } })
+    expect(await routePortUsage()).toEqual(['peat_control_route_ports_used 2', 'peat_control_route_ports_total 17758'])
+  })
+})
+
 describe('the cache\'s hot set across a sleep', () => {
   let lfc: typeof import('../src/control/lfc')
   let compute: typeof import('../src/control/compute')
@@ -6275,5 +6432,73 @@ describe('the retirement gate reads the cluster', () => {
     const waiting = await gate(4, cluster({ sts: { 'safekeeper-w4': stsOf('gone') }, nodes: [], maps, pods: notReady }))
     expect(!waiting.allow && waiting.waitingFor).toContain('member 7')
     expect((await gate(4, cluster({ maps: { 'sk-nodegone-4': { data: {} } } }))).allow).toBe(false)
+  })
+})
+
+describe('the pod of a retired safekeeper left on a machine that does not answer', () => {
+  const NS = 'peat'
+  const long = () => new Date(Date.now() - 120_000).toISOString()
+  /** A safekeeper's pod as the StatefulSet's controller makes it: owned by the StatefulSet of that UID. */
+  const pod = (id: number, o: { owner?: string | null; deleting?: string; uid?: string } = {}) => ({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `safekeeper-w${id}-0`, namespace: NS, uid: o.uid ?? `pod-${id}`, labels: { app: 'safekeeper', 'node-id': String(id) },
+    ...(o.owner === null ? {} : { ownerReferences: [{ apiVersion: 'apps/v1', kind: 'StatefulSet', name: `safekeeper-w${id}`, uid: o.owner ?? `sts-${id}`, controller: true, blockOwnerDeletion: true }] }), ...(o.deleting ? { deletionTimestamp: o.deleting } : {}) }, spec: { nodeName: 'm' } })
+  const sts = (id: number, uid = `sts-${id}`) => ({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${id}`, namespace: NS, uid }, spec: {} })
+  const member = (id: number, scheduling_policy = 'Active') => ({ id, scheduling_policy })
+  const sweep = async (k: FakeKube, list: object[], request: FakeKube['request'] = (m, path, body) => k.request(m, path, body)) =>
+    (await import('../src/control/safekeepers')).removeLeftoverPods(list, request)
+  const left = (k: FakeKube) => k.all('pods').map((p) => p.metadata.name).sort()
+  const names = (...ids: number[]) => ids.map((id) => `safekeeper-w${id}-0`)
+
+  test('its object is removed once overdue, so that the disruption budget can count; no other pod is', async () => {
+    const k = new FakeKube()
+    // 2: retired, its StatefulSet gone. 4: never registered, its StatefulSet gone. 5: retired, but not yet overdue. 6: retired, its own StatefulSet still there. 7: retired, not being deleted.
+    for (const p of [pod(2, { deleting: long() }), pod(4, { deleting: long() }), pod(5, { deleting: new Date().toISOString() }), pod(6, { deleting: long() }), pod(7)]) k.put(p)
+    k.put(sts(6))
+    await sweep(k, [member(2, 'Decomissioned'), member(5, 'Decomissioned'), member(6, 'Decomissioned'), member(7, 'Decomissioned')])
+    expect(left(k)).toEqual(names(5, 6, 7))
+  })
+
+  test('a replacement tried again takes the id and name of the attempt before: that attempt\'s pod, owned by the StatefulSet that was, is removed', async () => {
+    const k = new FakeKube()
+    k.put(pod(4, { owner: 'sts-first', deleting: long() }))
+    k.put(sts(4, 'sts-second'))
+    await sweep(k, [member(1), member(2), member(3)])
+    expect(left(k)).toEqual([])
+  })
+
+  test('a member that is healthy, activating or cut off is never touched', async () => {
+    const k = new FakeKube()
+    // 1: healthy. 2: activating, a member by the controller's list, cut off and evicted, its StatefulSet made again: the list alone keeps it. 3: cut off and evicted, its StatefulSet gone
+    // (a person removed it): the list alone. 4: paused, the same. 5: a new member, not listed yet, running. 6: the same, its pod being restarted under its own StatefulSet. 7: a new
+    // member not listed yet, its pod saying no owner while a StatefulSet of the name is there. 8: a pod orphaned and running, its StatefulSet made again.
+    for (const p of [pod(1), pod(2, { owner: 'sts-old', deleting: long() }), pod(3, { deleting: long() }), pod(4, { deleting: long() }), pod(5), pod(6, { deleting: long() }), pod(7, { owner: null, deleting: long() }), pod(8, { owner: 'sts-old' })]) k.put(p)
+    for (const id of [1, 2, 5, 6, 7, 8]) k.put(sts(id))
+    await sweep(k, [member(1), member(2, 'Activating'), member(3), member(4, 'Pause')])
+    expect(left(k)).toEqual(names(1, 2, 3, 4, 5, 6, 7, 8))
+    expect(k.calls.filter((c) => c.startsWith('DELETE'))).toEqual([])
+  })
+
+  test('a StatefulSet that cannot be read decides nothing', async () => {
+    const k = new FakeKube()
+    k.put(pod(4, { deleting: long() }))
+    for (const status of [403, 500]) {
+      k.forced.set(`GET /apis/apps/v1/namespaces/${NS}/statefulsets/safekeeper-w4`, { status, json: {} })
+      await sweep(k, [])
+      expect(left(k)).toEqual(names(4))
+    }
+  })
+
+  test('the delete is of the very pod that was read: one made again under the name meanwhile stays', async () => {
+    const k = new FakeKube()
+    k.put(pod(4, { deleting: long() }))
+    await sweep(k, [], (m, path, body) => {
+      if (m === 'DELETE') k.put(pod(4, { uid: 'pod-4-again' }))
+      return k.request(m, path, body)
+    })
+    expect(k.get('v1', 'pods', NS, 'safekeeper-w4-0')?.metadata.uid).toBe('pod-4-again')
+  })
+
+  test('the control layer looks for one at each safekeeper pass', () => {
+    const control = controlSource()
+    expect(control.slice(control.indexOf('async function skWatch'), control.indexOf('const gauges: Record'))).toContain('await removeLeftoverPods(list.json as any[])')
   })
 })

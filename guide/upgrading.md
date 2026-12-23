@@ -125,8 +125,10 @@ template cannot change), which only repeats its `mkdir`.
 Draining a machine (`kubectl drain`) does not cut an awake database either: each awake compute has a disruption budget, the compute rolls
 to another machine, and the drain goes on once it has (after `computes.rollover.drainWait`, 10 minutes, it goes on anyway). The budget
 needs the permission the new install file carries, so apply it first, as step 1 says; see [Drains](rollover.md#drains).
-The gateways (the front door every database is reached through) have one too when there are two or more: a drain may take one of them at a time, never all.
-The operator makes it, so it needs the new install file's permission as well; with a single gateway there is none, and a drain takes it.
+The safekeepers, the pageservers, the control layer and the gateways have one too ([Draining a machine](how-it-works.md#draining-a-machine)): a drain
+takes one of each at a time. The operator makes them as soon as it is updated, and no pod restarts for it. Before upgrading, remove any
+budget of your own over those pods: a pod under two budgets cannot be evicted at all. On a one-machine platform (`spread: none`) there are
+none, and the gateways' budget that an earlier release made there is removed: with two gateways it held a drain of the machine for good.
 
 A Platform that places the control layer on machines of its own (`control.outside`, [how it works](how-it-works.md#the-control-layer-on-machines-of-its-own))
 needs the install file of this release applied before it is set: the control layer's account then patches pods in the platform's

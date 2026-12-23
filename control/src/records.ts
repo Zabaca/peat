@@ -16,6 +16,7 @@ import type { Answer } from './kube'
 import { GROUP } from './names'
 import { COPYING, FINALIZER, purgeDue } from './databases'
 import { pgVersionOf } from './storage-spec'
+import { ROUTE_PORTS } from './route-ports'
 
 export interface Db { name: string; namespace: string; tenant: string; timeline: string; parent: string; from: string; root: boolean; mode: 'primary' | 'replica'; port: number; created: string; pg: number; closed: boolean }
 
@@ -207,14 +208,14 @@ export async function claimPort(d: Deps, owner: string, timeline: string, base: 
   const claims = ok(await d.kube('GET', `${cms(d)}?labelSelector=${PORT_LABEL}%3Dtrue`), 'list the port claims').json.items as any[]
   const mine = claims.find((c) => c.data?.owner === owner && c.data?.timeline === timeline)
   if (mine) return Number(String(mine.metadata.name).slice(5))
-  for (let p = base; p < 19999; p++) { // the gateway's own range is 15000 to 19999
+  for (let p = base; p <= ROUTE_PORTS.last; p++) {
     if (used.has(p)) continue
     const made = await d.kube('POST', cms(d), { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `port-${p}`, namespace: d.ns, labels: { [PORT_LABEL]: 'true' } }, data: { owner, timeline } })
     if (made.status === 409) continue
     ok(made, `claim port ${p}`)
     return p
   }
-  throw new Error('no gateway port left')
+  throw new Error(`no gateway port left (${base} to ${ROUTE_PORTS.last} are all taken)`)
 }
 
 // ---- deleting

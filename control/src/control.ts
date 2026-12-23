@@ -20,7 +20,7 @@ import { DB_NAME, DRILL, NEW_DB_NAME } from './databases'
 import { GROUP } from './names'
 import { CNS, CONTROL_MACHINES, DB_NS, GW_NS, KEEPER_MACHINES, NS, SK_MAX_ID, SK_SUFFIX } from './control/config'
 import { hookTokenOk, kube, ok, scoped, storcon } from './control/cluster'
-import { dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './control/db-records'
+import { dbObject, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './control/db-records'
 import { depPath, livePod, PROBE_EVERY_MS } from './control/compute'
 import { makeLookups, poolerLogin, pooledCert, readyForPooling } from './control/pooling'
 import { ClosedDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
@@ -31,7 +31,7 @@ import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, 
 import { notDeleting, reconcileNames, restartStaleComputes } from './control/calls'
 import { MOVE_STATES_DONE } from './control/move-run'
 import { growCompute, reconcileDatabases, reconcileSizes, recoverDatabase } from './control/databases-run'
-import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routeRows } from './control/gateway-view'
+import { clusterOne, clusters, computeAddrs, computeUsage, json, read, routePortUsage, routeRows } from './control/gateway-view'
 import { repoint, resafekeepers, HookRetry } from './control/hooks'
 import { reconcileRollovers } from './control/rollover'
 import { copyDeps, recordsCopy, recordsCopyCycle, recordsCopyMetrics } from './control/records-copy'
@@ -43,7 +43,7 @@ import { currentDuringRollover, FAULT_ENV, faultFor, ROLL_ID, rolloverActive, st
 // The API has no login (the network policy names its callers, and a `kubectl exec` or port-forward is the admin's). So a caller is held to the routes it uses, by the class its pod address says it is: the gateways (which accept
 // connections from ANY pod of the cluster, so are the piece an attacker would reach first), the safekeepers (one question), the storage controller (its hook) and the computes (one question: a compute runs tenants' SQL). **It fails
 // closed:** an address that is in no class gets `/healthz` and `/metrics` and nothing else (the kubelet's probes and Prometheus are such callers); only a call from the pod's own loopback (`kubectl exec`, a port-forward) is not
-// narrowed. A pod that is new (a replacement gateway, a restarted compute) is not in a map made seconds ago, so an address not found is looked up once more, fresh (at most twice a second), before it is called unknown.
+// narrowed. `/healthz` is answered before the caller is looked up, so every class reads it, listed for it below or not. A pod that is new (a replacement gateway, a restarted compute) is not in a map made seconds ago, so an address not found is looked up once more, fresh (at most twice a second), before it is called unknown.
 // DB_NAME (databases.ts), NAMESPACE_NAME and POD_NAME are what a name in a path, a query or a body may be: the control layer builds a Kubernetes API path from it with its own token, so it never carries a `/` or a `..`.
 const NAMESPACE_NAME = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/
 const POD_NAME = /^[a-z0-9]([a-z0-9-]{0,250}[a-z0-9])?$/
@@ -101,11 +101,12 @@ const server = Bun.serve({
     const url = new URL(req.url)
     const path = url.pathname
     try {
+      // before the caller is looked up: the lookup lists pods at the API server, and the kubelet's probe gives 1 s to answer, so a slow API would have a healthy process killed
+      if (req.method === 'GET' && path === '/healthz') return json({ ok: true })
       const cls = await callerClass(server.requestIP(req)?.address)
       const verdict = cls ? callerVerdict(CALLER_ROUTES, cls, req.method, path) : 'pass'
       if (verdict === 'again') { bump('caller_not_listed_total'); console.log(`not yet: an address no piece is listed at may not ${req.method} ${path}: asked to call again`); return new Response(JSON.stringify({ error: 'this address is not listed as a piece of the platform (yet): call again' }), { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '1' } }) }
       if (verdict === 'refuse') { bump('caller_refused_total'); console.log(`refused: a ${cls} may not ${req.method} ${path}`); return json({ error: `a ${cls} may not call this` }, 403) }
-      if (req.method === 'GET' && path === '/healthz') return json({ ok: true })
       // the storage controller's compute hook
       if (req.method === 'PUT' && path.startsWith('/hook/')) {
         if (!hookTokenOk(req.headers.get('authorization'))) { console.log(`hook ${path}: refused, no valid token`); bump('hook_refused_total'); return json({ error: 'unauthorized' }, 401) }
@@ -270,7 +271,7 @@ const server = Bun.serve({
         const dep = await kube('GET', depPath(name))
         const cur = await livePod(name)
         // during a rollover's switch the old compute is never current (its compute_ctl has ended or is ending, and is never started again: the standby takes over)
-        const rollover = (await dbObjects()).find((o) => o.metadata.name === name)?.status?.rollover
+        const rollover = (await dbObject(name))?.status?.rollover
         // newline-terminated: the pod's shell reads the answer with grep, which does not act on an unterminated last line until the connection closes
         return new Response(JSON.stringify({ current: dep.status === 200 && dep.json.spec.replicas === 1 && cur?.metadata?.name === pod && currentDuringRollover(cur, rollover) }) + '\n', { headers: { 'content-type': 'application/json' } })
       }
@@ -278,7 +279,7 @@ const server = Bun.serve({
         // which spec a pod made for a rollover starts from (standbyAnswer says what the answers mean); asked by the pod's own shell before compute_ctl, until it is told
         const name = url.searchParams.get('name') ?? '', roll = url.searchParams.get('roll') ?? ''
         if (!DB_NAME.test(name) || !ROLL_ID.test(roll)) return json({ as: 'hold' })
-        const o = (await dbObjects()).find((x) => x.metadata.name === name)
+        const o = await dbObject(name)
         return new Response(JSON.stringify({ as: standbyAnswer(roll, o?.status?.rollover, faultFor(process.env[FAULT_ENV], name)) }) + '\n', { headers: { 'content-type': 'application/json' } })
       }
       if (req.method === 'POST' && path === '/compute/grow') {
@@ -374,9 +375,9 @@ const server = Bun.serve({
         for (const [id, sec] of Object.entries(nodeWarming)) lines.push(`peat_control_node_warming_up_seconds{node="${id}"} ${sec}`)
         for (const s of nodeStates.values()) lines.push(`peat_control_machine_dead{machine="${s.name}"} ${s.dead ? 1 : 0}`)
         for (const s of witnessStates.values()) lines.push(`peat_control_witness_failing{machine="${s.name}"} ${s.down ? 1 : 0}`)
-        // the databases' computes, from the pod that acts only (a sum over the pods is then the platform's); a list that fails leaves them out of this reading
+        // the databases' computes and the gateway ports taken, from the pod that acts only (a sum over the pods is then the platform's); a list that fails leaves them out of this reading
         lines.push(...recordsCopyMetrics())
-        if (isLeader) lines.push(...await computeUsage().catch(() => []))
+        if (isLeader) lines.push(...await computeUsage().catch(() => []), ...await routePortUsage().catch(() => []))
         return new Response(lines.join('\n') + '\n', { headers: { 'content-type': 'text/plain' } })
       }
       if (req.method === 'GET' && path === '/clusters') return json(await clusters())
@@ -444,10 +445,10 @@ const server = Bun.serve({
         if (req.method === 'POST' && m[2] === 'stop') {
           // a move's copy needs its source awake: a stop asked meanwhile (the gateways' idle sleep included) waits for the move
           forgetDbs()
-          const mvState = (await dbObjects()).find((x) => x.metadata.name === name)?.status?.move?.state
+          const mvState = (await dbObject(name))?.status?.move?.state
           if (mvState && !MOVE_STATES_DONE.includes(mvState)) return json({ error: `${name} is being moved: it is stopped when the move ends` }, 409)
           // a rollover's switch needs its database's compute: a stop asked meanwhile waits for it (the gateways' idle sleep asks again)
-          if (rolloverActive((await dbObjects()).find((x) => x.metadata.name === name)?.status?.rollover)) return json({ error: `${name} is being rolled over: it is stopped when the rollover ends` }, 409)
+          if (rolloverActive((await dbObject(name))?.status?.rollover)) return json({ error: `${name} is being rolled over: it is stopped when the rollover ends` }, 409)
           // the gateway's sleep: the door is shut before the answer (no address, the row asleep); the stop goes on after it, within the gateway's 10 s limit or not
           // a gateway's stop that meets another's door answers at once: that stop goes on, and the gateway's sleep is under way
           const shut = await shutTheDoor(name, { waitIfJoined: false })

@@ -7,7 +7,7 @@
 // Platform names is the one exception, as a person makes it first to hold the store's Secret), delete an object it did not make, delete a
 // namespace, or copy the Platform's labels onto anything.
 import { API_VERSION, GROUP, type Platform, type PlatformSpec } from '../api/v1alpha1'
-import { ok, pathOf, serverApply, serverApplyPreview, type Kube } from '../kube'
+import { KubeError, ok, pathOf, serverApply, serverApplyPreview, type Answer, type Kube } from '../kube'
 import { NONCE_ANNOTATION, Owned } from './owned'
 import { issuerCaFindings, keyProblems, makeMissing, suppliedCaProblems, AUTH_PRIVATE, AUTH_PUBLIC, CA_CERT, CA_KEY } from './keys'
 import { issuerProblems, podReasons, secretProblems, storeProblems, type StoreProbe } from './prereqs'
@@ -25,6 +25,8 @@ import { BUDGET_LABEL, platformStop, rolloverExecPods } from '../rollover'
 import { quantityBytes } from '../usage'
 import { durationMs } from '../api/schema'
 import { mayBePooled, poolerOffered, pooledName } from '../pooling'
+import { PORT_LABEL } from '../records'
+import { ROUTE_PORT_COUNT, routePortsUsed } from '../route-ports'
 
 export const FIELD_MANAGER = OPERATOR
 /** How often the status's `checkedAt` moves while nothing else changes. */
@@ -57,6 +59,19 @@ const sel = (labels: Record<string, string>) => encodeURIComponent(Object.entrie
 const kindOf = (key: string) => RENDERED_KINDS.find((x) => x.kind === key.split('/')[0])
 
 export interface PassResult { platform?: string; phase: string; message: string; applied: number; pruned: number; refused: string[] }
+
+/**
+ * The kinds nothing applied after them rests on: when the API server refuses the operator one of these (403: its account lacks the right, as under an
+ * older install file), that is said and the pass goes on; so too for the copies published into the databases' namespaces (`published`) and for a
+ * removal. A refusal of anything else (a namespace, a network rule, a guard, an account or its rights, a Secret, a workload) ends the pass there
+ * (`reconcile`): what comes after it could run without it.
+ */
+const NOTHING_RESTS_ON = new Set(['PodDisruptionBudget', 'Job'])
+/** What a refusal says: the API server's own words name the right. */
+const forbade = (what: string, a: Answer) => {
+  const why = String(a.json?.message ?? '')
+  return `${what}: the API server refused the operator (403: ${why})${/ cannot \w+ resource |not currently held/.test(why) ? ': apply the install file of the operator\'s release, which gives its account the right' : ''}`
+}
 
 /** The upgrade's optional fields: in a merge patch a field left out is kept, so a cleared one is written as null (which removes it). */
 const UPGRADE_CLEARABLE = ['step', 'phase', 'since', 'halted', 'lastCheck', 'retried', 'complete', 'refill', 'reason', 'earlierCompute'] as const
@@ -417,6 +432,18 @@ export async function liftBudgetsOfAbsentControl(k: Kube, platformNs: string | u
 let toldStop = ''
 
 export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
+  let refusedWith: ((why: string) => Promise<PassResult>) | undefined
+  try {
+    return await pass(k, deps, (say) => { refusedWith = say })
+  } catch (e) {
+    // a 403 the pass does not go past, wherever it came: the Platform says what was refused, rather than keep what it last said
+    if (!refusedWith || !(e instanceof KubeError) || e.answer.status !== 403) throw e
+    return refusedWith(forbade(e.what, e.answer))
+  }
+}
+
+/** The pass itself. `onRefusal` is handed, once there is a Platform, how a refusal that ends the pass is said on it. */
+async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promise<PassResult>) => void): Promise<PassResult> {
   const now = (deps.now ?? (() => new Date()))()
   const all = (ok(await k.request('GET', platformsPath), 'list the Platforms').json.items ?? []) as Platform[]
   if (all.length === 0) {
@@ -443,11 +470,19 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // a Platform just applied says at once that it is taken up (the first pass may take a while before it writes its outcome)
   if (!(p.status as any)?.phase && !p.spec?.suspend) await writeStatus(k, p, { phase: 'Installing', message: 'taken up: checking what it needs' })
   // a pass that stops before its prune still takes back the move grants no move needs now (they hang on no key and no placement)
-  const failed = async (message: string, computeNamespace: string | undefined): Promise<PassResult> => {
+  const failed = async (message: string, computeNamespace: string | undefined, counts?: { applied: number; pruned: number; refused: string[] }): Promise<PassResult> => {
     await pruneMoveGrants(k, computeNamespace, p.metadata.name).catch((e) => console.log(`move grants: ${String(e).slice(0, 200)}`))
-    return done('Failed', message)
+    return done('Failed', message, {}, counts)
   }
   const recordedComputes = ((p.status as any)?.namespaces?.computes as string | undefined)
+  // what the pass has done so far, for a status written from wherever it ends
+  let computeNamespace = recordedComputes
+  const applied: string[] = []
+  const refused: string[] = []
+  // what the API server refused the operator and the pass went on past: said with `refused`, and in the status whatever else it says
+  const forbidden: string[] = []
+  let pruned = 0
+  onRefusal((why) => failed(why, computeNamespace, { applied: applied.length, pruned, refused: [...refused, ...forbidden, why] }))
   if (p.spec?.suspend) return done('Suspended', 'suspend is true: the operator changes nothing')
   await liftBudgetsOfAbsentControl(k, (p.status as any)?.namespaces?.platform, recordedComputes, now).catch((e) => console.log(`budgets: ${String(e).slice(0, 200)}`))
   const checked = specOf(p)
@@ -516,10 +551,25 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
 
   // the record of what the operator made, in its own namespace; a record that cannot be read stops the pass here
   const owned = await Owned.load(k, k.namespace)
-  const applied: string[] = []
-  const refused: string[] = []
-  const applyOne = async (m: Manifest) => {
+  computeNamespace = r.names.computeNamespace
+  /** The keys of the copies published into the databases' namespaces, once known: nothing rests on one either. */
+  const copies = new Set<string>()
+  /** The copies refused at their making: they are not there, so no database is told it has them. */
+  const notMade = new Set<string>()
+  /** True when the answer is a refusal (403), then said and gone past. */
+  const passedOver = (what: string, a: Answer): boolean => {
+    if (a.status !== 403) return false
+    forbidden.push(forbade(what, a))
+    return true
+  }
+  /** False when the answer is a refusal the pass goes on past; one that what comes after rests on is thrown, and ends it (NOTHING_RESTS_ON). */
+  const allowed = (m: Manifest, a: Answer): boolean => {
+    if (a.status === 403 && !NOTHING_RESTS_ON.has(m.kind) && !copies.has(key(m))) throw new KubeError(key(m), a)
+    return !passedOver(key(m), a)
+  }
+  const applyOne = async (m: Manifest): Promise<void> => {
     const live = await k.request('GET', pathOf(m))
+    if (!allowed(m, live)) return
     if (live.status === 200) {
       const ours = m.kind === 'Namespace' || (await owned.ours(key(m), live.json))
       // a namespace the Platform names is the platform's, made by the operator or beforehand by a person (to hold the store's Secret); any
@@ -530,21 +580,33 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
       }
       // a Job's template cannot change (the API server answers 422): a Job the operator made whose template differs is deleted and made again
       if (m.kind === 'Job' && differences((m as any).spec?.template, live.json.spec?.template).length) {
-        ok(await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', propagationPolicy: 'Background', preconditions: { uid: String(live.json.metadata.uid) } }), `remove ${key(m)} to make it again`, [404])
+        const gone = await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', propagationPolicy: 'Background', preconditions: { uid: String(live.json.metadata.uid) } })
+        if (!allowed(m, gone)) return
+        ok(gone, `remove ${key(m)} to make it again`, [404])
         await owned.forget(key(m))
         return applyOne(m)
       }
       // a login that no longer carries the pooled address (the database opted out, or the pooler was switched off): server-side apply of `stringData` leaves the keys it no longer sets in the Secret's `data`, so they are taken out here first
       if (m.kind === 'Secret' && m.metadata.name.endsWith('-login') && (m as any).stringData) {
         const stale = POOLED_LOGIN_KEYS.filter((x) => live.json.data?.[x] !== undefined && (m as any).stringData[x] === undefined)
-        if (stale.length) ok(await k.request('PATCH', pathOf(m), { data: Object.fromEntries(stale.map((x) => [x, null])) }, 'application/merge-patch+json'), `take the pooled address out of ${key(m)}`)
+        if (stale.length) {
+          const taken = await k.request('PATCH', pathOf(m), { data: Object.fromEntries(stale.map((x) => [x, null])) }, 'application/merge-patch+json')
+          if (!allowed(m, taken)) return
+          ok(taken, `take the pooled address out of ${key(m)}`)
+        }
       }
-      ok(await serverApply(k, m, FIELD_MANAGER), `apply ${key(m)}`)
+      const a = await serverApply(k, m, FIELD_MANAGER)
+      if (!allowed(m, a)) return
+      ok(a, `apply ${key(m)}`)
     } else {
       ok(live, `read ${key(m)}`, [404])
       // the intent first, then the object stamped with its nonce, then its UID: a pass that dies between them is recognised by the next
       const nonce = await owned.intend(key(m))
-      const a = ok(await serverApply(k, { ...m, metadata: { ...m.metadata, annotations: { ...(m.metadata.annotations ?? {}), [NONCE_ANNOTATION]: nonce } } } as Manifest, FIELD_MANAGER), `make ${key(m)}`)
+      const a = await serverApply(k, { ...m, metadata: { ...m.metadata, annotations: { ...(m.metadata.annotations ?? {}), [NONCE_ANNOTATION]: nonce } } } as Manifest, FIELD_MANAGER)
+      // refused: nothing was made, so no intent is left
+      if (a.status === 403) await owned.forget(key(m))
+      if (!allowed(m, a)) { notMade.add(key(m)); return }
+      ok(a, `make ${key(m)}`)
       // an apply that made nothing answers 200, not 201: someone made the object between the read and the apply, so it is not recorded
       if (a.status === 200) {
         await owned.forget(key(m))
@@ -737,6 +799,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // the authority that signs the databases' certificates: with an issuer, only the one keys.caSecret names (none is published otherwise)
   const caPublished = !r.spec.certificates.issuer || Boolean(r.spec.keys.caSecret)
   const pub = await published(k, r, keys, caPublished)
+  for (const m of pub.manifests) if (m.kind === 'ConfigMap' || m.kind === 'Secret') copies.add(key(m))
   // the compute images of both ends of the last upgrade, under way or finished (the Deployments of the computes may hold either: a rollover's clean-up puts the older back)
   const rendered = [...render(r, keys, at, live ? [live.fromImages.storage, live.toImages.storage] : steady ? [steady.storage, r.images.storage] : [r.images.storage], computeImagesOf(upgrade ?? (status.upgrade as UpgradeState | undefined))), ...pub.manifests]
   // a piece whose pod template would change is left as it runs until its own step applies it (in an upgrade, or in a change of settings)
@@ -770,9 +833,9 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     await tellPlatform(k, p, 'MovedOffLostMachine', `${moved} placed on a machine of the platform at once: the machine they were on is no longer in the cluster`)
   }
   // a database's status names its copies once they are there: its login written (not a person's own Secret of that name, refused above)
-  const loginsWritten = new Set(pub.manifests.filter((m) => m.kind === 'Secret').map(key).filter((k2) => !refused.some((x) => x.startsWith(`${k2} `))))
+  const written = new Set(applied)
   for (const d of pub.dbs) {
-    if (!loginsWritten.has(`Secret/${d.metadata.namespace}/${d.metadata.name}-login`)) continue
+    if (!written.has(`Secret/${d.metadata.namespace}/${d.metadata.name}-login`) || notMade.has(`ConfigMap/${d.metadata.namespace}/${CA_CONFIG_MAP}`)) continue
     if (!d.status?.tenant || d.metadata.deletionTimestamp) continue
     // a database the control layer made and left `Creating` until its login is here is Ready now: on the version read, so that a close or a delete that came meanwhile is not written over
     // by its phase and its record, not its message: a stop's answer, a replica's catch-up note or a refusal written meanwhile replaces the message, and the database would stay Creating for good
@@ -787,7 +850,6 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // is never removed: what is in it may not be its own.
   const wanted = new Set([...rendered.map(key), ...pub.keep])
   const platformNamespaces = new Set([r.names.namespace, r.names.computeNamespace, r.names.gatewayNamespace, r.names.dbNamespace])
-  let pruned = 0
   for (const k2 of owned.keys()) {
     if (wanted.has(k2)) continue
     const [kind, ns, name] = k2.split('/') as [string, string, string]
@@ -798,25 +860,33 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
     const m = { apiVersion: known.apiVersion, kind, metadata: { name, ...(known.namespaced ? { namespace: ns } : {}) } }
     const live = await k.request('GET', pathOf(m))
     if (live.status === 404) { await owned.forget(k2); continue }
+    // one it may not read or remove stays, and stays on the record for the pass that may
+    if (passedOver(`remove ${k2}`, live)) continue
     ok(live, `read ${k2}`)
     if (!(await owned.ours(k2, live.json))) continue
     if (!known.namespaced && !(live.json.metadata?.labels?.[MANAGED_BY] === OPERATOR && live.json.metadata?.labels?.[PLATFORM_LABEL] === r.name)) continue
     const uid = String(live.json.metadata.uid)
-    ok(await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid } }), `remove ${k2}`, [404, 409])
+    const gone = await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid } })
+    if (passedOver(`remove ${k2}`, gone)) continue
+    ok(gone, `remove ${k2}`, [404, 409])
     await owned.forget(k2)
     pruned++
   }
 
   const ps = await pieces(k, r, rendered)
   const notReady = ps.filter((x) => !x.ready)
-  const counts = { applied: applied.length, pruned, refused }
+  const counts = { applied: applied.length, pruned, refused: [...refused, ...forbidden] }
+  tail += forbidden.map((x) => `; ${x}`).join('')
   // every automatic rollover stopped for the platform (rollover.ts: platformStop) is said here, where a person looks first
   const rolloversStopped = platformStop(pub.dbs, Date.parse(String(r.spec.computes.rollover.resumeAfter ?? '')) || 0)
   // told when it trips, once (the status written below carries `stopped`, so the next pass does not tell it again): `kubectl describe platform` and `kubectl get events` show it
   if (!rolloversStopped) toldStop = ''
   else if (!status.rollover?.stopped && toldStop !== rolloversStopped.message) { toldStop = rolloversStopped.message; await tellPlatform(k, p, 'RolloverStopped', rolloversStopped.message) }
+  // how many of the gateway ports are taken, said before a make finds none left; a list that fails leaves the last reading
+  const claims = await k.request('GET', `/api/v1/namespaces/${r.names.namespace}/configmaps?labelSelector=${PORT_LABEL}%3Dtrue`)
+  const routePorts = claims.status === 200 ? { used: routePortsUsed(claims.json.items as any[], pub.dbs.map((d) => Number(d.status?.record?.port ?? 0))), total: ROUTE_PORT_COUNT } : undefined
   // the store recorded is the one the pieces run on: written while none is under way, and by the stop's own pass before a start begins (stop.ts, `begin`); a refused stop is said beside the status
-  const more = { pieces: ps, survives: r.survives, rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}), stop: stop.state ?? null, ...(stop.state ? {} : { store: storeIdentity(spec) }) }
+  const more = { pieces: ps, survives: r.survives, ...(routePorts ? { routePorts } : {}), rollover: rolloversStopped ? { stopped: true, message: rolloversStopped.message, databases: rolloversStopped.databases } : null, ...(upgrade ? { upgrade } : {}), stop: stop.state ?? null, ...(stop.state ? {} : { store: storeIdentity(spec) }) }
   // while an upgrade is under way no one release is what every piece runs: status.release is cleared until it ends (the upgrade holds both ends)
   const midway = live ? { release: null, images: null } : {}
   // a change of settings reads as one: it has one release at both ends, and no way back of its own
@@ -834,7 +904,7 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   if (decision.kind === 'pause' && live) return done('Paused', `the upgrade to ${live!.direction === 'forward' ? live!.to : live!.from} waits for the quiet hours (${decision.window}) to end: ${live!.moved.length} of ${live!.steps.length} steps moved`, { ...more, ...midway }, counts)
   if (live) return done('Upgrading', `${live.direction === 'forward' ? `${live.from} to ${live.to}` : `back from ${live.to} to ${live.from}`}: ${stepMessage}`, { ...more, ...midway }, counts)
   if (decision.kind === 'finish') return done(notReady.length ? 'Installing' : 'Ready', `the upgrade ${decision.state.direction === 'forward' ? 'to' : 'back to'} ${decision.release} is done: every piece runs it`, { ...more, release: decision.release, images: decision.images }, counts)
-  const phase = notReady.length || refused.length || unstartable ? 'Installing' : 'Ready'
+  const phase = notReady.length || refused.length || forbidden.length || unstartable ? 'Installing' : 'Ready'
   // an image map the operator was handed that is not of this Platform's release or registry (the install file of another release): said
   const map = deps.releaseImages
   const mapNote = map && (map.release !== spec.release || map.registry !== spec.images.registry.replace(/\/$/, '')) ? `; the operator's image map is of release ${map.release} on ${map.registry}, not ${spec.release} on ${spec.images.registry.replace(/\/$/, '')}: the images it does not pin are the registry's tags` : ''
@@ -851,7 +921,9 @@ export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   // release no record names, nor images the pieces do not agree on (the images recorded under the release recorded)
   const record = !notReady.length && !status.release && (decision.kind === 'none' || startHeld) && !unstartable && running?.release !== UNRECORDED
   const recordedRelease = running?.release ?? spec.release
-  return done(phase, message, { ...more, namespaces: spec.namespaces, ...(record ? { release: recordedRelease, images: { ...(running?.images ?? r.images), release: recordedRelease } } : {}) }, counts)
+  // a first install whose every piece is ready has run, whatever was gone past on the way: unsaid, every later change would be applied as to a platform that serves nothing
+  const ran = forbidden.length && !notReady.length && !refused.length && !unstartable && !status.firstReadyAt ? { firstReadyAt: now.toISOString() } : {}
+  return done(phase, message, { ...more, ...ran, namespaces: spec.namespaces, ...(record ? { release: recordedRelease, images: { ...(running?.images ?? r.images), release: recordedRelease } } : {}) }, counts)
 }
 
 /** True for a wait of one day, which was `computes.rollover.staleAfter`'s default until a stale compute was rolled as soon as it was seen. */
