@@ -4687,6 +4687,32 @@ describe('the machines probed with the platform\'s: witnesses', () => {
   }, 30_000)
 })
 
+describe('the kubelet\'s probe while the API server does not answer', () => {
+  // The program is loaded in a process of its own, with an API server that never answers, and its handler is asked as from a pod's or a
+  // machine's address (a call from loopback is not looked up at all). The probe gives 1 s to answer (timeoutSeconds, its default).
+  const script = `
+    const { mock } = require('bun:test')
+    const real = await import('./src/control/cluster')
+    mock.module('./src/control/cluster', () => ({ ...real, kube: () => new Promise(() => {}) }))
+    let handler
+    Bun.serve = (o) => { handler = o.fetch; return { stop() {}, pendingRequests: 0 } }
+    await import('./src/control')
+    const ask = (path, address) => Promise.race([
+      handler(new Request('http://peat-control:8080' + path), { requestIP: () => ({ address }) }).then(async (res) => res.status + ' ' + await res.text()),
+      Bun.sleep(1000).then(() => 'no answer in 1 s'),
+    ])
+    const got = await Promise.all([ask('/healthz', '192.0.2.7'), ask('/healthz', '::ffff:192.0.2.7'), ask('/clusters', '192.0.2.7')])
+    console.log(JSON.stringify(got))
+    process.exit(0)
+  `
+  test('/healthz is answered at once, before the caller is looked up; a route that needs the lookup waits for it', () => {
+    const vars = Object.fromEntries(controlEnv(r).filter((e) => e.value !== undefined).map((e) => [e.name, e.value!]))
+    const out = Bun.spawnSync([process.execPath, '-e', script], { cwd: join(import.meta.dir, '..'), env: { ...vars, KEY_DIR: dir }, stdout: 'pipe', stderr: 'pipe', timeout: 10_000 })
+    if (out.exitCode !== 0) throw new Error(out.stderr.toString())
+    expect(JSON.parse(out.stdout.toString().trim().split('\n').at(-1)!)).toEqual(['200 {"ok":true}', '200 {"ok":true}', 'no answer in 1 s'])
+  })
+})
+
 describe('the control layer on named machines: what each pod reads from its environment', () => {
   // The program is loaded as a pod loads it, in a process of its own: the environment the operator renders for the Deployment, and the machine
   // the scheduler put this pod on (NODE_NAME, which the pod's spec fills in from `spec.nodeName`).

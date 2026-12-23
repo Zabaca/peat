@@ -42,7 +42,7 @@ import { currentDuringRollover, FAULT_ENV, faultFor, ROLL_ID, rolloverActive, st
 // ---- who may call what
 // The API has no login (the network policy names its callers, and a `kubectl exec` or port-forward is the admin's). So a caller is held to the routes it uses, by the class its pod address says it is: the gateways (which accept
 // connections from ANY pod of the cluster, so are the piece an attacker would reach first), the safekeepers (one question), the storage controller (its hook) and the computes (one question: a compute runs tenants' SQL). **It fails
-// closed:** an address that is in no class gets `/healthz` and `/metrics` and nothing else (the kubelet's probes and Prometheus are such callers); only a call from the pod's own loopback (`kubectl exec`, a port-forward) is not
+// closed:** an address that is in no class gets `/healthz` and `/metrics` and nothing else (the kubelet's probes and Prometheus are such callers). `/healthz` is answered before the caller is looked up, so every class reads it, listed for it below or not; only a call from the pod's own loopback (`kubectl exec`, a port-forward) is not
 // narrowed. A pod that is new (a replacement gateway, a restarted compute) is not in a map made seconds ago, so an address not found is looked up once more, fresh (at most twice a second), before it is called unknown.
 // DB_NAME (databases.ts), NAMESPACE_NAME and POD_NAME are what a name in a path, a query or a body may be: the control layer builds a Kubernetes API path from it with its own token, so it never carries a `/` or a `..`.
 const NAMESPACE_NAME = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/
@@ -101,11 +101,12 @@ const server = Bun.serve({
     const url = new URL(req.url)
     const path = url.pathname
     try {
+      // before the caller is looked up: the lookup lists pods at the API server, and the kubelet's probe gives 1 s to answer, so a slow API would have a healthy process killed
+      if (req.method === 'GET' && path === '/healthz') return json({ ok: true })
       const cls = await callerClass(server.requestIP(req)?.address)
       const verdict = cls ? callerVerdict(CALLER_ROUTES, cls, req.method, path) : 'pass'
       if (verdict === 'again') { bump('caller_not_listed_total'); console.log(`not yet: an address no piece is listed at may not ${req.method} ${path}: asked to call again`); return new Response(JSON.stringify({ error: 'this address is not listed as a piece of the platform (yet): call again' }), { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '1' } }) }
       if (verdict === 'refuse') { bump('caller_refused_total'); console.log(`refused: a ${cls} may not ${req.method} ${path}`); return json({ error: `a ${cls} may not call this` }, 403) }
-      if (req.method === 'GET' && path === '/healthz') return json({ ok: true })
       // the storage controller's compute hook
       if (req.method === 'PUT' && path.startsWith('/hook/')) {
         if (!hookTokenOk(req.headers.get('authorization'))) { console.log(`hook ${path}: refused, no valid token`); bump('hook_refused_total'); return json({ error: 'unauthorized' }, 401) }
