@@ -2,7 +2,7 @@
 // upgrades.checkTimeout (past it the upgrade halts there, with why). The check before and after each step is the whole platform's: every
 // piece ready and the storage settled (storage.ts).
 import { durationMs } from '../api/schema'
-import { ok, type Kube } from '../kube'
+import { notRefused, ok, type Answer, type Kube } from '../kube'
 import type { Resolved } from './platform'
 import type { Storage } from './storage'
 import { RELEASE_ANNOTATION, safekeeperPlacement } from './render'
@@ -89,7 +89,7 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
   // of an older template, and only a restart makes it again (the StatefulSet is OnDelete), so the step goes back to its drain (it was
   // filled again after its first restart, so it holds shards) and restarts from there
   if (phase === 'postcheck' && pageserverId) {
-    const [sts, pod] = await Promise.all([k.request('GET', `/apis/apps/v1/namespaces/${ns}/statefulsets/${step}`), k.request('GET', `/api/v1/namespaces/${ns}/pods/${step}-0`)])
+    const [sts, pod] = (await Promise.all([k.request('GET', `/apis/apps/v1/namespaces/${ns}/statefulsets/${step}`), k.request('GET', `/api/v1/namespaces/${ns}/pods/${step}-0`)])).map((a) => notRefused(a, `read ${step} and its pod`)) as [Answer, Answer]
     const revision = sts.json?.status?.updateRevision
     const settled = sts.status === 200 && (sts.json.status?.observedGeneration ?? 0) >= (sts.json.metadata?.generation ?? 0)
     if (settled && pod.status === 200 && (imageOf(pod.json) !== imageOf(sts.json) || Boolean(revision && pod.json.metadata?.labels?.['controller-revision-hash'] && pod.json.metadata.labels['controller-revision-hash'] !== revision))) return { state: { ...u, phase: count > 1 ? 'draining' : 'restarting', since: at }, message: `${step}: its template changed again, its pod is restarted on it${count > 1 ? ', drained first' : ''}` }
@@ -177,17 +177,17 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
   if (phase === 'restarting') {
     // the pod is deleted only once its StatefulSet's template carries the new image: a pod made again from an older template comes back on
     // the old image (a template someone else changed back)
-    const sts = await k.request('GET', `/apis/apps/v1/namespaces/${ns}/statefulsets/${step}`)
+    const sts = notRefused(await k.request('GET', `/apis/apps/v1/namespaces/${ns}/statefulsets/${step}`), `read ${step}`)
     // the StatefulSet's status is read only once its controller has seen the template applied: its updateRevision is the new one's then
     if (sts.status === 200 && (sts.json.status?.observedGeneration ?? 0) < (sts.json.metadata?.generation ?? 0)) return wait('its StatefulSet has not taken the new template in yet')
     if (sts.status !== 200 || imageOf(sts.json) !== target.storage) return wait(`its StatefulSet's template does not carry ${target.storage}${sts.status === 200 ? ` (it has ${imageOf(sts.json)})` : ''}`)
     const podPath = `/api/v1/namespaces/${ns}/pods/${step}-0`
-    const pod = await k.request('GET', podPath)
+    const pod = notRefused(await k.request('GET', podPath), `read the pod of ${step}`)
     // a pod of an older template: another image, or (the image kept, its settings changed) another revision of the StatefulSet's template
     const revision = sts.json.status?.updateRevision
     const stale = (p: any) => imageOf(p) !== target.storage || Boolean(revision && p.metadata?.labels?.['controller-revision-hash'] && p.metadata.labels['controller-revision-hash'] !== revision)
     if (pod.status === 200 && stale(pod.json) && !pod.json.metadata?.deletionTimestamp) {
-      await k.request('DELETE', podPath)
+      notRefused(await k.request('DELETE', podPath), `delete the pod of ${step}`)
       return wait('its pod restarting on the new template')
     }
     if (pod.status !== 200 || stale(pod.json) || !podReady(pod.json)) return wait('its pod not ready on the new template yet')
@@ -203,7 +203,7 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
     } catch (e) { return wait(`filling: ${String(e).slice(0, 200)}`) }
   }
   // waiting: the step's workloads rolled out on the new image
-  const read = async (kind: 'deployments' | 'statefulsets', namespace: string, name: string) => { const a = await k.request('GET', `/apis/apps/v1/namespaces/${namespace}/${kind}/${name}`); return a.status === 200 ? a.json : null }
+  const read = async (kind: 'deployments' | 'statefulsets', namespace: string, name: string) => { const a = notRefused(await k.request('GET', `/apis/apps/v1/namespaces/${namespace}/${kind}/${name}`), `read ${name}`); return a.status === 200 ? a.json : null }
   if (step === 'controller') {
     const [c, b] = await Promise.all([read('deployments', ns, 'storage-controller'), read('deployments', ns, 'storage-broker')])
     return deploymentDone(c, target.storage) && deploymentDone(b, target.storage) ? advance('the controller and the broker on the new image') : wait('the controller and the broker rolling out')

@@ -93,11 +93,16 @@ own restarts and replacements (an upgrade, a change of settings, a lost safekeep
 - **A safekeeper is down** (its machine, or its pod not Ready): no other safekeeper is evicted until it is back or replaced, so a drain of
   another safekeeper's machine waits too. A second one away could leave writes without their majority.
 - **A safekeeper's replacement is open:** no safekeeper is evicted until the old member is closed. That happens by itself once every
-  timeline has moved. A replacement that ended with timelines it could not ask about or move leaves the old member to you: decommission
-  it once you know what it holds ([A machine lost](../control/README.md#a-machine-lost), step 4, called as in
-  [Reaching the control layer's own routes](../control/README.md#reaching-the-control-layers-own-routes)). **Decommissioning is final:** no
-  command brings the member back. The call is refused while it could lose writes; do not add `force=1` just to free a drain, as that
-  accepts the loss of whatever only that member holds and the store does not have yet. Put the maintenance off instead.
+  timeline has moved, and the control layer tries again by itself once the old member answers, so bringing its machine back is enough.
+  A replacement that ended with timelines it could not ask about or move, for a member that is not coming back, is closed by hand
+  (`<id>` is the old member's, the number in `sk-replacement-<id>` of `kubectl -n peat get configmaps -l peat-sk-open`):
+  ```sh
+  kubectl -n peat exec "$(kubectl -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}')" -c control -- \
+    bun -e 'const r = await fetch("http://localhost:8080/sk/<id>/decommission", { method: "POST" }); console.log(r.status, await r.text())'
+  ```
+  **Decommissioning is final:** no command brings the member back. The call is refused while it could lose writes, and always for a member
+  that answers. `force=1` overrides the first refusal, not the second, and loses whatever only that member holds and the store does not
+  have yet: it is for a disk that is gone, never for freeing a drain ([A machine lost](../control/README.md#a-machine-lost), step 4).
 - **More control pods or gateways are asked for than can be placed:** lower `control.replicas` or `gateways.count`.
 
 Each pod may be under one budget only: with a budget of your own over these pods, the API server refuses every eviction of them.

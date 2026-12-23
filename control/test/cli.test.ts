@@ -343,6 +343,12 @@ describe('which database a name means', () => {
     expect(k.get(DB, 'platforms', null, 'b').spec.requests.retry).toBeDefined()
     expect(k.get(DB, 'platforms', null, 'a').spec.requests).toBeUndefined()
   })
+  test('a database whose status names no certificate is shown with its login and no ConfigMap', async () => {
+    made('orders', 'shop', { caConfigMap: undefined })
+    expect(await peat('show', 'orders')).toBe(0)
+    expect(lines.join('\n')).toContain('login: Secret orders-login')
+    expect(lines.join('\n')).not.toContain('peat-ca')
+  })
   test('ca <db> reads the ConfigMap its status names, in its namespace', async () => {
     made('orders', 'shop', { caConfigMap: 'corp-ca' })
     k.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'corp-ca', namespace: 'shop' }, data: { 'ca.crt': 'the corp one' } })

@@ -12,6 +12,8 @@
 //      Postgres takes a ClientHello that carries ALPN `postgresql` after an SSLRequest as it takes one sent first), so the gateway program is the same for both and the client is never told `S`.
 // The hand-over is a call, not a loopback connection: a second socket pair here cost every message a second read and write in the one thread that serves every database, and was
 // the limit of a database's throughput (about 35k statements per second on a quiet machine, against about 63k for one hop).
+// A client in direct TLS that does not offer the ALPN `postgresql` gets the TLS alert `no_application_protocol`, as from Postgres itself (a ClientHello of another protocol sent to this port is
+// not passed on). After an SSLRequest the ALPN is not asked for: clients older than direct TLS send none.
 // A client that sends no server name, or a name that is no database, gets a TLS alert `unrecognized_name` (the client reports "tlsv1 unrecognized name"); a client that does not use TLS gets a Postgres error saying
 // what is needed. A cancel request cannot be routed (it carries no name) and is closed.
 //
@@ -26,14 +28,20 @@ import { CODE, fatal, pooledStartup } from './pooled'
 
 const SSL_REQUEST = Buffer.from([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
 const ALERT_UNRECOGNIZED_NAME = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70])
+/** A fatal `no_application_protocol` alert: a client in direct TLS that does not offer the ALPN `postgresql`. */
+const ALERT_NO_APPLICATION_PROTOCOL = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x78])
 /** A fatal `internal_error` alert: what a client of the pooled address is answered with when this door already holds as many pooled connections as the pooler takes. */
 const ALERT_INTERNAL_ERROR = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50])
 const NAME = /^[a-z][a-z0-9-]{0,30}$/
 
-/** The server name of a TLS ClientHello (the record's body, after its 5-byte header), or null. Reads lengths only; nothing is decrypted (a ClientHello is not encrypted). */
-export function serverNameOf(body: Buffer): string | null {
+/**
+ * What the door reads of a TLS ClientHello (the record's body, after its 5-byte header): the server name (or null), and whether the ALPN protocol `postgresql` is offered. Reads lengths
+ * only; nothing is decrypted (a ClientHello is not encrypted).
+ */
+export function readClientHello(body: Buffer): { name: string | null; postgresql: boolean } {
+  const found: { name: string | null; postgresql: boolean } = { name: null, postgresql: false }
   try {
-    if (body[0] !== 1) return null // handshake type client_hello
+    if (body[0] !== 1) return found // handshake type client_hello
     let p = 4 + 2 + 32 // handshake header, version, random
     p += 1 + body[p]! // session id
     p += 2 + body.readUInt16BE(p) // cipher suites
@@ -44,21 +52,28 @@ export function serverNameOf(body: Buffer): string | null {
       const type = body.readUInt16BE(p)
       const len = body.readUInt16BE(p + 2)
       p += 4
-      if (type === 0) {
+      if (type === 0 && found.name === null) {
         // server_name: list length, then (name type 0, length, name)
         let q = p + 2
         while (q + 3 <= p + len) {
           const nameType = body[q]!
           const nameLen = body.readUInt16BE(q + 1)
-          if (nameType === 0) return body.subarray(q + 3, q + 3 + nameLen).toString('ascii').toLowerCase()
+          if (nameType === 0) {
+            found.name = body.subarray(q + 3, q + 3 + nameLen).toString('ascii').toLowerCase()
+            break
+          }
           q += 3 + nameLen
         }
-        return null
+      } else if (type === 16) {
+        // application_layer_protocol_negotiation: list length, then (length, protocol)
+        for (let q = p + 2; q < p + len; q += 1 + body[q]!) {
+          if (body.subarray(q + 1, q + 1 + body[q]!).toString('latin1') === 'postgresql') found.postgresql = true
+        }
       }
       p += len
     }
-  } catch { /* a malformed hello has no name */ }
-  return null
+  } catch { /* a malformed hello gives what was read of it before the fault */ }
+  return found
 }
 
 /** A Postgres ErrorResponse (FATAL) for a client that is not in TLS yet. */
@@ -124,6 +139,8 @@ export interface FrontOptions {
    * read of the routes (every few seconds), so a hand-over that finds no route asks for that read and tries again, for up to dialWaitMs. */
   refresh?: () => Promise<void>
   dialWaitMs?: number
+  /** How long a connection has to send its header: the eight bytes of an SSLRequest, or the record header of a ClientHello sent first (default 10 s). One limit for the whole of it. */
+  headerMs?: number
   log?: (line: string) => void
   /** The pooled address (absent: no pooled name is served). */
   pooled?: {
@@ -144,7 +161,7 @@ export function startFront(o: FrontOptions) {
   const log = o.log ?? ((l: string) => console.log(l))
   let pooledOpen = 0
   const handshaking = new Map<number, ReturnType<typeof setTimeout>>() // the loopback port of a pooled connection's inner leg -> its handshake's timer
-  const counts = { accepted: 0, routed: 0, pooled: 0, refusedFull: 0, refusedNoName: 0, refusedUnknown: 0, refusedPlain: 0, directTls: 0, failed: 0 }
+  const counts = { accepted: 0, routed: 0, pooled: 0, refusedFull: 0, refusedNoName: 0, refusedNoAlpn: 0, refusedUnknown: 0, refusedPlain: 0, directTls: 0, failed: 0 }
   // ---- the pooled names: TLS ends in a server of this program's own, on the loopback, one for each database (its certificate is the database's: Bun's TLS server takes no per-name certificate callback)
   const servers = new Map<string, { at: number; port: Promise<number>; server: ReturnType<typeof createTlsServer> | undefined }>()
   const poolTlsPort = (database: string): Promise<number> => {
@@ -228,13 +245,17 @@ export function startFront(o: FrontOptions) {
     try {
       // The first byte tells the two ways in apart. A startup message begins with its length, which is never as large as 0x16000000 (Postgres itself refuses such a length), so a first byte
       // of 0x16 (a TLS handshake record) is the ClientHello of a client in direct TLS (Postgres 17's sslnegotiation=direct): it sends no SSLRequest and waits for no `S`.
-      const first = await rd.take(1, 10_000)
+      // The header is read in two parts and has one limit for both.
+      const headerBy = Date.now() + (o.headerMs ?? 10_000)
+      const header = (n: number) => rd.take(n, Math.max(0, headerBy - Date.now()))
+      const first = await header(1)
+      const direct = first[0] === 0x16
       let rec: Buffer
-      if (first[0] === 0x16) {
+      if (direct) {
         counts.directTls++
-        rec = Buffer.concat([first, await rd.take(4, 10_000)])
+        rec = Buffer.concat([first, await header(4)])
       } else {
-        let head: Buffer = Buffer.concat([first, await rd.take(7, 10_000)])
+        let head: Buffer = Buffer.concat([first, await header(7)])
         for (let i = 0; i < 2 && head.readUInt32BE(4) === 80877104; i++) { c.write('N'); head = await rd.take(8, 10_000) } // GSSENCRequest: no
         const code = head.readUInt32BE(4)
         if (code === 80877102) { c.destroy(); return } // CancelRequest: carries no name
@@ -248,7 +269,9 @@ export function startFront(o: FrontOptions) {
         if (rec[0] !== 0x16) { c.destroy(); return }
       }
       const body = await rd.take(rec.readUInt16BE(3), 10_000)
-      const name = serverNameOf(body)
+      const { name, postgresql } = readClientHello(body)
+      // Postgres refuses a direct client that does not offer its ALPN; it is refused here, before any database is named, woken or given a byte of it.
+      if (direct && !postgresql) { counts.refusedNoAlpn++; c.end(ALERT_NO_APPLICATION_PROTOCOL); return }
       const database = name?.split('.')[0] ?? ''
       if (!name || !NAME.test(database)) { counts.refusedNoName++; c.end(ALERT_UNRECOGNIZED_NAME); return }
       // a pooled name: its TLS ends in this program's own server, which is given what was read
