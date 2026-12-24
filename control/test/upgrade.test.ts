@@ -1297,6 +1297,23 @@ describe('a safekeeper\'s step does not restart a serving member onto a placemen
   })
 })
 
+describe('a change of the number of gateways', () => {
+  const deployment = () => k.get('apps/v1', 'deployments', 'peat-gateway', 'peat-gateway')
+  const share = () => k.get('v1', 'configmaps', 'peat-gateway', 'peat-gateway-share').data['compute-close-limit'] as string
+
+  test('is applied at once, with each gateway\'s new share, and restarts none: their template does not change', async () => {
+    expect(share()).toBe('10')
+    const template = JSON.stringify(deployment().spec.template)
+    respec('release-a', { gateways: { count: 10 } })
+    await pass()
+    expect(deployment().spec.replicas).toBe(10)
+    expect(share()).toBe('2')
+    expect(JSON.stringify(deployment().spec.template)).toBe(template)
+    expect(statusOf().upgrade).toBeUndefined()
+    expect(statusOf().message).not.toContain('running settings')
+  })
+})
+
 // a piece whose template change cannot be told is never applied out of its turn: it alone is left as it runs, the Platform says so, and the rest of the pass goes on
 describe('a read or a preview of a piece that the API server fails', () => {
   const gateway = '/apis/apps/v1/namespaces/peat-gateway/deployments/peat-gateway'

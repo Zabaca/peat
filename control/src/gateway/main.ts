@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { createGateway } from './gateway'
 import { neonApi } from './neon-api'
 import { startFront } from './front'
-import { gatewaySettings } from './settings'
+import { closeLimitIn, gatewaySettings } from './settings'
 import { DEFAULT_POOLER, Pooler, clientsThatFit, podPoolerIo } from './pgbouncer'
 import { POOL_KEY_HEADER } from '../pooling'
 
@@ -42,13 +42,16 @@ const readAddrs = async () => {
 }
 await readAddrs()
 setInterval(() => void readAddrs(), 1000)
+// this gateway's share of the places for a compute's closing connections: the operator writes the file anew when gateways.count changes and the kubelet brings it here within a minute or two, with no restart
+let closeLimit = closeLimitIn(s.closeLimitFile)
+setInterval(() => { closeLimit = closeLimitIn(s.closeLimitFile) }, 10_000).unref()
 const gateway = createGateway({
   api: neonApi(allowSleep, CONTROL),
   names: s.names,
   // A database is dialed at its compute's own address, from the control layer's list of running computes (there is no Service per compute);
   // a database with no known address is dialed at a port nothing listens on, so the dial is refused at once and the gateway's own look at the
   // database follows (asleep: wake it; awake: hold the caller), as for a Service with no ready server.
-  target: (database) => { const ip = computeAddrs.get(database.split('/')[1]!); return ip ? { host: ip, port: 5432 } : { host: '127.0.0.1', port: 9 } },
+  target: (database) => { const ip = computeAddrs.get(database.split('/')[1]!); return ip ? { host: ip, port: s.computePort } : { host: '127.0.0.1', port: 9 } },
   listenHost: '127.0.0.1', // the per-database listeners are the front door's own business inside the pod, not the network's
   holdLimitMs: 120_000,
   awakeHoldMs: 120_000, // a compute being replaced is awake and not ready: its callers are held as long as a wake's
@@ -57,6 +60,7 @@ const gateway = createGateway({
   wakeRetryMs: 250,
   keepAliveMs: 30_000,
   stallMs: 300_000,
+  computeCloseLimit: () => closeLimit,
 })
 gateway.start()
 // The pooler (pgbouncer.ts): one PgBouncer beside the front door, for the pooled names. It is off when POOLER_ENABLED is `false` (the Platform's `gateways.pooler.enabled`).

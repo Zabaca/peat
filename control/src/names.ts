@@ -135,6 +135,9 @@ export const computePlacement = (n: Names): { nodeSelector: Record<string, strin
   return { nodeSelector: p.nodeSelector, tolerations: [...p.tolerations, ...leaveLostMachine(n)] }
 }
 
+/** Each gateway's share of the places for a compute's closing connections (operator/render.ts `closeLimitOf`): the key in the operator's ConfigMap, and where a gateway mounts it. */
+export const CLOSE_LIMIT_MOUNT = '/etc/peat-gateway'
+export const CLOSE_LIMIT_KEY = 'compute-close-limit'
 /** The control layer's Service, which the storage controller's hook, the safekeepers, the gateways and the computes call. */
 export const controlUrl = (n: Names): string => `http://peat-control.${n.namespace}.svc:8080`
 /** The one front door: a Service in the gateways' namespace that leads to every gateway pod. */

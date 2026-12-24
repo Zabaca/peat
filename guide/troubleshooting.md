@@ -42,10 +42,14 @@ spec:
   that your wildcard DNS name points at it, and that the client's address is inside `gateways.allowFrom`.
 - **A certificate error:** the client must connect by the database's name and trust the authority in the ConfigMap `peat-ca`
   (`peat ca > peat-ca.crt`). Connecting by IP address fails the check.
-- **It hangs, then works:** the database was asleep and woke. Give clients a connect timeout of a minute.
+- **It hangs, then works:** the database was asleep and woke. Give clients a connect timeout of a minute. pgjdbc's own is 10
+  seconds, after which it gives up (`SSL error: Read timed out`): set `connectTimeout=60`.
 - **"SSL error: tlsv1 unrecognized name":** the front door has no open database of that name. Check the spelling
   (`peat list -A`); the database may also be closed (`peat show <db>`; `peat open <db>`), or being moved to a newer
   Postgres version.
+- **"SSL error: tlsv1 alert no application protocol":** the client used direct TLS (`sslnegotiation=direct`) and offered no
+  ALPN protocol `postgresql`, which Peat requires, as Postgres does. libpq and a driver's own TLS settings offer it; a TLS
+  context of your own has to be told to (in Python, `context.set_alpn_protocols(['postgresql'])`). Or leave direct TLS off.
 - **One failed connection right after a database is made or woken:** a client that connects in the first seconds can fail once. Retry.
 
 ## A database does not become ready

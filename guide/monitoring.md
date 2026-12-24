@@ -59,6 +59,12 @@ piece answers `GET /metrics` on its pod:
 The dashboard and the alerts expect each piece's `job` label to be its pod label's value (`pageserver`, `safekeeper` and so on) and a
 `pod` label with the pod's name.
 
+A gateway's page also has `pg_gateway_tcp_time_wait`, the TCP connections in TIME_WAIT in that pod. A gateway opens its connections
+to a database's compute from about 28,000 ports, and one it closed first keeps its port for a minute: thousands of these with little
+pooled traffic are worth a look, before new connections to that compute slow down. Some are expected: when many callers leave one
+database at once, a gateway closes some of those connections first. Pooled logins also leave many, on the pod's own loopback, which
+the kernel reuses and which do no harm (about 16,000 in the whole pod at 900 new pooled logins a second).
+
 ## 3. The dashboard
 
 Import [`dashboard.json`](../control/examples/monitoring/dashboard.json) into Grafana (Dashboards, New, Import) and pick your

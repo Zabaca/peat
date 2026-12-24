@@ -300,6 +300,29 @@ describe('direct TLS', () => {
     })
   }
 
+  test('a GSSENCRequest does not start the limit again: the header after it has what is left', async () => {
+    const frontPort = await freePort()
+    const front = startFront({ port: frontPort, routePort: async () => 1, log: () => {}, handoff: () => true, headerMs: 1000 })
+    closers.push(() => front.server.close())
+    await new Promise((res) => setTimeout(res, 50))
+    const raw = connect({ host: '127.0.0.1', port: frontPort })
+    raw.on('error', () => {})
+    closers.push(() => raw.destroy())
+    await new Promise<void>((resolve) => raw.once('connect', () => resolve()))
+    let closedAt: number | undefined
+    let heard = ''
+    raw.on('data', (d) => (heard += d.toString('latin1')))
+    raw.on('close', () => (closedAt = Date.now()))
+    const t0 = Date.now()
+    await new Promise((res) => setTimeout(res, 700))
+    raw.write(Buffer.from([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x30]))
+    raw.write(SSL_REQUEST.subarray(0, 4))
+    await wait(() => closedAt !== undefined)
+    expect(heard).toBe('N')
+    expect(closedAt! - t0).toBeGreaterThanOrEqual(900)
+    expect(closedAt! - t0).toBeLessThan(1500)
+  })
+
   test('the headers that are not a ClientHello are handled as before: GSSENCRequest then SSLRequest, an SSLRequest sent a byte at a time, and a CancelRequest (whole or in two parts)', async () => {
     const frontPort = await freePort()
     const front = startFront({ port: frontPort, routePort: async () => 1, log: () => {}, handoff: () => true })
