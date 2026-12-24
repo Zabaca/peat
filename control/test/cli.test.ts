@@ -418,15 +418,21 @@ describe('reading', () => {
     expect(await peat('retry')).toBe(0)
     expect(k.get(DB, 'platforms', null, 'peat').spec.requests.retry).toBe('2026-12-01T12:00:00.000Z')
   })
-  test('status says how many gateway ports are taken, and that they are running out from 4 in 5', async () => {
-    const platform = (used: number) => ({ apiVersion: DB, kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-2026-12-15' }, status: { phase: 'Ready', release: 'release-2026-12-15', routePorts: { used, total: 17758 } } })
-    k.put(platform(14206))
-    expect(await peat('status')).toBe(0)
-    expect(lines).toContain('  gateway ports: 14206 of 17758 taken')
-    lines = []
-    k.put(platform(14207))
-    expect(await peat('status')).toBe(0)
-    expect(lines.join('\n')).toContain('  gateway ports: 14207 of 17758 taken (running out: 3551 left, and with none no database can be made')
+  test('status says how many ports are taken, warns of the size a platform is supported with long before the ports run out, and says each step past it', async () => {
+    const said = async (used: number) => {
+      lines = []
+      k.put({ apiVersion: DB, kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-2026-12-15' }, status: { phase: 'Ready', release: 'release-2026-12-15', routePorts: { used, total: 17758 } } })
+      expect(await peat('status')).toBe(0)
+      return lines.slice(1).join('\n')
+    }
+    expect(await said(3999)).toBe('  gateway ports: 3999 of 17758 taken (one for each database, replica and branch; a platform is supported with 5000 of them)')
+    expect(await said(4000)).toContain('near what a platform is supported with')
+    expect(await said(5000)).toContain('near what a platform is supported with')
+    expect(await said(5001)).toContain('more than a platform is supported with')
+    expect(await said(9000)).toContain('more than a platform is supported with')
+    expect(await said(9001)).toContain('more than 9000: the operator can stop')
+    expect(await said(14206)).not.toContain('running out')
+    expect(await said(14207)).toContain('the ports are running out: 3551 left')
   })
   test('status says so when the operator has not checked for minutes: a Ready that is old is the last it saw', async () => {
     const platform = (checkedAt: string) => ({ apiVersion: DB, kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-2026-12-15' }, status: { phase: 'Ready', release: 'release-2026-12-15', survives: "one machine's loss", message: 'every piece is ready', checkedAt } })

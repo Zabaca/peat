@@ -9,7 +9,7 @@ import { durationMs } from '../api/schema'
 import { COPYING, DELETE_AFTER, FINALIZER, READY_ASLEEP } from '../databases'
 import { GROUP } from '../names'
 import { CNS, COMPUTE_IMAGES, DB_NS, NS } from './config'
-import { ROUTE_PORTS } from '../route-ports'
+import { ROUTE_PORTS, portClaimName } from '../route-ports'
 import { API, apply, del, hex32, kube, ok, SA, storcon } from './cluster'
 import { dbObjects, getDb, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
 import { depPath, livePod, podReady, scram } from './compute'
@@ -355,7 +355,7 @@ async function finishMoveBack(ns: string, name: string): Promise<void> {
         await del(`/api/v1/namespaces/${DB_NS}/services/${old}`)
         // a database's pooled name is its own to remove, unless another database has that name as its own (one made before names ending in -pooled were refused)
         if (!(await getDb(`${old}${POOLED_SUFFIX}`))) await del(`/api/v1/namespaces/${DB_NS}/services/${old}${POOLED_SUFFIX}`)
-        if (port) await del(`/api/v1/namespaces/${NS}/configmaps/port-${port}`)
+        if (port) await del(`/api/v1/namespaces/${NS}/configmaps/${portClaimName(port)}`)
         for (const path of [depPath(old), `/api/v1/namespaces/${CNS}/secrets/compute-${old}`]) await del(path)
         await forgetLfcState(old)
       } else {

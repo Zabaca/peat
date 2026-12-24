@@ -281,8 +281,8 @@ export async function purgeHeld(d: Deps, inUse: Db[], now: Date = new Date()): P
       // its port claim: the one its record names, or (a make that never finished, whose record named none) the claim of its name and
       // timeline; only a claim of this name that no database holds now (a recovery moves a database to a new timeline and keeps its port)
       const claims = ok(await d.kube('GET', portClaimsPath(d.ns)), 'list the port claims').json.items as any[]
-      for (const claim of claims.filter((c) => c.data?.owner === t.name && (c.metadata.name === `port-${t.port}` || c.data?.timeline === t.timeline))) {
-        if (live.some((x) => `port-${x.port}` === claim.metadata.name)) continue
+      for (const claim of claims.filter((c) => c.data?.owner === t.name && (c.metadata.name === portClaimName(t.port) || c.data?.timeline === t.timeline))) {
+        if (live.some((x) => portClaimName(x.port) === claim.metadata.name)) continue
         ok(await d.kube('DELETE', `${cms(d)}/${claim.metadata.name}`, { preconditions: { uid: claim.metadata.uid } }), `release ${claim.metadata.name}`, [404, 409])
       }
       ok(await d.kube('DELETE', `${cms(d)}/${h.metadata.name}`), `delete ${h.metadata.name}`, [404])

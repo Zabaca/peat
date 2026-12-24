@@ -769,6 +769,85 @@ describe('a refusal in a database\'s namespace, and one in the pass\'s own write
     expect(r.refused[0]).toStartWith('Secret/shop/orders-login:')
   })
 
+  const record = () => k.get('v1', 'configmaps', 'peat-system', 'peat-owned').data as Record<string, string>
+  /** The record as the API server has one grown too large: it takes no new entry, and takes a smaller one. */
+  const full = () => {
+    const room = Object.keys(record()).length
+    const request = k.request.bind(k)
+    k.request = async (method, path, body, type) => {
+      const added = method === 'PATCH' && path.endsWith('/configmaps/peat-owned') && Object.entries((body as any).data as Record<string, unknown>).some(([key, v]) => v !== null && !(key in record()))
+      return added && Object.keys(record()).length >= room ? { status: 500, json: { message: 'etcdserver: request is too large' } } : request(method, path, body, type)
+    }
+  }
+  /** A database deleted, and what Kubernetes removes with it (its owner references). */
+  const gone = async (ns: string, name: string, certificateToo = true) => {
+    await k.request('DELETE', `/apis/peat.zabaca.com/v1alpha1/namespaces/${ns}/databases/${name}`)
+    await k.request('DELETE', `/api/v1/namespaces/${ns}/secrets/${name}-login`)
+    if (certificateToo) await k.request('DELETE', `/api/v1/namespaces/${ns}/configmaps/peat-ca`)
+  }
+  const make = (ns: string, name: string) => {
+    k.put({ apiVersion: 'v1', kind: 'Secret', metadata: { name: `db-${name}-login`, namespace: 'peat' }, data: { password: Buffer.from('s3cret').toString('base64') } })
+    k.put(database(ns, name))
+  }
+
+  test('a record too large for a new entry: the deleted databases\' entries are dropped before anything is made, so the same pass publishes the new one', async () => {
+    await two()
+    make('peat-db', 'inside')
+    await reconcile(k)
+    full()
+    make('shop', 'newer')
+    // no room: each copy the record cannot take is said, and the pass goes on to its end
+    const stuck = await reconcile(k)
+    expect(stuck.phase).toBe('Installing')
+    expect(stuck.refused.join(' ')).toContain('record Secret/shop/newer-login: 500 etcdserver: request is too large')
+    expect(statusIn('shop', 'newer').loginSecret).toBeUndefined()
+    // one deleted in a namespace of its own and one in the database namespace: their room is the new one's in this very pass
+    await gone('work', 'tasks')
+    await gone('peat-db', 'inside', false)
+    const r = await reconcile(k)
+    expect(r.refused).toEqual([])
+    expect(statusIn('shop', 'newer')).toMatchObject({ phase: 'Ready', loginSecret: 'newer-login' })
+    expect(Object.keys(record()).filter((x) => ['Secret.work.tasks-login', 'ConfigMap.work.peat-ca', 'Secret.peat-db.inside-login'].includes(x))).toEqual([])
+    expect(record()['Secret.shop.orders-login']).toStartWith('uid:')
+  })
+
+  test('the entries are dropped on a pass that then stops at its making, and one of a copy still there in the database namespace stays', async () => {
+    await two()
+    make('peat-db', 'inside')
+    make('peat-db', 'kept')
+    await reconcile(k)
+    await gone('work', 'tasks')
+    await gone('peat-db', 'inside', false)
+    // deleted, its login not yet collected
+    await k.request('DELETE', '/apis/peat.zabaca.com/v1alpha1/namespaces/peat-db/databases/kept')
+    k.forced.set('PATCH /apis/apps/v1/namespaces/peat-gateway/deployments/peat-gateway', { status: 500, json: { message: 'injected' } })
+    k.forced.set('DELETE /api/v1/namespaces/peat-db/secrets/kept-login', { status: 500, json: { message: 'injected' } })
+    await expect(reconcile(k)).rejects.toThrow('injected')
+    expect(record()['Secret.work.tasks-login']).toBeUndefined()
+    expect(record()['ConfigMap.work.peat-ca']).toBeUndefined()
+    expect(record()['Secret.peat-db.inside-login']).toBeUndefined()
+    expect(record()['Secret.peat-db.kept-login']).toStartWith('uid:')
+  })
+
+  test('copies the API server will not take are said, three by name and the rest counted, and the pass goes on; an API server that fails still ends it', async () => {
+    await two()
+    await reconcile(k)
+    for (const n of ['a', 'b', 'c', 'd', 'e']) {
+      make('shop', n)
+      k.forced.set(`PATCH /api/v1/namespaces/shop/secrets/${n}-login`, { status: 422, json: { message: `Secret "${n}-login" is invalid` } })
+    }
+    make('work', 'last')
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Installing')
+    expect(r.refused).toHaveLength(4)
+    expect(r.refused[0]).toStartWith('make Secret/shop/a-login: 422')
+    expect(r.refused[3]).toBe('2 more copies were not taken')
+    expect(statusIn('shop', 'a').loginSecret).toBeUndefined()
+    expect(statusIn('work', 'last').loginSecret).toBe('last-login')
+    k.forced.set('PATCH /api/v1/namespaces/shop/secrets/a-login', { status: 503, json: { message: 'the server is currently unable to handle the request' } })
+    await expect(reconcile(k)).rejects.toThrow('503')
+  })
+
   test('a 403 on anything else the pass asks ends it Failed, naming what was asked: a list it reads, a write that is not of a rendered object', async () => {
     // in the order the pass comes to them, so that each case still finds its write to be made
     for (const [on, asked] of [['POST /api/v1/namespaces/peat/secrets', 'make the keys'], ['PATCH /api/v1/namespaces/peat/configmaps/peat-placements', 'keep the placements'], [`GET /apis/peat.zabaca.com/v1alpha1/databases`, 'list the Databases']] as const) {

@@ -118,9 +118,18 @@ The same label applies as for the monitors. Each alert is something a person sho
 | `PeatLogNotReachingBucket` | Over 1 GB of a database's log has not reached the bucket for 30 minutes. |
 | `PeatLayersNotReachingBucket` | Over 2 GB of a pageserver's data files has waited to be uploaded for 30 minutes. A link slower than the writing, or uploads that fail and start over: [A link to the store that is too slow](troubleshooting.md#a-link-to-the-store-that-is-too-slow). |
 | `PeatWakesFailing`, `PeatWakesSlow` | Sleeping databases do not wake in time. |
-| `PeatGatewayPortsRunningOut` | 4 in 5 of the 17,758 gateway ports are taken (every database, replica and branch takes one). With none left no database can be made. `peat status` and the Platform's `.status.routePorts` say how many are taken. |
+| `PeatManyDatabases` | 4,000 or more gateway ports are taken (every database, replica and branch takes one), near the 5,000 a platform is supported with: [how many databases](#how-many-databases). `peat status` and the Platform's `.status.routePorts` say how many are taken. |
+| `PeatGatewayPortsRunningOut` | 4 in 5 of the 17,758 gateway ports are taken. With none left no database can be made. |
 
 Where they are sent (a pager, chat, email) is your Alertmanager's own setting.
+
+## How many databases
+
+**A platform is supported with up to 5,000 databases, replicas and branches.** Up to 9,000 should work with the raised limits below, and is measured only in parts. Above that the operator can stop: its own objects grow with every
+database, and the API server refuses one that is too large (`etcdserver: request is too large`). Somewhere between about 9,400 databases and 16,000, by how long their names are, that is the certificate copy in an application's
+namespace (`peat-ca`, when they are all in one) or the operator's record (`peat-owned`). The 17,758 of `peat status` is the number of gateway ports, not of databases a platform takes.
+
+`peat status` and the alert `PeatManyDatabases` warn from 4,000.
 
 ## Memory with many databases
 
@@ -128,20 +137,24 @@ Three pieces hold something for every database. The limits to set, by the number
 
 | Databases | `gateways.memory.limit` | `control.memory.limit` |
 |---|---|---|
-| up to 5,000 | `512Mi` (the default) | `256Mi` (the default) |
-| up to 17,758, the most there are ports for | `512Mi` (the default) | `512Mi`; `1Gi` if thousands of sleeping databases are woken at once |
+| up to 1,000 | `512Mi` (the default) | `256Mi` (the default) |
+| up to 5,000, the most supported | `512Mi` (the default) | `512Mi`; `1Gi` if all of them may be woken or stopped at once |
+| up to 9,000, not supported | `512Mi` (the default) | `1Gi` |
 
 ```sh
 kubectl patch platform peat --type merge -p '{"spec":{"control":{"memory":{"limit":"512Mi"}}}}'
 ```
 
 - **Gateways.** Up to about 16 KB a database. A gateway with 17,758 used 326 MiB at most with its metrics read every 15 seconds. The pooled clients take what is left: 512 MiB holds the 10,000 up to about
-  4,000 databases, about 9,700 at 5,000 and about 4,500 at 17,758 (`768Mi` holds 10,000 there). A Platform that still has the earlier default of `192Mi` should raise it before it passes 5,000 databases.
-- **Control layer.** At 17,758 databases it was killed again and again at `256Mi`. At `512Mi` it held 1,000 databases waking at once (384 MiB at most), not 5,000 (which took 696 MiB).
+  4,000 databases, about 9,700 at 5,000 and about 8,000 at 9,000. A Platform that still has the earlier default of `192Mi` should raise it before it passes 5,000 databases.
+- **The metrics page** is about 5 KB a database: 25 MiB at 5,000, 87 MiB at 17,758. A gateway makes it a piece at a time and stops when the scraper leaves. A scraper that stays connected and reads slowly makes it hold the whole page
+  for as long as it stays, on top of the rest. At `512Mi`, two such at once left a gateway with 9,000 databases at 280 MiB; with 17,758 they killed it, and one alone did not.
+- **Control layer.** With 5,000 databases at `256Mi` it held 250 woken at once (211 MiB at most) and 1,000 (250 MiB, nearly all of the limit). At `512Mi` it held all 5,000 woken at once (494 MiB at most). Stopping all 5,000 at once took
+  534 MiB where nothing limited it: give it `1Gi` if every database may be woken or stopped together. With 9,000 at `512Mi`, waking all of them at once killed it; at `1Gi` it took 786 MiB, and 43 of the 9,000 calls failed.
 - **Operator.** Its limit of 512 MiB is set in the install file; it used 259 MiB at most with 17,758.
-- **Prometheus.** Each gateway's page has about 60 series a database: over a million for each gateway at 17,758. Size your Prometheus for it.
+- **Prometheus.** Each gateway's page has about 60 series a database: 300,000 for each gateway at 5,000. Size your Prometheus for it.
 
-The figures were measured on the programs alone against a stand-in cluster, with the databases asleep and no client connected to them; open sessions come on top.
+The figures were measured on the programs alone against a stand-in cluster, with no client connected to the databases; open sessions come on top.
 
 ## What is not covered
 

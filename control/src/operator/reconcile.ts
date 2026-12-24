@@ -333,6 +333,9 @@ async function published(k: Kube, r: Resolved, keys: Record<string, string>, caP
   return { manifests: out, dbs, keep }
 }
 
+/** An answer that says the object itself is not taken (a webhook's denial, one too large or invalid), not that the API server is away. */
+const refusedObject = (e: KubeError) => [400, 413, 422].includes(e.answer.status) || /too large|too long/i.test(String(e.answer.json?.message ?? ''))
+
 /** The keys of a database's login Secret that carry the pooled address (published only while the database has one). */
 const POOLED_LOGIN_KEYS = ['pooledServiceHost', 'pooledHost', 'pooledUrl']
 
@@ -575,7 +578,16 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
     if (a.status === 403 && !NOTHING_RESTS_ON.has(m.kind) && !copies.has(key(m))) throw new KubeError(key(m), a)
     return !passedOver(key(m), a)
   }
+  /** The copies the API server would not take on this pass: each is said, and one database's login or one namespace's certificate does not end the pass for every other. */
+  const refusedCopies: string[] = []
   const applyOne = async (m: Manifest): Promise<void> => {
+    try { await applyIt(m) } catch (e) {
+      if (!(e instanceof KubeError) || !copies.has(key(m)) || !refusedObject(e)) throw e
+      notMade.add(key(m))
+      refusedCopies.push(e.message.slice(0, 300))
+    }
+  }
+  const applyIt = async (m: Manifest): Promise<void> => {
     const live = await k.request('GET', pathOf(m))
     if (!allowed(m, live)) { notMade.add(key(m)); return }
     if (live.status === 200) {
@@ -814,6 +826,18 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   for (const m of pub.manifests) if (m.kind === 'ConfigMap' || m.kind === 'Secret') copies.add(key(m))
   // the compute images of both ends of the last upgrade, under way or finished (the Deployments of the computes may hold either: a rollover's clean-up puts the older back)
   const rendered = [...render(r, keys, at, live ? [live.fromImages.storage, live.toImages.storage] : steady ? [steady.storage, r.images.storage] : [r.images.storage], computeImagesOf(upgrade ?? (status.upgrade as UpgradeState | undefined))), ...pub.manifests]
+  // The record's entries for copies that went with their databases are dropped before anything is made, in one write: a record the API server finds too large takes no new entry, and only
+  // this makes room (the clean-up at the end of the pass comes after the making).
+  const platformNamespaces = new Set([r.names.namespace, r.names.computeNamespace, r.names.gatewayNamespace, r.names.dbNamespace])
+  const wanted = new Set([...rendered.map(key), ...pub.keep])
+  const goneCopies: string[] = []
+  for (const k2 of owned.keys()) {
+    const [kind, ns, name] = k2.split('/') as [string, string, string]
+    if (wanted.has(k2) || (kind !== 'Secret' && kind !== 'ConfigMap')) continue
+    // outside the platform's namespaces a copy goes with its Database; in the database namespace it does too, and the read says whether it has
+    if (!platformNamespaces.has(ns) || (ns === r.names.dbNamespace && kind === 'Secret' && name.endsWith('-login') && (await k.request('GET', `/api/v1/namespaces/${ns}/secrets/${name}`)).status === 404)) goneCopies.push(k2)
+  }
+  await owned.forgetAll(goneCopies)
   // a piece whose pod template would change is left as it runs until its own step applies it (in an upgrade, or in a change of settings)
   const heldBack: string[] = []
   for (const m of rendered.filter((x) => x.kind !== 'Namespace')) {
@@ -864,8 +888,6 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   // what the operator made and no longer renders, by its record: removed only inside the platform's namespaces, or cluster-scoped and still
   // carrying the operator's labels, and only the very object it made (the delete carries the recorded UID as a precondition). A namespace
   // is never removed: what is in it may not be its own.
-  const wanted = new Set([...rendered.map(key), ...pub.keep])
-  const platformNamespaces = new Set([r.names.namespace, r.names.computeNamespace, r.names.gatewayNamespace, r.names.dbNamespace])
   for (const k2 of owned.keys()) {
     if (wanted.has(k2)) continue
     const [kind, ns, name] = k2.split('/') as [string, string, string]
@@ -895,6 +917,8 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   const routePorts = claims.status === 200 ? { used: routePortsUsed(claims.json.items as any[], pub.dbs.map((d) => Number(d.status?.record?.port ?? 0))), total: ROUTE_PORT_COUNT } : undefined
   const ps = await pieces(k, r, rendered)
   const notReady = ps.filter((x) => !x.ready)
+  // the first few by name: thousands of them would not fit the status
+  forbidden.push(...refusedCopies.slice(0, 3), ...(refusedCopies.length > 3 ? [`${refusedCopies.length - 3} more copies were not taken`] : []))
   const counts = { applied: applied.length, pruned, refused: [...refused, ...forbidden] }
   tail += forbidden.map((x) => `; ${x}`).join('')
   // every automatic rollover stopped for the platform (rollover.ts: platformStop) is said here, where a person looks first

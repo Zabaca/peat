@@ -714,6 +714,9 @@ that the control layer, the gateways and the operator share (`src/route-ports.ts
 route's port: a change that widens the gateway pods' `ip_local_port_range` downward breaks that. A new one is the first free, so a port above 19998 is handed out only when every one below it is taken.
 `peat status`, `.status.routePorts` of the Platform and the metrics `peat_control_route_ports_used` and `peat_control_route_ports_total` say how many are taken.
 
+**The ports are not the number of databases a platform takes.** It is supported with up to 5,000 databases, replicas and branches ([how many databases](../guide/monitoring.md#how-many-databases)): the operator's own objects grow with each and the API
+server refuses them long before the ports run out. `peat status` and an alert warn from 4,000 ports taken (`DATABASES_WARNED` in `src/route-ports.ts`).
+
 A gateway is ready once it has tried to listen on every route of a list it read (`/health?ready=1` on its metrics port, the readiness probe; the liveness probe asks `/health`, which does not
 wait), so that a rolling upgrade keeps the other one until then. A route it cannot listen on does not hold it back, and with no list to read it is ready after two minutes.
 

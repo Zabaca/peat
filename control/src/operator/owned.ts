@@ -81,4 +81,10 @@ export class Owned {
     await this.write(key, null)
     this.entries.delete(key)
   }
+  /** Several at once, in one write: a record grown past what the API server takes is made smaller by it. */
+  async forgetAll(keys: string[]): Promise<void> {
+    if (!keys.length) return
+    ok(await this.k.request('PATCH', `/api/v1/namespaces/${this.ns}/configmaps/${OWNED_CONFIG_MAP}`, { data: Object.fromEntries(keys.map((x) => [cmKey(x), null])) }, 'application/merge-patch+json'), `drop ${keys.length} entries from the record`)
+    for (const x of keys) this.entries.delete(x)
+  }
 }

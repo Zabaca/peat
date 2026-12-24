@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { connect, createServer } from 'node:net'
+import { connect, createServer, Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gatewaySettings } from '../src/gateway/settings'
 import { ROUTE_PORTS } from '../src/route-ports'
 import { type ClusterRow, classify, fenceOf, kubeApi, readStartup } from '../src/gateway/gateway'
-import { cleanup, PG_ROUTE_ANNOTATION, SLEEP_ENABLED_ANNOTATION, SLEEP_IDLE_MINUTES_ANNOTATION, HIBERNATION_ANNOTATION, FENCED_INSTANCES_ANNOTATION, FENCE_ALL, GATEWAY_IDLE_SINCE_ANNOTATION, SUSPENDED_BY_ANNOTATION, names, sleep, freePort, route, awake, asleep, cleanups, setup, DB } from './gateway-harness'
+import { cleanup, PG_ROUTE_ANNOTATION, SLEEP_ENABLED_ANNOTATION, SLEEP_IDLE_MINUTES_ANNOTATION, HIBERNATION_ANNOTATION, FENCED_INSTANCES_ANNOTATION, FENCE_ALL, GATEWAY_IDLE_SINCE_ANNOTATION, SUSPENDED_BY_ANNOTATION, names, sleep, freePort, route, awake, asleep, cleanups, setup, DB, until } from './gateway-harness'
 
 // The Postgres gateway's tests, what it reads and calls, and the program on its own. The stand-ins they share, and what the tests are of, are in gateway-harness.ts.
 
@@ -344,6 +344,51 @@ describe('the metrics page and the probes', () => {
     await reading
     expect(fresh.routeCount()).toBe(1)
     expect((await ask(fresh, '/health?ready=1')).status).toBe(200)
+  })
+
+  test('not ready while a port of the list is still being listened on: a list read is not enough', async () => {
+    const port = await freePort()
+    const { api } = await setup({}, false)
+    api.services = [route('orders', port)]
+    const { createGateway } = await import('../src/gateway/gateway')
+    const fresh = createGateway({ api, names, listenHost: '127.0.0.1', log: () => {} })
+    cleanups.push(() => fresh.stop())
+    // the listen of that port is held: the list has been read, and the route is not open yet
+    const real = Server.prototype.listen
+    let open: (() => void) | undefined
+    Server.prototype.listen = function (this: Server, ...args: any[]) {
+      if (args[0] !== port) return (real as any).apply(this, args)
+      open = () => void (real as any).apply(this, args)
+      return this
+    } as any
+    try {
+      const reading = fresh.refresh()
+      await until(() => open !== undefined)
+      expect(fresh.routeCount()).toBe(0)
+      expect((await ask(fresh, '/health?ready=1')).status).toBe(503)
+      open!()
+      await reading
+      expect(fresh.routeCount()).toBe(1)
+      expect((await ask(fresh, '/health?ready=1')).status).toBe(200)
+    } finally {
+      Server.prototype.listen = real
+    }
+  })
+
+  test('a turn of the event loop between the pieces of the page, so that a scraper that leaves stops the making', async () => {
+    const { api, gateway } = await setup()
+    const ports = await Promise.all(Array.from({ length: 100 }, () => freePort()))
+    api.services = ports.map((port, i) => route(`db${i}`, port, `apps/db${i}`))
+    await gateway.refresh()
+    let turns = 0, reading = true
+    const count = () => { turns++; if (reading) setImmediate(count) }
+    const body = (await ask(gateway, '/metrics')).body!
+    setImmediate(count)
+    let pieces = 0
+    for await (const _ of body) pieces++
+    reading = false
+    expect(pieces).toBeGreaterThan(3)
+    expect(turns).toBeGreaterThanOrEqual(pieces - 1)
   })
 
   test('a route that cannot be listened on does not hold a gateway unready', async () => {

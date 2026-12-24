@@ -70,10 +70,10 @@ Each root database's SCRAM verifier changes once, at its next start: the platfor
 
 The gateways' memory limit stays what your Platform holds: the default was raised for the pooler (to 512 MiB, which holds the 10,000 clients), but a Platform made before keeps the 192 MiB it was given until `gateways.memory.limit` is raised. That limit holds about 3,300 pooled clients per gateway.
 A gateway takes only as many pooled clients as its limit holds (it says so in its log, and refuses the next before any TLS is made for it); set `gateways.memory.limit` to `512Mi` (or more) to take the 10,000.
-Each database takes about 16 KB of the limit too, so with many of them a gateway holds fewer pooled clients. **With more than 5,000 databases**, raise the control layer's limit (`control.memory.limit`) to `512Mi`,
-and see that `gateways.memory.limit` is at least `512Mi`: [memory with many databases](monitoring.md#memory-with-many-databases).
+Each database takes about 16 KB of the limit too, so with many of them a gateway holds fewer pooled clients. **With more than 1,000 databases**, raise the control layer's limit (`control.memory.limit`) to `512Mi`
+and see that `gateways.memory.limit` is at least `512Mi`. A platform is supported with up to 5,000 databases, replicas and branches: [how many databases](monitoring.md#how-many-databases).
 
-A gateway is ready once it listens on the port of every database, so an upgrade does not stop the second one before the first can take its callers. That check is part of the gateway's pod, so the new
+A gateway is ready once it has tried to listen on the port of every database, so an upgrade does not stop the second one before the first can take its callers. That check is part of the gateway's pod, so the new
 operator may restart the gateways, one at a time, as soon as it is installed (a change of settings), before the release is changed.
 
 A database's own compute takes the new release the next time it starts. One that stays awake is replaced by a
@@ -174,7 +174,8 @@ peat status
 Then either:
 
 - **fix the cause and go on:** `peat retry`, which continues from that step; or
-- **go back:** set `release` to the earlier one. Only the pieces that had moved go back, last first, with the same checks.
+- **go back:** set `release` to the earlier one. Only the pieces that had moved go back, last first, with the same checks. With more than 4,989 gateway ports ever taken at once, read
+  [this](#going-back-with-more-than-4989-ports-taken) first.
 
 A halted upgrade never resumes by itself.
 
@@ -185,7 +186,7 @@ some time had more than 4,989 ports taken at once can hold databases above that,
 them. List them before you go back:
 
 ```sh
-kubectl get database -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,PORT:.status.record.port | awk 'NR > 1 && $3 > 19999'
+kubectl get database -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,PORT:.status.record.port | awk 'NR > 1 && $3+0 > 19999'
 ```
 
 No line means none. Otherwise go back only if those databases can be away until the platform is on the later release again.

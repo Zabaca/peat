@@ -150,6 +150,13 @@ spec:
             description: "More than 2 GB of the data files of {{ $labels.pod }} has waited to be uploaded for 30 minutes. The uploads cannot keep up with the writing, or they fail and start again (PeatBucketErrors does not count a request that timed out): check the link to the store; objectStore.uploads in the settings keeps a slow link from being swamped."
     - name: peat-databases
       rules:
+        - alert: PeatManyDatabases
+          expr: peat_control_route_ports_used >= 4000
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: {{ $value }} databases, replicas and branches, near what a platform is supported with"
+            description: "A platform is supported with 5,000 databases, replicas and branches. Up to 9,000 should work with the memory limits raised; above that the operator can stop. The number is of the gateway ports taken: one for each, and one for a deleted database while its data is held. See the guide, How many databases."
         - alert: PeatGatewayPortsRunningOut
           expr: peat_control_route_ports_used / peat_control_route_ports_total >= 0.8
           for: 15m
