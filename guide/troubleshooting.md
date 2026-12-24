@@ -163,6 +163,24 @@ currently held`, patch on pods) says the install file of this release has not be
 the gateways open when a ready pod carries the label, and the status reads `Installing` while the other machine is away; with none
 ready they stay closed until one is.
 
+## A copy of a database fails with `invalid page` in a `_fsm` or `_vm` file
+
+`CREATE DATABASE ... TEMPLATE` fails with `invalid page in block 1 of relation "base/16384/16390_fsm"`,
+or a `VACUUM` warns that it is `zeroing out page`. Releases up to `release-2026-12-22` could damage an empty page of a free space map or
+visibility map when the compute wrote it out. Tables and indexes were not damaged, and the maps are only hints, so queries are not affected.
+
+Upgrading stops new damage, and the compute it starts no longer holds the pages that were damaged only in its cache. A database copied from
+one that held them may have them in storage, where a restart does not clear them and a plain `VACUUM` may leave them. Rewrite the table the
+error names (the number before `_fsm` is its file; for an index, rewrite its table), or every table of the database, as the database's
+owner:
+
+```sql
+SELECT pg_filenode_relation(0, 16390);   -- the table
+VACUUM (FULL) orders;                     -- or VACUUM (FULL); for the whole database
+```
+
+`VACUUM (FULL)` locks each table while it rewrites it and needs room for the copy.
+
 ## Watching it over time
 
 A dashboard and alerts are in [Monitoring](monitoring.md).

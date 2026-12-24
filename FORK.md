@@ -77,6 +77,20 @@ Found by the safekeeper's random schedules, which died with SIGSEGV about once i
 
 **The fix:** the donor is chosen again on every count, and a closed connection's term history is emptied, not only freed. Each of the four seeds crashed every time before it and passes with it. Neon's `main` has the same code as of 2026-11-29.
 
+## A defect in Neon, fixed: an empty free space or visibility map page stamped with an LSN
+
+Seen on a live compute: a database made with `CREATE DATABASE ... TEMPLATE` could not itself be used as a template (`invalid page in block 1 of relation "base/N/M_fsm"`).
+
+**The cause** (`pgxn/neon/pagestore_smgr.c`, `neon_wallog_pagev`, Postgres 17 and later): when the compute writes out a page of a free space or visibility map it WAL-logs a copy of it, and then set the record's LSN on the buffer itself, also when the page was all zeros. Postgres accepts a new page only if it is all zeros, and `log_newpages` leaves such a page without an LSN for that reason. All-zero map pages are ordinary (the upper levels of a free space map that has nothing to record), and a copy of a database writes every one of them as a new buffer. The stamped page sat in shared buffers and in the local file cache; a strict read of it, which the next copy makes, failed. A copy made while it was still in shared buffers succeeded, and wrote the stale LSN into storage with the page.
+
+**What it reaches.** Only the free space map and visibility map forks: no main fork (table or index) takes that branch. Their ordinary readers zero a bad page and go on; `CREATE DATABASE ... TEMPLATE` fails, and so would `ALTER ... SET TABLESPACE`, which verifies what it copies (read from `storage.c`; not run). Postgres 14 to 16 take another path, which never changed the buffer.
+
+**The fix:** the buffers are left as they are, and the record's LSN goes to the last-written LSN cache directly. A page already bad in storage stays bad until it is rewritten (the guide's [troubleshooting](guide/troubleshooting.md) page says how).
+
+**Tested:** `test_createdb_from_a_copy_with_empty_map_pages`, on an arm64 Linux machine, release build, on 17.8, 18.7 and 19: it fails without the fix on all three and passes with it.
+
+**Found beside it, not fixed:** `CREATE DATABASE ... TEMPLATE` WAL-logs each copied page as a page of the standard layout, which leaves out what lies between `pd_lower` and `pd_upper`. A free space or visibility map page keeps its contents there, and so does a BRIN index's range map. The maps reach storage when the compute writes the copied buffers; a BRIN range map is not logged again, so once the copy has left the compute's cache its ranges read as not summarized. Queries stay correct (such a range is scanned) and the next `VACUUM` summarizes it again. PostgreSQL has the same call (read from `bufmgr.c`; what a standby of plain PostgreSQL shows was not run).
+
 ## A known limit, as in Neon: a promoted replica cannot read an unlogged table it replayed
 
 Found by `test_unlogged_serial_on_promoted_replica` (Peat's, pull request 3); **not fixed, and not Peat's**: it fails the same way on Postgres 17.8 and 18.7 from the same build, whether the replica is promoted with `pg_promote()` or by Neon's own `compute_ctl` (`/promote`).
