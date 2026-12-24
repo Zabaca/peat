@@ -148,6 +148,21 @@ the operator stored): it is no longer read, except `0`, which turns the cache of
 database's most (or, for a fixed size, the top of its step); set `computes.cacheMax` to put an upper bound on it (`0` turns the cache off). The Platform's status says when it holds a `computes.cache`
 that is not read.
 
+## BRIN indexes of databases made with `TEMPLATE`
+
+Up to `release-2026-12-22`, `CREATE DATABASE ... TEMPLATE` left the range map of a BRIN index behind (Postgres 18 and 19), and a
+query through such an index can miss rows once the table has grown ([more](troubleshooting.md#a-database-made-with-template-and-its-brin-indexes)).
+Later releases keep the map, in copies made by a compute that runs one. **They do not repair a copy already made**, and a copy of
+an unrepaired database is as wrong as its source. After the upgrade, `REINDEX` every BRIN index in every database that was made with `TEMPLATE`, and in the branches and restores of one.
+A copy now writes more log, up to about twice the size of the database it is made from.
+Connect to each as the owner of its tables, in `psql`:
+
+```sql
+SELECT format('REINDEX INDEX CONCURRENTLY %s', c.oid::regclass)
+  FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+ WHERE a.amname = 'brin' AND c.relkind = 'i' \gexec
+```
+
 ## Keeping upgrades out of busy hours
 
 ```yaml

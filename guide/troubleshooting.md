@@ -192,11 +192,16 @@ VACUUM (FULL) orders;   -- the table it named, or VACUUM (FULL); for the whole d
 
 ## A database made with `TEMPLATE` and its BRIN indexes
 
-`CREATE DATABASE ... TEMPLATE` (Postgres 15 and later) does not keep a BRIN index's range map: once the new database's compute has lost the
-copy from its cache, the map reads as empty while the old summaries stay in the index. **A query through such an index can then miss rows**,
-once the table has grown enough for the map to need a new page (about every 1.4 GB of table at the default `pages_per_range`, sooner with a
-smaller one). `VACUUM` does not repair it. `REINDEX` every BRIN index in a database made with `TEMPLATE`, in that database, as the owner of
-the tables (in `psql`):
+On releases up to and including `release-2026-12-22`, `CREATE DATABASE ... TEMPLATE` does not keep a BRIN index's range map: once the new
+database's compute has lost the copy from its cache, the map reads as empty while the old summaries stay in the index. **A query through
+such an index can then miss rows**, once the table has grown enough for the map to need a new page (about every 1.4 GB of table at the
+default `pages_per_range`, sooner with a smaller one). `VACUUM` does not repair it.
+
+Later releases keep the map in new copies on Postgres 18 and 19. **A copy made before the upgrade still needs its `REINDEX`**, and so does
+a copy, a branch or a restore of it. Postgres 15 to 17 are not fixed: Peat publishes no computes for them, and a compute built for one of
+them from this repository loses the map in every copy. Postgres 14 copies a database's files and is not affected.
+
+`REINDEX` every BRIN index in such a database, in that database, as the owner of the tables (in `psql`):
 
 ```sql
 SELECT format('REINDEX INDEX CONCURRENTLY %s', c.oid::regclass)
