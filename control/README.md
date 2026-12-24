@@ -320,25 +320,57 @@ Two members lost their disks and the third is intact and answers. No database ca
 lost member says to wait for a replacement whose count never falls, or offers `force=1`; and `force=1` on the two lost ones alone brings no database back. The way out retires the intact member too and recovers each database
 from what the pageserver has **uploaded** to the store. **A write that is not in the store by then is given up**, whatever the intact member's disk holds. Here member 3 is intact and members 1 and 2 are lost: use your own ids.
 
-**What each database was told is saved is known to its running compute and nowhere else**, and no compute can start until these steps are done. So until then delete, restart or resize no compute, and do step 2 at once:
-a compute with no client is put to sleep in its time (30 minutes by default), and what it knows goes with it.
+**What each database was told is saved is known to its running compute and nowhere else**, and no compute can start until these steps are done. So until then delete, restart or resize no compute, and run step 2 at once, because
+a compute can go by itself and take what it knows with it. A compute with no client is put to sleep in its time (30 minutes by default, less where a database says so), and neither a dump nor a `psql` run inside the compute
+counts as a client (in a lab run an admin's session was ended after 65 s, in the middle of its work, with an `idleAfter` of a minute). And Kubernetes can evict one: in a lab run a compute in the middle of a large load went
+two and a half minutes after the loss (`pgdata exceeds the limit`).
 
 1. Check the two disks are lost and the third is not (step 1 of [Disks lost](#disks-lost), and [Before you retire a safekeeper](#before-you-retire-a-safekeeper)).
-2. In a new, empty directory: from every running compute, note what it was told is saved, then dump it.
+2. In a new, empty directory: from every running compute, note what it was told is saved, keep it from going to sleep, then dump it.
    ```sh
    computes() { kubectl -n peat-compute get pods -L compute --no-headers | awk '{print $1, $NF}'; }   # pod, database
-   computes | while read -r pod db; do
-     kubectl -n peat-compute exec "$pod" -c compute -- timeout 20 psql -h 127.0.0.1 -U cloud_admin -d postgres -XAtF' ' -c \
-       "select '$db', restart_lsn, to_char(pg_postmaster_start_time() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') from pg_replication_slots where slot_name = 'wal_proposer_slot'" </dev/null >> told.txt
-   done
+   position() {   # pod, database
+     kubectl -n peat-compute exec "$1" -c compute -- timeout 20 psql -h 127.0.0.1 -U cloud_admin -d postgres -XAtF' ' -c \
+       "select '$2', restart_lsn, to_char(pg_postmaster_start_time() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') from pg_replication_slots where slot_name = 'wal_proposer_slot'" >> told.txt || echo "NO POSITION: $2"
+   }
+   dump() {   # pod, database
+     if kubectl -n peat-compute exec "$1" -c compute -- timeout 30m pg_dumpall -h 127.0.0.1 -U cloud_admin --lock-wait-timeout=20s > "dump-$2-$1.sql.part" 2> "dump-$2-$1.err"
+     then mv "dump-$2-$1.sql.part" "dump-$2-$1.sql"; echo "dumped: $2"; else echo "NOT DUMPED: $2 (dump-$2-$1.err)"; fi
+   }
+   touch told.txt   # it stays empty when no compute is running
+   computes | { while read -r pod db; do position "$pod" "$db" </dev/null & done; wait; }
    cat told.txt
-   computes | while read -r pod db; do
-     kubectl -n peat-compute exec "$pod" -c compute -- pg_dumpall -h 127.0.0.1 -U cloud_admin </dev/null > "dump-$db-$pod.sql" || echo "NOT DUMPED: $db"
+   kubectl get databases.peat.zabaca.com -A -o yaml > databases-before.yaml
+   kubectl get databases.peat.zabaca.com -A --no-headers | while read -r ns db rest; do   # no sleep for a database with a compute
+     computes | grep -q " $db\$" && kubectl -n "$ns" patch databases.peat.zabaca.com "$db" --type merge -p '{"spec":{"idleAfter":"24h"}}' </dev/null
+   done
+   computes | { while read -r pod db; do dump "$pod" "$db" </dev/null & done; wait; }
+   ```
+   A line of `told.txt` is a database, a log position (every write its compute was told was saved is at or before it) and when that compute started (UTC). Delete the line of a compute that started after the disks were lost, or only seconds
+   before: it may not have learned its position. After a `NO POSITION`, run the `position` line again for that compute. `databases-before.yaml` has each database's own `idleAfter`, to set back when you are done.
+
+   A dump is your data and its roles' password hashes: keep it as you keep the database. It reads what was committed, without the writes that are still waiting for the quorum. Only a file that ends `.sql` is whole.
+
+   **Two kinds of write are answered before the quorum has them, and neither the positions nor the steps below cover them.** A session that set `synchronous_commit` to `off` or `local`. And a commit that was cancelled while it
+   waited for the quorum (a cancel request, which some drivers send at their own query timeout, or `pg_cancel_backend`): the client is told `INSERT 0 1`, say, with a warning. In a lab run such a row was gone after recovering a database
+   that read `all`. The dump has both, if it was taken after them.
+
+   **A dump that failed** says why in its `.err` file, and the `.part` file beside it is not whole. The likely cause: a statement that waits for the quorum keeps its locks until it ends, so a table that an `ALTER TABLE` or a `TRUNCATE`
+   holds cannot be read (`canceling statement due to statement timeout`, `waiting for AccessShareLock`), and `pg_dumpall` stops there, leaving the later databases of that compute undumped. `pg_dump --exclude-table` is no way round: it
+   still reads parts of a left-out table (a `serial` column's default, a view over it) and waits for the lock with no time limit, as lab runs showed. Copy that compute's tables one by one instead, which locks only the table being read:
+   ```sh
+   pod=compute-app-0 db=app   # the pod and the database of the NOT DUMPED line
+   run() { kubectl -n peat-compute exec "$pod" -c compute -- env PGOPTIONS='-c lock_timeout=20s' timeout 30m psql -h 127.0.0.1 -U cloud_admin -XAt "$@" </dev/null; }
+   for d in $(run -d postgres -c "select datname from pg_database where datallowconn and not datistemplate"); do
+     run -d "$d" -c "select oid::regclass from pg_class where relkind = 'r' and relnamespace::regnamespace::text not in ('pg_catalog', 'information_schema')" | while read -r t; do
+       run -d "$d" -c "copy $t to stdout" > "$db.$d.$t.copy.part" && mv "$db.$d.$t.copy.part" "$db.$d.$t.copy" || echo "NOT COPIED: $d $t"
+     done
    done
    ```
-   A line of `told.txt` is a database, a log position (every write its compute was told was saved is at or before it) and when that compute started (UTC). Delete the line of a compute that started after the disks were lost, or only seconds before: it may not have learned its position.
-   A dump is your data and its roles' password hashes: keep it as you keep the database. It reads what was committed, without the writes that are still waiting for the quorum. (A session that had set `synchronous_commit` to `off` or `local`
-   was answered before the quorum had its writes: neither the positions nor the steps below cover those.)
+   These are rows only. A held table's rows can be read only once the statement holding it has ended, and ending it lets it take effect. See what waits (`select pid, query from pg_stat_activity where wait_event = 'SyncRep'`).
+   **Never end a `TRUNCATE` or a `DROP`**: the compute then throws the rows away (in a lab run a dump taken after ending a `TRUNCATE` held none of them). Another statement, an `ALTER TABLE` say, can be ended with
+   `select pg_terminate_backend(<pid>)`: its client gets an error, and the compute then shows its change although nobody was told it was saved. Never use `pg_cancel_backend`, which answers the client as saved. The `30m` above and in `dump`
+   is a limit on each command: raise it for a database that takes longer.
 3. **Compare with the store**, before anything is retired:
    ```sh
    peatstore() {   # the intact member's id
@@ -374,18 +406,21 @@ a compute with no client is put to sleep in its time (30 minutes by default), an
    }
    peatstore 3
    ```
-   - `all`: **the store holds every write the database's compute was told was saved.** Nothing acknowledged is lost, however far behind member 3 is.
+   - `all`: **the store holds every write the database's compute was told was saved.** Nothing acknowledged is lost, however far behind member 3 is, apart from the two kinds of step 2 (`synchronous_commit` off or local, and a commit
+     cancelled while it waited).
    - `wait`: the store is behind, and the pageserver or member 3 holds what is missing: run it again. The pageserver uploads by itself within 10 minutes, later with a slow store. Still `wait` after 15 minutes with the store reachable: treat it as `short` if it
      has a `told` position, as `more` if not.
    - `short`: the compute was told of writes that the store does not have and that neither the pageserver nor member 3 holds. A compute that is up sends member 3 what it still keeps, so run it once more after a few minutes; if it
      stays `short`, member 3 is further behind than the compute's log goes, and recovery gives those writes up. The dump of step 2 has them.
-   - `disk`: no compute to ask. The store holds everything on member 3's disk, and **nothing can show that member 3 had every write**: the newest ones may be lost, and how many cannot be known.
+   - `disk`: no compute to ask. The store holds everything on member 3's disk, and **nothing can show that member 3 had every write**: the newest ones may be lost, and how many cannot be known. In lab runs one such database came
+     back with every row, another with 100 of its 600 acknowledged rows.
    - `more`: no compute to ask, and member 3's disk holds writes past the store that will not be uploaded (it does not know them to be committed, as after a hard restart). Recovery gives them up, acknowledged or not: the database goes back to `store`, which can
      be far behind (in a lab run, to before its tables were made). They stay on its disk.
    - An error (a member or a pageserver that does not answer in ten seconds) shows nothing: run it again.
 
-   **Retiring member 3 loses nothing acknowledged only if every database that cannot be written to reads `all`.** A database that takes writes has two other members and needs none of this, whatever its line says. A database that was
-   asleep when the disks were lost can never read `all`. On any other word, stop here unless you accept what that line gives up: nothing has been retired, and every disk and compute is as it was.
+   **If any database that cannot be written to reads anything but `all`, stop.** Steps 4 to 6 cannot be undone, and they decide for every database at once: retiring member 3 takes its disk from all of them. Up to here nothing has been
+   retired, and every disk and compute is as it was. Go on only if the owner of each database that reads something else agrees to lose its newest writes, or all of them: how far back a database goes is shown only after member 3 is
+   retired, by the preview of step 6. A database that was asleep when the disks were lost can never read `all`. A database that takes writes has two other members and needs none of this, whatever its line says.
 4. Retire the two lost members:
    ```sh
    for id in 1 2; do peatctl POST "/sk/$id/decommission?force=1"; done   # your two lost ids
@@ -406,6 +441,9 @@ Run on a kind cluster (2026-12-23) with these commands, two of three safekeeper 
   database with a compute read `wait`, then `all`, and had every acknowledged row.
 - the third member stopped through 390 MB of writes, the compute never restarted, the pageservers paused and then killed: `short`. The dump held all 200,001 rows; the recovered database had 180,001.
 - the same lag with the pageservers left running: `wait`, then `all` within two minutes although the third member stayed some 390 MB behind, and the recovered database had all 200,001 rows.
+- statements left waiting for the quorum in two of the computes: an `ALTER TABLE` made that database's dump fail while the others were dumped, and the table-by-table copy got every table but the held one.
+- a commit cancelled while it waited: answered `INSERT 0 1`, its database `all`, the row gone after the recovery.
+- a database asleep when the disks were lost, its third member stopped before its last 500 writes and the store frozen then: `disk`, and 100 of its 600 acknowledged rows after the recovery.
 
 ### A machine lost
 
