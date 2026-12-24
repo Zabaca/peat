@@ -872,8 +872,8 @@ export function createGateway(opts: Options) {
 
   /**
    * The pod `pod` (the name the Cluster gave as its current primary when the wake read it) as a server made for the wake: not created before the second the wake began in (a pod's creation
-   * time has a one-second grain, so with the clocks of this pod and the API server within a second a pod the wake made always passes; a pod older than the wake is not this wake's server and
-   * the Service is the way in).
+   * time has a one-second grain; a pod older than the wake is not this wake's server and the Service is the way in, which is also all that happens to a pod the wake made when this pod's clock is ahead
+   * of the API server's by enough to date it before the wake).
    */
   async function locate(database: Database, pod: string, since: number | undefined): Promise<Located | null> {
     const found = await readPod(database, pod)

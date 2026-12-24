@@ -29,10 +29,13 @@ describe('a wake dials the woken server by its own address once it takes logins'
     made.api.clusters.set(DB, WAKING())
     return { ...made, pg, lines, ips, dead, service }
   }
-  /** What the operator does after the mark goes off: the pod is made `podAfterMs` later and Postgres listens `listenAfterMs` after the wake. */
-  const comes = (made: { api: FakeApi; pg: Postgres }, podAfterMs: number, listenAfterMs: number, pod: PodRow = podRow()) => {
+  /**
+   * What the operator does after the mark goes off: the pod is made `podAfterMs` later and Postgres listens `listenAfterMs` after the wake. The row is stamped then, never earlier: a pod created
+   * before the second the wake began in is not this wake's, and is never asked (a row made at the call, before the caller was sent, was refused whenever a second turned between the two).
+   */
+  const comes = (made: { api: FakeApi; pg: Postgres }, podAfterMs: number, listenAfterMs: number) => {
     made.api.onWake = () => {
-      setTimeout(() => made.api.pods.set(POD_KEY, pod), podAfterMs)
+      setTimeout(() => made.api.pods.set(POD_KEY, podRow()), podAfterMs)
       setTimeout(() => void made.pg.listen(), listenAfterMs)
     }
   }
