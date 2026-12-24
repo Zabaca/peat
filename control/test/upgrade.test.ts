@@ -1314,7 +1314,7 @@ describe('a change of the number of gateways', () => {
   })
 })
 
-// a piece whose template change cannot be told is never applied out of its turn: the pass ends and says what it could not ask
+// a piece whose template change cannot be told is never applied out of its turn: it alone is left as it runs, the Platform says so, and the rest of the pass goes on
 describe('a read or a preview of a piece that the API server fails', () => {
   const gateway = '/apis/apps/v1/namespaces/peat-gateway/deployments/peat-gateway'
   // a setting that changes the gateways' template beside the release: applied ahead of the gateways' step, it restarts them out of turn
@@ -1326,39 +1326,72 @@ describe('a read or a preview of a piece that the API server fails', () => {
     k.request = async (method, path, body, contentType) => (path.startsWith(`${gateway}?`) && path.includes('dryRun=All') ? { status, json: { message: `no preview today (${status})` } } : request(method, path, body, contentType))
     return () => { k.request = request }
   }
+  const toReady = async () => { for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass() }
 
-  test('a preview answered 403: the gateways keep their template, the Platform says what was refused, and the upgrade goes on once it answers', async () => {
-    upgrade()
-    const before = poolSize()
-    const mend = failPreview(403)
+  for (const status of [403, 422, 500]) {
+    test(`a preview answered ${status}: the gateways keep their template until their step, the upgrade moves the pieces before them, and the Platform says why`, async () => {
+      upgrade()
+      const before = poolSize()
+      const mend = failPreview(status)
+      for (let i = 0; i < 4; i++) await pass()
+      expect(poolSize()).toBe(before)
+      expect(statusOf().phase).toBe('Upgrading')
+      expect(statusOf().message).toContain(status === 403 ? 'preview Deployment/peat-gateway/peat-gateway: the API server refused the operator (403: no preview today (403))' : `preview Deployment/peat-gateway/peat-gateway: the API server answered ${status} (no preview today (${status}))`)
+      mend()
+      await toReady()
+      expect(statusOf().phase).toBe('Ready')
+      expect(poolSize()).toBe('7')
+    })
+  }
+
+  test('a preview that keeps failing does not hold back a repair: the pageserver of a lost machine is moved, and the walk of settings leaves the piece alone', async () => {
+    failPreview(403)
+    k.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: 'machine-4', labels: LABEL } })
+    const pinned = () => k.get('apps/v1', 'statefulsets', 'peat', 'pageserver-w2').spec.template.spec.nodeSelector['kubernetes.io/hostname'] as string
+    const lost = pinned()
+    k.objects.delete([...k.objects.keys()].find((x) => x.endsWith(`|nodes|${lost}`))!)
     for (let i = 0; i < 3; i++) await pass()
-    expect(poolSize()).toBe(before)
-    expect(statusOf().phase).toBe('Failed')
-    expect(statusOf().message).toContain('preview Deployment/peat-gateway/peat-gateway: the API server refused the operator (403: no preview today (403))')
-    mend()
-    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
-    expect(statusOf().phase).toBe('Ready')
-    expect(poolSize()).toBe('7')
+    expect(pinned()).not.toBe(lost)
+    // the other pieces the move changes go their ordinary way
+    expect(statusOf().phase).not.toBe('Failed')
+    expect(statusOf().message).toContain('preview Deployment/peat-gateway/peat-gateway')
+    expect(statusOf().message).toContain('it is left as it runs until that answers')
   })
 
-  test('a preview answered 500: the gateways keep their template and the pass fails, naming it', async () => {
-    upgrade()
-    const before = poolSize()
-    const mend = failPreview(500)
-    for (let i = 0; i < 3; i++) await expect(pass()).rejects.toThrow('preview Deployment/peat-gateway/peat-gateway: 500')
-    expect(poolSize()).toBe(before)
-    mend()
-    for (let i = 0; i < 80 && (i === 0 || statusOf().phase !== 'Ready'); i++) await pass()
-    expect(statusOf().phase).toBe('Ready')
-    expect(poolSize()).toBe('7')
-  })
-
-  test('a read answered 500 is not taken for "nothing would change": the pass fails before anything moves', async () => {
+  test('a read answered 500 is not taken for "nothing would change": the gateways are not applied', async () => {
     upgrade()
     const before = poolSize()
     k.forcedOnce.set(`GET ${gateway}`, { status: 500, json: { message: 'not now' } })
-    await expect(pass()).rejects.toThrow('read Deployment/peat-gateway/peat-gateway: 500')
-    expect(statusOf().upgrade).toBeUndefined()
+    await pass()
     expect(poolSize()).toBe(before)
+    await toReady()
+    expect(poolSize()).toBe('7')
+  })
+})
+
+// a pass the API server fails: the Platform says what failed rather than what it last said, and the pass is still a failed one
+describe('a pass that fails', () => {
+  // an object that is no piece: nothing is previewed for it, so its apply is what fails
+  const broker = '/api/v1/namespaces/peat/services/storage-broker'
+  for (const status of [500, 422]) {
+    test(`on a ${status} twice in a row: the Platform says it, and reads Ready again once a pass succeeds`, async () => {
+      k.forced.set(`PATCH ${broker}`, { status, json: { message: 'no such luck' } })
+      await expect(reconcile(k, { storage: () => storage, now: () => clock })).rejects.toThrow(`apply Service/peat/storage-broker: ${status}`)
+      expect(statusOf().phase).toBe('Ready')
+      await expect(reconcile(k, { storage: () => storage, now: () => clock })).rejects.toThrow()
+      expect(statusOf()).toMatchObject({ phase: 'Failed', message: `the pass failed and is tried again: apply Service/peat/storage-broker: ${status} no such luck` })
+      k.forced.clear()
+      await pass()
+      expect(statusOf().phase).toBe('Ready')
+      // a success starts the count again
+      k.forced.set(`PATCH ${broker}`, { status, json: { message: 'no such luck' } })
+      await expect(reconcile(k, { storage: () => storage, now: () => clock })).rejects.toThrow()
+      expect(statusOf().phase).toBe('Ready')
+    })
+  }
+  test('on a conflict, which the next pass settles, the Platform keeps what it said', async () => {
+    k.forced.set(`PATCH ${broker}`, { status: 409, json: { message: 'changed meanwhile' } })
+    await expect(reconcile(k, { storage: () => storage, now: () => clock })).rejects.toThrow('409')
+    expect(statusOf().phase).toBe('Ready')
   })
 })

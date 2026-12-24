@@ -6605,3 +6605,224 @@ describe('the pod of a retired safekeeper left on a machine that does not answer
     expect(control.slice(control.indexOf('async function skWatch'), control.indexOf('const gauges: Record'))).toContain('await removeLeftoverPods(list.json as any[])')
   })
 })
+
+// ---- an operator's retirement of a safekeeper (POST /sk/<id>/decommission), driven through the handler the route calls
+// The members are played on the network: `up` are those that answer this pod, `ready` those whose pod Kubernetes shows Ready (its own machine
+// asks them the same /v1/status). Every call is without force unless it says so.
+describe('a retirement of a safekeeper: what it takes for a member to be lost', () => {
+  let ns = '', suffix = ''
+  let up = new Set<number>(), knows = new Map<number, number[]>(), retired: number[] = [], settled = 0, sets: number[] = []
+  let decommission: (id: number, force?: boolean) => Promise<{ status: number; body: any }>
+  let outside: typeof fetch
+  const node = (id: number) => `machine-${id}`
+  type Member = { id: number; up?: boolean; ready?: boolean; lost?: boolean; askedMinutesAgo?: number; markedMinutesAgo?: number; podMinutesAgo?: number; noPod?: boolean; terminating?: boolean; pending?: boolean; rebooting?: boolean }
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString()
+  /** The members the storage controller lists, each with its pod, its machine and, `lost`, its lost-disk mark. The one timeline is on `sets`. */
+  const platformOf = (members: Member[]) => {
+    for (const m of members) {
+      api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: node(m.id) }, status: { conditions: [{ type: 'Ready', status: m.rebooting ? 'False' : 'True' }] } })
+      if (!m.noPod) api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `safekeeper-w${m.id}-0`, namespace: ns, creationTimestamp: ago(m.podMinutesAgo ?? 60), ...(m.terminating ? { deletionTimestamp: ago(0) } : {}) }, spec: { nodeName: node(m.id) }, status: { phase: m.pending ? 'Pending' : 'Running', conditions: [{ type: 'Ready', status: m.ready ? 'True' : 'False' }] } })
+      api.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${m.id}`, namespace: ns }, spec: {} })
+      if (m.lost) api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `sk-lost-${m.id}`, namespace: ns, creationTimestamp: ago(m.markedMinutesAgo ?? 60), labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: String(m.id), at: ago(m.askedMinutesAgo ?? 1) } })
+      if (m.up) up.add(m.id)
+    }
+    const listed = members.map((m) => ({ id: m.id, host: `safekeeper-w${m.id}-0${suffix}`, http_port: 7676, scheduling_policy: 'Active' }))
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = new URL(String(url))
+      const answer = (json: unknown, status = 200) => new Response(JSON.stringify(json), { status })
+      const sk = /^safekeeper-w(\d+)-0\./.exec(u.hostname)
+      if (sk) {
+        const id = Number(sk[1])
+        if (!up.has(id)) throw new Error('no answer')
+        if (u.pathname === '/v1/status') return answer({ id })
+        const members = knows.get(id)
+        return members ? answer({ mconf: { members: members.map((x) => ({ id: x, host: `safekeeper-w${x}-0${suffix}` })) } }) : answer({}, 404)
+      }
+      if (u.pathname === '/control/v1/safekeeper') return answer(listed.map((x) => ({ ...x, scheduling_policy: retired.includes(x.id) ? 'Decomissioned' : 'Active' })))
+      if (u.pathname.endsWith('/locate')) return answer({ sk_set: sets })
+      const policy = /^\/control\/v1\/safekeeper\/(\d+)\/scheduling_policy$/.exec(u.pathname)
+      if (policy && init?.method === 'POST') { retired.push(Number(policy[1])); return answer({}) }
+      return answer({}, 404)
+    }) as typeof fetch
+  }
+  beforeEach(async () => {
+    ns = (await import('../src/control/config')).NS
+    suffix = (await import('../src/control/config')).SK_SUFFIX
+    const retire = await import('../src/control/retire')
+    decommission = async (id, force = false) => {
+      const log = console.log
+      console.log = () => {}
+      try { return await retire.decommissionMember(id, force, async () => { settled++ }) } finally { console.log = log }
+    }
+    outside = globalThis.fetch
+    api = new FakeKube()
+    api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'peat-db' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 } } })
+    ;(await import('../src/control/db-records')).forgetDbs()
+    up = new Set(); knows = new Map(); retired = []; settled = 0; sets = [1, 2, 3]
+  })
+  afterEach(() => { globalThis.fetch = outside })
+  const there = (id: number) => api.get('apps/v1', 'statefulsets', ns, `safekeeper-w${id}`) !== undefined
+  const untouched = (...ids: number[]) => { expect(retired).toEqual([]); for (const id of ids) expect(there(id)).toBe(true) }
+
+  test('two members lost their disks and the third, intact, misses one probe: refused, and the answer says Kubernetes shows it Ready', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, ready: true }])
+    const r = await decommission(3)
+    expect(r.status).toBe(409)
+    expect(r.body.error).toContain('Kubernetes shows safekeeper 3 Ready')
+    expect(r.body.error).not.toContain('force=1')
+    untouched(1, 2, 3)
+  })
+
+  test('two members lost their disks and the machine of the third is rebooting: refused, it has no mark of its own', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, rebooting: true }])
+    const r = await decommission(3)
+    expect(r.status).toBe(409)
+    expect(r.body.error).toContain('no current lost-disk mark of its own')
+    untouched(1, 2, 3)
+  })
+
+  test('three healthy members and a control pod cut off from them: not one is retired, however many are asked', async () => {
+    platformOf([{ id: 1, ready: true }, { id: 2, ready: true }, { id: 3, ready: true }])
+    for (const id of [1, 2, 3]) {
+      const r = await decommission(id)
+      expect(r.status).toBe(409)
+      expect(r.body.error).toContain('this control pod does not reach them')
+    }
+    expect(settled).toBe(0)
+    untouched(1, 2, 3)
+  })
+
+  test('a mark left from a disk that was only unmounted counts for nothing while its member is Ready', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, ready: true }])
+    for (const id of [1, 3]) expect((await decommission(id)).status).toBe(409)
+    untouched(1, 2, 3)
+  })
+
+  test('a mark its member has not renewed counts for nothing: the disk was mounted again, and then its machine went away', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, askedMinutesAgo: 11, rebooting: true }])
+    const r = await decommission(3)
+    expect(r.status).toBe(409)
+    expect(r.body.error).toContain('no current lost-disk mark of its own')
+    expect(r.body.error).toContain('only for a member whose disk is known to be lost')
+    for (const id of [1, 2]) expect((await decommission(id)).status).toBe(409) // the third is not shown lost either
+    untouched(1, 2, 3)
+  })
+
+  test('with new members answering, a mark not renewed keeps the timeline unknown too', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, askedMinutesAgo: 11 }, { id: 4, up: true, ready: true }])
+    const r = await decommission(3)
+    expect(r.body).toMatchObject({ unknown: 1, close: false })
+    untouched(3)
+  })
+
+  test('a disk mounted again and its pod deleted: the mark left from the old pod counts for nothing, whether the new one waits, ends or is not there', async () => {
+    for (const third of [{ podMinutesAgo: 0, pending: true }, { terminating: true }, { noPod: true }]) {
+      api.objects.clear()
+      platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, ...third }])
+      const r = await decommission(3)
+      expect(r.status).toBe(409)
+      expect(r.body.error).toContain('no current lost-disk mark of its own')
+      untouched(3)
+      if ('pending' in third) expect((await decommission(1)).status).toBe(409) // the third is not shown lost by it either
+    }
+  })
+
+  test('the same with new members answering: the timeline is unknown', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, podMinutesAgo: 0 }, { id: 4, up: true, ready: true }])
+    expect((await decommission(3)).body).toMatchObject({ unknown: 1, close: false })
+    untouched(3)
+  })
+
+  test('a true total loss after the pods were made again: each has asked since, and is retired', async () => {
+    platformOf([{ id: 1, lost: true, podMinutesAgo: 5 }, { id: 2, lost: true, podMinutesAgo: 5 }, { id: 3, lost: true, podMinutesAgo: 5 }])
+    for (const id of [1, 2, 3]) expect((await decommission(id)).status).toBe(200)
+  })
+
+  test('a mark dated in the future, by a clock that was wrong, counts for nothing', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, askedMinutesAgo: -120 }])
+    expect((await decommission(3)).status).toBe(409)
+    untouched(3)
+  })
+
+  test('marked lost moments ago, before its replacement is recorded: a wait, with no word of force', async () => {
+    knows.set(2, [1, 2, 3])
+    platformOf([{ id: 11, lost: true, markedMinutesAgo: 0 }, { id: 2, up: true, ready: true }])
+    knows.set(2, [11, 2])
+    sets = [11, 2]
+    const r = await decommission(11)
+    expect(r.status).toBe(409)
+    expect(r.body.retryAfterS).toBe(30)
+    expect(r.body.error).toContain('its replacement has not started')
+    expect(r.body.error).not.toContain('force=1')
+    untouched(11)
+  })
+
+  test('each time a member asks to start on an empty disk its mark says when', async () => {
+    const { markLost } = await import('../src/control/safekeepers')
+    const log = console.log
+    console.log = () => {}
+    try {
+      await markLost(2)
+      api.get('v1', 'configmaps', ns, 'sk-lost-2').data.at = '2026-01-01T00:00:00.000Z'
+      await markLost(2)
+    } finally { console.log = log }
+    expect(Date.now() - Date.parse(api.get('v1', 'configmaps', ns, 'sk-lost-2').data.at)).toBeLessThan(60_000)
+  })
+
+  test('a true total loss with no room for new members: each is retired in turn without force, on its own mark', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true }])
+    for (const id of [1, 2, 3]) expect((await decommission(id)).status).toBe(200)
+    expect(retired).toEqual([1, 2, 3])
+    expect([1, 2, 3].map(there)).toEqual([false, false, false])
+  })
+
+  test('a true total loss with the new members already made, as the drill runs it: the closing count lets each of the lost ones go', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true }, { id: 4, up: true, ready: true }, { id: 5, up: true, ready: true }, { id: 6, up: true, ready: true }])
+    for (const id of [1, 2, 3]) expect((await decommission(id)).status).toBe(200)
+    expect(retired).toEqual([1, 2, 3])
+  })
+
+  test('with new members answering, a silent member that is not marked keeps its timeline unknown, and so does a stale mark on a Ready one', async () => {
+    for (const third of [{ id: 3, rebooting: true }, { id: 3, ready: true, lost: true }] as Member[]) {
+      api = new FakeKube()
+      api.put({ apiVersion: 'peat.zabaca.com/v1alpha1', kind: 'Database', metadata: { name: 'orders', namespace: 'peat-db' }, spec: {}, status: { tenant: 'a'.repeat(32), timeline: 'b'.repeat(32), pgVersion: 19, phase: 'Ready', record: { mode: 'primary', root: true, parent: '', port: 15010 } } })
+      ;(await import('../src/control/db-records')).forgetDbs()
+      platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, third, { id: 4, up: true, ready: true }])
+      const r = await decommission(3)
+      expect(r.status).toBe(409)
+      expect(r.body).toMatchObject({ unknown: 1, close: false })
+      untouched(3)
+    }
+  })
+
+  test('one lost member with the others answering: refused while the timeline still lists it, retired once it does not', async () => {
+    platformOf([{ id: 1, up: true, ready: true }, { id: 2, up: true, ready: true }, { id: 3, rebooting: true }, { id: 4, up: true, ready: true }])
+    knows = new Map([[1, [1, 2, 3]], [2, [1, 2, 3]]])
+    const listed = await decommission(3)
+    expect(listed.status).toBe(409)
+    expect(listed.body).toMatchObject({ todo: 1, unknown: 0 })
+    untouched(3)
+    knows = new Map([[1, [1, 2, 4]], [2, [1, 2, 4]]])
+    expect((await decommission(3)).status).toBe(200)
+    expect(retired).toEqual([3])
+  })
+
+  test('force is a person\'s word that the disk is gone: it retires a silent member, and never one that answers', async () => {
+    platformOf([{ id: 1, ready: true }, { id: 2 }, { id: 3, up: true, ready: true }])
+    expect((await decommission(3, true)).status).toBe(409)
+    expect((await decommission(2, true)).status).toBe(200)
+    expect(retired).toEqual([2])
+  })
+
+  test('the replacement pass takes the lost mark from a member that answers again', async () => {
+    const log = console.log
+    console.log = () => {}
+    try {
+      await leader.leaderTick()
+      platformOf([{ id: 1, up: true, ready: true, lost: true }, { id: 2, up: true, ready: true }, { id: 3, up: true, ready: true }])
+      const { skWatch } = await import('../src/control/safekeepers')
+      await skWatch()
+    } finally { console.log = log }
+    expect(api.get('v1', 'configmaps', ns, 'sk-lost-1')).toBeUndefined()
+  })
+})

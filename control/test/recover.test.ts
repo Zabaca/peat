@@ -158,9 +158,9 @@ describe('a call that needs the storage controller before it is back', () => {
   })
 
   test('the retirement asks the list with the short wait and refuses with 409 and retryAfterS before it reads or changes anything', () => {
-    const at = control.indexOf("const decom = path.match(/^\\/sk\\/(\\d+)\\/decommission$/)")
+    const at = control.indexOf('async function decommissionMember')
     expect(at).toBeGreaterThan(0)
-    const route = control.slice(at, control.indexOf("return json({ decommissioned: id })", at))
+    const route = control.slice(at, control.indexOf('return json({ decommissioned: id })', at))
     expect(route).toContain("storcon('GET', '/control/v1/safekeeper', undefined, CONTROLLER_ASK_MS)")
     expect(route).toContain('retryAfterS: back.retryAfterS }, 409)')
     expect(route.indexOf('controllerWait(')).toBeLessThan(route.indexOf("kube('DELETE'"))
@@ -203,12 +203,12 @@ describe('a retirement before the replacement runs', () => {
   })
 
   test('the route reads it after it knows the member does not answer and before it changes anything, force or not', () => {
-    const at = control.indexOf("const decom = path.match(")
-    const route = control.slice(at, control.indexOf("return json({ decommissioned: id })", at))
+    const at = control.indexOf('async function decommissionMember')
+    const route = control.slice(at, control.indexOf('return json({ decommissioned: id })', at))
     expect(route).toContain('if (!answersItself) {')
     const gate = route.indexOf('retirementGate(')
     expect(gate).toBeGreaterThan(route.indexOf('const answersItself'))
-    expect(gate).toBeLessThan(route.indexOf("force: url.searchParams.get('force')"))
+    expect(gate).toBeLessThan(route.indexOf('decommissionDecision('))
     expect(gate).toBeLessThan(route.indexOf("scheduling_policy: 'Decomissioned'"))
     expect(gate).toBeLessThan(route.indexOf("kube('DELETE'"))
     // a member with no pod has no machine: never held
