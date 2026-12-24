@@ -108,7 +108,8 @@ nothing is edited by hand: not the placements, not a node selector, not the Plat
 member pinned to the machine that is gone is marked a minute after its Node is gone, and replaced on an allowed machine as any
 lost safekeeper is, with no edit of its selectors. Its disk is not taken to be lost: retiring it, `POST /sk/<id>/decommission`,
 needs `force=1` unless the members that answer hold all its timelines. With `spread none` every member was on that machine: the
-three are replaced, retired with `force=1` and `recover` run, accepting the loss of what was not uploaded.)
+three are replaced, retired with `force=1` and `recover` run, accepting the loss of what was not uploaded. All of this is for a machine
+that is destroyed: [Before you retire a safekeeper](#before-you-retire-a-safekeeper).)
 
 What the next pass does for a pageserver whose Node is gone: it chooses the pageserver's machine again by the rules of a first choice
 (`spread none`: the first labelled machine; `spread machines`: a labelled machine with no other pageserver, and not the controller's),
@@ -199,6 +200,26 @@ With `control.outside` the acting pod also carries the label `peat.zabaca.com/ac
 no pod carries the label, and the lease is the way to tell. A refusal that waits for the platform's own work (the storage controller not back, a retired member's pod not gone yet, a
 replacement open, a machine's replacement not running) is a 409 with `retryAfterS` and a sentence that names what it waits for (`waitingFor`): it changed nothing, and is asked again after that many seconds.
 
+### Before you retire a safekeeper
+
+**Retire a member only when you know its disk is lost.** `POST /sk/<id>/decommission` is final, and it does not make sure of that for you: when no other member answers, it can retire an intact one, **without `force`**, and lose the
+newest writes. Before each call:
+
+1. **See what is up:** `kubectl -n peat get pods -l app=safekeeper -o wide`. A member whose pod is `1/1` is serving: never retire it. If one is `1/1` and an answer says nobody answers, the control pod is cut off from it:
+   stop, and find out why (the control pod's machine and its network, a network policy) before retiring anything.
+2. **A machine that is only away** (rebooting, `NotReady`, unreachable, or its Node deleted while the machine exists) still has its disk: bring it back, and its member starts on its data.
+3. **A disk is known lost** when the member has the mark `sk-lost-<id>` (it asked to start on an empty folder: `kubectl -n peat get cm -o name | grep sk-lost-`), its pod is not `1/1`, and you have seen on its machine that the
+   disk is mounted (an unmounted one looks empty: mount it and delete the pod) and that its folder there, `sk-<id>`, holds no file `identity`; or when you know its machine or its disk is destroyed. **A folder with an `identity`
+   file has data: that member is intact**, whatever its mark says (a mark stays for a while after a disk is mounted again). Delete its pod and let it start.
+
+**Why the call cannot tell.** A member that answers is refused. One that does not is asked once, for 3 seconds, and the others are taken for lost by their lost-disk marks, or by silence from pods on machines that are Ready. A control pod that is
+cut off from the safekeepers hears that silence from all of them, and three calls in a row retire all three. `force=1` checks less still. A call named in an answer (of `recover`, of `GET /sk-replace`) is under the same rule.
+
+**An answer that ends `(force=1 retires it anyway)` is not advice to do it.** A release up to `release-2026-12-22` gives that same answer while a replacement is still moving timelines off the member: `peatctl GET /sk-replace` shows
+the job (`current`, with `lost` the member and `done` of `total` moved); wait for it. Its `history` is kept in the control pod's memory and is empty after that pod restarts.
+
+Decide this for each member by itself, before the first call: a loop over ids holds only members you have decided it for. A member that is left is not lost by waiting; a retired one does not come back.
+
 ### Keeping the keys
 
 The databases' logins are sealed in the control layer's records copy under a key derived from the platform's auth private key, and clients verify the certificates against the
@@ -264,16 +285,18 @@ cd "$HOME" && rm -r "$HOME/peat-work"
 The machine is back (or never left), its pageserver and safekeeper disks are empty, and the platform's pods are running. The store holds everything up to the pageserver's last upload.
 
 1. Check the loss is real: the safekeepers' data disk is mounted on the machine where the Platform's safekeeper `hostPath` points (on Talos `talosctl -n <machine> get mountstatus`, elsewhere
-   `findmnt -T <path>`, whose TARGET column must be the mount you expect for that folder, not `/`: plain `findmnt <path>` prints nothing when the folder is not a mount of its own, which says nothing about the disk). A member that started empty only because its disk was not mounted is not lost: mount it and delete its pod.
+   `findmnt -T <path>`, whose TARGET column must be the mount you expect for that folder, not `/`: plain `findmnt <path>` prints nothing when the folder is not a mount of its own, which says nothing about the disk). A member that started empty only because its disk was not mounted is not lost: mount it and delete its pod. Then look in each member's folder there, `sk-<id>`: one with a file `identity` has its data and is not lost.
 2. See which members the control layer found empty (each has a mark), and wait for its replacements to start:
    ```sh
    kubectl -n peat get cm -o name | grep 'sk-lost-'
    kubectl -n peat get pods -l app=safekeeper
    ```
    Expect one `configmap/sk-lost-<id>` per empty member, and new pods `safekeeper-w<n>-0` (new ids) running 1/1; the control layer says "done with unknowns" in its log when it has made them and kept the lost ones.
-3. Retire each lost member (ids from step 2), with the `peatctl` above:
+3. Retire each lost member, and no other, with the `peatctl` above. **Each id in the loop** has a pod that is not `1/1`, and either its `sk-lost-<id>` mark (step 2) and a disk you checked (step 1), or a disk you know is
+   destroyed. **If one member's disk is intact, stop here and bring that member back first:** it may hold the only copy of the newest writes. Leave it out of the loop, and retire none of the others until it answers
+   ([Before you retire a safekeeper](#before-you-retire-a-safekeeper)):
    ```sh
-   for id in 4 5 6; do peatctl POST "/sk/$id/decommission"; done
+   for id in 4 5 6; do peatctl POST "/sk/$id/decommission"; done   # your lost ids, not these
    ```
    (Here the lost members were 4, 5 and 6.) Expect `200 {"decommissioned":4}` and so on. A 409 with `retryAfterS` is a wait (the storage controller not back, a replacement running): ask again after that many seconds.
 4. Recover each database, dry first:
@@ -312,12 +335,12 @@ The machine is gone for good (with `spread: none` that is every piece; otherwise
    ```
    Expect a new pod (a new id) Running 1/1 on the new machine for each old member of the lost one, beside the old, Pending (about a minute and a half in the lab for one member; three more minutes for three).
 4. Retire each old member of the lost machine that is still there (the Pending pods' ids; the Zone column of `kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com` names the machine each was on; a replacement that moved
-   every timeline has closed its old member itself). Ask without `force` first:
+   every timeline has closed its old member itself). **First be sure the lost machine is destroyed, and retire only its members** (a machine that can come back still holds what its member wrote: bring it back). If the
+   members that were not on it do not answer either, stop and find out why: the call below can then retire an intact one ([Before you retire a safekeeper](#before-you-retire-a-safekeeper)). Ask without `force` first:
    ```sh
    peatctl POST '/sk/<id>/decommission'
    ```
-   Expect `200 {"decommissioned":<id>}`: every timeline it was in is held by members that answer. (One other 200 comes without `force`: when no other member answers although each one's pod is on a Ready machine and stays
-   silent for a minute, or has a lost-disk mark, and this member's own Node is still there, it is taken for a total loss.) A 409 with `retryAfterS` is a wait: ask again after that many seconds. Its `waitingFor` is one of:
+   Expect `200 {"decommissioned":<id>}`. While other members answer, that says every timeline it was in is held by them; when none does, it says much less (the warning above). A 409 with `retryAfterS` is a wait: ask again after that many seconds. Its `waitingFor` is one of:
    - `the control layer to make the replacement ...`: the control layer has not made it yet (it starts a minute or so after the Node was deleted);
    - `the replacement of safekeeper <id>, member <new id>, to be Ready`: it is being made;
    - `a machine that can take the replacement: label one ...`: **no machine can take it** (every labelled machine already holds a member, or is gone): label one with `kubectl label node <machine> peat.zabaca.com/machine=true`
@@ -330,7 +353,7 @@ The machine is gone for good (with `spread: none` that is every piece; otherwise
    answers is never decommissioned by hand, with `force=1` either.
 
    **Do not force while the replacement still moves timelines:** `force=1` ends the job where it is. `peatctl GET /sk-replace` shows it: `current` is the job under way (`lost` is the member it replaces, `done` of `total`
-   timelines moved) or null, and `history` how the earlier runs ended (`phase`: `done`, `done with unknowns`, `done with failures` or `failed`). While the member is not retired the control layer may run the job again, so force
+   timelines moved) or null, and `history` how the earlier runs ended (`phase`: `done`, `done with unknowns`, `done with failures` or `failed`; it is kept in the control pod's memory and is empty after that pod restarts). While the member is not retired the control layer may run the job again, so force
    only once a run for this member has ended in `history` and the count is no lower than before that run, and only when the machine is not coming back (destroyed, or its disk gone):
    ```sh
    peatctl POST '/sk/<id>/decommission?force=1'
@@ -434,13 +457,17 @@ of each pageserver). That second case follows from the code (`choosePlacements`,
    ```
    Expect `ready` about 20 s after the platform reads `Starting`, whatever the number of pageservers and control pods. (The safekeepers are not made yet: they wait for the next step, and the Platform
    reads `Starting: waiting for safekeepers` until they are.)
-5. **The old safekeepers.** The restored records still name the lost members, and no StatefulSet exists for them, so the seeding of new ones waits until each is retired. Retire every member that is not already
+5. **The old safekeepers.** The loop below retires every member it lists, with `force=1`, so run it only when all of this is true: this is the new cluster; no safekeeper pod is in it (`kubectl -n peat get pods -l app=safekeeper`
+   prints `No resources found`); and the old cluster's safekeeper disks are gone, or given up for good (if the old machines can be brought back, they hold writes the store does not). **Do not run it again once the new
+   members exist:** it would ask to retire them too, and `force=1` retires one that misses a single probe. To ask again for one that was refused, name its id.
+
+   The restored records still name the lost members, and no StatefulSet exists for them, so the seeding of new ones waits until each is retired. Retire every member that is not already
    `decomissioned` (the list reads each one's scheduling policy; a copy written after earlier losses has some retired already), with the `peatctl` of ["Reaching the control layer's own routes"](#reaching-the-control-layers-own-routes):
    ```sh
    for name in $(kubectl -n peat get safekeepers.storagecontroller.peat.zabaca.com --no-headers | awk '$NF != "decomissioned" {print $1}'); do peatctl POST "/sk/${name#safekeeper-}/decommission?force=1"; done
    kubectl wait --for=jsonpath='{.status.phase}'=Ready platform/peat --timeout=900s
    ```
-   Expect `200 {"decommissioned":<id>}` for each (with no member left to retire, no output), and then the platform reads `Ready` within a minute or two: the control layer has made new members (`kubectl -n peat get pods -l app=safekeeper`).
+   Expect `200 {"decommissioned":<id>}` for each, and then the platform reads `Ready` within a minute or two: the control layer has made new members (`kubectl -n peat get pods -l app=safekeeper`).
    `force=1` is needed because nobody answers; without it the call is 409 and says so. A 409 with `retryAfterS` and "Waiting for: the storage controller to answer" is the controller not being back: ask again. These
    old members have no pod and no machine, so the refusal of [A machine lost](#a-machine-lost) never holds them.
 6. **The control layer's records.** On the acting control pod:
@@ -662,15 +689,16 @@ The way on:
    elsewhere `findmnt -T <path>` or `df <path>` on the machine; read the TARGET or the Mounted-on column). A member that restarted on an empty folder because its disk was not
    mounted is not lost: mount the disk and restart its pod, and it starts on its data (the replacement made meanwhile is then finished
    by the control layer, its timelines moved to the new member, as for any lost member that answers again).
-3. The person retires each lost member, `POST /sk/<id>/decommission`, in any order and at any moment, also while a replacement job
+3. The person retires each lost member, **and only a lost one** ([Before you retire a safekeeper](#before-you-retire-a-safekeeper)): one that does not answer but has no lost-disk mark is not known to be lost.
+   `POST /sk/<id>/decommission`, in any order and at any moment, also while a replacement job
    runs: a job whose member was retired stops and keeps what it made, and whatever the retirements leave short of the Platform's
    number of members (the three, or five) the control layer makes itself, on machines that hold none, on its next pass (every 5 s, once no
    replacement is running; each new member then takes some seconds to start) (`sk-topup:` in its log). A timeline no member answers about counts as answered when
    every member its set lists carries a lost-disk mark or is already retired; one member alive, or only silent with no mark, keeps
-   it unknown and refuses (`force=1` retires anyway). A retirement removes the member's StatefulSet and marks it retired in the
+   it unknown and refuses (`force=1` retires anyway). That refusal is what another member's answers give: when none answers, the call can retire a member that is only silent. A retirement removes the member's StatefulSet and marks it retired in the
    storage controller; its folder on the disk stays, but no command brings that member back.
    A member that is only Node-gone (step 1) is refused, whatever else answers, until the person has decided the machine is not coming
-   back: `POST /sk/<id>/decommission?force=1` for each (on `spread: none` all three), accepting the loss of what was not uploaded
+   back: `POST /sk/<id>/decommission?force=1` for each member of the destroyed machine (on `spread: none` all three), accepting the loss of what was not uploaded
    (the `recover` answer says the amount is unknown, and the moment the recovered data reaches: [When something is lost](#when-something-is-lost)). If the machine comes back instead (a Node of its name, and its
    platform label, which a returned Node does not have), its members start on their disks, answer again, and the control layer
    finishes the replacements it made, moving each timeline to the new members: nothing is lost and no retirement is needed.
@@ -678,6 +706,20 @@ The way on:
 5. Each database is recovered under its own name, `POST /db/<name>/recover` (`?dry=1` first says what it would do): a new timeline
    from the store's last upload, the same name, address and login. Asked before three Active members answer, or while a lost member
    is not retired, it refuses and says what it waits for ("Waiting for: safekeeper 1, 2 do not answer and are not retired: ..."). Asked just after the retirements, while a retired member's pod is still being removed (a minute at most), or while the control layer is still making a missing member, the 409 carries `retryAfterS` (30) and says to ask again: that is a wait, not a refusal, and the drills ask again a bounded number of times (six) before they fail. A member that may still hold the timeline (not retired, silent) never carries one.
+
+### Gateway ports
+
+Every database, replica and branch has a port of its own behind the front door, from 15010 to 32767 (17,758 ports; a deleted database's stays taken while its data is held). The range is one setting
+that the control layer, the gateways and the operator share (`src/route-ports.ts`). It ends below 32768, where the kernel's ephemeral range starts in a pod, so an outbound dial can never hold a
+route's port: a change that widens the gateway pods' `ip_local_port_range` downward breaks that. A new one is the first free, so a port above 19998 is handed out only when every one below it is taken.
+`peat status`, `.status.routePorts` of the Platform and the metrics `peat_control_route_ports_used` and `peat_control_route_ports_total` say how many are taken.
+
+A gateway is ready once it has tried to listen on every route of a list it read (`/health?ready=1` on its metrics port, the readiness probe; the liveness probe asks `/health`, which does not
+wait), so that a rolling upgrade keeps the other one until then. A route it cannot listen on does not hold it back, and with no list to read it is ready after two minutes.
+
+A gateway of an earlier release listens only up to 19999. An upgrade restarts the gateways before the control layer, so none is handed a port its gateway refuses, but going back to such a release
+leaves the databases whose port is above 19999 unreachable until the platform is on the later release again. Only a platform that has ever had more than 4,989 ports taken at once has any
+([how to list them](../guide/upgrading.md#going-back-with-more-than-4989-ports-taken)).
 
 ### The warm rollover
 
@@ -724,12 +766,6 @@ is `guide/rollover.md`; this is how it keeps one writer.
   that it can be granted (and, with update and patch, to make its [own budgets](#disruption-budgets)).
 - **The start path** reads where the tenant is attached from the pageservers (`observedNode`: every node the controller names, asked at once; the intended node's answer is the answer when it serves, so a secondary's machine that is off is not waited for, and the others are waited for only when it does not; a node counts as serving only when the pageserver says the tenant is
   Active and attached), not the storage controller's intent, which differs while a storage migration is in flight.
-- **Gateway ports** (`src/route-ports.ts`, the one setting the control layer, the gateways and the operator share): every database, replica and branch has a port of its own behind the front door, from 15010
-  to 32767 (17,758 ports; a deleted database's stays taken while its data is held). The range ends below 32768, where the kernel's ephemeral range starts in a pod, so an outbound dial can never hold a
-  route's port: a change that widens the gateway pods' `ip_local_port_range` downward breaks that. A new one is the first free, so a port above 19998 is handed out only when every one below it is taken.
-  A gateway of an earlier release listens only up to 19999: an upgrade restarts the gateways before the control layer, so none is handed a port its gateway refuses, but going back to such a release leaves
-  the databases whose port is above 19999 unreachable until the platform is on the later release again (only a platform with more than 4,989 ports taken has any). `.status.routePorts` of the Platform and
-  the metrics `peat_control_route_ports_used` and `peat_control_route_ports_total` say how many are taken.
 - **Drills** may inject a fault into a rollover of their own database: the control layer's own environment variable `ROLLOVER_DRILL_FAULT` (`<database>=<fault>`, set on its Deployment by the drills'
   guard and put back by its undo log; `standby-stuck`, `promote`, `crash-preparing`, `crash-after-terminate`), honoured only for a database named `drill*`. Nothing in a Database object turns a fault on.
 

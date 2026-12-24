@@ -47,6 +47,9 @@ describe('a first install from one Platform', () => {
     expect(k.get('apps/v1', 'deployments', 'peat', 'storage-broker').spec.template.spec.nodeSelector['kubernetes.io/hostname']).toBe(ctlNode)
     expect(k.get('apps/v1', 'deployments', 'peat', 'peat-control').spec.replicas).toBe(2)
     expect(k.get('apps/v1', 'deployments', 'peat-gateway', 'peat-gateway').spec.replicas).toBe(2)
+    // a gateway is ready once it listens on its routes; liveness does not wait for that
+    const gw = k.get('apps/v1', 'deployments', 'peat-gateway', 'peat-gateway').spec.template.spec.containers[0]
+    expect([gw.readinessProbe.httpGet.path, gw.livenessProbe.httpGet.path]).toEqual(['/health?ready=1', '/health'])
     expect(k.get('v1', 'services', 'peat-gateway', 'pg-front')).toBeDefined()
     expect(k.all('validatingadmissionpolicies').map((p) => p.metadata.name).sort()).toEqual(['peat-control-computes-of-the-compute-images', 'peat-control-exec-only-psql-in-a-compute', 'peat-control-keeps-to-peat-nodes', 'peat-control-services-stay-inside', 'peat-control-statefulsets-keep-to-the-safekeeper'])
     // the machine not labelled is never used

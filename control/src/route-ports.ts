@@ -6,15 +6,26 @@
 // can never hold a port a route is about to listen on. Raising `last` past it, or widening the gateway pods' `ip_local_port_range` down
 // into the routes, breaks that.
 //
-// `accepted` is lower than `first`: a gateway also listens on a port below the first one handed out.
-export const ROUTE_PORTS = { accepted: 15000, first: 15010, last: 32767 } as const
+// `listenFrom` is lower than `first`: a gateway also listens on a port below the first one handed out.
+//
+// A port is taken by the ConfigMap `port-<n>`, its claim, in the platform's namespace (records.ts makes and releases them).
+export const ROUTE_PORTS = { listenFrom: 15000, first: 15010, last: 32767 } as const
 export const ROUTE_PORT_COUNT = ROUTE_PORTS.last - ROUTE_PORTS.first + 1
+
+/** The part of the ports taken at which `peat status` and the alert say they are running out (control/examples/monitoring/alerts.yaml holds the same number). */
+export const ROUTE_PORTS_LOW = 0.8
+
+export const PORT_LABEL = 'peat-port'
+/** The API path that lists the claims of `namespace`. */
+export const portClaimsPath = (namespace: string) => `/api/v1/namespaces/${namespace}/configmaps?labelSelector=${PORT_LABEL}%3Dtrue`
+export const portClaimName = (port: number) => `port-${port}`
+export const claimedPort = (claim: any): number => Number(String(claim.metadata.name).slice('port-'.length))
 
 /**
  * How many of the ports are taken: claimed (`port-<n>`, a deleted database's included while its data is held) or named by a database's
  * record (one made before claims has no claim), each port once.
  */
 export function routePortsUsed(claims: any[], recorded: Iterable<number>): number {
-  const taken = new Set<number>([...claims.map((c) => Number(String(c.metadata.name).slice(5))), ...recorded])
+  const taken = new Set<number>([...claims.map(claimedPort), ...recorded])
   return [...taken].filter((p) => p >= ROUTE_PORTS.first && p <= ROUTE_PORTS.last).length
 }
