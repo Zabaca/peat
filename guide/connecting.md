@@ -83,7 +83,8 @@ balancer that does). Through one that does not, every client appears to come fro
 
 Set a password as a SCRAM verifier, so that the password itself never reaches the server. psql's `\password <role>` does that by
 itself: it hashes what you type before it sends it. A password written into `CREATE ROLE` or `ALTER ROLE` as plain text is part of
-that statement, and Postgres can write a statement into its log, as it always has: one that fails, and one that waited for a lock.
+that statement, and Postgres can write a statement into its log, as it always has: for example when it fails, waits for a lock,
+or its server process is killed afterwards.
 
 ## The pooled address
 

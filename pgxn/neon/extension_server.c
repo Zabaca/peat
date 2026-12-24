@@ -12,7 +12,6 @@
 #include "utils/guc.h"
 
 #include "extension_server.h"
-#include "neon.h"
 #include "neon_utils.h"
 
 int	hadron_extension_server_port = 0;
@@ -50,7 +49,9 @@ neon_download_extension_file_http(const char *filename, bool is_library)
 	compute_ctl_url = psprintf("http://localhost:%d/extension_server/%s%s",
 							   hadron_extension_server_port, filename, is_library ? "?is_library=true" : "");
 
-	neon_log(LOG, "Sending request to compute_ctl: %s", compute_ctl_url);
+	ereport(LOG,
+			(errmsg("[NEON_EXT] Sending request to compute_ctl: %s", compute_ctl_url),
+			 errhidestmt(true), errhidecontext(true)));
 
 	curl_easy_setopt(handle, CURLOPT_URL, compute_ctl_url);
 

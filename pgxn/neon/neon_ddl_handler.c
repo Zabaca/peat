@@ -331,7 +331,9 @@ SendDeltasToControlPlane()
 		{
 			if ((curl_status = curl_easy_perform(handle)) == 0)
 				break;
-			neon_log(LOG, "Curl request failed on attempt %d: %s", i, CurlErrorBuf);
+			ereport(LOG,
+					(errmsg("[NEON_DDL] Curl request failed on attempt %d: %s", i, CurlErrorBuf),
+					 errhidestmt(true), errhidecontext(true)));
 			pg_usleep(1000 * 1000);
 		}
 		if (curl_status != CURLE_OK)

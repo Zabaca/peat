@@ -32,11 +32,13 @@ to move. The files are kept by the CI run of the merge (the install file for 90 
 
 ## Passwords set on a release up to `release-2026-12-22`
 
-Up to that release, a compute wrote the statement of each role change into its log, so a password given to `CREATE ROLE` or
-`ALTER ROLE` as plain text is in that log. Change every such password once the database's compute runs the newer release, with
-psql's `\password` ([setting a password](connecting.md#setting-a-password)). The logs that may hold one are the compute pods'
-(namespace `peat-compute`) and every copy your cluster keeps of them: a log collector, its storage and its backups. The passwords
-Peat sets itself are sent as SCRAM verifiers and need no change.
+Up to that release, a compute wrote the statement of each role change into its log. A password given to `CREATE ROLE` or
+`ALTER ROLE` as plain text is in that log, and so is one set through a function or a `DO` block that made the change. Change
+every such password now, with psql's `\password` ([setting a password](connecting.md#setting-a-password)): it sends only the
+SCRAM verifier, on the older release too, so there is no need to wait for the upgrade. Where the same password is used
+elsewhere, change it there as well. The logs that may hold one are the compute pods' (namespace `peat-compute`) and every copy
+your cluster keeps of them: a log collector, its storage and its backups. The passwords Peat sets itself are sent as SCRAM
+verifiers and need no change.
 
 ## What happens
 
