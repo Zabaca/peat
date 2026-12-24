@@ -163,6 +163,47 @@ currently held`, patch on pods) says the install file of this release has not be
 the gateways open when a ready pod carries the label, and the status reads `Installing` while the other machine is away; with none
 ready they stay closed until one is.
 
+## A copy of a database fails with `invalid page` in a `_fsm` or `_vm` file
+
+`CREATE DATABASE ... TEMPLATE` fails with `invalid page in block 1 of relation "base/16384/16390_fsm"`, or with
+`3 invalid pages among blocks 0..2 of relation "base/16384/16390_fsm"`, or a `VACUUM` warns that it is `zeroing out page`. Releases up to
+`release-2026-12-22` could damage an empty page of a free space map or visibility map when the compute wrote it out. The damage did not
+reach the pages of tables or indexes, and the maps are only hints, so queries are not affected by it.
+
+Upgrading stops new damage, and the compute it starts no longer holds the pages that were damaged only in its cache. A database copied from
+one that held them may have them in storage, where a restart does not clear them and a plain `VACUUM` may leave them.
+
+The error names a file of the database that was being copied **from** (`base/16384/...` is that database's directory), so connect to that
+database, as its owner. The file may belong to a table, to an index or to a table's TOAST table; rewrite the table it belongs to (rewriting
+a TOAST table itself fails for an owner with `permission denied for schema pg_toast`):
+
+```sql
+-- the table to rewrite, for the number before _fsm or _vm in the error (here 16390)
+SELECT coalesce(t.oid, r.oid)::regclass
+  FROM (SELECT coalesce(i.indrelid, f.oid) AS oid
+          FROM (SELECT pg_filenode_relation(0, 16390)::oid AS oid) f
+          LEFT JOIN pg_index i ON i.indexrelid = f.oid) r
+  LEFT JOIN pg_class t ON t.reltoastrelid = r.oid;
+
+VACUUM (FULL) orders;   -- the table it named, or VACUUM (FULL); for the whole database
+```
+
+`VACUUM (FULL)` locks each table while it rewrites it and needs room for the copy.
+
+## A database made with `TEMPLATE` and its BRIN indexes
+
+`CREATE DATABASE ... TEMPLATE` (Postgres 15 and later) does not keep a BRIN index's range map: once the new database's compute has lost the
+copy from its cache, the map reads as empty while the old summaries stay in the index. **A query through such an index can then miss rows**,
+once the table has grown enough for the map to need a new page (about every 1.4 GB of table at the default `pages_per_range`, sooner with a
+smaller one). `VACUUM` does not repair it. `REINDEX` every BRIN index in a database made with `TEMPLATE`, in that database, as the owner of
+the tables (in `psql`):
+
+```sql
+SELECT format('REINDEX INDEX CONCURRENTLY %s', c.oid::regclass)
+  FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+ WHERE a.amname = 'brin' AND c.relkind = 'i' \gexec
+```
+
 ## Watching it over time
 
 A dashboard and alerts are in [Monitoring](monitoring.md).
