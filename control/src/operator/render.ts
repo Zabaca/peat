@@ -14,7 +14,7 @@
 // Nothing rendered copies a label of the Platform object (a tool that applies the Platform by label and prunes what carries its label
 // would otherwise take the pieces with it). Each object carries the operator's own two labels and nothing of the Platform's.
 import { durationMs } from '../api/schema'
-import { ACTING_LABEL, GROUP, LEAVE_AFTER_S, controlUser, frontDoor, leaveLostMachine, lostMachine, placement, stayOnLostMachine, toEnv, type Names } from '../names'
+import { ACTING_LABEL, CLOSE_LIMIT_KEY, CLOSE_LIMIT_MOUNT, GROUP, LEAVE_AFTER_S, controlUser, frontDoor, leaveLostMachine, lostMachine, placement, stayOnLostMachine, toEnv, type Names } from '../names'
 import { SAFEKEEPER_RESOURCES, hostDir, pageserverTuning, placementFor, REMOTE_TIMEOUT, uploadLimits, type Placement } from '../storage-spec'
 import { quantityBytes } from '../usage'
 import { poolerOffered } from '../pooling'
@@ -617,6 +617,14 @@ export function controlPolicies(r: Resolved): Manifest[] {
 
 // ---- the gateways
 
+/**
+ * How many of one compute's connections each gateway may give time to close (gateway.ts `computeCloseLimit`). Each counts its own, and each such connection holds one of the compute's connection slots
+ * (100 at the fewest), so the gateways share about 20: at least 1 each, and no more than the 10 a gateway takes where it is told nothing.
+ */
+export const closeLimitOf = (gateways: number): number => Math.min(10, Math.max(1, Math.floor(20 / gateways)))
+/** The share, in a ConfigMap the gateways read as a file: not in the pod's template, where a change of gateways.count would restart them all. */
+const GATEWAY_SHARE = 'peat-gateway-share'
+
 export function gateways(r: Resolved, images = r.images): Manifest[] {
   const n = r.names
   const labels = { app: 'peat-gateway' }
@@ -626,6 +634,7 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
   const svc = r.spec.gateways.service
   return [
     { apiVersion: 'v1', kind: 'Service', metadata: { ...meta(r, 'pg-front', n.gatewayNamespace), ...(svc.annotations ? { annotations: svc.annotations } : {}) }, spec: { type: svc.type, selector: labels, ports: [{ name: 'pg', port: PORTS.gatewayPg, targetPort: PORTS.gatewayPg }] } },
+    { apiVersion: 'v1', kind: 'ConfigMap', metadata: meta(r, GATEWAY_SHARE, n.gatewayNamespace), data: { [CLOSE_LIMIT_KEY]: String(closeLimitOf(r.spec.gateways.count)) } },
     {
       apiVersion: 'apps/v1', kind: 'Deployment', metadata: meta(r, 'peat-gateway', n.gatewayNamespace),
       spec: {
@@ -642,9 +651,9 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
             ports: [{ name: 'pg', containerPort: PORTS.gatewayPg }, { name: 'metrics', containerPort: PORTS.gatewayMetrics }],
             resources: { requests: { cpu: '20m', memory: r.spec.gateways.memory.request }, limits: { memory: r.spec.gateways.memory.limit } },
             securityContext: RESTRICTED_CONTAINER, readinessProbe: readiness, livenessProbe: { ...probe, failureThreshold: 10 },
-            volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }],
+            volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }, { name: 'share', mountPath: CLOSE_LIMIT_MOUNT, readOnly: true }],
           }],
-          volumes: [{ name: 'tmp', emptyDir: { sizeLimit: '16Mi' } }],
+          volumes: [{ name: 'tmp', emptyDir: { sizeLimit: '16Mi' } }, { name: 'share', configMap: { name: GATEWAY_SHARE, optional: true } }],
         }) },
       },
     },

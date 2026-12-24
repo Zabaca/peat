@@ -731,6 +731,28 @@ A gateway of an earlier release listens only up to 19999. An upgrade restarts th
 leaves the databases whose port is above 19999 unreachable until the platform is on the later release again. Only a platform that has ever had more than 4,989 ports taken at once has any
 ([how to list them](../guide/upgrading.md#going-back-with-more-than-4989-ports-taken)).
 
+### Who closes a connection first
+
+The end of a TCP connection that sends the first FIN can keep it in TIME_WAIT for a minute. Toward a compute that end must not be the gateway: it would hold one of the gateway's local ports to that
+one address, and a few hundred new connections a second would run them out. So when a caller goes, the gateway gives the compute 100 ms to close by itself (`computeCloseMs`), as Postgres does once
+it has read Terminate, and ends it after that. A caller that vanishes with no Terminate is never closed over, and its backend holds a connection slot until the gateway ends it, so only so many of
+one compute's connections are given the time at once (`computeCloseLimit`) and the rest are ended at once. Without that limit a pool of callers killed together, then made again, was refused for
+lack of slots. The pooler's own connections to a compute go through the same code and share the limit.
+
+Each gateway counts its own, so the operator gives each its share of about 20 (`closeLimitOf`: 20 divided by `gateways.count`, 10 at the most and 1 at the fewest), in the ConfigMap
+`peat-gateway-share`. The gateways read it as a file, again every 10 s: a change of the count reaches them within a minute or two and restarts none. With no file (an operator of an earlier release)
+a gateway takes 10; a gateway of an earlier release reads nothing.
+
+**Some TIME_WAIT on the gateway's side is expected:** a connection ended at once because the limit was reached may be one the gateway closes first. Measured with one gateway and a driver that sends
+Terminate and no TLS close (asyncpg's `terminate()`), about 1 in 100 at 64 closing at once. `pg_gateway_tcp_time_wait` on a gateway's metrics page is the kernel's count for the whole pod.
+
+The pooled address dials the pod's own loopback for every client, to the pooler's one port among others, and those closes are left as they are: Linux reuses a loopback port in TIME_WAIT after a
+second (`tcp_tw_reuse=2`, the default). Measured in a lab, 880 new pooled logins a second for 150 s had no error and no drift. At most 4,102 sockets were in TIME_WAIT toward the pooler, the port
+that could run out, and about 16,000 in the whole pod, the pooler's own closes and the other loopback ones with them.
+
+The gateway pods set no `net.ipv4.ip_local_port_range`. Route ports reach 32767, so a range must start at 32768, where the kernel's own starts: the most it could add is 32768 to 65535, a sixth
+more ports than the default, and a lower start would let an outbound dial take a route's port.
+
 ### The warm rollover
 
 An awake compute is replaced without a cold start by `src/control/rollover.ts` (the loop; the decisions and shapes are in `src/rollover.ts`, with no cluster). The user's account
@@ -815,20 +837,6 @@ document written again within about ten seconds of a change (and every ten minut
 - **What it does not hold:** the Database objects' own settings (a Database object is made again from its record by `POST /records/copy`, with the defaults; apply your own Database objects from where you keep them), the
   `pooler-login` master secret (made anew; the pooled lookups are made again by the control layer), the platform's keys and CA, and anything in the storage controller (its records
   have their own copy: [the storage controller's records](../storage_controller/kubernetes/README.md#the-copy-in-the-bucket)).
-
-### Who closes a connection first
-
-The end of a TCP connection that sends the first FIN can keep it in TIME_WAIT for a minute. Toward a compute that end must not be the gateway: it would hold one of the gateway's local ports to that
-one address, and a few hundred new connections a second would run them out. So when a caller goes, the gateway gives the compute 100 ms to close by itself (`computeCloseMs`), as Postgres does once
-it has read Terminate, and ends it after that. A caller that vanishes with no Terminate is never closed over, and its backend holds a connection slot until the gateway ends it, so each gateway gives
-the time to at most 10 of one compute's connections at once (`computeCloseLimit`) and ends the rest at once. Without that limit a pool of callers killed together, then made again, was refused for
-lack of slots. The pooler's own connections to a compute go through the same code and share the limit. `pg_gateway_tcp_time_wait` on a gateway's metrics page is the kernel's count for the pod.
-
-The pooled address dials the pod's own loopback for every client, to the pooler's one port among others, and those closes are left as they are: Linux reuses a loopback port in TIME_WAIT after a
-second (`tcp_tw_reuse=2`, the default). Measured in a lab, 880 new pooled logins a second for 150 s had no error and no drift, with at most 4,102 sockets in TIME_WAIT toward the pooler.
-
-The gateway pods set no `net.ipv4.ip_local_port_range`. Route ports reach 32767, so a range must start at 32768, where the kernel's own starts: the most it could add is 32768 to 65535, a sixth
-more ports than the default, and a lower start would let an outbound dial take a route's port.
 
 ## Install on a real cluster
 

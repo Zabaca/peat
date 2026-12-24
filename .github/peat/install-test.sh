@@ -287,6 +287,9 @@ k patch platform peat --type json -p '[{"op":"remove","path":"/spec/gateways/all
 t0=$(date +%s); until [ "$(door_from)" = '["pods","0.0.0.0/0"]' ]; do [ "$(since "$t0")" -lt 60 ] || fail "the front door did not open to all again: $(door_from)"; sleep 2; done
 echo "  $api_pieces reach the API server at $api_ip:$api_port only, the kubelet port at $node_ip only; peat-system closed; the front door narrowed by allowFrom and open again"
 
+# each gateway reads its share of the places for a compute's closing connections from a file the operator keeps (gateways.count is 1: 10)
+share=$(k -n peat-gateway exec deploy/peat-gateway -- cat /etc/peat-gateway/compute-close-limit) && [ "$share" = 10 ] || fail "a gateway is not told its share of a compute's closing connections: ${share:-nothing}"
+
 echo "== steady: the operator writes nothing to a settled platform"
 # the spec of every object it made (a generation where the kind has one, else the resourceVersion), read twice, three passes apart
 sel='app.kubernetes.io/managed-by=peat-operator'
