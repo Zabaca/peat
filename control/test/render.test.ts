@@ -333,6 +333,19 @@ describe('the ways out to the cluster itself, and the front door\'s way in', () 
     expect(Object.keys(held.stringData)).toEqual(['tls.crt'])
     expect(at(issuer, {}).some((m) => m.metadata.name === 'peat-issuer-ca')).toBe(false)
   })
+  test('the gateways share about 20 places for a compute\'s closing connections, 10 at most each and 1 at least, in a file that changes without their restarting', () => {
+    const counted = (count: number) => at({ gateways: { count } }, {})
+    const share = (count: number) => Number(named(counted(count), 'ConfigMap', 'peat-gateway-share').data['compute-close-limit'])
+    expect([1, 2, 3, 4, 6, 10, 11, 16].map(share)).toEqual([10, 10, 6, 5, 3, 2, 1, 1])
+    for (let n = 1; n <= 16; n++) expect(n * share(n)).toBeLessThanOrEqual(20)
+    const pod = (count: number) => named(counted(count), 'Deployment', 'peat-gateway').spec.template.spec
+    // the pod is the same at every count, so that a change of it restarts nothing
+    for (const n of [1, 3, 16]) expect(pod(n)).toEqual(pod(2))
+    expect(pod(2).volumes).toContainEqual({ name: 'share', configMap: { name: 'peat-gateway-share', optional: true } })
+    expect(pod(2).containers[0].volumeMounts).toContainEqual({ name: 'share', mountPath: '/etc/peat-gateway', readOnly: true })
+    expect(named(counted(2), 'ConfigMap', 'peat-gateway-share').metadata.namespace).toBe('peat-gateway')
+  })
+
   test('the pooled address: the gateway is told its pooler\'s settings, and the control layer may reach a gateway\'s pooler (the one port) to hold a database around a rollover', () => {
     const env = (ms: Manifest[]) => Object.fromEntries(named(ms, 'Deployment', 'peat-gateway').spec.template.spec.containers[0].env.map((e: any) => [e.name, e.value]))
     expect(env(at({}, {}))).toMatchObject({ POOLER_ENABLED: 'true', POOLER_POOL_SIZE: '20', POOLER_MAX_CLIENTS: '10000', POOLER_HANDSHAKE_S: '15' })

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { gatewaySettings } from '../src/gateway/settings'
+import { closeLimitIn, gatewaySettings } from '../src/gateway/settings'
 import { ROUTE_PORTS } from '../src/route-ports'
 import { type ClusterRow, classify, fenceOf, kubeApi, readStartup } from '../src/gateway/gateway'
 import { cleanup, PG_ROUTE_ANNOTATION, SLEEP_ENABLED_ANNOTATION, SLEEP_IDLE_MINUTES_ANNOTATION, HIBERNATION_ANNOTATION, FENCED_INSTANCES_ANNOTATION, FENCE_ALL, GATEWAY_IDLE_SINCE_ANNOTATION, SUSPENDED_BY_ANNOTATION, names, sleep, freePort, route, awake, asleep, cleanups, setup, DB } from './gateway-harness'
@@ -304,6 +304,17 @@ describe('the program on its own, and the platform pod that runs it', () => {
     socket.destroy()
     expect(answer).toBe('S')
   }, 20_000)
+})
+
+describe('this gateway\'s share of the places for closing connections', () => {
+  test('read from the operator\'s file; none where there is no file or no number in it, and the gateway keeps its own 10', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'share-')), 'compute-close-limit')
+    expect(closeLimitIn(file)).toBeUndefined()
+    for (const [text, limit] of [['3', 3], ['2\n', 2], ['', undefined], ['0', undefined], ['-1', undefined], ['2.5', undefined], ['many', undefined]] as const) {
+      writeFileSync(file, text)
+      expect(closeLimitIn(file)).toBe(limit)
+    }
+  })
 })
 
 describe('the metrics page and the probes', () => {

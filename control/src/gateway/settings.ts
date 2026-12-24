@@ -1,7 +1,8 @@
 // What a platform gateway pod reads from its environment (the operator sets it; every value unset is the default below): the names the
 // gateway program shares with the control layer, the control layer's address, its own ports and the idle time. Read once at start by
 // main.ts; kept apart from it so that a test can read the settings without starting a gateway.
-import { GROUP, controlUrl, fromEnv } from '../names'
+import { readFileSync } from 'node:fs'
+import { CLOSE_LIMIT_KEY, CLOSE_LIMIT_MOUNT, GROUP, controlUrl, fromEnv } from '../names'
 import { ROUTE_PORTS } from '../route-ports'
 import type { Names } from './gateway'
 
@@ -43,6 +44,19 @@ const port = (env: Record<string, string | undefined>, name: string, fallback: n
   const v = env[name] === undefined || env[name] === '' ? fallback : Number(env[name])
   if (!Number.isInteger(v) || v < 1 || v > 65535) throw new Error(`${name}: ${JSON.stringify(env[name])} is not a port`)
   return v
+}
+
+/**
+ * This gateway's `computeCloseLimit`, as the operator's file says it. Undefined, which leaves the gateway its own, where there is no file (an operator of an earlier release) or no whole number of 1
+ * or more in it. Read again while the gateway runs: the file changes when gateways.count does.
+ */
+export function closeLimitIn(file: string = `${CLOSE_LIMIT_MOUNT}/${CLOSE_LIMIT_KEY}`): number | undefined {
+  try {
+    const n = Number(readFileSync(file, 'utf8').trim())
+    return Number.isInteger(n) && n >= 1 ? n : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** The settings of a gateway pod. A value that is set and wrong is refused, never guessed at. */

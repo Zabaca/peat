@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { createGateway } from './gateway'
 import { neonApi } from './neon-api'
 import { startFront } from './front'
-import { gatewaySettings } from './settings'
+import { closeLimitIn, gatewaySettings } from './settings'
 import { DEFAULT_POOLER, Pooler, clientsThatFit, podPoolerIo } from './pgbouncer'
 import { POOL_KEY_HEADER } from '../pooling'
 
@@ -42,6 +42,9 @@ const readAddrs = async () => {
 }
 await readAddrs()
 setInterval(() => void readAddrs(), 1000)
+// this gateway's share of the places for a compute's closing connections: the operator writes the file anew when gateways.count changes and the kubelet brings it here within a minute or two, with no restart
+let closeLimit = closeLimitIn()
+setInterval(() => { closeLimit = closeLimitIn() }, 10_000).unref()
 const gateway = createGateway({
   api: neonApi(allowSleep, CONTROL),
   names: s.names,
@@ -57,6 +60,7 @@ const gateway = createGateway({
   wakeRetryMs: 250,
   keepAliveMs: 30_000,
   stallMs: 300_000,
+  computeCloseLimit: () => closeLimit,
 })
 gateway.start()
 // The pooler (pgbouncer.ts): one PgBouncer beside the front door, for the pooled names. It is off when POOLER_ENABLED is `false` (the Platform's `gateways.pooler.enabled`).
