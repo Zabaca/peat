@@ -1764,8 +1764,8 @@ export function createGateway(opts: Options) {
    * Prometheus text exposition. Every series of a route is there from the moment the route is, at zero, so that a selector matches before the fault does. A database whose
    * route is gone and whose sessions have ended is left out.
    *
-   * Made a piece at a time, as the scraper takes it: a route is about 5 KB of it, so the page of 17,758 is 87 MiB, and building it whole (and the list of its lines before that) took a gateway
-   * past its memory limit at every scrape. A database's lines of one family are never split between two pieces.
+   * Made a piece at a time: a route is about 5 KB of it, so the page of 17,758 is 87 MiB, and building it as one string (and the list of its lines before that) took a gateway past its memory
+   * limit at every scrape. A database's lines of one family are never split between two pieces.
    */
   function* exposition(): Generator<string> {
     const live = new Set([...routes.values()].map((r) => r.database))
@@ -1831,12 +1831,16 @@ export function createGateway(opts: Options) {
   }
   /** The whole page at once: for a test. */
   const metrics = (): string => [...exposition()].join('')
-  /** The page as a body that is made as it is read. */
+  /**
+   * The page as a body made a piece at a time, a turn of the event loop between two. Without the turn the runtime takes every piece at once, and goes on making them for a scraper that has
+   * left; with it the making stops there. A scraper that only reads slowly does not hold the making back (the runtime keeps what is not sent yet), so such a scrape costs the whole page.
+   */
   const metricsBody = (): ReadableStream<Uint8Array> => {
     const pieces = exposition()
     const encoder = new TextEncoder()
     return new ReadableStream({
-      pull(controller) {
+      async pull(controller) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
         const next = pieces.next()
         if (next.done) controller.close()
         else controller.enqueue(encoder.encode(next.value))
