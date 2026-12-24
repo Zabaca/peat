@@ -566,6 +566,13 @@ Platform's own status is only in the operator's log. What is done on the side is
 events, why a piece's pods are not ready, the move grants taken back by a pass that stops early, the budgets lifted for an absent control
 layer.
 
+## A copy the API server will not take
+
+A copy published into a database's namespace that is refused for what it is (a webhook's denial, an invalid object, one too large: a 400, a 413, a 422, or the API server's words for too large) does not end the pass. The
+status names the first three and counts the rest, the Platform reads Installing, and a database is not told of a login or a certificate that is not there. A certificate copy already there with the platform's certificate still
+counts: only its update was refused. Any other failure of those writes ends the pass, as on every other object. Before anything is made, the record's entries for copies that went with their databases are dropped in one write:
+a record grown too large takes no new entry, and this makes room.
+
 ## Databases
 
 A database is a Database object, in any namespace; its name is unique across the platform. The control layer makes the storage behind
@@ -713,6 +720,9 @@ Every database, replica and branch has a port of its own behind the front door, 
 that the control layer, the gateways and the operator share (`src/route-ports.ts`). It ends below 32768, where the kernel's ephemeral range starts in a pod, so an outbound dial can never hold a
 route's port: a change that widens the gateway pods' `ip_local_port_range` downward breaks that. A new one is the first free, so a port above 19998 is handed out only when every one below it is taken.
 `peat status`, `.status.routePorts` of the Platform and the metrics `peat_control_route_ports_used` and `peat_control_route_ports_total` say how many are taken.
+
+**The ports are not the number of databases a platform takes.** It is supported with up to 5,000 databases, replicas and branches ([how many databases](../guide/monitoring.md#how-many-databases)): the operator's own objects grow with each and the API
+server refuses them long before the ports run out. `peat status` and an alert warn from 4,000 ports taken (`DATABASES_WARNED` in `src/route-ports.ts`).
 
 A gateway is ready once it has tried to listen on every route of a list it read (`/health?ready=1` on its metrics port, the readiness probe; the liveness probe asks `/health`, which does not
 wait), so that a rolling upgrade keeps the other one until then. A route it cannot listen on does not hold it back, and with no list to read it is ready after two minutes.

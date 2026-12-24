@@ -31,7 +31,7 @@ import { API_VERSION } from '../api/v1alpha1'
 import { DB_NAME } from '../databases'
 import { UNLOGGED_WORD } from '../rollover'
 import { fromKubeconfig, ok, type Kube } from '../kube'
-import { ROUTE_PORTS_LOW } from '../route-ports'
+import { DATABASES_SHOULD_WORK, DATABASES_SUPPORTED, DATABASES_WARNED, ROUTE_PORTS_LOW } from '../route-ports'
 
 export interface Out { line(s: string): void }
 export class Refused extends Error {}
@@ -391,9 +391,15 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
           const s = p.status ?? {}
           out.line(`${p.metadata.name}: ${s.phase ?? 'not read yet'}, release ${p.spec?.release}${s.release && s.release !== p.spec?.release ? ` (running ${s.release})` : ''}; survives ${s.survives ?? '?'}`)
           if (s.message) out.line(`  ${s.message}`)
-          // every database, replica and branch takes a gateway port of its own, and with none left none can be made: said before that
+          // every database, replica and branch takes a gateway port of its own: said long before there are too many for the platform, and before there is no port left
           const ports = s.routePorts as { used: number; total: number } | undefined
-          if (ports) out.line(`  gateway ports: ${ports.used} of ${ports.total} taken${ports.used >= ports.total * ROUTE_PORTS_LOW ? ` (running out: ${ports.total - ports.used} left, and with none no database can be made; delete what is not used)` : ''}`)
+          if (ports) {
+            out.line(`  gateway ports: ${ports.used} of ${ports.total} taken (one for each database, replica and branch; a platform is supported with ${DATABASES_SUPPORTED} of them)`)
+            if (ports.used > DATABASES_SHOULD_WORK) out.line(`  more than ${DATABASES_SHOULD_WORK}: the operator can stop at this size; delete what is not used`)
+            else if (ports.used > DATABASES_SUPPORTED) out.line(`  more than a platform is supported with: see guide/monitoring.md, "How many databases"`)
+            else if (ports.used >= DATABASES_WARNED) out.line(`  near what a platform is supported with`)
+            if (ports.used >= ports.total * ROUTE_PORTS_LOW) out.line(`  the ports are running out: ${ports.total - ports.used} left, and with none no database can be made`)
+          }
           // a status the operator no longer writes is the last it wrote: a pass that ends moves this time within a minute
           const quiet = Date.now() - Date.parse(String(s.checkedAt ?? ''))
           if (Number.isFinite(quiet) && quiet > STALE_STATUS_MS) out.line(`  last checked ${s.checkedAt} (${Math.round(quiet / 60_000)} min ago): no pass of the operator has ended since: it is not running, cannot reach the cluster, or its passes keep failing (its log says which), so what is said here is what it last wrote`)
