@@ -124,6 +124,14 @@ describe('making', () => {
     expect(await claimPort(deps, 'orders-dev', hex('c'), 15010, new Set([15010]))).toBe(15012)
     expect(cm('port-15011').data).toEqual({ owner: 'orders', timeline: hex('b') })
   })
+  test('a claimed port is passed over without a create: thousands of claims cost one create, not one each', async () => {
+    for (let p = 15010; p < 15060; p++) await claimPort(deps, `db${p}`, hex('b'), p, new Set())
+    let creates = 0
+    const kube = deps.kube
+    const counting = { ...deps, kube: (async (method: string, ...rest: any[]) => { if (method === 'POST') creates++; return (kube as any)(method, ...rest) }) as Deps['kube'] }
+    expect(await claimPort(counting, 'new', hex('c'), 15010, new Set())).toBe(15060)
+    expect(creates).toBe(1)
+  })
   test('the ports go on past 19998 to the last of the range, and a full range is said with its bounds', async () => {
     // every port below `end` is a database's already
     const taken = (end: number) => new Set(Array.from({ length: end - ROUTE_PORTS.first }, (_, i) => ROUTE_PORTS.first + i))

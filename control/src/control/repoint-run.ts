@@ -22,7 +22,8 @@ import { claimPort, type Db, DB_API, dbObjectPath, Fenced, hold, readFence, read
 import { COPYING, deleteAfter, FINALIZER, PRESERVED, repointPending } from '../databases'
 import { GROUP } from '../names'
 import { rolloverActive } from '../rollover'
-import { NS, PORT_BASE } from './config'
+import { NS } from './config'
+import { ROUTE_PORTS } from '../route-ports'
 import { hex32, kube, ok, storcon } from './cluster'
 import { createBranchTimeline, DELETE_HOLD, Refused, StillCreating, StorageBusy, usedPorts } from './calls'
 import { depPath, storedTimeline } from './compute'
@@ -172,7 +173,7 @@ async function keepAsBranch(ns: string, name: string, old: Db, copy: string): Pr
   if (record && record.timeline !== old.timeline) throw new NameTaken(`${copy} is the name of another database's record`)
   const made = await kube('POST', `${DB_API}/namespaces/${ns}/databases`, { apiVersion: `${GROUP}/v1alpha1`, kind: 'Database', metadata: { name: copy, namespace: ns, finalizers: [FINALIZER], annotations: { [COPYING]: 'true', [PRESERVED]: name } }, spec: { pgVersion: old.pg, parent: name } })
   if (made.status !== 409) ok(made, `keep what ${name} replaced as ${copy}`)
-  const kept: Db = { name: copy, namespace: ns, tenant: old.tenant, timeline: old.timeline, parent: old.root ? old.name : old.parent, from: name, root: false, mode: 'primary', port: await claimPort(RECORDS, copy, old.timeline, PORT_BASE, await usedPorts()), created: old.created, pg: old.pg, closed: false }
+  const kept: Db = { name: copy, namespace: ns, tenant: old.tenant, timeline: old.timeline, parent: old.root ? old.name : old.parent, from: name, root: false, mode: 'primary', port: await claimPort(RECORDS, copy, old.timeline, ROUTE_PORTS.first, await usedPorts()), created: old.created, pg: old.pg, closed: false }
   await saveDb(kept, { phase: 'Ready', awake: false, message: `what ${name} held before it was restored, asleep: it has no compute until a client connects; restore ${name} from it to go back, or delete it when it is not wanted` })
   ok(await kube('PATCH', dbObjectPath(ns, copy), { metadata: { annotations: { [COPYING]: null } } }, 'application/merge-patch+json'), `release ${copy}`)
   await applyNames(copy)

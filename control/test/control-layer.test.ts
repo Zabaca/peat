@@ -5832,7 +5832,7 @@ describe('the pooled address, on the control layer\'s side', () => {
   })
 })
 
-// ---- the cache's hot set across a sleep (src/lfc.ts, src/control/lfc.ts), over the same API server in memory; the calls to a pod's compute_ctl are replaced
+// ---- the gateway ports taken (control/gateway-view.ts), over the same API server in memory
 describe('the gateway ports taken, on /metrics', () => {
   test('the claims and the records, each port once, of the whole range', async () => {
     const { routePortUsage } = await import('../src/control/gateway-view')
@@ -5845,6 +5845,7 @@ describe('the gateway ports taken, on /metrics', () => {
   })
 })
 
+// ---- the cache's hot set across a sleep (src/lfc.ts, src/control/lfc.ts), over the same API server in memory; the calls to a pod's compute_ctl are replaced
 describe('the cache\'s hot set across a sleep', () => {
   let lfc: typeof import('../src/control/lfc')
   let compute: typeof import('../src/control/compute')

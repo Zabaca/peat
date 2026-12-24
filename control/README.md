@@ -754,6 +754,20 @@ The way on:
    from the store's last upload, the same name, address and login. Asked before three Active members answer, or while a lost member
    is not retired, it refuses and says what it waits for ("Waiting for: safekeeper 1, 2 do not answer and are not retired: ..."). Asked just after the retirements, while a retired member's pod is still being removed (a minute at most), or while the control layer is still making a missing member, the 409 carries `retryAfterS` (30) and says to ask again: that is a wait, not a refusal, and the drills ask again a bounded number of times (six) before they fail. A member that may still hold the timeline (not retired, silent) never carries one.
 
+### Gateway ports
+
+Every database, replica and branch has a port of its own behind the front door, from 15010 to 32767 (17,758 ports; a deleted database's stays taken while its data is held). The range is one setting
+that the control layer, the gateways and the operator share (`src/route-ports.ts`). It ends below 32768, where the kernel's ephemeral range starts in a pod, so an outbound dial can never hold a
+route's port: a change that widens the gateway pods' `ip_local_port_range` downward breaks that. A new one is the first free, so a port above 19998 is handed out only when every one below it is taken.
+`peat status`, `.status.routePorts` of the Platform and the metrics `peat_control_route_ports_used` and `peat_control_route_ports_total` say how many are taken.
+
+A gateway is ready once it has tried to listen on every route of a list it read (`/health?ready=1` on its metrics port, the readiness probe; the liveness probe asks `/health`, which does not
+wait), so that a rolling upgrade keeps the other one until then. A route it cannot listen on does not hold it back, and with no list to read it is ready after two minutes.
+
+A gateway of an earlier release listens only up to 19999. An upgrade restarts the gateways before the control layer, so none is handed a port its gateway refuses, but going back to such a release
+leaves the databases whose port is above 19999 unreachable until the platform is on the later release again. Only a platform that has ever had more than 4,989 ports taken at once has any
+([how to list them](../guide/upgrading.md#going-back-with-more-than-4989-ports-taken)).
+
 ### The warm rollover
 
 An awake compute is replaced without a cold start by `src/control/rollover.ts` (the loop; the decisions and shapes are in `src/rollover.ts`, with no cluster). The user's account
@@ -799,12 +813,6 @@ is `guide/rollover.md`; this is how it keeps one writer.
   that it can be granted (and, with update and patch, to make its [own budgets](#disruption-budgets)).
 - **The start path** reads where the tenant is attached from the pageservers (`observedNode`: every node the controller names, asked at once; the intended node's answer is the answer when it serves, so a secondary's machine that is off is not waited for, and the others are waited for only when it does not; a node counts as serving only when the pageserver says the tenant is
   Active and attached), not the storage controller's intent, which differs while a storage migration is in flight.
-- **Gateway ports** (`src/route-ports.ts`, the one setting the control layer, the gateways and the operator share): every database, replica and branch has a port of its own behind the front door, from 15010
-  to 32767 (17,758 ports; a deleted database's stays taken while its data is held). The range ends below 32768, where the kernel's ephemeral range starts in a pod, so an outbound dial can never hold a
-  route's port: a change that widens the gateway pods' `ip_local_port_range` downward breaks that. A new one is the first free, so a port above 19998 is handed out only when every one below it is taken.
-  A gateway of an earlier release listens only up to 19999: an upgrade restarts the gateways before the control layer, so none is handed a port its gateway refuses, but going back to such a release leaves
-  the databases whose port is above 19999 unreachable until the platform is on the later release again (only a platform with more than 4,989 ports taken has any). `.status.routePorts` of the Platform and
-  the metrics `peat_control_route_ports_used` and `peat_control_route_ports_total` say how many are taken.
 - **Drills** may inject a fault into a rollover of their own database: the control layer's own environment variable `ROLLOVER_DRILL_FAULT` (`<database>=<fault>`, set on its Deployment by the drills'
   guard and put back by its undo log; `standby-stuck`, `promote`, `crash-preparing`, `crash-after-terminate`), honoured only for a database named `drill*`. Nothing in a Database object turns a fault on.
 

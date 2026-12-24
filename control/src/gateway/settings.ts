@@ -64,7 +64,7 @@ export function gatewaySettings(env: Record<string, string | undefined> = proces
       idleSinceAnnotation: ANNOTATIONS.idleSince,
       suspendedByAnnotation: ANNOTATIONS.suspendedBy,
       // the control layer gives each database a port of its own in this range (inside the pod, behind the front door)
-      portRanges: [{ from: ROUTE_PORTS.accepted, to: ROUTE_PORTS.last }],
+      portRanges: [{ from: ROUTE_PORTS.listenFrom, to: ROUTE_PORTS.last }],
       // no platform database has backup schedules for the gateway to keep: an empty range, so no route is a permanent database's
       permanentPorts: { from: 0, to: -1 },
     },

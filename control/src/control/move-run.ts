@@ -8,7 +8,8 @@ import { randomBytes } from 'node:crypto'
 import { durationMs } from '../api/schema'
 import { COPYING, DELETE_AFTER, FINALIZER, READY_ASLEEP } from '../databases'
 import { GROUP } from '../names'
-import { CNS, COMPUTE_IMAGES, DB_NS, NS, PORT_BASE } from './config'
+import { CNS, COMPUTE_IMAGES, DB_NS, NS } from './config'
+import { ROUTE_PORTS } from '../route-ports'
 import { API, apply, del, hex32, kube, ok, SA, storcon } from './cluster'
 import { dbObjects, getDb, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
 import { depPath, livePod, podReady, scram } from './compute'
@@ -249,7 +250,7 @@ async function finishSwitch(ns: string, name: string): Promise<void> {
     await stopCompute(name, true)
     await stopCompute(mv.target!, true)
     const old = mv.oldDatabase!
-    const oldRec: Db = { name: old, namespace: ns, tenant: d.tenant, timeline: d.timeline, parent: d.root ? d.name : d.parent, from: name, root: false, mode: 'primary', port: await claimPort(RECORDS, old, d.timeline, PORT_BASE, await usedPorts()), created: d.created, pg: d.pg, closed: false }
+    const oldRec: Db = { name: old, namespace: ns, tenant: d.tenant, timeline: d.timeline, parent: d.root ? d.name : d.parent, from: name, root: false, mode: 'primary', port: await claimPort(RECORDS, old, d.timeline, ROUTE_PORTS.first, await usedPorts()), created: d.created, pg: d.pg, closed: false }
     // the old copy's object first, marked as being copied so the loop leaves it alone until its record is written, with its delete time
     await makeCopyObject(ns, old, name, d.pg, new Date(Date.now() + durationMs(String(o.spec?.keepOldFor ?? '30d'))).toISOString())
     await saveDb(oldRec, { phase: 'Ready', message: `the copy of ${name} on Postgres ${d.pg} its move left, asleep: deleted after keepOldFor` })
@@ -339,7 +340,7 @@ async function finishMoveBack(ns: string, name: string): Promise<void> {
       } else if (step === 'keep-newer') {
         // the version being left, kept as a database of its own, as the move kept the old one (its object first, marked as being copied)
         await makeCopyObject(ns, newer, name, mv.to!, mv.deleteNewerAfter)
-        const newerRec: Db = { name: newer, namespace: ns, tenant: d.tenant, timeline: mv.newerTimeline!, parent: d.root ? d.name : d.parent, from: name, root: false, mode: 'primary', port: await claimPort(RECORDS, newer, mv.newerTimeline!, PORT_BASE, await usedPorts()), created: new Date().toISOString(), pg: mv.to!, closed: false }
+        const newerRec: Db = { name: newer, namespace: ns, tenant: d.tenant, timeline: mv.newerTimeline!, parent: d.root ? d.name : d.parent, from: name, root: false, mode: 'primary', port: await claimPort(RECORDS, newer, mv.newerTimeline!, ROUTE_PORTS.first, await usedPorts()), created: new Date().toISOString(), pg: mv.to!, closed: false }
         await saveDb(newerRec, { phase: 'Ready', message: `what ${name} held on Postgres ${mv.to} when it went back to ${mv.from}, asleep: deleted after keepOldFor` })
         ok(await kube('PATCH', dbObjectPath(ns, newer), { metadata: { annotations: { [COPYING]: null } } }, 'application/merge-patch+json'), `release ${newer}`)
         await applyNames(newer)

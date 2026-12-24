@@ -25,8 +25,7 @@ import { BUDGET_LABEL, platformStop, rolloverExecPods } from '../rollover'
 import { quantityBytes } from '../usage'
 import { durationMs } from '../api/schema'
 import { mayBePooled, poolerOffered, pooledName } from '../pooling'
-import { PORT_LABEL } from '../records'
-import { ROUTE_PORT_COUNT, routePortsUsed } from '../route-ports'
+import { ROUTE_PORT_COUNT, portClaimsPath, routePortsUsed } from '../route-ports'
 
 export const FIELD_MANAGER = OPERATOR
 /** How often the status's `checkedAt` moves while nothing else changes. */
@@ -913,7 +912,7 @@ async function pass(k: Kube, deps: Deps, onFailure: (say: (why: string) => Promi
   }
 
   // how many of the gateway ports are taken, said before a make finds none left; a list that fails leaves the last reading
-  const claims = await k.request('GET', `/api/v1/namespaces/${r.names.namespace}/configmaps?labelSelector=${PORT_LABEL}%3Dtrue`)
+  const claims = await k.request('GET', portClaimsPath(r.names.namespace))
   passedOver('count the gateway ports taken', claims)
   const routePorts = claims.status === 200 ? { used: routePortsUsed(claims.json.items as any[], pub.dbs.map((d) => Number(d.status?.record?.port ?? 0))), total: ROUTE_PORT_COUNT } : undefined
   const ps = await pieces(k, r, rendered)

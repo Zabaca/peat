@@ -621,6 +621,8 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
   const n = r.names
   const labels = { app: 'peat-gateway' }
   const probe = { httpGet: { path: '/health', port: PORTS.gatewayMetrics }, periodSeconds: 3 }
+  // ready only once it listens on its routes (gateway.ts `handle`): liveness does not wait, and is not restarted for waiting
+  const readiness = { ...probe, httpGet: { ...probe.httpGet, path: '/health?ready=1' } }
   const svc = r.spec.gateways.service
   return [
     { apiVersion: 'v1', kind: 'Service', metadata: { ...meta(r, 'pg-front', n.gatewayNamespace), ...(svc.annotations ? { annotations: svc.annotations } : {}) }, spec: { type: svc.type, selector: labels, ports: [{ name: 'pg', port: PORTS.gatewayPg, targetPort: PORTS.gatewayPg }] } },
@@ -639,7 +641,7 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
               { name: 'POOLER_ENABLED', value: String(poolerOffered(r.spec)) }, { name: 'POOLER_POOL_SIZE', value: String(r.spec.gateways.pooler.poolSize) }, { name: 'POOLER_MAX_CLIENTS', value: String(r.spec.gateways.pooler.maxClients) }, { name: 'POOLER_HANDSHAKE_S', value: String(r.spec.gateways.pooler.handshakeSeconds) }],
             ports: [{ name: 'pg', containerPort: PORTS.gatewayPg }, { name: 'metrics', containerPort: PORTS.gatewayMetrics }],
             resources: { requests: { cpu: '20m', memory: r.spec.gateways.memory.request }, limits: { memory: r.spec.gateways.memory.limit } },
-            securityContext: RESTRICTED_CONTAINER, readinessProbe: probe, livenessProbe: { ...probe, failureThreshold: 10 },
+            securityContext: RESTRICTED_CONTAINER, readinessProbe: readiness, livenessProbe: { ...probe, failureThreshold: 10 },
             volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }],
           }],
           volumes: [{ name: 'tmp', emptyDir: { sizeLimit: '16Mi' } }],

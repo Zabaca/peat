@@ -418,6 +418,16 @@ describe('reading', () => {
     expect(await peat('retry')).toBe(0)
     expect(k.get(DB, 'platforms', null, 'peat').spec.requests.retry).toBe('2026-12-01T12:00:00.000Z')
   })
+  test('status says how many gateway ports are taken, and that they are running out from 4 in 5', async () => {
+    const platform = (used: number) => ({ apiVersion: DB, kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-2026-12-15' }, status: { phase: 'Ready', release: 'release-2026-12-15', routePorts: { used, total: 17758 } } })
+    k.put(platform(14206))
+    expect(await peat('status')).toBe(0)
+    expect(lines).toContain('  gateway ports: 14206 of 17758 taken')
+    lines = []
+    k.put(platform(14207))
+    expect(await peat('status')).toBe(0)
+    expect(lines.join('\n')).toContain('  gateway ports: 14207 of 17758 taken (running out: 3551 left, and with none no database can be made')
+  })
   test('status says so when the operator has not checked for minutes: a Ready that is old is the last it saw', async () => {
     const platform = (checkedAt: string) => ({ apiVersion: DB, kind: 'Platform', metadata: { name: 'peat' }, spec: { release: 'release-2026-12-15' }, status: { phase: 'Ready', release: 'release-2026-12-15', survives: "one machine's loss", message: 'every piece is ready', checkedAt } })
     k.put(platform(new Date(Date.now() - 20_000).toISOString()))
