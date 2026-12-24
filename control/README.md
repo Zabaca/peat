@@ -809,6 +809,20 @@ document written again within about ten seconds of a change (and every ten minut
   `pooler-login` master secret (made anew; the pooled lookups are made again by the control layer), the platform's keys and CA, and anything in the storage controller (its records
   have their own copy: [the storage controller's records](../storage_controller/kubernetes/README.md#the-copy-in-the-bucket)).
 
+### Who closes a connection first
+
+The end of a TCP connection that sends the first FIN can keep it in TIME_WAIT for a minute. Toward a compute that end must not be the gateway: it would hold one of the gateway's local ports to that
+one address, and a few hundred new connections a second would run them out. So when a caller goes, the gateway gives the compute 100 ms to close by itself (`computeCloseMs`), as Postgres does once
+it has read Terminate, and ends it after that. A caller that vanishes with no Terminate is never closed over, and its backend holds a connection slot until the gateway ends it, so each gateway gives
+the time to at most 10 of one compute's connections at once (`computeCloseLimit`) and ends the rest at once. Without that limit a pool of callers killed together, then made again, was refused for
+lack of slots. The pooler's own connections to a compute go through the same code and share the limit. `pg_gateway_tcp_time_wait` on a gateway's metrics page is the kernel's count for the pod.
+
+The pooled address dials the pod's own loopback for every client, to the pooler's one port among others, and those closes are left as they are: Linux reuses a loopback port in TIME_WAIT after a
+second (`tcp_tw_reuse=2`, the default). Measured in a lab, 880 new pooled logins a second for 150 s had no error and no drift, with at most 4,102 sockets in TIME_WAIT toward the pooler.
+
+The gateway pods set no `net.ipv4.ip_local_port_range`. Route ports reach 32767, so a range must start at 32768, where the kernel's own starts: the most it could add is 32768 to 65535, a sixth
+more ports than the default, and a lower start would let an outbound dial take a route's port.
+
 ## Install on a real cluster
 
 To try Peat on a laptop first, run `examples/try-it.sh` (about two minutes; the root README says what it needs). The same install as a step-by-step guide is [the guide](../guide/install.md); this section is the reference. For a real cluster:

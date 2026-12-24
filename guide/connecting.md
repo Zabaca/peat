@@ -123,7 +123,7 @@ A gateway may ask the control layer to ready any database for pooling (`POST /po
 
 A database nobody has used for a while is asleep, and a connection wakes it. That first connection waits while the compute starts,
 usually a few seconds, so give clients a connect timeout of a minute and let them retry once. [Sleep and wake](sleep-and-wake.md)
-says more.
+says more. pgjdbc gives up after about 10 seconds (`SSL error: Read timed out`) unless `connectTimeout=60` is set.
 
 ## Your own certificates
 

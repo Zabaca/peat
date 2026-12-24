@@ -198,9 +198,17 @@ export interface Options {
    * How long a database is given to close first once its caller has gone, before the gateway ends its side (default 100 ms; never past `closeGraceMs`). The end of a TCP connection that sends
    * the first FIN can keep it in TIME_WAIT for a minute, and on the gateway's side that holds one of its local ports toward that database. A server that was sent Terminate closes by itself
    * within milliseconds, so the close is its own. **Keep it short:** a database whose caller was killed, with no Terminate, hears of it only after this long, and its backend holds a
-   * connection slot until then (at 1 s, a few hundred such callers a second filled a compute's 100 slots).
+   * connection slot until then (at 1 s, a few hundred such callers a second filled a compute's 100 slots). Short is not enough on its own: see `computeCloseLimit`.
    */
   computeCloseMs?: number
+  /**
+   * How many of one compute's connections are given `computeCloseMs` at once (default 10): while that many wait, the next whose caller goes is ended at once. A caller that vanishes with no
+   * Terminate leaves a backend that is never closed over, and callers that vanish together (a client's pool killed, then made again) held up to 100 ms of them: a compute with 100 slots refused
+   * the new ones. A connection that closes, or whose time is up, frees its place. Each gateway counts its own.
+   */
+  computeCloseLimit?: number
+  /** Reads `/proc/net/sockstat`, for the count of TIME_WAIT sockets on the metrics page (default: the file; where it cannot be read, the series is left out). */
+  readSockstat?: () => string
   /**
    * How long bytes waiting to be written **to the client** may go with none accepted, before the pair is ended (default 300 s). A client that drops off the network in the middle of a large
    * read is not found by keepalive (Linux sends no probe while data is queued) but only by TCP's retransmission limit, about 15 minutes, and the database is held awake that long. A
@@ -260,6 +268,8 @@ const ANSWER_MS = 125_000
 const CLOSE_GRACE_MS = 5_000
 /** How long a database whose caller has gone is given to close its connection first (`computeCloseMs`). */
 const COMPUTE_CLOSE_MS = 100
+/** How many of one compute's connections are given that time at once (`computeCloseLimit`): a tenth of the fewest slots a compute is started with. */
+const COMPUTE_CLOSE_LIMIT = 10
 /**
  * How long a connection is idle before the kernel starts asking its peer whether it is there (TCP keepalive). A peer that vanishes without a word (a deleted pod sends no FIN and no
  * reset, and a connection the node forgot is answered by nothing) leaves a socket nobody reads or writes, which never learns of it; the probes do, and Bun then reports an error and
@@ -566,6 +576,10 @@ export function createGateway(opts: Options) {
   const unreadGraceMs = opts.unreadGraceMs ?? 120_000
   const closeGraceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS
   const computeCloseMs = Math.min(opts.computeCloseMs ?? COMPUTE_CLOSE_MS, closeGraceMs)
+  const computeCloseLimit = opts.computeCloseLimit ?? COMPUTE_CLOSE_LIMIT
+  const readSockstat = opts.readSockstat ?? (() => readFileSync('/proc/net/sockstat', 'utf8'))
+  /** How many connections to each compute (a database at one address: a rollover's new compute has places of its own) have lost their caller and are being given `computeCloseMs`. */
+  const closing = new Map<string, number>()
   const answerMs = opts.answerMs ?? ANSWER_MS
   const keepAliveMs = opts.keepAliveMs ?? KEEPALIVE_MS
   const stallMs = opts.stallMs ?? STALL_MS
@@ -1487,6 +1501,8 @@ export function createGateway(opts: Options) {
   function splice(database: Database, client: Socket, upstream: Socket, pending: Buffer[], gate: Gate, hello?: Hello) {
     const s = seriesOf(database)
     s.sessions += 1
+    // the compute this connection is to, for the count of those waiting to close (read while it is connected)
+    const compute = `${database} ${upstream.remoteAddress}:${upstream.remotePort}`
     // a session is use: the idle time starts again when the last one ends (below), and does not run while one is open
     watchOf(database).lastActive = now()
     sockets.add(upstream)
@@ -1545,14 +1561,24 @@ export function createGateway(opts: Options) {
     client.on('drain', () => upstream.resume())
     upstream.on('drain', () => client.resume())
     // A side that goes lets the other finish what it was sent, then ends it; whatever has not closed after a few seconds is cut, both sides, however each is paused.
-    // When it is the caller that goes, the database is not ended at once: it is given `computeCloseMs` to close first, so that the TIME_WAIT is its own and not the gateway's (see that option).
+    // When it is the caller that goes, the database is not ended at once: it is given `computeCloseMs` to close first, so that the TIME_WAIT is its own and not the gateway's (see that option),
+    // unless `computeCloseLimit` of its compute's connections are already waiting so.
     // What the caller sent is already on its way to it. A database that has not yet answered the SSLRequest has nothing from the caller to close over, and is ended at once.
     // "Goes" is an end, an error or a close, not the close alone: under Bun a socket whose buffered writes cannot be sent (its peer has gone, or reset it, while the
     // other side's read filled that buffer) reports `end` and never `close`, so a pair that waited for `close` stayed open for good, and the database kept its backend and its
     // session count.
     const sides = [client, upstream]
     let cut: ReturnType<typeof setTimeout> | undefined
+    // set while this connection holds one of its compute's places
     let wait: ReturnType<typeof setTimeout> | undefined
+    const unwait = () => {
+      if (!wait) return
+      clearTimeout(wait)
+      wait = undefined
+      const left = closing.get(compute)! - 1
+      if (left) closing.set(compute, left)
+      else closing.delete(compute)
+    }
     let released = false
     let watch: ReturnType<typeof setInterval> | undefined
     // the session is counted while its caller has it
@@ -1567,7 +1593,7 @@ export function createGateway(opts: Options) {
       if (released) return
       released = true
       clearTimeout(cut)
-      clearTimeout(wait)
+      unwait()
       clearTimeout(answerTimer)
       clearInterval(watch)
       uncount()
@@ -1575,7 +1601,7 @@ export function createGateway(opts: Options) {
       sockets.delete(client)
     }
     const endDatabase = () => {
-      clearTimeout(wait)
+      unwait()
       if (!upstream.destroyed && !upstream.writableEnded) upstream.end()
     }
     /** `gone` is the side that went; none, when it is the gateway that ends the pair. */
@@ -1583,12 +1609,16 @@ export function createGateway(opts: Options) {
       if (cut) return
       if (!client.destroyed) client.end()
       if (gone === client && answered && !upstream.destroyed) {
-        wait = setTimeout(endDatabase, computeCloseMs)
-        wait.unref()
         // it may have been paused for the caller that has gone
         upstream.resume()
-        // the caller's session is over now, though the connection to the database is not yet
+        // the caller's session is over now, though the connection to the database may not be yet
         uncount()
+        const waiting = closing.get(compute) ?? 0
+        if (waiting < computeCloseLimit) {
+          closing.set(compute, waiting + 1)
+          wait = setTimeout(endDatabase, computeCloseMs)
+          wait.unref()
+        } else endDatabase()
       } else endDatabase()
       cut = setTimeout(() => {
         for (const side of sides) side.destroy()
@@ -1719,6 +1749,16 @@ export function createGateway(opts: Options) {
 
   // ── metrics ──────────────────────────────────────────────────────────────────
 
+  /** The kernel's own count (the `tw` of the TCP line), so that reading it costs the same however many there are; undefined where there is none to read. */
+  function timeWaitSockets(): number | undefined {
+    try {
+      const found = /^TCP:.* tw (\d+)/m.exec(readSockstat())
+      return found ? Number(found[1]) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   /**
    * Prometheus text exposition. Every series of a route is there from the moment the route is, at zero, so that a selector matches before the fault does. A database whose
    * route is gone and whose sessions have ended is left out.
@@ -1782,6 +1822,10 @@ export function createGateway(opts: Options) {
         `pg_gateway_wake_seconds_count{database="${d}",stage="${stage}"} ${s.count[stage]}`,
       ]),
     )
+    const timeWaits = timeWaitSockets()
+    if (timeWaits !== undefined) {
+      piece += `# HELP pg_gateway_tcp_time_wait TCP connections in TIME_WAIT in this gateway pod, all of them: one the gateway closed first toward a compute holds a port toward it for a minute; those of the pooled address, on the pod\'s loopback, are reused by the kernel and do no harm\n# TYPE pg_gateway_tcp_time_wait gauge\npg_gateway_tcp_time_wait ${timeWaits}\n`
+    }
     yield `${piece}# HELP pg_gateway_api_errors_total calls of the cluster API that failed\n# TYPE pg_gateway_api_errors_total counter\npg_gateway_api_errors_total ${apiErrors}\n`
   }
   /** The whole page at once: for a test. */
