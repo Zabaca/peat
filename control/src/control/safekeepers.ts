@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): the safekeepers: owned, replaced and seeded by this layer.
-import { NO_REPLACEMENT_MACHINE, closeDecision, retirementWait, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, machineGone, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, staleNewMember, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
+import { lostMarkStands, ONLY_A_LOST_DISK, NO_REPLACEMENT_MACHINE, closeDecision, retirementWait, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, machineGone, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, staleNewMember, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
 import { GROUP } from '../names'
 import { CONTROL_URL, KEEPER, KEEPER_LABEL, KEEPER_MACHINES, KEEPER_PLACEMENT, NS, PLACEMENT, S3_PREFIX, SK_RESOURCES, SK_SECRETS, SK_SUFFIX, SK_VOLUME, SK_VOLUME_CREATE, SK_ZONE_LABEL, SPREAD } from './config'
 import { kube, ok, scoped, storcon } from './cluster'
@@ -247,6 +247,11 @@ export async function skWatch() {
     bump_gauge(`sk_gone_seconds{id="${sk.id}"}`, r?.ok ? 0 : Math.round(gone))
     if (r?.ok) bump_gauge(`sk_replacement_blocked{id="${sk.id}"}`, 0)
     if (r?.ok && triedMarks.some((m) => String(m.data?.id) === String(sk.id))) await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-keeper-tried-${sk.id}`)
+    // a member marked lost that answers has its disk after all (one that was not mounted): the mark is no evidence any more (the marks were read before this ask)
+    if (r?.ok && openMarks.some((m) => m.metadata.name === `sk-lost-${sk.id}`)) {
+      await kube('DELETE', `/api/v1/namespaces/${NS}/configmaps/sk-lost-${sk.id}`)
+      console.log(`sk-replace: safekeeper ${sk.id} was marked lost and answers: its disk is there, the mark is removed`)
+    }
     if (reopenDecision({ answers: Boolean(r?.ok), hasReplacementMark: replacementIds.has(sk.id), jobRunning: skJob !== null || otherReplacementOpen(replacementMarks, sk.id) !== null, sinceLastTryS: (Date.now() - (reopenTried.get(sk.id) ?? 0)) / 1000, everyS: 300 }) === 'rerun') {
       reopenTried.set(sk.id, Date.now())
       console.log(`sk-replace: safekeeper ${sk.id} answers again with its replacement still open: finishing the replacement`)
@@ -280,6 +285,13 @@ export async function skWatch() {
     }
   }
   await topUpSafekeepers(list.json as any[], replacementMarks)
+}
+/** A registered member asked to start on an empty disk: it is marked lost, and each time it asks again the mark says when (`lostMarkStands`). */
+export async function markLost(id: number): Promise<void> {
+  const at = new Date().toISOString()
+  const made = await kube('POST', `/api/v1/namespaces/${NS}/configmaps`, { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `sk-lost-${id}`, namespace: NS, labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: String(id), at } })
+  if (made.status < 300) console.log(`sk-replace: safekeeper ${id} asked to start on an empty disk: refused, marked lost`)
+  else if (made.status === 409) await kube('PATCH', `/api/v1/namespaces/${NS}/configmaps/sk-lost-${id}`, { data: { at } }, 'application/merge-patch+json')
 }
 export const gauges: Record<string, number> = {}
 const bump_gauge = (k: string, v: number) => { gauges[k] = v }
@@ -395,11 +407,17 @@ export async function readTimelines(lost: number, lostHost: string, ceiling: num
   const pairs: [string, string][] = []
   const seen = new Set<string>()
   for (const d of await listDbs()) { const k = `${d.tenant}/${d.timeline}`; if (d.mode === 'primary' && !seen.has(k)) { seen.add(k); pairs.push([d.tenant, d.timeline]) } }
-  // the members that are lost for good: a lost-disk mark (its pod refused to start empty), or decommissioned already
+  // the members that are lost for good: a lost-disk mark that still counts (its pod goes on refusing to start empty, and is not Ready), or decommissioned already
   const marks = ok(await kube('GET', `/api/v1/namespaces/${NS}/configmaps?labelSelector=peat-sk-lost`), 'list the lost marks').json.items as any[]
+  const marked = await Promise.all(marks.map(async (m) => {
+    const id = Number(String(m.metadata?.name).replace(/^sk-lost-/, ''))
+    const pod = ok(await kube('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${id}-0`), `read the pod of safekeeper ${id}`, [404])
+    const json = pod.status === 200 ? pod.json : null
+    return lostMarkStands(m.data?.at, json, Date.now()) && !podReady(json) ? id : NaN
+  }))
   const listed = await storcon('GET', '/control/v1/safekeeper')
   const lostIds = new Set<number>([
-    ...marks.map((m) => Number(String(m.metadata?.name).replace(/^sk-lost-/, ''))).filter(Number.isInteger),
+    ...marked.filter(Number.isInteger),
     ...(Array.isArray(listed.json) ? (listed.json as any[]).filter((x) => /^decom/i.test(String(x.scheduling_policy))).map((x) => Number(x.id)) : []),
   ])
   let pi = 0
@@ -631,7 +649,7 @@ export async function replaceSafekeeper(lost: number, all: any[], immediate = fa
       job.note = `the keeper machine ${job.node} did not work: safekeeper ${job.newId} on it was retired (nothing had moved to it), the next attempt goes to the platform's machines`
       keeperAbandoned = true
     } else if (fin.unknown > 0) {
-      job.note = `${fin.unknown} timelines were not answered about: safekeeper ${lost} is kept (decommission it by hand, POST /sk/${lost}/decommission, when they are known)`
+      job.note = `${fin.unknown} timelines were not answered about: safekeeper ${lost} is kept (retire it by hand, POST /sk/${lost}/decommission, ${ONLY_A_LOST_DISK})`
       // nothing is left to move and its new member is made and registered: the mark no longer holds back the replacement of another lost member (a total loss has every member in this state)
       if (job.failed === 0) await kube('PATCH', `/api/v1/namespaces/${NS}/configmaps/sk-replacement-${lost}`, { data: { settled: 'true' } }, 'application/merge-patch+json')
     }

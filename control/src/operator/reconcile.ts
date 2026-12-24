@@ -435,19 +435,31 @@ export async function liftBudgetsOfAbsentControl(k: Kube, platformNs: string | u
 /** The Platform's `RolloverStopped` event was told for this message: told once per stop, even when the status that records it could not be written. */
 let toldStop = ''
 
+/** Passes that failed on a 5xx or a 422 in a row, by the operator's client: one that the next pass gets past is not put on the Platform. */
+const failedInARow = new WeakMap<Kube, number>()
+
 export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
-  let refusedWith: ((why: string) => Promise<PassResult>) | undefined
+  let failedWith: ((why: string) => Promise<PassResult>) | undefined
   try {
-    return await pass(k, deps, (say) => { refusedWith = say })
+    const result = await pass(k, deps, (say) => { failedWith = say })
+    failedInARow.delete(k)
+    return result
   } catch (e) {
-    // a 403 the pass does not go past, wherever it came: the Platform says what was refused, rather than keep what it last said
-    if (!refusedWith || !(e instanceof KubeError) || e.answer.status !== 403) throw e
-    return refusedWith(forbade(e.what, e.answer))
+    // a failure of the pass, wherever it came: the Platform says it, rather than keep what it last said
+    if (!failedWith || !(e instanceof KubeError)) throw e
+    const { status } = e.answer
+    if (status === 403) return failedWith(forbade(e.what, e.answer))
+    // the API server failing, or an object it does not take: thrown on for the operator's log and its count of failed passes, and said from the second pass in a row
+    if (status === 422 || status >= 500) {
+      failedInARow.set(k, (failedInARow.get(k) ?? 0) + 1)
+      if (failedInARow.get(k)! > 1) await failedWith(`the pass failed and is tried again: ${e.message}`).catch((x) => console.log(`the status of a failed pass: ${String(x).slice(0, 200)}`))
+    }
+    throw e
   }
 }
 
-/** The pass itself. `onRefusal` is handed, once there is a Platform, how a refusal that ends the pass is said on it. */
-async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promise<PassResult>) => void): Promise<PassResult> {
+/** The pass itself. `onFailure` is handed, once there is a Platform, how a failure that ends the pass is said on it. */
+async function pass(k: Kube, deps: Deps, onFailure: (say: (why: string) => Promise<PassResult>) => void): Promise<PassResult> {
   const now = (deps.now ?? (() => new Date()))()
   const all = (ok(await k.request('GET', platformsPath), 'list the Platforms').json.items ?? []) as Platform[]
   if (all.length === 0) {
@@ -486,7 +498,7 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   // what the API server refused the operator and the pass went on past: said with `refused`, and in the status whatever else it says
   const forbidden: string[] = []
   let pruned = 0
-  onRefusal((why) => failed(why, computeNamespace, { applied: applied.length, pruned, refused: [...refused, ...forbidden, why] }))
+  onFailure((why) => failed(why, computeNamespace, { applied: applied.length, pruned, refused: [...refused, ...forbidden, why] }))
   if (p.spec?.suspend) return done('Suspended', 'suspend is true: the operator changes nothing')
   await liftBudgetsOfAbsentControl(k, (p.status as any)?.namespaces?.platform, recordedComputes, now).catch((e) => console.log(`budgets: ${String(e).slice(0, 200)}`))
   const checked = specOf(p)
@@ -782,17 +794,24 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
     }
   }
   const canon = (x: unknown): string => JSON.stringify(x, (_k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v))
-  const templateChanges = async (m: Manifest): Promise<boolean> => {
+  /** The pieces whose read or preview the API server failed: what an apply would change in them is not known. */
+  const untold = new Map<string, string>()
+  const templateChanges = async (m: Manifest): Promise<boolean | 'unknown'> => {
     // a platform that has never been Ready serves nothing yet: its install changes its pieces freely; a stopped one, and one that is starting,
     // runs no piece to move, so every piece starts on the template as it is now
     if (!status.firstReadyAt || stopActive) return false
     const now2 = await k.request('GET', pathOf(m))
     if (now2.status === 404) return false
-    // a read or a preview that fails tells nothing of what the apply would change, and the piece must not be applied on that: the pass ends
-    ok(now2, `read ${key(m)}`)
+    // a read or a preview that fails tells nothing of what the apply would change: that piece alone is left as it runs, out of its step, and the pass goes on
+    const unknown = (what: string, a: Answer) => {
+      untold.set(key(m), `${a.status === 403 ? forbade(what, a) : `${what}: the API server answered ${a.status} (${String(a.json?.message ?? '').slice(0, 200)})`}: it is left as it runs until that answers`)
+      return 'unknown' as const
+    }
+    if (now2.status >= 300) return unknown(`read ${key(m)}`, now2)
     // an object the operator did not make is refused by the apply, whatever its template: never a piece to move
     if (!(await owned.ours(key(m), now2.json))) return false
-    const would = ok(await serverApplyPreview(k, m, FIELD_MANAGER), `preview ${key(m)}`)
+    const would = await serverApplyPreview(k, m, FIELD_MANAGER)
+    if (would.status >= 300) return unknown(`preview ${key(m)}`, would)
     return canon(would.json?.spec?.template) !== canon(now2.json?.spec?.template)
   }
   const under = status.upgrade && !status.upgrade.complete ? (status.upgrade as UpgradeState) : undefined
@@ -800,7 +819,13 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   const changed: string[] = []
   if (!stopActive && (!under || settingsOf(under))) {
     const base = under?.toImages ?? running?.images ?? r.images
-    for (const m of render(r, keys, () => base)) { const s = stepOfWorkload(m); if (s && !changed.includes(s) && !atOnce.has(s) && (await templateChanges(m))) changed.push(s) }
+    for (const m of render(r, keys, () => base)) {
+      const s = stepOfWorkload(m)
+      if (!s || changed.includes(s) || atOnce.has(s)) continue
+      const would = await templateChanges(m)
+      // one that cannot be told starts no walk, and a walk it is part of does not end without it
+      if (would === true || (would === 'unknown' && under?.steps.includes(s) && !under.moved.includes(s))) changed.push(s)
+    }
     for (const x of skToPlace) changed.push(String(x.metadata.name))
   }
   const decision: ReturnType<typeof decide> = stopActive ? { kind: 'none' } : decide({ release: spec.release, images: r.images, running, state: status.upgrade as UpgradeState | undefined, steps: stepsOf(r.placements.pageservers.map((x) => x.id), skNames), changed, retry: spec.requests?.retry, quietHours: spec.upgrades.quietHours, now })
@@ -841,9 +866,14 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   await owned.forgetAll(goneCopies)
   // a piece whose pod template would change is left as it runs until its own step applies it (in an upgrade, or in a change of settings)
   const heldBack: string[] = []
+  let leftUntold = 0
   for (const m of rendered.filter((x) => x.kind !== 'Namespace')) {
     const s = stepOfWorkload(m)
-    if (s && !stepApplies(live, s) && !atOnce.has(s) && (await templateChanges(m))) { heldBack.push(m.metadata.name); continue }
+    if (s && !stepApplies(live, s) && !atOnce.has(s)) {
+      const would = await templateChanges(m)
+      if (would === 'unknown') { forbidden.push(untold.get(key(m))!); leftUntold++; continue }
+      if (would) { heldBack.push(m.metadata.name); continue }
+    }
     await applyOne(m)
   }
   // A pageserver's pod that cannot run is deleted, to be made again from the StatefulSet's current template (an OnDelete StatefulSet makes
@@ -940,7 +970,7 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   if (decision.kind === 'finish' && ofSettings) {
     // ended at a step boundary by a changed release: the upgrade starts from the release recorded here, and carries what is left
     const givesWay = spec.release !== decision.release || !sameImages(r.images, decision.images)
-    return done(notReady.length || heldBack.length || givesWay ? 'Installing' : 'Ready', givesWay ? `the change of settings on ${decision.release} ends here: the upgrade to ${spec.release} starts, and its steps carry what is left` : `the change of settings on ${decision.release} is done: every piece runs it`, { ...more, release: decision.release, images: decision.images }, counts)
+    return done(notReady.length || heldBack.length || leftUntold || givesWay ? 'Installing' : 'Ready', givesWay ? `the change of settings on ${decision.release} ends here: the upgrade to ${spec.release} starts, and its steps carry what is left` : `the change of settings on ${decision.release} is done: every piece runs it`, { ...more, release: decision.release, images: decision.images }, counts)
   }
   if (live?.halted) return done('Halted', `the upgrade to ${live.direction === 'forward' ? live.to : live.from} halted at ${live.halted.step}: ${live.halted.reason}. peat retry goes on from there; setting ${live.direction === 'forward' ? live.from : live.to} takes back what moved`, { ...more, ...midway }, counts)
   if (decision.kind === 'pause' && live) return done('Paused', `the upgrade to ${live!.direction === 'forward' ? live!.to : live!.from} waits for the quiet hours (${decision.window}) to end: ${live!.moved.length} of ${live!.steps.length} steps moved`, { ...more, ...midway }, counts)
