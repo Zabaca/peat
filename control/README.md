@@ -340,14 +340,16 @@ two and a half minutes after the loss (`pgdata exceeds the limit`).
    touch told.txt   # it stays empty when no compute is running
    computes | { while read -r pod db; do position "$pod" "$db" </dev/null & done; wait; }
    cat told.txt
-   kubectl get databases.peat.zabaca.com -A -o yaml > databases-before.yaml
-   kubectl get databases.peat.zabaca.com -A --no-headers | while read -r ns db rest; do   # no sleep for a database with a compute
-     computes | grep -q " $db\$" && kubectl -n "$ns" patch databases.peat.zabaca.com "$db" --type merge -p '{"spec":{"idleAfter":"24h"}}' </dev/null
-   done
+   [ -e idle-before.txt ] || { kubectl get databases.peat.zabaca.com -A --no-headers -o "custom-columns=NS:.metadata.namespace,NAME:.metadata['name'],IDLE:.spec.idleAfter" > idle-before.tmp && mv idle-before.tmp idle-before.txt; }
+   if [ -e idle-before.txt ]; then   # no sleep for a database with a compute; nothing is changed before the old values are saved
+     kubectl get databases.peat.zabaca.com -A --no-headers | while read -r ns db rest; do
+       computes | grep -q " $db\$" && kubectl -n "$ns" patch databases.peat.zabaca.com "$db" --type merge -p '{"spec":{"idleAfter":"24h"}}' </dev/null
+     done
+   else echo "NOT SAVED: idleAfter is unchanged, run these lines again"; fi
    computes | { while read -r pod db; do dump "$pod" "$db" </dev/null & done; wait; }
    ```
    A line of `told.txt` is a database, a log position (every write its compute was told was saved is at or before it) and when that compute started (UTC). Delete the line of a compute that started after the disks were lost, or only seconds
-   before: it may not have learned its position. After a `NO POSITION`, run the `position` line again for that compute. `databases-before.yaml` has each database's own `idleAfter`, to set back when you are done.
+   before: it may not have learned its position. After a `NO POSITION`, run the `position` line again for that compute. `idle-before.txt` has each database's `idleAfter` as it was, written once: step 6 ends by putting it back (if you stop before that, run its last block once you no longer need the computes).
 
    A dump is your data and its roles' password hashes: keep it as you keep the database. It reads what was committed, without the writes that are still waiting for the quorum. Only a file that ends `.sql` is whole.
 
@@ -359,18 +361,19 @@ two and a half minutes after the loss (`pgdata exceeds the limit`).
    holds cannot be read (`canceling statement due to statement timeout`, `waiting for AccessShareLock`), and `pg_dumpall` stops there, leaving the later databases of that compute undumped. `pg_dump --exclude-table` is no way round: it
    still reads parts of a left-out table (a `serial` column's default, a view over it) and waits for the lock with no time limit, as lab runs showed. Copy that compute's tables one by one instead, which locks only the table being read:
    ```sh
-   pod=compute-app-0 db=app   # the pod and the database of the NOT DUMPED line
+   pod=POD db=DATABASE   # both from the name of the failed dump's .err file: dump-DATABASE-POD.err
    run() { kubectl -n peat-compute exec "$pod" -c compute -- env PGOPTIONS='-c lock_timeout=20s' timeout 30m psql -h 127.0.0.1 -U cloud_admin -XAt "$@" </dev/null; }
    for d in $(run -d postgres -c "select datname from pg_database where datallowconn and not datistemplate"); do
-     run -d "$d" -c "select oid::regclass from pg_class where relkind = 'r' and relnamespace::regnamespace::text not in ('pg_catalog', 'information_schema')" | while read -r t; do
-       run -d "$d" -c "copy $t to stdout" > "$db.$d.$t.copy.part" && mv "$db.$d.$t.copy.part" "$db.$d.$t.copy" || echo "NOT COPIED: $d $t"
-     done
-   done
+     run -d "$d" -c "select oid::regclass from pg_class where relkind = 'r' and relnamespace::regnamespace::text not in ('pg_catalog', 'information_schema')" | while read -r t; do echo "$d $t"; done
+   done | { n=0; while read -r d t; do   # the files are numbered: a table's name may not do as a file's
+     n=$((n+1)); f="$db.$n.copy"
+     if run -d "$d" -c "copy $t to stdout" > "$f.part"; then mv "$f.part" "$f"; echo "$f $d $t"; else echo "NOT COPIED: $d $t"; fi
+   done; } | tee "$db.copies.txt"
    ```
-   These are rows only. A held table's rows can be read only once the statement holding it has ended, and ending it lets it take effect. See what waits (`select pid, query from pg_stat_activity where wait_event = 'SyncRep'`).
-   **Never end a `TRUNCATE` or a `DROP`**: the compute then throws the rows away (in a lab run a dump taken after ending a `TRUNCATE` held none of them). Another statement, an `ALTER TABLE` say, can be ended with
-   `select pg_terminate_backend(<pid>)`: its client gets an error, and the compute then shows its change although nobody was told it was saved. Never use `pg_cancel_backend`, which answers the client as saved. The `30m` above and in `dump`
-   is a limit on each command: raise it for a database that takes longer.
+   `DATABASE.copies.txt` says which file holds which table. These are rows only. Missing from them: table definitions, roles, sequence positions, large objects, views and materialized views, foreign tables, and every table named `NOT COPIED`.
+
+   **Never end a waiting statement, whatever it is: it takes effect at once, and a transaction shows only as `commit`, so you cannot see what it would do.** The held tables stay uncopied. If step 3 reads `all` for the database, the store has
+   their acknowledged rows and no copy is needed; if it reads `short`, stop and ask in an issue on this repository. The `30m` above and in `dump` is a limit on each command: raise it for a database that takes longer.
 3. **Compare with the store**, before anything is retired:
    ```sh
    peatstore() {   # the intact member's id
@@ -411,7 +414,7 @@ two and a half minutes after the loss (`pgdata exceeds the limit`).
    - `wait`: the store is behind, and the pageserver or member 3 holds what is missing: run it again. The pageserver uploads by itself within 10 minutes, later with a slow store. Still `wait` after 15 minutes with the store reachable: treat it as `short` if it
      has a `told` position, as `more` if not.
    - `short`: the compute was told of writes that the store does not have and that neither the pageserver nor member 3 holds. A compute that is up sends member 3 what it still keeps, so run it once more after a few minutes; if it
-     stays `short`, member 3 is further behind than the compute's log goes, and recovery gives those writes up. The dump of step 2 has them.
+     stays `short`, member 3 is further behind than the compute's log goes, and recovery gives those writes up. The dump of step 2 has them, but for a table that was held.
    - `disk`: no compute to ask. The store holds everything on member 3's disk, and **nothing can show that member 3 had every write**: the newest ones may be lost, and how many cannot be known. In lab runs one such database came
      back with every row, another with 100 of its 600 acknowledged rows.
    - `more`: no compute to ask, and member 3's disk holds writes past the store that will not be uploaded (it does not know them to be committed, as after a hard restart). Recovery gives them up, acknowledged or not: the database goes back to `store`, which can
@@ -434,7 +437,15 @@ two and a half minutes after the loss (`pgdata exceeds the limit`).
 6. Recover each database, dry first (as in step 4 of [Disks lost](#disks-lost)). The preview's `lsn` is where the data will reach: **if it is lower than that database's `store` in step 3, do not recover; ask in an issue on this repository.** The preview's `loss`
    note speaks of a pageserver that lost its disk; here it did not. A `short` database gets its missing rows back from its dump, by hand, after the recovery.
 
-Run on a kind cluster (2026-12-23) with these commands, two of three safekeeper folders wiped each time:
+   Then, in the directory of step 2, put back each database's own `idleAfter`:
+   ```sh
+   while read -r ns db idle; do
+     [ "$idle" = "<none>" ] && v=null || v="\"$idle\""
+     kubectl -n "$ns" patch databases.peat.zabaca.com "$db" --type merge -p "{\"spec\":{\"idleAfter\":$v}}" </dev/null
+   done < idle-before.txt
+   ```
+
+Run on a kind cluster (2026-12-23) with these commands, two of three safekeeper folders wiped each time (the numbering of the copied files and the saving and putting back of `idleAfter` came later, and were tried without a cluster):
 
 - under a writer, with the store reachable: `all` for the database being written, `disk` for one asleep and uploaded; after the recovery both had every row.
 - uploads frozen, three databases asleep with their last writes not uploaded, the third member and a pageserver killed, the store back and 10 minutes waited: the three read `more`, and one recovered anyway came back without its table. The
