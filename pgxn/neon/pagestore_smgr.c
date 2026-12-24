@@ -193,6 +193,7 @@ neon_wallog_pagev(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 {
 #define BLOCK_BATCH_SIZE	16
 	bool		log_pages;
+	XLogRecPtr	recptr = InvalidXLogRecPtr;
 	BlockNumber	batch_blockno = blocknum;
 	XLogRecPtr	lsns[BLOCK_BATCH_SIZE];
 	int			batch_size = 0;
@@ -218,12 +219,14 @@ neon_wallog_pagev(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 
 	if (log_pages)
 	{
-		XLogRecPtr	recptr;
+		/*
+		 * The buffers are left as they are, as neon_wallog_page() leaves them.
+		 * An all-zeros page must not get an LSN: PageIsVerified() accepts a
+		 * new page only if it is all zeros, so a stamped one fails the next
+		 * strict read, and a copy of it takes the LSN along.
+		 */
 		recptr = log_newpages_copy(&InfoFromSMgrRel(reln), forknum, blocknum,
 								   nblocks, (Page *) buffers, false);
-
-		for (int i = 0; i < nblocks; i++)
-			PageSetLSN(unconstify(char *, buffers[i]), recptr);
 
 		ereport(SmgrTrace,
 				(errmsg(NEON_TAG "Page %u through %u of relation %u/%u/%u.%u "
@@ -237,7 +240,8 @@ neon_wallog_pagev(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 	{
 		Page		page = (Page) buffers[i];
 		BlockNumber blkno = blocknum + i;
-		XLogRecPtr	lsn = PageGetLSN(page);
+		/* A page logged above is at that record, whatever LSN it carries */
+		XLogRecPtr	lsn = log_pages ? recptr : PageGetLSN(page);
 
 		if (lsn == InvalidXLogRecPtr)
 		{
