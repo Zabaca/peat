@@ -64,8 +64,15 @@ const poolerOn = process.env['POOLER_ENABLED'] !== 'false'
 // the pod's memory limit (cgroup v2), when it has one: a gateway made before the pooler keeps the limit its Platform holds, which does not fit 10,000 clients, and a gateway killed for memory ends every connection it has, pooled or not
 const memoryLimit = (): number | null => { try { const t = readFileSync('/sys/fs/cgroup/memory.max', 'utf8').trim(); return /^\d+$/.test(t) ? Number(t) : null } catch { return null } }
 const wantedClients = Number(process.env['POOLER_MAX_CLIENTS']) || DEFAULT_POOLER.maxClients
-const poolerSettings = { ...DEFAULT_POOLER, poolSize: Number(process.env['POOLER_POOL_SIZE']) || DEFAULT_POOLER.poolSize, maxClients: clientsThatFit(memoryLimit(), wantedClients) }
-if (poolerSettings.maxClients < wantedClients) console.log(`pooler: ${poolerSettings.maxClients} client connections, not ${wantedClients}: that is what this pod's memory limit holds (raise gateways.memory.limit to take more)`)
+const limit = memoryLimit()
+// read each time it is asked: the routes, which take their own part of the limit, come after the start and change as databases are made
+const poolerSettings = { ...DEFAULT_POOLER, poolSize: Number(process.env['POOLER_POOL_SIZE']) || DEFAULT_POOLER.poolSize, get maxClients() { return clientsThatFit(limit, wantedClients, gateway.routeCount()) } }
+let saidClients = wantedClients
+const sayClients = () => {
+  const n = poolerSettings.maxClients
+  if (n < wantedClients && Math.abs(saidClients - n) >= 100) console.log(`pooler: ${(saidClients = n)} client connections, not ${wantedClients}: that is what this pod's memory limit holds with ${gateway.routeCount()} routes (raise gateways.memory.limit to take more)`)
+}
+sayClients()
 const controlJson = async (url: string, init?: RequestInit): Promise<any> => {
   const r = await fetch(url, { ...init, signal: AbortSignal.timeout(150_000) })
   const body = await r.json().catch(() => ({}))
@@ -84,7 +91,7 @@ startFront({
     ensure: (database) => pooler.ensure(database),
     cert: async (database) => { const r = await controlJson(`${CONTROL}/pooled-cert/${encodeURIComponent(database)}`); return r?.cert && r?.key ? { cert: String(r.cert), key: String(r.key) } : null },
     upstream: { host: '127.0.0.1', port: poolerSettings.port },
-    maxClients: poolerSettings.maxClients,
+    get maxClients() { return poolerSettings.maxClients },
     handshakeMs: (Number(process.env['POOLER_HANDSHAKE_S']) || 15) * 1000,
   } : undefined,
   routePort: async (database, fresh) => {
@@ -103,7 +110,7 @@ startFront({
 setInterval(() => { for (const database of gateway.open()) lastOpen.set(database, Date.now()) }, 1000)
 // The runtime does not know the pod's memory limit and collects by its own measure, which can come after the limit: a full collection every half minute keeps what is
 // thrown away (the looks at the databases, the pages a monitor reads) from adding up between its own.
-setInterval(() => Bun.gc(true), 30_000).unref()
+setInterval(() => { Bun.gc(true); sayClients() }, 30_000).unref()
 Bun.serve({
   hostname: '0.0.0.0',
   port: s.metricsPort,

@@ -6,7 +6,8 @@ import { ancestorFor, computeImageFor, DEFAULT_CHECKPOINT_S, olderTimelineFor, r
 import { randomBytes } from 'node:crypto'
 import { windowAt } from '../quiet-hours'
 import { rolloverHandles } from '../rollover'
-import { CNS, COMPUTE_IMAGES, DB_NS, DEFAULT_PG, PORT_BASE, RESTART_HOURS, ROLLOVER, SECONDARIES } from './config'
+import { CNS, COMPUTE_IMAGES, DB_NS, DEFAULT_PG, RESTART_HOURS, ROLLOVER, SECONDARIES } from './config'
+import { ROUTE_PORTS } from '../route-ports'
 import { apply, attachedNode, del, hex32, kube, ok, pageserverHost, scoped, storcon } from './cluster'
 import { dbObject, dbObjects, forgetDbs, getDb, listDbs, recordOf, RECORDS } from './db-records'
 import { depPath } from './compute'
@@ -32,7 +33,7 @@ export async function createDb(name: string, asked: unknown, namespace: string):
   ok(await storcon('POST', '/v1/tenant', { new_tenant_id: tenant, placement_policy: { Attached: SECONDARIES }, checkpoint_timeout: `${DEFAULT_CHECKPOINT_S}s` }), 'create tenant', [409])
   ok(await storcon('POST', `/v1/tenant/${tenant}/timeline`, { new_timeline_id: timeline, pg_version: pg }), 'create timeline', [409])
   await ensureLogin(RECORDS, name, tenant, () => randomBytes(12).toString('hex'))
-  const port = await claimPort(RECORDS, name, timeline, PORT_BASE, await usedPorts())
+  const port = await claimPort(RECORDS, name, timeline, ROUTE_PORTS.first, await usedPorts())
   await applyNames(name)
   return { name, namespace, tenant, timeline, parent: '', from: '', root: true, mode: 'primary', port, created: new Date().toISOString(), pg, closed: false }
 }
@@ -74,7 +75,7 @@ export async function makeBranch(from: string, name: string, at: string | undefi
   if ('taken' in ids) throw new Error(`the name ${name} is being made in ${ids.taken}`)
   const { timeline } = ids
   const point = await createBranchTimeline(parent, timeline, at)
-  const port = await claimPort(RECORDS, name, timeline, PORT_BASE, await usedPorts())
+  const port = await claimPort(RECORDS, name, timeline, ROUTE_PORTS.first, await usedPorts())
   await applyNames(name)
   return { db: { name, namespace, tenant: parent.tenant, timeline, parent: root, from, root: false, mode: 'primary', port, created: new Date().toISOString(), pg: parent.pg, closed: false }, ...point }
 }
@@ -141,7 +142,7 @@ export async function makeReplica(from: string, name: string, namespace: string)
   if ('taken' in ids) throw new Error(`the name ${name} is being made in ${ids.taken}`)
   // a replica is a second compute on the parent's own timeline: same tenant and timeline, read only; reached like any database, through the
   // front door by its own name (its own route port and name Service), and woken and put to sleep by the gateways as a primary is
-  const port = await claimPort(RECORDS, name, parent.timeline, PORT_BASE, await usedPorts())
+  const port = await claimPort(RECORDS, name, parent.timeline, ROUTE_PORTS.first, await usedPorts())
   await applyNames(name, true)
   return { name, namespace, tenant: parent.tenant, timeline: parent.timeline, parent: root, from, root: false, mode: 'replica', port, created: new Date().toISOString(), pg: parent.pg, closed: false }
 }

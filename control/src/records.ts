@@ -16,7 +16,7 @@ import type { Answer } from './kube'
 import { GROUP } from './names'
 import { COPYING, FINALIZER, purgeDue } from './databases'
 import { pgVersionOf } from './storage-spec'
-import { ROUTE_PORTS } from './route-ports'
+import { PORT_LABEL, ROUTE_PORTS, claimedPort, portClaimName, portClaimsPath } from './route-ports'
 
 export interface Db { name: string; namespace: string; tenant: string; timeline: string; parent: string; from: string; root: boolean; mode: 'primary' | 'replica'; port: number; created: string; pg: number; closed: boolean }
 
@@ -38,7 +38,6 @@ export const RECORD_LABEL = 'peat-record'
 export const HELD_LABEL = 'peat-held'
 export const MAKING_LABEL = 'peat-making'
 export const SUPERSEDED_LABEL = 'peat-superseded'
-export const PORT_LABEL = 'peat-port'
 /** On a root's login: the tenant whose login it is. */
 export const TENANT_ANNOTATION = `${GROUP}/tenant`
 export const DB_API = `/apis/${GROUP}/v1alpha1`
@@ -205,12 +204,14 @@ export async function orphanedTenant(d: Deps, name: string, tenant: string): Pro
  * give one port to two databases; the records' ports count as claimed too (records from before claims).
  */
 export async function claimPort(d: Deps, owner: string, timeline: string, base: number, used: Set<number>): Promise<number> {
-  const claims = ok(await d.kube('GET', `${cms(d)}?labelSelector=${PORT_LABEL}%3Dtrue`), 'list the port claims').json.items as any[]
+  const claims = ok(await d.kube('GET', portClaimsPath(d.ns)), 'list the port claims').json.items as any[]
   const mine = claims.find((c) => c.data?.owner === owner && c.data?.timeline === timeline)
-  if (mine) return Number(String(mine.metadata.name).slice(5))
+  if (mine) return claimedPort(mine)
+  // the claims just read are passed over without a create each (a platform with thousands of ports taken would send one per port); the create still decides a race
+  const claimed = new Set(claims.map(claimedPort))
   for (let p = base; p <= ROUTE_PORTS.last; p++) {
-    if (used.has(p)) continue
-    const made = await d.kube('POST', cms(d), { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `port-${p}`, namespace: d.ns, labels: { [PORT_LABEL]: 'true' } }, data: { owner, timeline } })
+    if (used.has(p) || claimed.has(p)) continue
+    const made = await d.kube('POST', cms(d), { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: portClaimName(p), namespace: d.ns, labels: { [PORT_LABEL]: 'true' } }, data: { owner, timeline } })
     if (made.status === 409) continue
     ok(made, `claim port ${p}`)
     return p
@@ -224,9 +225,9 @@ export async function claimPort(d: Deps, owner: string, timeline: string, base: 
  * claims has none). False when another database claims it.
  */
 async function reservePort(d: Deps, name: string, timeline: string, port: number): Promise<boolean> {
-  const made = await d.kube('POST', cms(d), { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `port-${port}`, namespace: d.ns, labels: { [PORT_LABEL]: 'true' } }, data: { owner: name, timeline } })
+  const made = await d.kube('POST', cms(d), { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: portClaimName(port), namespace: d.ns, labels: { [PORT_LABEL]: 'true' } }, data: { owner: name, timeline } })
   if (made.status !== 409) { ok(made, `claim port ${port}`); return true }
-  const claim = ok(await d.kube('GET', `${cms(d)}/port-${port}`), `read the claim of port ${port}`).json
+  const claim = ok(await d.kube('GET', `${cms(d)}/${portClaimName(port)}`), `read the claim of port ${port}`).json
   // the name's claim, whatever timeline it names (a recovery moves a database to a new timeline and keeps its port)
   return claim.data?.owner === name
 }
@@ -279,7 +280,7 @@ export async function purgeHeld(d: Deps, inUse: Db[], now: Date = new Date()): P
       }
       // its port claim: the one its record names, or (a make that never finished, whose record named none) the claim of its name and
       // timeline; only a claim of this name that no database holds now (a recovery moves a database to a new timeline and keeps its port)
-      const claims = ok(await d.kube('GET', `${cms(d)}?labelSelector=${PORT_LABEL}%3Dtrue`), 'list the port claims').json.items as any[]
+      const claims = ok(await d.kube('GET', portClaimsPath(d.ns)), 'list the port claims').json.items as any[]
       for (const claim of claims.filter((c) => c.data?.owner === t.name && (c.metadata.name === `port-${t.port}` || c.data?.timeline === t.timeline))) {
         if (live.some((x) => `port-${x.port}` === claim.metadata.name)) continue
         ok(await d.kube('DELETE', `${cms(d)}/${claim.metadata.name}`, { preconditions: { uid: claim.metadata.uid } }), `release ${claim.metadata.name}`, [404, 409])

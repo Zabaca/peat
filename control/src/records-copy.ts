@@ -21,7 +21,8 @@
 // data, so a copy read by whoever can read the bucket holds no password and no key. A restore on a platform with the same key opens them; with another
 // key (the platform's keys were made anew), or none readable, the logins are left out of the restore and listed as the ones to supply. Without a key, no login is written.
 import { createCipheriv, createDecipheriv, createHash, createPrivateKey, hkdfSync, randomBytes } from 'node:crypto'
-import { RECORD_LABEL, HELD_LABEL, PORT_LABEL, TENANT_ANNOTATION, ok, type Deps } from './records'
+import { RECORD_LABEL, HELD_LABEL, TENANT_ANNOTATION, ok, type Deps } from './records'
+import { PORT_LABEL } from './route-ports'
 
 export const COPY_FORMAT = 1
 /** The labels of the ConfigMaps that are the control layer's records, and the one of the marks (`recovered-*`, `restored-*`). */

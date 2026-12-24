@@ -6,7 +6,8 @@ import { rolloverOwns } from '../rollover'
 import { autoscaleOf, desiredMemory, growNow, scaledRequest, liveResize, mi, quantityBytes, resizeMissing, resizeNote, type ScaleState, scaleStep } from '../usage'
 import { cacheCeilingMb, type HeldState, heldNeed, heldSample, markOf, ownWithStep, readBytes, readsCounted, scaleBounds, stepFloor, stepIndexOf, stepRequest, wholeHeld } from '../steps'
 import { bytesPast, CONTROLLER_ASK_MS, controllerWait, type MemberProbe, ownMemberProbe, readReachesAt, refusedForMemory, recoverDecision, recoverStep, type RecoveryMark, recoveryLoss, recoveryPoint, recoveryScope, timelineOwnMembers, unfinishedRepoint } from '../storage-spec'
-import { CACHE_RULE, CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, PORT_BASE, STEP_SETTINGS } from './config'
+import { CACHE_RULE, CNS, COMPUTE_MEMORY_LIMIT, COMPUTE_MEMORY_REQUEST, DB_NS, NS, STEP_SETTINGS } from './config'
+import { ROUTE_PORTS } from '../route-ports'
 import { apply, hex32, kube, kubeletSummary, ok, scoped, storcon } from './cluster'
 import { dbObject, dbObjects, forgetDbs, getDb, listDbs, patchDbStatus, recordObjects, recordOf, RECORDS, saveDb } from './db-records'
 import { depPath, followCacheToMemory, livePod, notReadyFor, podReady } from './compute'
@@ -45,7 +46,7 @@ export async function reconcileDatabases() {
     // a replica made before replicas had routes: its port and name Service now, so the front door reaches it by its name
     if (s && s.mode === 'replica' && !s.port && !o.metadata.deletionTimestamp && recs.has(name)) {
       await (async () => {
-        const port = await claimPort(RECORDS, name, s.timeline, PORT_BASE, await usedPorts())
+        const port = await claimPort(RECORDS, name, s.timeline, ROUTE_PORTS.first, await usedPorts())
         await applyNames(name, true)
         await saveDb({ ...s, port })
         console.log(`database: ${key}: a replica given its route (port ${port})`)

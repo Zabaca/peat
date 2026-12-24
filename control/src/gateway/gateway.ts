@@ -188,6 +188,8 @@ export interface Options {
   wakeRetryMs?: number
   /** How often the Services are read (default 5 s). */
   refreshMs?: number
+  /** How long after its start a gateway that has read no list of the Services stops waiting for one and says it is ready (default 2 minutes): the control layer is away, and a gateway is not held unready for that for ever. */
+  unreadGraceMs?: number
   /** How long a handed-over caller waits for the database's answer to its SSLRequest, once a database has the connection, before the pair is closed (default 125 s, what the front door gave it before it handed callers over). */
   answerMs?: number
   /** How long the second side of a pair is given to finish once the first has gone, before it is cut (default 5 s). */
@@ -223,6 +225,10 @@ const HOLD_RESULTS = ['reached', 'gave_up'] as const
 type HoldResult = (typeof HOLD_RESULTS)[number]
 /** Seconds: a light wake is aimed at about a third of a second, a full one at about 3 s (5.4 s before the direct dial, 11.1 by hand); the limit is 120. */
 const BUCKETS = [0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 10, 12, 15, 20, 30, 45, 60, 90, 120]
+/** About how much of the metrics page is made at a time. */
+const METRICS_PIECE = 64 * 1024
+/** How many routes are begun to be listened on at once: one at a time takes about 3 ms each (the runtime says `listening` a timer later), 45 s of them for 17,758. */
+const LISTEN_AT_ONCE = 256
 const NAME = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/
 /** What it keeps of a client's bytes while no database has the connection: past this the client is paused, not closed (a Postgres client sends one small packet and waits; a fast one is held back). */
 const MAX_PENDING_BYTES = 1024 * 1024
@@ -557,6 +563,7 @@ export function createGateway(opts: Options) {
   const fenceRecentMs = opts.fenceRecentMs ?? 5_000
   const stoppedWaitMs = opts.stoppedWaitMs ?? 3_000
   const refreshMs = opts.refreshMs ?? 5_000
+  const unreadGraceMs = opts.unreadGraceMs ?? 120_000
   const closeGraceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS
   const computeCloseMs = Math.min(opts.computeCloseMs ?? COMPUTE_CLOSE_MS, closeGraceMs)
   const answerMs = opts.answerMs ?? ANSWER_MS
@@ -603,6 +610,10 @@ export function createGateway(opts: Options) {
   let timer: ReturnType<typeof setInterval> | undefined
   let refreshing: Promise<void> | undefined
   let stopped = false
+  const startedAt = now()
+  /** Whether a list of the Services has been read, and whether the pass over the routes of one has ended. */
+  let listed = false
+  let routed = false
   const said = new Set<string>()
   /** Says a thing once (a Service the gateway cannot use is read every few seconds, and the log should not say so every time). */
   const sayOnce = (line: string) => {
@@ -698,6 +709,7 @@ export function createGateway(opts: Options) {
         return
       }
       if (faults.delete('listing the Services failed')) log('pg-gateway: listing the Services works again')
+      listed = true
       const wanted = new Map<number, Database>()
       for (const service of [...rows].sort((a, b) => a.metadata.name.localeCompare(b.metadata.name))) {
         const route = routeOf(service)
@@ -721,23 +733,28 @@ export function createGateway(opts: Options) {
         watches.delete(route.database)
         log(`pg-gateway: route ${port} to ${route.database} removed`)
       }
+      const added: [number, Database][] = []
       for (const [port, database] of wanted) {
         const existing = routes.get(port)
-        if (existing) {
-          existing.database = database
-          continue
-        }
-        const server = await listen(port, database)
-        if (!server || stopped) {
-          server?.close()
-          continue
-        }
-        routes.set(port, { database, server, held: new Set() })
-        seriesOf(database)
-        // from here the idle time of a database the gateway has just met runs from now (it did not see the last session of one that was already awake)
-        watchOf(database)
-        log(`pg-gateway: route ${port} to ${database}`)
+        if (existing) existing.database = database
+        else added.push([port, database])
       }
+      for (let i = 0; i < added.length && !stopped; i += LISTEN_AT_ONCE) {
+        await Promise.all(added.slice(i, i + LISTEN_AT_ONCE).map(async ([port, database]) => {
+          const server = await listen(port, database)
+          if (!server || stopped) {
+            server?.close()
+            return
+          }
+          routes.set(port, { database, server, held: new Set() })
+          seriesOf(database)
+          // from here the idle time of a database the gateway has just met runs from now (it did not see the last session of one that was already awake)
+          watchOf(database)
+          log(`pg-gateway: route ${port} to ${database}`)
+        }))
+      }
+      // every route of a list has been tried: one that cannot be listened on is said above and tried again, and does not keep the gateway waiting
+      routed = true
     })().finally(() => {
       refreshing = undefined
     })
@@ -1705,47 +1722,56 @@ export function createGateway(opts: Options) {
   /**
    * Prometheus text exposition. Every series of a route is there from the moment the route is, at zero, so that a selector matches before the fault does. A database whose
    * route is gone and whose sessions have ended is left out.
+   *
+   * Made a piece at a time, as the scraper takes it: a route is about 5 KB of it, so the page of 17,758 is 87 MiB, and building it whole (and the list of its lines before that) took a gateway
+   * past its memory limit at every scrape. A database's lines of one family are never split between two pieces.
    */
-  function metrics(): string {
+  function* exposition(): Generator<string> {
     const live = new Set([...routes.values()].map((r) => r.database))
     for (const [database, s] of [...series]) if (!live.has(database) && s.sessions <= 0) series.delete(database)
     const rows = [...series].sort(([a], [b]) => a.localeCompare(b))
-    const out: string[] = []
-    const family = (name: string, help: string, type: string, lines: (database: Database, s: Series) => string[]) => {
-      out.push(`# HELP ${name} ${help}`, `# TYPE ${name} ${type}`)
-      for (const [database, s] of rows) out.push(...lines(database, s))
+    let piece = ''
+    function* family(name: string, help: string, type: string, lines: (database: Database, s: Series) => string[]) {
+      piece += `# HELP ${name} ${help}\n# TYPE ${name} ${type}\n`
+      for (const [database, s] of rows) {
+        for (const line of lines(database, s)) piece += `${line}\n`
+        if (piece.length >= METRICS_PIECE) {
+          yield piece
+          piece = ''
+        }
+      }
     }
-    family('pg_gateway_connections_total', 'connections accepted, by database', 'counter', (d, s) => [`pg_gateway_connections_total{database="${d}"} ${s.connections}`])
-    family('pg_gateway_sessions_open', 'connections being passed through now, by database', 'gauge', (d, s) => [`pg_gateway_sessions_open{database="${d}"} ${s.sessions}`])
+    yield* family('pg_gateway_connections_total', 'connections accepted, by database', 'counter', (d, s) => [`pg_gateway_connections_total{database="${d}"} ${s.connections}`])
+    yield* family('pg_gateway_sessions_open', 'connections being passed through now, by database', 'gauge', (d, s) => [`pg_gateway_sessions_open{database="${d}"} ${s.sessions}`])
     const perStage = (lines: (stage: Stage, d: Database, s: Series) => string[]) => (d: Database, s: Series) => STAGES.flatMap((stage) => lines(stage, d, s))
-    family(
+    yield* family(
       'pg_gateway_wakes_total',
       'wakes by database, stage (light: the fence lifted, full: the pod made again) and result: woken, timed_out (given up on) or refused (stopped by hand, or asleep and not declared to sleep); only a wake the gateway began by turning a mark off is counted',
       'counter',
       perStage((stage, d, s) => RESULTS.map((r) => `pg_gateway_wakes_total{database="${d}",stage="${stage}",result="${r}"} ${s.wakes[stage][r]}`)),
     )
-    family(
+    yield* family(
       'pg_gateway_sleeps_total',
       'times the gateway put the database into each stage of sleep: light (Postgres stopped by the fence) or full (hibernated)',
       'counter',
       (d, s) => STAGES.map((stage) => `pg_gateway_sleeps_total{database="${d}",stage="${stage}"} ${s.sleeps[stage]}`),
     )
-    family(
+    yield* family(
       'pg_gateway_sleeps_refused_total',
       'sleeps the API server refused because the Cluster had changed since the gateway read it, by database and the stage the sleep was for (light or full); each is decided again at the next look',
       'counter',
       (d, s) => STAGES.map((stage) => `pg_gateway_sleeps_refused_total{database="${d}",stage="${stage}"} ${s.refused[stage]}`),
     )
-    family(
+    yield* family(
       'pg_gateway_wake_callers_total',
       'wakes by database, stage and the login of the caller that began each, read from its first message when that is a plain startup message: a well-formed role name (at most 16 per database), encrypted (it asked for encryption first) or other',
       'counter',
       perStage((stage, d, s) => [...s.callers[stage]].map(([login, n]) => `pg_gateway_wake_callers_total{database="${d}",stage="${stage}",login="${login}"} ${n}`)),
     )
-    family('pg_gateway_holds_total', 'callers held for a database that is not asleep and refused a dial, by result: reached (it answered within the hold) or gave_up (closed at the limit); a wake is not counted here', 'counter', (d, s) =>
+    yield* family('pg_gateway_holds_total', 'callers held for a database that is not asleep and refused a dial, by result: reached (it answered within the hold) or gave_up (closed at the limit); a wake is not counted here', 'counter', (d, s) =>
       HOLD_RESULTS.map((r) => `pg_gateway_holds_total{database="${d}",result="${r}"} ${s.holds[r]}`),
     )
-    family(
+    yield* family(
       'pg_gateway_wake_seconds',
       'seconds from the wake beginning to the database answering, by database and stage; a wake that was left with no caller and joined later gives no sample',
       'histogram',
@@ -1756,15 +1782,35 @@ export function createGateway(opts: Options) {
         `pg_gateway_wake_seconds_count{database="${d}",stage="${stage}"} ${s.count[stage]}`,
       ]),
     )
-    out.push('# HELP pg_gateway_api_errors_total calls of the cluster API that failed', '# TYPE pg_gateway_api_errors_total counter', `pg_gateway_api_errors_total ${apiErrors}`, '')
-    return out.join('\n')
+    yield `${piece}# HELP pg_gateway_api_errors_total calls of the cluster API that failed\n# TYPE pg_gateway_api_errors_total counter\npg_gateway_api_errors_total ${apiErrors}\n`
+  }
+  /** The whole page at once: for a test. */
+  const metrics = (): string => [...exposition()].join('')
+  /** The page as a body that is made as it is read. */
+  const metricsBody = (): ReadableStream<Uint8Array> => {
+    const pieces = exposition()
+    const encoder = new TextEncoder()
+    return new ReadableStream({
+      pull(controller) {
+        const next = pieces.next()
+        if (next.done) controller.close()
+        else controller.enqueue(encoder.encode(next.value))
+      },
+    })
   }
 
-  /** The metrics port's handler: `/metrics` for Prometheus, `/health` for the pod's probe. */
+  /** Whether the gateway may be sent callers: it has tried every route of a list, or has had none to read for `unreadGraceMs`. */
+  const ready = (): boolean => routed || (!listed && now() - startedAt >= unreadGraceMs)
+
+  /**
+   * The metrics port's handler: `/metrics` for Prometheus, `/health` for the pod's probes. The liveness probe asks `/health`, which answers as long as the program does; the readiness probe
+   * asks `/health?ready=1`, which waits for the routes, so that a rolling upgrade does not stop the other gateway while this one listens on none. (A query and not a path of its own: a
+   * gateway of an earlier release answers it as it answers `/health`, so an operator may ask it of any.)
+   */
   const handle = async (req: Request): Promise<Response> => {
     const url = new URL(req.url)
-    if (req.method === 'GET' && url.pathname === '/health') return Response.json({ ok: true })
-    if (req.method === 'GET' && url.pathname === '/metrics') return new Response(metrics(), { headers: { 'Content-Type': 'text/plain; version=0.0.4' } })
+    if (req.method === 'GET' && url.pathname === '/health') return url.searchParams.has('ready') && !ready() ? Response.json({ ok: false, waiting: 'for its routes' }, { status: 503 }) : Response.json({ ok: true })
+    if (req.method === 'GET' && url.pathname === '/metrics') return new Response(metricsBody(), { headers: { 'Content-Type': 'text/plain; version=0.0.4' } })
     return new Response('not found', { status: 404 })
   }
 
@@ -1837,6 +1883,7 @@ export function createGateway(opts: Options) {
     open: (): Database[] => [...series].filter(([, s]) => s.sessions > 0).map(([database]) => database),
     /** The ports it listens on, sorted. */
     ports: () => [...routes.keys()].sort((a, b) => a - b),
+    routeCount: () => routes.size,
     /**
      * Takes a caller from the front door as if it had connected to the route on `port`: false (and the caller untouched) when there is no such route yet. The door must give it up before calling
      * (stop reading it), and call in the same turn, so that no byte falls between.

@@ -150,6 +150,13 @@ spec:
             description: "More than 2 GB of the data files of {{ $labels.pod }} has waited to be uploaded for 30 minutes. The uploads cannot keep up with the writing, or they fail and start again (PeatBucketErrors does not count a request that timed out): check the link to the store; objectStore.uploads in the settings keeps a slow link from being swamped."
     - name: peat-databases
       rules:
+        - alert: PeatGatewayPortsRunningOut
+          expr: peat_control_route_ports_used / peat_control_route_ports_total >= 0.8
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Peat: 4 in 5 gateway ports are taken"
+            description: "Every database, replica and branch takes a gateway port of its own, and {{ $value | humanizePercentage }} of them are taken. With none left no database can be made. Delete what is not used; a deleted database keeps its port while its data is held."
         - alert: PeatWakesFailing
           expr: sum by (database) (increase(pg_gateway_wakes_total{result="timed_out"}[15m])) > 0
           labels: { severity: warning }
