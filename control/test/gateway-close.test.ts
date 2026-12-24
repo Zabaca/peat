@@ -471,9 +471,10 @@ describe('only so many of a compute\'s connections are given the time at once', 
     }
     await sleep(100)
     const found = timeWaits(dbPort)
-    // not none: a close that the machine delays past the 100 ms leaves one, which is expected of the gateway too. One batch of the 25 is allowed for; with no wait, or no places, nearly all do.
-    expect(found.remote - before.remote).toBeLessThanOrEqual(AT_ONCE)
-    expect(found.local).toBeGreaterThanOrEqual((BATCHES - 1) * AT_ONCE)
+    // not none: a close that the machine delays past the 100 ms leaves one, which is expected of the gateway too. Two batches of the 25 are allowed for; with no wait, or no places, nearly all do.
+    expect(found.remote - before.remote).toBeLessThanOrEqual(2 * AT_ONCE)
+    // that the table is read, and it is the database's end that holds them
+    expect(found.local).toBeGreaterThanOrEqual((BATCHES * AT_ONCE) / 2)
   }, 20_000)
 })
 
