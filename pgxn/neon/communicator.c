@@ -1955,7 +1955,8 @@ neon_prefetch_response_usable(neon_request_lsns *request_lsns,
 						   LSN_FORMAT_ARGS(request_lsns->effective_request_lsn),
 						   LSN_FORMAT_ARGS(request_lsns->not_modified_since),
 						   LSN_FORMAT_ARGS(slot->request_lsns.effective_request_lsn),
-						   LSN_FORMAT_ARGS(slot->request_lsns.not_modified_since))));
+						   LSN_FORMAT_ARGS(slot->request_lsns.not_modified_since)),
+				 errhidestmt(true), errhidecontext(true)));
 		return false;
 	}
 

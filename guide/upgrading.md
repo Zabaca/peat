@@ -30,6 +30,14 @@ kubectl patch platform peat --type merge -p '{"spec":{"release":"<commit>"}}'
 The script prints the commit and the two commands. An edge build is not a release: it has no notes, and it is every merge, so expect it
 to move. The files are kept by the CI run of the merge (the install file for 90 days, the command for 30); the images stay.
 
+## Passwords set on a release up to `release-2026-12-22`
+
+Up to that release, a compute wrote the statement of each role change into its log, so a password given to `CREATE ROLE` or
+`ALTER ROLE` as plain text is in that log. Change every such password once the database's compute runs the newer release, with
+psql's `\password` ([setting a password](connecting.md#setting-a-password)). The logs that may hold one are the compute pods'
+(namespace `peat-compute`) and every copy your cluster keeps of them: a log collector, its storage and its backups. The passwords
+Peat sets itself are sent as SCRAM verifiers and need no change.
+
 ## What happens
 
 The pieces move in a fixed order: the storage controller, each pageserver, each safekeeper, the gateways, the control layer. Before a

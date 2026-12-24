@@ -79,6 +79,12 @@ psql "$(peat url orders)&sslrootcert=peat-ca.crt"
 `allowFrom` only sees a client's own address where the way in keeps it (a Service with `externalTrafficPolicy: Local`, or a load
 balancer that does). Through one that does not, every client appears to come from a machine of the cluster.
 
+## Setting a password
+
+Set a password as a SCRAM verifier, so that the password itself never reaches the server. psql's `\password <role>` does that by
+itself: it hashes what you type before it sends it. A password written into `CREATE ROLE` or `ALTER ROLE` as plain text is part of
+that statement, and Postgres can write a statement into its log, as it always has: one that fails, and one that waited for a lock.
+
 ## The pooled address
 
 Beside its own name every database has a second one, `<name>-pooled` (`orders-pooled.peat-db.svc` inside the cluster, `orders-pooled.db.example.com` from outside), at the same front door, the same port,
