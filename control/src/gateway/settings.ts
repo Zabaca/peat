@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs'
 import { CLOSE_LIMIT_KEY, CLOSE_LIMIT_MOUNT, GROUP, controlUrl, fromEnv } from '../names'
 import { ROUTE_PORTS } from '../route-ports'
-import type { Names } from './gateway'
+import { COMPUTE_CLOSE_LIMIT, type Names } from './gateway'
 
 /**
  * The annotations of the rows the control layer serves (`GET /services`, `GET /clusters`): its own under the platform's group, and the
@@ -38,6 +38,9 @@ export interface GatewaySettings {
   idleMs: number
   frontPort: number
   metricsPort: number
+  /** The port a compute is dialed at, and the file with this gateway's share (`closeLimitIn`): 5432 and the operator's mount; set otherwise by a test. */
+  computePort: number
+  closeLimitFile: string
 }
 
 const port = (env: Record<string, string | undefined>, name: string, fallback: number): number => {
@@ -47,13 +50,13 @@ const port = (env: Record<string, string | undefined>, name: string, fallback: n
 }
 
 /**
- * This gateway's `computeCloseLimit`, as the operator's file says it. Undefined, which leaves the gateway its own, where there is no file (an operator of an earlier release) or no whole number of 1
- * or more in it. Read again while the gateway runs: the file changes when gateways.count does.
+ * This gateway's `computeCloseLimit`, as the operator's file says it, and no more than the gateway's own (more would be no limit). Undefined, which leaves the gateway its own, where there is no
+ * file (an operator of an earlier release) or no whole number of 1 or more in it. Read again while the gateway runs: the file changes when gateways.count does.
  */
-export function closeLimitIn(file: string = `${CLOSE_LIMIT_MOUNT}/${CLOSE_LIMIT_KEY}`): number | undefined {
+export function closeLimitIn(file: string): number | undefined {
   try {
     const n = Number(readFileSync(file, 'utf8').trim())
-    return Number.isInteger(n) && n >= 1 ? n : undefined
+    return Number.isInteger(n) && n >= 1 ? Math.min(n, COMPUTE_CLOSE_LIMIT) : undefined
   } catch {
     return undefined
   }
@@ -88,5 +91,7 @@ export function gatewaySettings(env: Record<string, string | undefined> = proces
     idleMs: idle * 60_000,
     frontPort: port(env, 'FRONT_PORT', 5432),
     metricsPort: port(env, 'METRICS_PORT', 9090),
+    computePort: port(env, 'COMPUTE_PORT', 5432),
+    closeLimitFile: env['CLOSE_LIMIT_FILE'] || `${CLOSE_LIMIT_MOUNT}/${CLOSE_LIMIT_KEY}`,
   }
 }

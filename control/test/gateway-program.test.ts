@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { connect, createServer } from 'node:net'
+import { connect, createServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { closeLimitIn, gatewaySettings } from '../src/gateway/settings'
@@ -250,6 +250,7 @@ describe('the program on its own, and the platform pod that runs it', () => {
     const set = gatewaySettings({ NAMESPACE: 'pg-store', GATEWAY_NAMESPACE: 'pg-doors', IDLE_MINUTES: '5', FRONT_PORT: '6432', METRICS_PORT: '9191', POD_NAME: 'gw-a' })
     expect([set.names.namespace, set.controlUrl, set.controlNamespace, set.frontPort, set.metricsPort, set.idleMs, set.pod]).toEqual(['pg-doors', 'http://peat-control.pg-store.svc:8080', 'pg-store', 6432, 9191, 5 * 60_000, 'gw-a'])
     expect(gatewaySettings({ CONTROL_URL: 'http://192.0.2.5:8080' }).controlUrl).toBe('http://192.0.2.5:8080')
+    expect([d.computePort, d.closeLimitFile]).toEqual([5432, '/etc/peat-gateway/compute-close-limit'])
     expect(() => gatewaySettings({ FRONT_PORT: 'x' })).toThrow('FRONT_PORT')
     expect(() => gatewaySettings({ IDLE_MINUTES: '0' })).toThrow('IDLE_MINUTES')
   })
@@ -304,13 +305,75 @@ describe('the program on its own, and the platform pod that runs it', () => {
     socket.destroy()
     expect(answer).toBe('S')
   }, 20_000)
+
+  test('the pod`s entry gives the gateway its share from the file, and reads the file again while it runs', async () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'share-')), 'compute-close-limit')
+    writeFileSync(file, '2')
+    // a database that answers, notes when the gateway ends a connection, and never closes one itself
+    const ended: number[] = []
+    const held: Socket[] = []
+    const database = createServer({ allowHalfOpen: true }, (socket) => {
+      held.push(socket)
+      socket.on('error', () => {})
+      socket.on('data', (d) => socket.write(d))
+      socket.on('end', () => ended.push(Date.now()))
+    })
+    await new Promise<void>((resolve) => database.listen(0, '127.0.0.1', resolve))
+    cleanups.push(() => { for (const s of held) s.destroy(); database.close() })
+    const control = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: (req) => {
+        const path = new URL(req.url).pathname
+        if (path === '/compute-addrs') return Response.json({ orders: '127.0.0.1' })
+        if (path === '/services') return Response.json([{ metadata: { name: 'orders', annotations: { [PG_ROUTE_ANNOTATION]: 'peat/orders' } }, spec: { ports: [{ port: 5432, targetPort: 15011 }] } }])
+        const row = { metadata: { name: 'orders', resourceVersion: 'none:0:0', annotations: {} }, status: { readyInstances: 1 } }
+        if (path === '/clusters' || path === '/cluster/orders') return Response.json(path === '/clusters' ? [row] : row)
+        return Response.json({ error: 'not found' }, { status: 404 })
+      },
+    })
+    cleanups.push(() => void control.stop(true))
+    const [frontPort, metricsPort] = [await freePort(), await freePort()]
+    const child = Bun.spawn(['bun', join(import.meta.dir, '../src/gateway/main.ts')], {
+      env: { PATH: process.env['PATH']!, HOME: tmpdir(), CONTROL_URL: `http://127.0.0.1:${control.port}`, FRONT_PORT: String(frontPort), METRICS_PORT: String(metricsPort), POD_NAME: 'gw-test', POOLER_ENABLED: 'false', CLOSE_LIMIT_FILE: file, COMPUTE_PORT: String((database.address() as { port: number }).port) },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    cleanups.push(() => child.kill())
+    let ready = 0
+    for (let i = 0; i < 100 && ready !== 200; i++) {
+      ready = await fetch(`http://127.0.0.1:${metricsPort}/health?ready=1`).then((r) => r.status).catch(() => 0)
+      if (ready !== 200) await sleep(50)
+    }
+    expect(ready).toBe(200)
+    /** Five callers that vanish together; how many of their connections were left to the database for a while (100 ms) before being ended. */
+    const waited = async () => {
+      const callers = await Promise.all(Array.from({ length: 5 }, () => new Promise<Socket>((resolve, reject) => {
+        const socket = connect({ host: '127.0.0.1', port: 15011 }, () => socket.write('q'))
+        cleanups.push(() => void socket.destroy())
+        socket.on('error', reject)
+        socket.once('data', () => resolve(socket))
+      })))
+      const before = ended.length
+      const left = Date.now()
+      for (const c of callers) c.destroy()
+      for (let i = 0; i < 200 && ended.length < before + 5; i++) await sleep(10)
+      expect(ended.length).toBe(before + 5)
+      return ended.slice(before).filter((at) => at - left >= 80).length
+    }
+    expect(await waited()).toBe(2)
+    writeFileSync(file, '4')
+    let now = 2
+    for (const deadline = Date.now() + 15_000; now !== 4 && Date.now() < deadline; await sleep(500)) now = await waited()
+    expect(now).toBe(4)
+  }, 40_000)
 })
 
 describe('this gateway\'s share of the places for closing connections', () => {
   test('read from the operator\'s file; none where there is no file or no number in it, and the gateway keeps its own 10', () => {
     const file = join(mkdtempSync(join(tmpdir(), 'share-')), 'compute-close-limit')
     expect(closeLimitIn(file)).toBeUndefined()
-    for (const [text, limit] of [['3', 3], ['2\n', 2], ['', undefined], ['0', undefined], ['-1', undefined], ['2.5', undefined], ['many', undefined]] as const) {
+    for (const [text, limit] of [['3', 3], ['2\n', 2], ['10', 10], ['11', 10], ['1000000', 10], ['', undefined], ['0', undefined], ['-1', undefined], ['2.5', undefined], ['many', undefined]] as const) {
       writeFileSync(file, text)
       expect(closeLimitIn(file)).toBe(limit)
     }

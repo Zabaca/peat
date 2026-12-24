@@ -270,7 +270,7 @@ const CLOSE_GRACE_MS = 5_000
 /** How long a database whose caller has gone is given to close its connection first (`computeCloseMs`). */
 const COMPUTE_CLOSE_MS = 100
 /** How many of one compute's connections are given that time at once where no share is given (`computeCloseLimit`), and the most the operator gives one gateway. */
-const COMPUTE_CLOSE_LIMIT = 10
+export const COMPUTE_CLOSE_LIMIT = 10
 /**
  * How long a connection is idle before the kernel starts asking its peer whether it is there (TCP keepalive). A peer that vanishes without a word (a deleted pod sends no FIN and no
  * reset, and a connection the node forgot is answered by nothing) leaves a socket nobody reads or writes, which never learns of it; the probes do, and Bun then reports an error and
