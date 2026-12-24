@@ -318,7 +318,7 @@ The machine is back (or never left), its pageserver and safekeeper disks are emp
 Two members lost their disks and the third is intact and answers. No database can be written to: two of a timeline's three members make its quorum, and a replacement cannot move a timeline without one (each move fails with
 `not enough successful reconciliations to reach quorum size`, and the job starts again). No answer names the way out. `recover` says there is nothing to recover while the intact member knows the timeline; a decommission of a
 lost member says to wait for a replacement whose count never falls, or offers `force=1`; and `force=1` on the two lost ones alone brings no database back. The way out retires the intact member too and recovers from the
-pageserver, from what it has **uploaded** to the store: never retire the intact member before step 2 says ready. Here member 3 is intact and members 1 and 2 are lost: use your own ids.
+pageserver, from what it has **uploaded** to the store: never retire the intact member before step 2 allows it. Here member 3 is intact and members 1 and 2 are lost: use your own ids.
 
 1. Check the two disks are lost and the third is not (step 1 above, and [Before you retire a safekeeper](#before-you-retire-a-safekeeper)).
 2. **Wait until the store holds what member 3 committed**, before anything is retired:
@@ -326,35 +326,47 @@ pageserver, from what it has **uploaded** to the store: never retire the intact 
    peatready() {   # the intact member's id
      kubectl -n peat exec "$(kubectl -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}')" -c control -- bun -e '
        const [member, ...pageservers] = process.argv.slice(1)
-       const lines = async (u) => { const r = await fetch(u); if (!r.ok) throw new Error(u + " answered " + r.status); return (await r.text()).split("\n") }
+       const get = async (u) => {   // ten seconds for each request: one that is not answered is an error, never silence
+         const r = await fetch(u, { signal: AbortSignal.timeout(10_000) }).catch((e) => { throw new Error(u + " gave no answer: " + e.message) })
+         if (!r.ok) throw new Error(u + " answered " + r.status)
+         return r
+       }
        const of = {}
        for (const u of [`http://safekeeper-w${member}-0.safekeeper:7676/metrics`, ...Array.from(pageservers, (p) => `http://${p}.pageserver:9898/metrics`)])
-         for (const l of await lines(u)) {
-           const m = /^(safekeeper_commit_lsn|safekeeper_flush_lsn|safekeeper_remote_consistent_lsn|pageserver_last_record_lsn)\{(.*)\} (\S+)/.exec(l)
+         for (const l of (await (await get(u)).text()).split("\n")) {
+           const m = /^(safekeeper_commit_lsn|safekeeper_remote_consistent_lsn|pageserver_last_record_lsn)\{(.*)\} (\S+)/.exec(l)
            if (!m) continue
            const x = (of[/tenant_id="(\w+)"/.exec(m[2])[1] + "/" + /timeline_id="(\w+)"/.exec(m[2])[1]] ??= {})
            x[m[1]] = Math.max(Number(m[3]), x[m[1]] ?? 0)
            if (/shard_id="(?!0000")/.test(m[2])) x.sharded = true
          }
-       const dbs = await (await fetch("http://localhost:8080/dbs")).json()
+       const dbs = await (await get("http://localhost:8080/dbs")).json()
        const names = Object.fromEntries(dbs.filter(({ mode }) => mode === "primary").map(({ tenant, timeline, name }) => [tenant + "/" + timeline, name]))
        const hex = (n) => `${Math.floor(n / 2 ** 32).toString(16)}/${(n % 2 ** 32).toString(16)}`.toUpperCase()
        for (const t of new Set([...Object.keys(names), ...Object.keys(of)])) {
-         const x = of[t] ?? {}, commit = x.safekeeper_commit_lsn
-         if (commit === undefined) { if (names[t]) console.log("-    ", names[t], "is not on member", member); continue }
-         const need = Math.max(commit, x.pageserver_last_record_lsn ?? 0), ahead = x.safekeeper_flush_lsn - commit
-         const ready = !x.sharded && x.safekeeper_remote_consistent_lsn >= need
-         console.log(ready ? "ready" : "wait ", names[t] ?? t, "lsn at least", hex(need), ahead > 0 ? `(flushed ${ahead} bytes past its commit position)` : "")
+         const x = of[t] ?? {}, commit = x.safekeeper_commit_lsn, last = x.pageserver_last_record_lsn
+         if (x.sharded) { console.log("wait ", names[t] ?? t, "(sharded)"); continue }
+         if (commit === undefined) { if (names[t]) console.log("-    ", names[t], "asleep and uploaded, or not on member " + member, last === undefined ? "" : "lsn at least " + hex(last)); continue }
+         const need = Math.max(commit, last ?? 0)
+         console.log(x.safekeeper_remote_consistent_lsn >= need ? "ready" : "wait ", names[t] ?? t, "lsn at least", hex(need))
        }
      ' "$1" $(kubectl -n peat get pods -l app=pageserver -o name | sed 's,^pod/,,')
    }
    peatready 3
    ```
-   **Go on only when every line of a database that cannot be written to says `ready`.** `wait` means the pageserver has not uploaded that far yet: run it again. It uploads by itself within 10 minutes, later with a slow store.
-   **If it never becomes ready, stop: nothing is retired and nothing is lost yet.** Find out why the pageserver does not upload (its log, the store). A database that takes writes has two other members and needs none of this.
+   **Go on only when every database that cannot be written to reads `ready`, or is shown asleep and uploaded as below.** A database that takes writes has two other members and needs none of this, whatever its line says.
+   - `ready`: the store holds what member 3 has of it.
+   - `wait`: the pageserver has not uploaded that far yet: run it again. It uploads by itself within 10 minutes, later with a slow store. A sharded database always reads `wait`.
+   - `-`: member 3's metrics page does not list it, which is so both for a database that is asleep and fully uploaded and for one that is not on member 3 at all. Tell them apart for each with `peatctl POST '/db/<name>/recover?dry=1'`
+     (a dry run changes nothing). An answer that says `safekeeper 3 still knows its timeline` (3 among the ids named before `still knows`) means member 3 has it: it is asleep and uploaded, and **counts as ready**. Any other
+     answer, one that says `safekeeper 1, 2 does not answer` and names no 3 included, does not count: member 3 is not shown to hold that database.
+   - An error and no lines (a pageserver that gives no answer in ten seconds, say): nothing is shown, run it again.
 
-   **Some acknowledged writes can be lost all the same, with every line `ready`.** If member 3 was behind when the others were lost, the newest writes never reached it. If a database's compute went down in the same moment,
-   member 3 can hold writes past its commit position that are not recovered (they stay on its disk). A flush position past the commit position, which the line says, is a warning sign.
+   **If a database never comes to count as ready, stop: nothing is retired and nothing is lost yet.** Find out why (the pageserver's log, the store, which member holds the database).
+
+   **`ready` says the store holds what member 3 has, not that member 3 has every write.** If the database's compute has run without a break since before the loss (`kubectl -n peat-compute get pods`: older than the loss,
+   0 restarts), every write it acknowledged is included: what member 3 had not got when the others were lost, the compute still holds and sends to it. If it stopped at the same time, the newest writes may be lost, and nothing
+   here can tell how many: member 3 may have been behind, and what it holds past its commit position is not recovered (it stays on its disk).
 3. Retire the two lost members:
    ```sh
    for id in 1 2; do peatctl POST "/sk/$id/decommission?force=1"; done   # your two lost ids
