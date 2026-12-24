@@ -334,7 +334,7 @@ async function published(k: Kube, r: Resolved, keys: Record<string, string>, caP
 }
 
 /** An answer that says the object itself is not taken (a webhook's denial, one too large or invalid), not that the API server is away. */
-const refusedObject = (e: KubeError) => [400, 413, 422].includes(e.answer.status) || /too large|too long/i.test(String(e.answer.json?.message ?? ''))
+const refusedObject = (e: KubeError) => [400, 413, 422].includes(e.answer.status) || /too large|too long|larger than max/i.test(String(e.answer.json?.message ?? ''))
 
 /** The keys of a database's login Secret that carry the pooled address (published only while the database has one). */
 const POOLED_LOGIN_KEYS = ['pooledServiceHost', 'pooledHost', 'pooledUrl']
@@ -563,10 +563,8 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
   const notMade = new Set<string>()
   /** What is under a rendered name and is somebody else's, left alone: a `peat-ca` among them is no database's certificate, unless it holds the very one published. */
   const notOurs = new Set<string>()
-  const theirs = (m: Manifest, held: any) => {
-    const same = m.kind === 'ConfigMap' && m.metadata.name === CA_CONFIG_MAP && String(held?.data?.['ca.crt'] ?? '').trim() === String((m as any).data?.['ca.crt']).trim()
-    if (!same) notOurs.add(key(m))
-  }
+  const holdsCertificate = (m: Manifest, held: any) => m.kind === 'ConfigMap' && m.metadata.name === CA_CONFIG_MAP && String(held?.data?.['ca.crt'] ?? '').trim() === String((m as any).data?.['ca.crt']).trim()
+  const theirs = (m: Manifest, held: any) => { if (!holdsCertificate(m, held)) notOurs.add(key(m)) }
   /** True when the answer is a refusal (403), then said and gone past. */
   const passedOver = (what: string, a: Answer): boolean => {
     if (a.status !== 403) return false
@@ -578,12 +576,14 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
     if (a.status === 403 && !NOTHING_RESTS_ON.has(m.kind) && !copies.has(key(m))) throw new KubeError(key(m), a)
     return !passedOver(key(m), a)
   }
-  /** The copies the API server would not take on this pass: each is said, and one database's login or one namespace's certificate does not end the pass for every other. */
+  /** The copies the API server would not take on this pass: the first few are named and the rest counted, and one database's login or one namespace's certificate does not end the pass for every other. */
   const refusedCopies: string[] = []
+  /** The certificate copies that were there before this pass, holding the platform's certificate: a refused update leaves them what they were. */
+  const inPlace = new Set<string>()
   const applyOne = async (m: Manifest): Promise<void> => {
     try { await applyIt(m) } catch (e) {
       if (!(e instanceof KubeError) || !copies.has(key(m)) || !refusedObject(e)) throw e
-      notMade.add(key(m))
+      if (!inPlace.has(key(m))) notMade.add(key(m))
       refusedCopies.push(e.message.slice(0, 300))
     }
   }
@@ -599,6 +599,7 @@ async function pass(k: Kube, deps: Deps, onRefusal: (say: (why: string) => Promi
         refused.push(`${key(m)} exists and was not made by the operator: left alone${owned.fresh ? " (the operator's record of what it made was made new on this pass: if it made this before, the record is lost, and this release has no way to take its objects back but by hand)" : ''}`)
         return
       }
+      if (holdsCertificate(m, live.json)) inPlace.add(key(m))
       // a Job's template cannot change (the API server answers 422): a Job the operator made whose template differs is deleted and made again
       if (m.kind === 'Job' && differences((m as any).spec?.template, live.json.spec?.template).length) {
         const gone = await k.request('DELETE', pathOf(m), { apiVersion: 'v1', kind: 'DeleteOptions', propagationPolicy: 'Background', preconditions: { uid: String(live.json.metadata.uid) } })

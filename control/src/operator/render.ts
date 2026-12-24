@@ -621,7 +621,7 @@ export function gateways(r: Resolved, images = r.images): Manifest[] {
   const n = r.names
   const labels = { app: 'peat-gateway' }
   const probe = { httpGet: { path: '/health', port: PORTS.gatewayMetrics }, periodSeconds: 3 }
-  // ready only once it listens on its routes (gateway.ts `handle`): liveness does not wait, and is not restarted for waiting
+  // ready once it has tried to listen on each of its routes (gateway.ts `ready`): liveness does not wait, and is not restarted for waiting
   const readiness = { ...probe, httpGet: { ...probe.httpGet, path: '/health?ready=1' } }
   const svc = r.spec.gateways.service
   return [

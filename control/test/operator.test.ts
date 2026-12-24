@@ -848,6 +848,35 @@ describe('a refusal in a database\'s namespace, and one in the pass\'s own write
     await expect(reconcile(k)).rejects.toThrow('503')
   })
 
+  /** The API server's other wording for an object too large, its client of etcd giving up on the send. */
+  const past = { status: 500, json: { message: 'rpc error: code = ResourceExhausted desc = trying to send message larger than max (2097366 vs. 2097152)' } }
+
+  test('an object too large in the API server\'s other words is passed over too: said, and the database is not told of a certificate that is not there', async () => {
+    await two()
+    k.forced.set('PATCH /api/v1/namespaces/shop/configmaps/peat-ca', past)
+    const r = await reconcile(k)
+    expect(r.phase).toBe('Installing')
+    expect(r.refused).toHaveLength(1)
+    expect(r.refused[0]).toStartWith('make ConfigMap/shop/peat-ca: 500')
+    expect(statusIn('shop', 'orders').caConfigMap).toBeUndefined()
+    expect(statusIn('work', 'tasks').phase).toBe('Ready')
+  })
+
+  test('a refused update of a certificate copy that is there takes nothing from a new database of the namespace; one holding another certificate is no certificate', async () => {
+    await two()
+    await reconcile(k)
+    k.forced.set('PATCH /api/v1/namespaces/shop/configmaps/peat-ca', past)
+    make('shop', 'second')
+    const r = await reconcile(k)
+    expect(r.refused[0]).toStartWith('apply ConfigMap/shop/peat-ca: 500')
+    expect(statusIn('shop', 'second')).toMatchObject({ phase: 'Ready', loginSecret: 'second-login', caConfigMap: 'peat-ca' })
+    k.get('v1', 'configmaps', 'shop', 'peat-ca').data = { 'ca.crt': 'another authority' }
+    make('shop', 'third')
+    await reconcile(k)
+    expect(statusIn('shop', 'third').phase).toBe('Creating')
+    expect(statusIn('shop', 'third').caConfigMap).toBeUndefined()
+  })
+
   test('a 403 on anything else the pass asks ends it Failed, naming what was asked: a list it reads, a write that is not of a rendered object', async () => {
     // in the order the pass comes to them, so that each case still finds its write to be made
     for (const [on, asked] of [['POST /api/v1/namespaces/peat/secrets', 'make the keys'], ['PATCH /api/v1/namespaces/peat/configmaps/peat-placements', 'keep the placements'], [`GET /apis/peat.zabaca.com/v1alpha1/databases`, 'list the Databases']] as const) {

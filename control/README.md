@@ -566,6 +566,13 @@ Platform's own status is only in the operator's log. What is done on the side is
 events, why a piece's pods are not ready, the move grants taken back by a pass that stops early, the budgets lifted for an absent control
 layer.
 
+## A copy the API server will not take
+
+A copy published into a database's namespace that is refused for what it is (a webhook's denial, an invalid object, one too large: a 400, a 413, a 422, or the API server's words for too large) does not end the pass. The
+status names the first three and counts the rest, the Platform reads Installing, and a database is not told of a login or a certificate that is not there. A certificate copy already there with the platform's certificate still
+counts: only its update was refused. Any other failure of those writes ends the pass, as on every other object. Before anything is made, the record's entries for copies that went with their databases are dropped in one write:
+a record grown too large takes no new entry, and this makes room.
+
 ## Databases
 
 A database is a Database object, in any namespace; its name is unique across the platform. The control layer makes the storage behind

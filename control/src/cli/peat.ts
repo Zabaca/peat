@@ -31,7 +31,7 @@ import { API_VERSION } from '../api/v1alpha1'
 import { DB_NAME } from '../databases'
 import { UNLOGGED_WORD } from '../rollover'
 import { fromKubeconfig, ok, type Kube } from '../kube'
-import { DATABASES_AT_MOST, DATABASES_SUPPORTED, DATABASES_WARNED, ROUTE_PORTS_LOW } from '../route-ports'
+import { DATABASES_SHOULD_WORK, DATABASES_SUPPORTED, DATABASES_WARNED, ROUTE_PORTS_LOW } from '../route-ports'
 
 export interface Out { line(s: string): void }
 export class Refused extends Error {}
@@ -395,7 +395,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
           const ports = s.routePorts as { used: number; total: number } | undefined
           if (ports) {
             out.line(`  gateway ports: ${ports.used} of ${ports.total} taken (one for each database, replica and branch; a platform is supported with ${DATABASES_SUPPORTED} of them)`)
-            if (ports.used > DATABASES_AT_MOST) out.line(`  more than ${DATABASES_AT_MOST}: the operator can stop at this size; delete what is not used`)
+            if (ports.used > DATABASES_SHOULD_WORK) out.line(`  more than ${DATABASES_SHOULD_WORK}: the operator can stop at this size; delete what is not used`)
             else if (ports.used > DATABASES_SUPPORTED) out.line(`  more than a platform is supported with: see guide/monitoring.md, "How many databases"`)
             else if (ports.used >= DATABASES_WARNED) out.line(`  near what a platform is supported with`)
             if (ports.used >= ports.total * ROUTE_PORTS_LOW) out.line(`  the ports are running out: ${ports.total - ports.used} left, and with none no database can be made`)
