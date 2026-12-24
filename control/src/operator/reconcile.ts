@@ -432,17 +432,25 @@ export async function liftBudgetsOfAbsentControl(k: Kube, platformNs: string | u
 /** The Platform's `RolloverStopped` event was told for this message: told once per stop, even when the status that records it could not be written. */
 let toldStop = ''
 
+/** Passes that failed on a 5xx or a 422 in a row, by the operator's client: one that the next pass gets past is not put on the Platform. */
+const failedInARow = new WeakMap<Kube, number>()
+
 export async function reconcile(k: Kube, deps: Deps = {}): Promise<PassResult> {
   let failedWith: ((why: string) => Promise<PassResult>) | undefined
   try {
-    return await pass(k, deps, (say) => { failedWith = say })
+    const result = await pass(k, deps, (say) => { failedWith = say })
+    failedInARow.delete(k)
+    return result
   } catch (e) {
     // a failure of the pass, wherever it came: the Platform says it, rather than keep what it last said
     if (!failedWith || !(e instanceof KubeError)) throw e
     const { status } = e.answer
     if (status === 403) return failedWith(forbade(e.what, e.answer))
-    // the API server failing, or an object it does not take: said, and thrown on for the operator's log and its count of failed passes
-    if (status === 422 || status >= 500) await failedWith(`the pass failed and is tried again: ${e.message}`).catch((x) => console.log(`the status of a failed pass: ${String(x).slice(0, 200)}`))
+    // the API server failing, or an object it does not take: thrown on for the operator's log and its count of failed passes, and said from the second pass in a row
+    if (status === 422 || status >= 500) {
+      failedInARow.set(k, (failedInARow.get(k) ?? 0) + 1)
+      if (failedInARow.get(k)! > 1) await failedWith(`the pass failed and is tried again: ${e.message}`).catch((x) => console.log(`the status of a failed pass: ${String(x).slice(0, 200)}`))
+    }
     throw e
   }
 }

@@ -884,6 +884,8 @@ describe('a refusal in a database\'s namespace, and one in the pass\'s own write
     k.put(platform())
     k.forced.set('POST /api/v1/namespaces/peat/secrets', { status: 500, json: { message: 'etcd is away' } })
     await expect(reconcile(k)).rejects.toThrow('make the keys: 500')
+    expect(statusOf()?.phase).not.toBe('Failed') // the first may be a moment
+    await expect(reconcile(k)).rejects.toThrow('make the keys: 500')
     expect(statusOf()).toMatchObject({ phase: 'Failed', message: 'the pass failed and is tried again: make the keys: 500 etcd is away' })
   })
 })
@@ -1457,6 +1459,8 @@ describe('what a first install needs from outside, said with what to do', () => 
   test('a Platform just applied says at once that it is taken up, and then what stopped its first pass', async () => {
     k.put(platform())
     k.forced.set('GET /api/v1/nodes', { status: 500, json: { message: 'the API server is busy' } })
+    await expect(reconcile(k)).rejects.toThrow()
+    expect(statusOf().phase).toBe('Installing')
     await expect(reconcile(k)).rejects.toThrow()
     expect(statusOf()).toMatchObject({ phase: 'Failed', message: expect.stringContaining('the API server is busy') })
   })

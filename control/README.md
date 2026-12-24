@@ -212,11 +212,9 @@ replacement open, a machine's replacement not running) is a 409 with `retryAfter
    file has data: that member is intact**, whatever its mark says (a mark can outlast a disk that was mounted again, by the time below). Delete its pod and let it start.
 
 **What the call checks itself.** A member that answers is refused. While other members answer, a silent one is retired without `force` only when they answered for every timeline and none lists it. When no other member answers, it is retired
-without `force` only when its own pod is not Ready and its mark is current (it asked to start on an empty disk in the last 10 minutes), and each other member carries such a mark, or has its pod not Ready on a Ready machine and stays silent for a
-minute. A member that is only silent is refused, so a control pod cut off from the safekeepers retires none. What is left: a disk mounted again counts as empty for up to 10 minutes after the member last asked, if the control pod never hears it
-and its pod is not Ready. A pod that goes on asking starts on its data at its
-next try, within about 6 minutes, which usually ends it sooner. A replacement goes first onto the lost member's own machine when that one is alive; if the old pod, deleted, then finds no room beside it, it stays Pending, asks for
-nothing, and its mark counts for nothing after those 10 minutes (a release up to `release-2026-12-22` counts it until the member is retired). `force=1` checks none of this. A call named in an answer (of `recover`, of `GET /sk-replace`) is under the same rule.
+without `force` only when its own pod is not Ready and its mark is current (the pod that is there now asked to start on an empty disk in the last 10 minutes), and each other member carries such a mark, or has its pod not Ready on a Ready machine and stays silent for a
+minute. A member that is only silent is refused, so a control pod cut off from the safekeepers retires none. What is left: a disk mounted back under a pod that has not restarted since it last asked counts as empty until that pod's next try (within about 6 minutes, never more than 10), if the control pod does not
+hear the member. Delete its pod once the disk is mounted: the old pod's mark then counts for nothing, whether or not the new one can start. `force=1` checks none of this. A call named in an answer (of `recover`, of `GET /sk-replace`) is under the same rule.
 
 **A release up to `release-2026-12-22` checks much less.** With no other member answering it asks the member once, for 3 seconds, and takes the others for lost by any lost-disk mark, or by silence from pods on machines that are Ready. It removes a mark only when the member is retired, so a mark outlasts a disk mounted again. A member
 that is intact and misses one answer can be retired without `force`, and a control pod cut off from three healthy safekeepers retires all three in three calls.
@@ -225,7 +223,7 @@ that is intact and misses one answer can be retired without `force`, and a contr
 the job (`current`, with `lost` the member and `done` of `total` moved); wait for it. Its `history` is kept in the control pod's memory and is empty after that pod restarts.
 
 Decide this for each member by itself, before the first call: a loop over ids holds only members you have decided it for. A member that is left is not lost by waiting; a retired one does not come back.
-The one time an intact member is retired on purpose is [Two of three safekeeper disks lost](#two-of-three-safekeeper-disks-lost), after the pageserver holds what it committed.
+The one time an intact member is retired on purpose is [Two of three safekeeper disks lost](#two-of-three-safekeeper-disks-lost), after the store holds what it committed.
 
 ### Keeping the keys
 
@@ -320,25 +318,43 @@ The machine is back (or never left), its pageserver and safekeeper disks are emp
 Two members lost their disks and the third is intact and answers. No database can be written to: two of a timeline's three members make its quorum, and a replacement cannot move a timeline without one (each move fails with
 `not enough successful reconciliations to reach quorum size`, and the job starts again). No answer names the way out. `recover` says there is nothing to recover while the intact member knows the timeline; a decommission of a
 lost member says to wait for a replacement whose count never falls, or offers `force=1`; and `force=1` on the two lost ones alone brings no database back. The way out retires the intact member too and recovers from the
-pageserver, which is safe only once the pageserver holds everything that member committed. Here member 3 is intact and members 1 and 2 are lost: use your own ids.
+pageserver, from what it has **uploaded** to the store: never retire the intact member before step 2 says ready. Here member 3 is intact and members 1 and 2 are lost: use your own ids.
 
 1. Check the two disks are lost and the third is not (step 1 above, and [Before you retire a safekeeper](#before-you-retire-a-safekeeper)).
-2. **See that the pageserver has what member 3 committed**, before anything is retired:
+2. **Wait until the store holds what member 3 committed**, before anything is retired:
    ```sh
-   peatlsn() {
+   peatready() {   # the intact member's id
      kubectl -n peat exec "$(kubectl -n peat get lease peat-control-leader -o jsonpath='{.spec.holderIdentity}')" -c control -- bun -e '
-       for (const l of (await (await fetch(process.argv[1])).text()).split("\n")) {
-         const m = /^(safekeeper_commit_lsn|safekeeper_flush_lsn|pageserver_last_record_lsn)\{(.*)\} (\d+)/.exec(l)
-         if (m) console.log(m[1], m[2], `${(BigInt(m[3]) >> 32n).toString(16)}/${(BigInt(m[3]) & 0xffffffffn).toString(16)}`.toUpperCase())
-       }' "$1"
+       const [member, ...pageservers] = process.argv.slice(1)
+       const lines = async (u) => { const r = await fetch(u); if (!r.ok) throw new Error(u + " answered " + r.status); return (await r.text()).split("\n") }
+       const of = {}
+       for (const u of [`http://safekeeper-w${member}-0.safekeeper:7676/metrics`, ...Array.from(pageservers, (p) => `http://${p}.pageserver:9898/metrics`)])
+         for (const l of await lines(u)) {
+           const m = /^(safekeeper_commit_lsn|safekeeper_flush_lsn|safekeeper_remote_consistent_lsn|pageserver_last_record_lsn)\{(.*)\} (\S+)/.exec(l)
+           if (!m) continue
+           const x = (of[/tenant_id="(\w+)"/.exec(m[2])[1] + "/" + /timeline_id="(\w+)"/.exec(m[2])[1]] ??= {})
+           x[m[1]] = Math.max(Number(m[3]), x[m[1]] ?? 0)
+           if (/shard_id="(?!0000")/.test(m[2])) x.sharded = true
+         }
+       const dbs = await (await fetch("http://localhost:8080/dbs")).json()
+       const names = Object.fromEntries(dbs.filter(({ mode }) => mode === "primary").map(({ tenant, timeline, name }) => [tenant + "/" + timeline, name]))
+       const hex = (n) => `${Math.floor(n / 2 ** 32).toString(16)}/${(n % 2 ** 32).toString(16)}`.toUpperCase()
+       for (const t of new Set([...Object.keys(names), ...Object.keys(of)])) {
+         const x = of[t] ?? {}, commit = x.safekeeper_commit_lsn
+         if (commit === undefined) { if (names[t]) console.log("-    ", names[t], "is not on member", member); continue }
+         const need = Math.max(commit, x.pageserver_last_record_lsn ?? 0), ahead = x.safekeeper_flush_lsn - commit
+         const ready = !x.sharded && x.safekeeper_remote_consistent_lsn >= need
+         console.log(ready ? "ready" : "wait ", names[t] ?? t, "lsn at least", hex(need), ahead > 0 ? `(flushed ${ahead} bytes past its commit position)` : "")
+       }
+     ' "$1" $(kubectl -n peat get pods -l app=pageserver -o name | sed 's,^pod/,,')
    }
-   peatlsn http://safekeeper-w3-0.safekeeper:7676/metrics
-   kubectl -n peat get pods -l app=pageserver
-   peatlsn http://pageserver-w1-0.pageserver:9898/metrics   # and each other pageserver pod
+   peatready 3
    ```
-   For each `timeline_id` of a database, the pageserver's `pageserver_last_record_lsn` must be at least member 3's `safekeeper_commit_lsn`. While it is behind, wait: it reads from that member. **Do not go on until it is there.**
-   What member 3 has flushed past its commit position was not known to be committed and is not recovered. If a database's compute went down in the same moment as the two members, the last writes it acknowledged can be in that
-   span; they stay on member 3's disk.
+   **Go on only when every line of a database that cannot be written to says `ready`.** `wait` means the pageserver has not uploaded that far yet: run it again. It uploads by itself within 10 minutes, later with a slow store.
+   **If it never becomes ready, stop: nothing is retired and nothing is lost yet.** Find out why the pageserver does not upload (its log, the store). A database that takes writes has two other members and needs none of this.
+
+   **Some acknowledged writes can be lost all the same, with every line `ready`.** If member 3 was behind when the others were lost, the newest writes never reached it. If a database's compute went down in the same moment,
+   member 3 can hold writes past its commit position that are not recovered (they stay on its disk). A flush position past the commit position, which the line says, is a warning sign.
 3. Retire the two lost members:
    ```sh
    for id in 1 2; do peatctl POST "/sk/$id/decommission?force=1"; done   # your two lost ids
@@ -346,13 +362,14 @@ pageserver, which is safe only once the pageserver holds everything that member 
 4. Stop the intact member, then retire it. Its folder `sk-3` stays on its machine: leave it there until you have checked your rows.
    ```sh
    kubectl -n peat scale statefulset safekeeper-w3 --replicas=0
-   kubectl -n peat get pods -l app=safekeeper   # wait until safekeeper-w3-0 is gone
+   kubectl -n peat wait --for=delete pod/safekeeper-w3-0 --timeout=120s
    peatctl POST '/sk/3/decommission?force=1'
    ```
-5. Recover each database, dry first (step 4 above). The preview's `lsn` must be at least member 3's commit position from step 2. Its `loss` note speaks of a pageserver that lost its disk; here it did not.
+5. Recover each database, dry first (step 4 above). Compare the preview's `lsn` with that database's line in step 2: **if `lsn` is lower, do not recover; ask again.** The preview's `loss` note speaks of a pageserver that
+   lost its disk; here it did not.
 
-Run on a kind cluster (2026-12-23), two of three safekeeper folders wiped at once under a writer: the preview's `lsn` was member 3's commit position, every one of 2149 acknowledged rows was there after the recovery, and the
-database took writes again.
+Run on a kind cluster (2026-12-23) with these commands: two of three safekeeper folders wiped at once under a writer, twice, one of them with the store frozen shortly before. The command said `wait` until the pageserver had
+uploaded (20 to 60 seconds with the store reachable), then `ready`; the preview's `lsn` was the line's, and every acknowledged row was there after the recovery, in the frozen case with the pageservers restarted before it.
 
 ### A machine lost
 

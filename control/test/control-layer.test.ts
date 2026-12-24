@@ -6615,14 +6615,15 @@ describe('a retirement of a safekeeper: what it takes for a member to be lost', 
   let decommission: (id: number, force?: boolean) => Promise<{ status: number; body: any }>
   let outside: typeof fetch
   const node = (id: number) => `machine-${id}`
-  type Member = { id: number; up?: boolean; ready?: boolean; lost?: boolean; askedMinutesAgo?: number; rebooting?: boolean }
+  type Member = { id: number; up?: boolean; ready?: boolean; lost?: boolean; askedMinutesAgo?: number; markedMinutesAgo?: number; podMinutesAgo?: number; noPod?: boolean; terminating?: boolean; pending?: boolean; rebooting?: boolean }
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString()
   /** The members the storage controller lists, each with its pod, its machine and, `lost`, its lost-disk mark. The one timeline is on `sets`. */
   const platformOf = (members: Member[]) => {
     for (const m of members) {
       api.put({ apiVersion: 'v1', kind: 'Node', metadata: { name: node(m.id) }, status: { conditions: [{ type: 'Ready', status: m.rebooting ? 'False' : 'True' }] } })
-      api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `safekeeper-w${m.id}-0`, namespace: ns }, spec: { nodeName: node(m.id) }, status: { phase: 'Running', conditions: [{ type: 'Ready', status: m.ready ? 'True' : 'False' }] } })
+      if (!m.noPod) api.put({ apiVersion: 'v1', kind: 'Pod', metadata: { name: `safekeeper-w${m.id}-0`, namespace: ns, creationTimestamp: ago(m.podMinutesAgo ?? 60), ...(m.terminating ? { deletionTimestamp: ago(0) } : {}) }, spec: { nodeName: node(m.id) }, status: { phase: m.pending ? 'Pending' : 'Running', conditions: [{ type: 'Ready', status: m.ready ? 'True' : 'False' }] } })
       api.put({ apiVersion: 'apps/v1', kind: 'StatefulSet', metadata: { name: `safekeeper-w${m.id}`, namespace: ns }, spec: {} })
-      if (m.lost) api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `sk-lost-${m.id}`, namespace: ns, labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: String(m.id), at: new Date(Date.now() - (m.askedMinutesAgo ?? 1) * 60_000).toISOString() } })
+      if (m.lost) api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `sk-lost-${m.id}`, namespace: ns, creationTimestamp: ago(m.markedMinutesAgo ?? 60), labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: String(m.id), at: ago(m.askedMinutesAgo ?? 1) } })
       if (m.up) up.add(m.id)
     }
     const listed = members.map((m) => ({ id: m.id, host: `safekeeper-w${m.id}-0${suffix}`, http_port: 7676, scheduling_policy: 'Active' }))
@@ -6712,6 +6713,48 @@ describe('a retirement of a safekeeper: what it takes for a member to be lost', 
     const r = await decommission(3)
     expect(r.body).toMatchObject({ unknown: 1, close: false })
     untouched(3)
+  })
+
+  test('a disk mounted again and its pod deleted: the mark left from the old pod counts for nothing, whether the new one waits, ends or is not there', async () => {
+    for (const third of [{ podMinutesAgo: 0, pending: true }, { terminating: true }, { noPod: true }]) {
+      api.objects.clear()
+      platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, ...third }])
+      const r = await decommission(3)
+      expect(r.status).toBe(409)
+      expect(r.body.error).toContain('no current lost-disk mark of its own')
+      untouched(3)
+      if ('pending' in third) expect((await decommission(1)).status).toBe(409) // the third is not shown lost by it either
+    }
+  })
+
+  test('the same with new members answering: the timeline is unknown', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, podMinutesAgo: 0 }, { id: 4, up: true, ready: true }])
+    expect((await decommission(3)).body).toMatchObject({ unknown: 1, close: false })
+    untouched(3)
+  })
+
+  test('a true total loss after the pods were made again: each has asked since, and is retired', async () => {
+    platformOf([{ id: 1, lost: true, podMinutesAgo: 5 }, { id: 2, lost: true, podMinutesAgo: 5 }, { id: 3, lost: true, podMinutesAgo: 5 }])
+    for (const id of [1, 2, 3]) expect((await decommission(id)).status).toBe(200)
+  })
+
+  test('a mark dated in the future, by a clock that was wrong, counts for nothing', async () => {
+    platformOf([{ id: 1, lost: true }, { id: 2, lost: true }, { id: 3, lost: true, askedMinutesAgo: -120 }])
+    expect((await decommission(3)).status).toBe(409)
+    untouched(3)
+  })
+
+  test('marked lost moments ago, before its replacement is recorded: a wait, with no word of force', async () => {
+    knows.set(2, [1, 2, 3])
+    platformOf([{ id: 11, lost: true, markedMinutesAgo: 0 }, { id: 2, up: true, ready: true }])
+    knows.set(2, [11, 2])
+    sets = [11, 2]
+    const r = await decommission(11)
+    expect(r.status).toBe(409)
+    expect(r.body.retryAfterS).toBe(30)
+    expect(r.body.error).toContain('its replacement has not started')
+    expect(r.body.error).not.toContain('force=1')
+    untouched(11)
   })
 
   test('each time a member asks to start on an empty disk its mark says when', async () => {

@@ -1357,12 +1357,18 @@ describe('a pass that fails', () => {
   // an object that is no piece: nothing is previewed for it, so its apply is what fails
   const broker = '/api/v1/namespaces/peat/services/storage-broker'
   for (const status of [500, 422]) {
-    test(`on a ${status}: the Platform says it, and reads Ready again once a pass succeeds`, async () => {
+    test(`on a ${status} twice in a row: the Platform says it, and reads Ready again once a pass succeeds`, async () => {
       k.forced.set(`PATCH ${broker}`, { status, json: { message: 'no such luck' } })
       await expect(reconcile(k, { storage: () => storage, now: () => clock })).rejects.toThrow(`apply Service/peat/storage-broker: ${status}`)
+      expect(statusOf().phase).toBe('Ready')
+      await expect(reconcile(k, { storage: () => storage, now: () => clock })).rejects.toThrow()
       expect(statusOf()).toMatchObject({ phase: 'Failed', message: `the pass failed and is tried again: apply Service/peat/storage-broker: ${status} no such luck` })
       k.forced.clear()
       await pass()
+      expect(statusOf().phase).toBe('Ready')
+      // a success starts the count again
+      k.forced.set(`PATCH ${broker}`, { status, json: { message: 'no such luck' } })
+      await expect(reconcile(k, { storage: () => storage, now: () => clock })).rejects.toThrow()
       expect(statusOf().phase).toBe('Ready')
     })
   }

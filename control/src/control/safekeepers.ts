@@ -1,5 +1,5 @@
 // Part of the control layer's program (src/control.ts says what the program is): the safekeepers: owned, replaced and seeded by this layer.
-import { lostAskedLately, ONLY_A_LOST_DISK, NO_REPLACEMENT_MACHINE, closeDecision, retirementWait, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, machineGone, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, staleNewMember, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
+import { lostMarkStands, ONLY_A_LOST_DISK, NO_REPLACEMENT_MACHINE, closeDecision, retirementWait, DEFAULT_UPLOAD_CONCURRENCY, formatSeedGroup, isPullTimelineFailure, keeperNodeProblem, keeperReplacementVerdict, lostEverywhere, machineGone, membersOffBox, neverWritten, otherReplacementOpen, parseSeedGroup, placementFor, reopenDecision, replaceDecision, replacementMachines, type ReplacementMark, replacementPool, safekeeperStatefulSet, SEED_GROUP_ANNOTATION, seedCompletion, seedDecision, recoveryWaitingFor, seedGroup, staleNewMember, seedIds, type SkRecord, type TimelineRead, topUpPlan } from '../storage-spec'
 import { GROUP } from '../names'
 import { CONTROL_URL, KEEPER, KEEPER_LABEL, KEEPER_MACHINES, KEEPER_PLACEMENT, NS, PLACEMENT, S3_PREFIX, SK_RESOURCES, SK_SECRETS, SK_SUFFIX, SK_VOLUME, SK_VOLUME_CREATE, SK_ZONE_LABEL, SPREAD } from './config'
 import { kube, ok, scoped, storcon } from './cluster'
@@ -286,7 +286,7 @@ export async function skWatch() {
   }
   await topUpSafekeepers(list.json as any[], replacementMarks)
 }
-/** A registered member asked to start on an empty disk: it is marked lost, and each time it asks again the mark says when (`lostAskedLately`). */
+/** A registered member asked to start on an empty disk: it is marked lost, and each time it asks again the mark says when (`lostMarkStands`). */
 export async function markLost(id: number): Promise<void> {
   const at = new Date().toISOString()
   const made = await kube('POST', `/api/v1/namespaces/${NS}/configmaps`, { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `sk-lost-${id}`, namespace: NS, labels: { 'peat-sk-lost': 'true', 'peat-sk-open': 'true' } }, data: { id: String(id), at } })
@@ -412,7 +412,8 @@ export async function readTimelines(lost: number, lostHost: string, ceiling: num
   const marked = await Promise.all(marks.map(async (m) => {
     const id = Number(String(m.metadata?.name).replace(/^sk-lost-/, ''))
     const pod = ok(await kube('GET', `/api/v1/namespaces/${NS}/pods/safekeeper-w${id}-0`), `read the pod of safekeeper ${id}`, [404])
-    return !lostAskedLately(m.data?.at, Date.now()) || (pod.status === 200 && podReady(pod.json)) ? NaN : id
+    const json = pod.status === 200 ? pod.json : null
+    return lostMarkStands(m.data?.at, json, Date.now()) && !podReady(json) ? id : NaN
   }))
   const listed = await storcon('GET', '/control/v1/safekeeper')
   const lostIds = new Set<number>([
