@@ -345,6 +345,50 @@ describe('only so many of a compute\'s connections are given the time at once', 
     }
   })
 
+  test('a place is free when its time is up, though the connection to the database has not closed', async () => {
+    const endedAt: number[] = []
+    // a connection the gateway ends and that then does not close, as one with bytes still to send would not
+    const { client } = await database(deaf([]), {
+      computeCloseMs: 100,
+      computeCloseLimit: 1,
+      closeGraceMs: 3000,
+      connect: (target) => {
+        const socket = connect(target)
+        socket.end = () => (endedAt.push(Date.now()), socket)
+        cleanups.push(() => void socket.destroy())
+        return socket
+      },
+    })
+    for (let i = 1; i <= 3; i++) {
+      const c = client()
+      c.write('q')
+      await c.hears(1)
+      const left = Date.now()
+      c.destroy()
+      await until(() => endedAt.length === i, 1000)
+      // it got a place: it was not ended at once
+      expect(endedAt[i - 1]! - left).toBeGreaterThanOrEqual(80)
+    }
+  })
+
+  test('the limit can change while the gateway runs', async () => {
+    const told: number[] = []
+    let limit = 1
+    const { client, dialled } = await database(deaf(told), { computeCloseMs: 700, computeCloseLimit: () => limit, closeGraceMs: 3000 })
+    const toldAtOnce = async () => {
+      const before = told.length
+      const callers = await through(client, 4)
+      for (const c of callers) c.destroy()
+      await sleep(250)
+      const atOnce = told.length - before
+      await until(() => told.length === before + 4 && gone(dialled), 2000)
+      return atOnce
+    }
+    expect(await toldAtOnce()).toBe(3)
+    limit = 4
+    expect(await toldAtOnce()).toBe(0)
+  })
+
   test('the callers of the front door and of the route\'s listener (the pooler\'s way in) share the places', async () => {
     const told: number[] = []
     const { gateway, port, client, dialled } = await database(deaf(told), { computeCloseMs: 900, computeCloseLimit: 2, closeGraceMs: 3000 })

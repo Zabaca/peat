@@ -204,9 +204,10 @@ export interface Options {
   /**
    * How many of one compute's connections are given `computeCloseMs` at once (default 10): while that many wait, the next whose caller goes is ended at once. A caller that vanishes with no
    * Terminate leaves a backend that is never closed over, and callers that vanish together (a client's pool killed, then made again) held up to 100 ms of them: a compute with 100 slots refused
-   * the new ones. A connection that closes, or whose time is up, frees its place. Each gateway counts its own.
+   * the new ones. A connection that closes, or whose time is up, frees its place. Each gateway counts its own, so the places of several add up: the operator gives each its share
+   * (operator/render.ts `closeLimitOf`). A function is asked at each use, for a share that changes while the gateway runs; undefined from it is the default.
    */
-  computeCloseLimit?: number
+  computeCloseLimit?: number | (() => number | undefined)
   /** Reads `/proc/net/sockstat`, for the count of TIME_WAIT sockets on the metrics page (default: the file; where it cannot be read, the series is left out). */
   readSockstat?: () => string
   /**
@@ -268,8 +269,8 @@ const ANSWER_MS = 125_000
 const CLOSE_GRACE_MS = 5_000
 /** How long a database whose caller has gone is given to close its connection first (`computeCloseMs`). */
 const COMPUTE_CLOSE_MS = 100
-/** How many of one compute's connections are given that time at once (`computeCloseLimit`): a tenth of the fewest slots a compute is started with. */
-const COMPUTE_CLOSE_LIMIT = 10
+/** How many of one compute's connections are given that time at once where no share is given (`computeCloseLimit`), and the most the operator gives one gateway. */
+export const COMPUTE_CLOSE_LIMIT = 10
 /**
  * How long a connection is idle before the kernel starts asking its peer whether it is there (TCP keepalive). A peer that vanishes without a word (a deleted pod sends no FIN and no
  * reset, and a connection the node forgot is answered by nothing) leaves a socket nobody reads or writes, which never learns of it; the probes do, and Bun then reports an error and
@@ -576,7 +577,7 @@ export function createGateway(opts: Options) {
   const unreadGraceMs = opts.unreadGraceMs ?? 120_000
   const closeGraceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS
   const computeCloseMs = Math.min(opts.computeCloseMs ?? COMPUTE_CLOSE_MS, closeGraceMs)
-  const computeCloseLimit = opts.computeCloseLimit ?? COMPUTE_CLOSE_LIMIT
+  const computeCloseLimit = () => (typeof opts.computeCloseLimit === 'function' ? opts.computeCloseLimit() : opts.computeCloseLimit) ?? COMPUTE_CLOSE_LIMIT
   const readSockstat = opts.readSockstat ?? (() => readFileSync('/proc/net/sockstat', 'utf8'))
   /** How many connections to each compute (a database at one address: a rollover's new compute has places of its own) have lost their caller and are being given `computeCloseMs`. */
   const closing = new Map<string, number>()
@@ -1614,7 +1615,7 @@ export function createGateway(opts: Options) {
         // the caller's session is over now, though the connection to the database may not be yet
         uncount()
         const waiting = closing.get(compute) ?? 0
-        if (waiting < computeCloseLimit) {
+        if (waiting < computeCloseLimit()) {
           closing.set(compute, waiting + 1)
           wait = setTimeout(endDatabase, computeCloseMs)
           wait.unref()
