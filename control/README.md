@@ -360,6 +360,8 @@ pageserver, from what it has **uploaded** to the store: never retire the intact 
    - `-`: member 3's metrics page does not list it, which is so both for a database that is asleep and fully uploaded and for one that is not on member 3 at all. Tell them apart for each with `peatctl POST '/db/<name>/recover?dry=1'`
      (a dry run changes nothing). An answer that says `safekeeper 3 still knows its timeline` (3 among the ids named before `still knows`) means member 3 has it: it is asleep and uploaded, and **counts as ready**. Any other
      answer, one that says `safekeeper 1, 2 does not answer` and names no 3 included, does not count: member 3 is not shown to hold that database.
+     **If member 3's pod has restarted since the loss or shortly before it** (`kubectl -n peat get pods`: its age and restarts), it may have come back with older positions and leave out a database whose last writes are not
+     uploaded yet: with the store reachable, wait 10 minutes after that restart and run both checks again before a `-` line counts.
    - An error and no lines (a pageserver that gives no answer in ten seconds, say): nothing is shown, run it again.
 
    **If a database never comes to count as ready, stop: nothing is retired and nothing is lost yet.** Find out why (the pageserver's log, the store, which member holds the database).
