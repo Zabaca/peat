@@ -543,6 +543,34 @@ describe('a write that makes no progress for the limit ends the pair', () => {
     expect(c.socket.writableLength).toBeGreaterThan(16 * MiB)
   }, 15_000)
 
+  test('a session whose database has another server for `replacedMs` is ended, though the old one took bytes and never answers or closes; with no server known, or the same one, it is not', async () => {
+    let current: string | undefined = '127.0.0.1'
+    const REPLACED_MS = 200
+    const { db, gateway, client } = await setup({ current: () => current, replacedMs: REPLACED_MS, closeGraceMs: GRACE_MS })
+    const held: Socket[] = []
+    await db.listen((socket) => {
+      held.push(socket)
+      socket.once('data', () => socket.pause())
+    })
+    const c = client()
+    c.socket.write(Buffer.alloc(48 * MiB, 'y'))
+    await sleep(REPLACED_MS * 3)
+    expect(sessions(gateway)).toBe(1)
+    current = undefined
+    await sleep(REPLACED_MS * 3)
+    expect(sessions(gateway)).toBe(1)
+    // another address for a moment is an address read too early: the time starts again
+    current = '127.0.0.2'
+    await sleep(REPLACED_MS / 2)
+    current = '127.0.0.1'
+    await sleep(REPLACED_MS * 2)
+    expect(sessions(gateway)).toBe(1)
+    expect(c.over).toBe(false)
+    current = '127.0.0.2'
+    await within('the caller ended', () => c.over)
+    await within('the session not counted', () => sessions(gateway) === 0)
+  }, 15_000)
+
   test('the same stalled client is not cut within a few seconds at the default limit (300 s): the limit is what ends it', async () => {
     const { db, gateway, client } = await setup({ closeGraceMs: GRACE_MS })
     const ended = await streaming(db)
