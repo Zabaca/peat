@@ -561,4 +561,22 @@ describe('the upgrade\'s storage check', () => {
     expect(stale).toHaveLength(1)
     expect(stale[0]).toContain('has an error that is not a leftover (node 1 itself lists it as attached at generation 2, not attached at generation 3)')
   })
+  test('a drain of a node an earlier drain left paused makes it Active first (the controller drains no other); one that is Active is only drained', async () => {
+    let scheduling = 'PauseForRestart'
+    const writes: string[] = []
+    const controller = async (url: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(url)).pathname
+      if (init?.method !== 'PUT') return Response.json([{ id: 1, availability: 'Active', scheduling }])
+      writes.push(path)
+      if (path.endsWith('/config')) scheduling = JSON.parse(String(init.body)).scheduling
+      else if (scheduling !== 'Active') return Response.json({ msg: `Node 1 cannot be drained due to ${scheduling} policy` }, { status: 412 })
+      return Response.json({})
+    }
+    const storage = storageOf(r, KEPT[AUTH_PRIVATE]!, controller as typeof fetch)
+    await storage.drain(1)
+    expect(writes).toEqual(['/control/v1/node/1/config', '/control/v1/node/1/drain'])
+    writes.length = 0
+    await storage.drain(1)
+    expect(writes).toEqual(['/control/v1/node/1/drain'])
+  })
 })

@@ -133,8 +133,9 @@ export async function runStep(k: Kube, r: Resolved, storage: Storage, u: Upgrade
       const d = await storage.drained(pageserverId)
       if (d.done) return advance(`pageserver ${pageserverId} drained`)
       // asked again whenever the node reads Active: a drain the controller ended (its own restart) is started again; so is one a person
-      // cancelled, until checkTimeout halts the upgrade
-      if (n && n.scheduling === 'Active') await storage.drain(pageserverId)
+      // cancelled, until checkTimeout halts the upgrade. Asked again too when it reads PauseForRestart with shards still attached: the
+      // controller skips a shard whose secondary lags too far behind and ends the drain all the same, and never comes back to it
+      if (n && (n.scheduling === 'Active' || n.scheduling === 'PauseForRestart')) await storage.drain(pageserverId)
       return wait(`draining: ${d.why}`)
     } catch (e) { return wait(`draining: ${String(e).slice(0, 200)}`) }
   }

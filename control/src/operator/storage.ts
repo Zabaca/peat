@@ -11,7 +11,7 @@ export interface Storage {
   problems(expectedPageservers: number[]): Promise<string[]>
   /** A pageserver's node as the storage controller has it (its availability and scheduling), or null when it is not registered. */
   node(id: number): Promise<{ availability: string; scheduling: string } | null>
-  /** Starts a drain of a pageserver (its attached shards moved to the others), and says whether it has finished. */
+  /** Starts a drain of a pageserver (its attached shards moved to the others), again when an earlier one ended with shards left on it, and says whether it has finished. */
   drain(id: number): Promise<void>
   drained(id: number): Promise<{ done: boolean; why: string }>
   /** Puts a restarted pageserver back to Active scheduling and starts its fill, and says whether it has finished. */
@@ -78,7 +78,16 @@ export function storageOf(r: Resolved, privatePem: string, fetcher: typeof fetch
       const n = (await nodes()).find((x) => Number(x.id) === id)
       return n ? { availability: String(n.availability), scheduling: String(n.scheduling) } : null
     },
-    async drain(id) { const a = await storcon('PUT', `/control/v1/node/${id}/drain`); if (a.status >= 300 && a.status !== 409) throw new Error(`drain of pageserver ${id}: ${a.status} ${JSON.stringify(a.json).slice(0, 200)}`) },
+    async drain(id) {
+      // the controller refuses a drain of a node that is not Active (412): one a finished drain left paused is made Active first
+      const n = (await nodes()).find((x) => Number(x.id) === id)
+      if (n?.scheduling === 'PauseForRestart') {
+        const c = await storcon('PUT', `/control/v1/node/${id}/config`, { node_id: id, scheduling: 'Active' })
+        if (c.status >= 300) throw new Error(`pageserver ${id} back to Active for another drain: ${c.status}`)
+      }
+      const a = await storcon('PUT', `/control/v1/node/${id}/drain`)
+      if (a.status >= 300 && a.status !== 409) throw new Error(`drain of pageserver ${id}: ${a.status} ${JSON.stringify(a.json).slice(0, 200)}`)
+    },
     async drained(id) { return nodeDrainState(await nodes(), await tenants(), id) },
     async fill(id) {
       const a = await storcon('PUT', `/control/v1/node/${id}/config`, { node_id: id, scheduling: 'Active' })
