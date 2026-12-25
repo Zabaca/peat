@@ -34,10 +34,11 @@ const allowSleep = async (name: string): Promise<string | null> => {
 }
 
 const computeAddrs = new Map<string, string>()
+let addrsReadAt = 0
 const readAddrs = async () => {
   try {
     const r = await fetch(`${CONTROL}/compute-addrs`, { signal: AbortSignal.timeout(3000) })
-    if (r.ok) { computeAddrs.clear(); for (const [k, v] of Object.entries((await r.json()) as Record<string, string>)) computeAddrs.set(k, v) }
+    if (r.ok) { computeAddrs.clear(); for (const [k, v] of Object.entries((await r.json()) as Record<string, string>)) computeAddrs.set(k, v); addrsReadAt = Date.now() }
   } catch { /* keep the last list */ }
 }
 await readAddrs()
@@ -52,6 +53,8 @@ const gateway = createGateway({
   listenHost: '127.0.0.1', // the per-database listeners are the front door's own business inside the pod, not the network's
   holdLimitMs: 120_000,
   awakeHoldMs: 120_000, // a compute being replaced is awake and not ready: its callers are held as long as a wake's
+  // a list kept from before the control layer stopped answering says nothing of which compute is the database's now
+  current: (database) => (Date.now() - addrsReadAt < 5000 ? computeAddrs.get(database.split('/')[1]!) : undefined),
   firstDialMs: 300,
   wakeDialMs: 300,
   wakeRetryMs: 250,
