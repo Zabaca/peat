@@ -5966,6 +5966,13 @@ describe('the cache\'s hot set across a sleep', () => {
       const url = `http://${spec.endpoint_storage_addr}/${spec.tenant_id}/${spec.timeline_id}/${spec.endpoint_id}/lfc_state`
       expect(LFC_PATH.test(new URL(url).pathname)).toBe(true)
     })
+    test('the write lag limits are on, for a primary and for the standby that becomes one: Neon skips them while neon.max_cluster_size is negative, its default', () => {
+      const replica: any = compute.computeSpec({ ...d, mode: 'replica' }, 'pw', 'ps', { members: ['sk-1:5454'], generation: 1 }, jwk, start, true).spec
+      for (const spec of [specOf_(), replica]) {
+        expect(spec.cluster.postgresql_conf).toContain('max_replication_write_lag=')
+        expect(spec.cluster.postgresql_conf).toContain('neon.max_cluster_size=0\n')
+      }
+    })
     test('the token is the database\'s tenant token and no other\'s', () => {
       const header = `Bearer ${specOf_().endpoint_storage_token}`
       expect(cluster.tenantTokenOk(header, tenant)).toBe(true)
