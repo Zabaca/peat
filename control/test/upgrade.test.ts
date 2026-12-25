@@ -342,6 +342,24 @@ describe('the review\'s faults, each played', () => {
     expect(calls).toEqual(['drain 1', 'drain 1'])
     storage.drained = async (id) => (scheduling.get(id) === 'PauseForRestart' ? { done: true, why: '' } : { done: false, why: 'draining' })
   })
+  test('a drain that ended with a shard still attached (its secondary lagged) is asked again, and the upgrade goes on once the shard has moved', async () => {
+    respec('release-b')
+    for (let i = 0; i < 30 && statusOf().upgrade?.phase !== 'draining'; i++) await pass()
+    const drained = storage.drained
+    try {
+      let left = 1
+      storage.drained = async (id) => (left > 0 ? { done: false, why: `${left} shards are still attached to node ${id}` } : drained(id))
+      await pass()
+      expect(scheduling.get(1)).toBe('PauseForRestart')
+      await pass()
+      expect(calls).toEqual(['drain 1', 'drain 1'])
+      expect(statusOf().upgrade.phase).toBe('draining')
+      left = 0
+      await pass()
+      expect(calls).toEqual(['drain 1', 'drain 1'])
+      expect(statusOf().upgrade).toMatchObject({ step: 'pageserver-w1', phase: 'applying' })
+    } finally { storage.drained = drained }
+  })
   test('a node left Draining or PauseForRestart by an earlier attempt at the step does not fail its own check', async () => {
     respec('release-b')
     for (let i = 0; i < 30 && !(statusOf().upgrade?.moved ?? []).includes('controller'); i++) await pass()
