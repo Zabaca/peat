@@ -14,6 +14,9 @@ peat status        # or: kubectl get platform peat -w
 
 If you keep `platform.yaml` in git, change `release` there and apply the file instead of patching.
 
+**Pull the images first** where the registry is slow or far: a compute that is still pulling its image after two minutes is made again, so its database waits longer. Pull the new
+release's storage and control images, and its compute image for each Postgres version you run, onto each machine of the platform before step 1. If you use `alerts.yaml`, apply the new release's file too.
+
 ## Trying a build before its release
 
 Releases are made weekly (a release notifies everyone watching the repository, so they are not made to try a build). To install or
@@ -29,6 +32,16 @@ kubectl patch platform peat --type merge -p '{"spec":{"release":"<commit>"}}'
 
 The script prints the commit and the two commands. An edge build is not a release: it has no notes, and it is every merge, so expect it
 to move. The files are kept by the CI run of the merge (the install file for 90 days, the command for 30); the images stay.
+
+## Passwords set on a release up to `release-2026-12-22`
+
+Up to that release, a compute wrote the statement of each role change into its log. A password given to `CREATE ROLE` or
+`ALTER ROLE` as plain text is in that log, and so is one set through a function or a `DO` block that made the change. Change
+every such password now, with psql's `\password` ([setting a password](connecting.md#setting-a-password)): it sends only the
+SCRAM verifier, on the older release too, so there is no need to wait for the upgrade. Where the same password is used
+elsewhere, change it there as well. The logs that may hold one are the compute pods' (namespace `peat-compute`) and every copy
+your cluster keeps of them: a log collector, its storage and its backups. The passwords Peat sets itself are sent as SCRAM
+verifiers and need no change.
 
 ## What happens
 
@@ -56,6 +69,9 @@ it, and then the release before that one is the one named. Never more than one r
 Databases stay available throughout. A connection that is open when a piece on its path restarts may be dropped, so clients should
 reconnect and retry, as they should for any Postgres.
 
+**How many times, coming from `release-2026-12-22`.** In a lab upgrade (one machine, two gateways) a direct connection was cut three times: when the new operator restarted the gateways, when the release did,
+and when its database's compute was rolled over. A pooled connection was cut twice, by the gateways only. Most clients had an answer again within 3 seconds, the slowest after 6.
+
 A gateway restarted by an upgrade drops the connections it holds, pooled or not (the upgrade restarts them one at a time, so the other keeps the front door): a client reconnects, and its connection goes to the gateway that is up. A pooled client has no state to lose between transactions, so only a transaction in flight is cut.
 
 The release that brought the pooled address also refuses new databases named `...-pooled` or `pgbouncer`. A database that already has such a name keeps working at its own address, and has no pooled address.
@@ -63,6 +79,8 @@ The release that brought the pooled address also refuses new databases named `..
 The control layer now writes into every awake database a schema `peat_pool`, a function `peat_pool.lookup` and a role `peat_pool_<database>` (what the pooled address needs; a database that sleeps keeps them in its data). It checks them about once a minute, logging in as the database's own `app` login for a few seconds, and puts them right if they were changed. Owners should leave them alone: they show in `pg_dump` and, while checked, in `pg_stat_activity`. A restore of a dump that holds them into another database prints one failed grant (the `peat_pool_<database>` role of the first database is not there in the second), which is harmless: the control layer makes the second database's own objects again, and a database made after dropping them gets them back within a minute.
 
 **What the pooled address is, on and off.** On (`gateways.pooler.enabled`, the default, and with `certificates.issuer` only when `keys.caSecret` gives the issuer's certificate): the gateways run the pooler, the control layer makes the `pooler-login` Secret in the platform's namespace, a `<database>-pooled` Service for each database (and, with an issuer, a cert-manager Certificate and its Secret `pooled-tls-<database>` in the compute namespace), and, in each awake database, the objects above. Off: the gateways run no pooler, the control layer makes no `pooler-login` Secret, no pooled Service and no pooled Certificate, writes nothing into any database, logs in to none for it, and logins name no pooled address. Switching it off takes away the pooled Services, and an issuer's pooled Certificates with their Secrets (at the control layer's next minute) and leaves the rest: the `pooler-login` Secret (it holds only the platform's own key for the pooler and is used again if it is switched on), and the `peat_pool` schema, the function and the `peat_pool_<database>` role already in the databases. Those do nothing without a pooler, but the role is a login that exists; to remove them, in each database as its owner: `drop schema peat_pool cascade; drop role peat_pool_<database>;`. Switched on again, the control layer makes them again.
+
+**An expired login is refused there too.** From the release that carries this note, a role whose password is past its `valid until`, or that has no password, is refused at the pooled address, as at the direct one. After the upgrade the control layer writes the new `peat_pool.lookup` into every awake database, and into a sleeping one once it wakes; until it has, that database's pooled address answers as it did before.
 
 **A database that keeps out of it.** `spec.pooled: false` on a Database gives it no pooled address: no pooled Service (an existing one is taken away within a minute; new pooled clients are refused within about 30 seconds, and a pooled client already connected stays until it leaves), nothing written into it or looked at in it, and no pooled fields in its login. Others keep theirs. What was written into it before is left (drop it as above). It can be set on a database that already has the objects, and set back to true (or removed) to have the address again.
 
@@ -193,6 +211,10 @@ Then either:
   [this](#going-back-with-more-than-4989-ports-taken) first.
 
 A halted upgrade never resumes by itself.
+
+**Going back after an upgrade that finished** is the same change, `release` set to the earlier one, and it runs as an upgrade does: every piece, in the usual order. In a lab run it took about 5 minutes, cut each connection once
+more, and lost no write. Computes that are awake stay on the newer image for a time, since a database is not rolled over again within an hour of its last one: `peat rollover` moves one at once, and cuts its direct connections.
+What the newer release fixed is back once the older one runs.
 
 ## Going back with more than 4,989 ports taken
 

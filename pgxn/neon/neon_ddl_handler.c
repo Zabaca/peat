@@ -274,11 +274,12 @@ SendDeltasToControlPlane()
 
 	if (!RootTable.db_table && !RootTable.role_table)
 		return;
+	/*
+	 * Say nothing here. This runs at COMMIT, so a message from it is logged with
+	 * the statement, which for CREATE or ALTER ROLE can hold a password.
+	 */
 	if (!ConsoleURL)
-	{
-		elog(LOG, "ConsoleURL not set, skipping forwarding");
 		return;
-	}
 	if (!ForwardDDL)
 		return;
 
@@ -330,7 +331,9 @@ SendDeltasToControlPlane()
 		{
 			if ((curl_status = curl_easy_perform(handle)) == 0)
 				break;
-			elog(LOG, "Curl request failed on attempt %d: %s", i, CurlErrorBuf);
+			ereport(LOG,
+					(errmsg("[NEON_DDL] Curl request failed on attempt %d: %s", i, CurlErrorBuf),
+					 errhidestmt(true), errhidecontext(true)));
 			pg_usleep(1000 * 1000);
 		}
 		if (curl_status != CURLE_OK)

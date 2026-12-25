@@ -816,6 +816,20 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    # throwaway Postgres servers of both versions, for the SQL the control layer writes into a database (control/test/lookup-postgres.test.ts)
+    services:
+      pg18:
+        image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: [ '5418:5432' ]
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 2s --health-retries 30
+      pg19:
+        image: postgres:19-alpine@sha256:c11abae8b93955fd349fc6aa13cb13b950b8dd7a9317ed11d48f87446a2e641b
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: [ '5419:5432' ]
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 2s --health-retries 30
     defaults:
       run:
         working-directory: control
@@ -835,6 +849,8 @@ jobs:
         run: bun run typecheck
 
       - name: Tests (the public-names check among them)
+        env:
+          PEAT_TEST_POSTGRES: postgres://postgres:postgres@127.0.0.1:5418/postgres postgres://postgres:postgres@127.0.0.1:5419/postgres
         run: bun test
 
       # The peat command as one file per platform (Bun compiles the program with its runtime), kept with the run (30 days; control/examples/edge.sh

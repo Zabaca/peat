@@ -6,7 +6,7 @@
 //     (`ensure`), by a reload that touches no connection.
 //   - **Logins.** The pooler logs in to a database as a user of that database's own (`peat_pool_<database>`, with a password of that database's own, which the control layer gives with the
 //     database) to run one lookup there: the database's own stored verifier of the user who is connecting (`peat_pool.lookup`, a function the control layer makes in each database, in
-//     control/pooling.ts). The client is then checked against that, and the pooler logs in to the compute as the client with the proof the client sent (SCRAM passthrough). No file holds the
+//     control/lookup.ts). The client is then checked against that, and the pooler logs in to the compute as the client with the proof the client sent (SCRAM passthrough). No file holds the
 //     passwords of the databases' own users; the pooler's passwords (one for each database) are in a file only this program reads. The lookup is asked at every login, on purpose: it takes about a
 //     quarter of what a login costs the gateway, and a verifier kept here would let an old password go on logging in until something copied the change.
 //   - **What was measured.** A pooled message passes the gateway program's one JavaScript thread three times (the client's bytes to the TLS server on the loopback, that server to the pooler, the
