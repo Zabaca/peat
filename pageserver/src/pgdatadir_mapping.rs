@@ -63,6 +63,13 @@ pub const MAX_AUX_FILE_DELTAS: usize = 1024;
 /// Max number of aux-file-related delta layers. The compaction will create a new image layer once this threshold is reached.
 pub const MAX_AUX_FILE_V2_DELTAS: usize = 16;
 
+/// The timestamp of the last commit on a CLOG page. It's stored after the page contents, see
+/// `NeonWalRecord::ClogSetCommitted`. None if there have been no commits on the page yet.
+fn clog_page_timestamp(page: &[u8]) -> Option<TimestampTz> {
+    let timestamp = page.get(BLCKSZ as usize..)?;
+    Some(TimestampTz::from_be_bytes(timestamp.try_into().ok()?))
+}
+
 #[derive(Debug)]
 pub enum LsnForTimestamp {
     /// Found commits both before and after the given timestamp
@@ -1007,6 +1014,62 @@ impl Timeline {
         let mut found_smaller = false;
         let mut found_larger = false;
 
+        // Narrow the range from above as long as the newest CLOG page alone shows that a probe is
+        // too late, so that the CLOG read below is not much larger than it needs to be.
+        while low < high {
+            if cancel.is_cancelled() {
+                return Err(PageReconstructError::Cancelled);
+            }
+            let mid = (high + low) / 2;
+            match self.newest_clog_page_timestamp(Lsn(mid * 8), ctx).await {
+                Ok(Some(timestamp)) if timestamp >= search_timestamp => {
+                    found_larger = true;
+                    high = mid;
+                }
+                Ok(_) => break,
+                Err(PageReconstructError::MissingKey(e)) => {
+                    warn!(
+                        "Missing key while find_lsn_for_timestamp. Last error: {:#}",
+                        e
+                    );
+                    return Ok(LsnForTimestamp::Past(min_lsn));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Read every CLOG page once, at the end of the range. The timestamp of a page is that of
+        // the last commit on it, so a page that is older than `search_timestamp` there is older at
+        // all the LSNs before it too, and the probes below don't need to read it again. Without
+        // this, each probe that finds nothing newer reconstructs all of the CLOG.
+        let mut older_pages = HashSet::new();
+        let range_end = Lsn(high * 8).min(max_lsn);
+        let res = self
+            .map_all_timestamps::<()>(range_end, ctx, |segno, blkno, timestamp| {
+                if timestamp < search_timestamp {
+                    found_smaller = true;
+                    older_pages.insert((segno, blkno));
+                } else {
+                    found_larger = true;
+                }
+                if cancel.is_cancelled() {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            })
+            .await;
+        match res {
+            Ok(()) => {}
+            Err(PageReconstructError::MissingKey(e)) => {
+                warn!(
+                    "Missing key while find_lsn_for_timestamp. Last error: {:#}",
+                    e
+                );
+                return Ok(LsnForTimestamp::Past(min_lsn));
+            }
+            Err(e) => return Err(e),
+        }
+
         while low < high {
             if cancel.is_cancelled() {
                 return Err(PageReconstructError::Cancelled);
@@ -1018,6 +1081,7 @@ impl Timeline {
                 .is_latest_commit_timestamp_ge_than(
                     search_timestamp,
                     Lsn(mid * 8),
+                    &older_pages,
                     &mut found_smaller,
                     &mut found_larger,
                     ctx,
@@ -1079,30 +1143,106 @@ impl Timeline {
         }
     }
 
+    /// Subroutine of find_lsn_for_timestamp(). The timestamp of the last commit on the last CLOG
+    /// page at 'lsn', if there is one.
+    async fn newest_clog_page_timestamp(
+        &self,
+        lsn: Lsn,
+        ctx: &RequestContext,
+    ) -> Result<Option<TimestampTz>, PageReconstructError> {
+        let segments = self
+            .list_slru_segments(SlruKind::Clog, Version::at(lsn), ctx)
+            .await?;
+        let Some(segno) = segments.into_iter().max() else {
+            return Ok(None);
+        };
+        let nblocks = self
+            .get_slru_segment_size(SlruKind::Clog, segno, Version::at(lsn), ctx)
+            .await?;
+        let Some(blkno) = nblocks.checked_sub(1) else {
+            return Ok(None);
+        };
+        let page = self
+            .get(slru_block_to_key(SlruKind::Clog, segno, blkno), lsn, ctx)
+            .await?;
+        Ok(clog_page_timestamp(&page))
+    }
+
     /// Subroutine of find_lsn_for_timestamp(). Returns true, if there are any
     /// commits that committed after 'search_timestamp', at LSN 'probe_lsn'.
     ///
     /// Additionally, sets 'found_smaller'/'found_Larger, if encounters any commits
     /// with a smaller/larger timestamp.
     ///
-    pub(crate) async fn is_latest_commit_timestamp_ge_than(
+    /// The CLOG pages in 'older_pages' are known to have no such commits, and are not read.
+    ///
+    async fn is_latest_commit_timestamp_ge_than(
         &self,
         search_timestamp: TimestampTz,
         probe_lsn: Lsn,
+        older_pages: &HashSet<(u32, BlockNumber)>,
         found_smaller: &mut bool,
         found_larger: &mut bool,
         ctx: &RequestContext,
     ) -> Result<bool, PageReconstructError> {
-        self.map_all_timestamps(probe_lsn, ctx, |timestamp| {
-            if timestamp >= search_timestamp {
-                *found_larger = true;
-                return ControlFlow::Break(true);
-            } else {
-                *found_smaller = true;
+        let mut segments: Vec<u32> = self
+            .list_slru_segments(SlruKind::Clog, Version::at(probe_lsn), ctx)
+            .await?
+            .into_iter()
+            .collect();
+        segments.sort_unstable();
+
+        let io_concurrency = IoConcurrency::spawn_from_conf(
+            self.conf.get_vectored_concurrent_io,
+            self.gate
+                .enter()
+                .map_err(|_| PageReconstructError::Cancelled)?,
+        );
+
+        // The first page that isn't known to be older is the one that was being filled at
+        // 'search_timestamp', and it alone decides most probes. Read it by itself, and more at a
+        // time only if it didn't.
+        let max_batch_size = self.conf.max_get_vectored_keys.get();
+        let mut batch_size = 1;
+
+        for segno in segments {
+            let is_older = |blkno: &BlockNumber| older_pages.contains(&(segno, *blkno));
+            if (0..pg_constants::SLRU_PAGES_PER_SEGMENT).all(|blkno| is_older(&blkno)) {
+                continue;
             }
-            ControlFlow::Continue(())
-        })
-        .await
+            let nblocks = self
+                .get_slru_segment_size(SlruKind::Clog, segno, Version::at(probe_lsn), ctx)
+                .await?;
+            let blocks: Vec<BlockNumber> = (0..nblocks).filter(|blkno| !is_older(blkno)).collect();
+
+            let mut remaining = blocks.as_slice();
+            while !remaining.is_empty() {
+                let (batch, rest) = remaining.split_at(batch_size.min(remaining.len()));
+                remaining = rest;
+                batch_size = (batch_size * 2).min(max_batch_size);
+
+                let mut keyspace = KeySpaceAccum::new();
+                for blkno in batch {
+                    keyspace.add_key(slru_block_to_key(SlruKind::Clog, segno, *blkno));
+                }
+                let query = VersionedKeySpaceQuery::uniform(keyspace.to_keyspace(), probe_lsn);
+                let pages = self
+                    .get_vectored(query, io_concurrency.clone(), ctx)
+                    .await?;
+
+                for clog_page in pages.into_values() {
+                    match clog_page_timestamp(&clog_page?) {
+                        Some(timestamp) if timestamp >= search_timestamp => {
+                            *found_larger = true;
+                            return Ok(true);
+                        }
+                        Some(_) => *found_smaller = true,
+                        None => {}
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Obtain the timestamp for the given lsn.
@@ -1114,7 +1254,7 @@ impl Timeline {
         ctx: &RequestContext,
     ) -> Result<Option<TimestampTz>, PageReconstructError> {
         let mut max: Option<TimestampTz> = None;
-        self.map_all_timestamps::<()>(probe_lsn, ctx, |timestamp| {
+        self.map_all_timestamps::<()>(probe_lsn, ctx, |_segno, _blkno, timestamp| {
             if let Some(max_prev) = max {
                 max = Some(max_prev.max(timestamp));
             } else {
@@ -1127,7 +1267,8 @@ impl Timeline {
         Ok(max)
     }
 
-    /// Runs the given function on all the timestamps for a given lsn
+    /// Runs the given function on all the timestamps for a given lsn, with the CLOG segment and
+    /// block each is from
     ///
     /// The return value is either given by the closure, or set to the `Default`
     /// impl's output.
@@ -1135,7 +1276,7 @@ impl Timeline {
         &self,
         probe_lsn: Lsn,
         ctx: &RequestContext,
-        mut f: impl FnMut(TimestampTz) -> ControlFlow<T>,
+        mut f: impl FnMut(u32, BlockNumber, TimestampTz) -> ControlFlow<T>,
     ) -> Result<T, PageReconstructError> {
         for segno in self
             .list_slru_segments(SlruKind::Clog, Version::at(probe_lsn), ctx)
@@ -1169,15 +1310,10 @@ impl Timeline {
                     .get_vectored(query, io_concurrency.clone(), ctx)
                     .await?;
 
-                for (_key, clog_page) in blocks.into_iter().rev() {
-                    let clog_page = clog_page?;
-
-                    if clog_page.len() == BLCKSZ as usize + 8 {
-                        let mut timestamp_bytes = [0u8; 8];
-                        timestamp_bytes.copy_from_slice(&clog_page[BLCKSZ as usize..]);
-                        let timestamp = TimestampTz::from_be_bytes(timestamp_bytes);
-
-                        match f(timestamp) {
+                for (key, clog_page) in blocks.into_iter().rev() {
+                    // field6 is the block number, see slru_block_to_key()
+                    if let Some(timestamp) = clog_page_timestamp(&clog_page?) {
+                        match f(segno, key.field6, timestamp) {
                             ControlFlow::Break(b) => return Ok(b),
                             ControlFlow::Continue(()) => (),
                         }
@@ -3450,6 +3586,87 @@ mod tests {
         let mut page = vec![0u8; BLCKSZ as usize];
         fixup.apply(offsets, 0, 0, &mut page);
         assert_eq!(LittleEndian::read_u32(&page[4..8]), 1);
+
+        Ok(())
+    }
+
+    /// Test find_lsn_for_timestamp() on a CLOG of several segments, against the answer worked out
+    /// from the list of commits.
+    #[tokio::test]
+    async fn find_lsn_for_timestamp_many_clog_pages() -> anyhow::Result<()> {
+        const TIMELINE_ID: TimelineId =
+            TimelineId::from_array(hex!("11223344556677881122334455667788"));
+        const INITDB_LSN: Lsn = Lsn(0x1000);
+        const PAGES: u32 = 2 * pg_constants::SLRU_PAGES_PER_SEGMENT + 5;
+        const COMMITS_PER_PAGE: u32 = 3;
+        // The first segment is truncated away after this page is filled
+        const TRUNCATE_AFTER: u32 = PAGES - 10;
+
+        let harness = TenantHarness::create("find_lsn_for_timestamp_many_clog_pages").await?;
+        let (tenant, ctx) = harness.load().await;
+        let (tline, ctx) = tenant
+            .create_empty_timeline(TIMELINE_ID, INITDB_LSN, DEFAULT_PG_VERSION, &ctx)
+            .await?;
+        let tline = tline.raw_timeline().unwrap();
+
+        let mut lsn = INITDB_LSN + 8;
+        let mut m = tline.begin_modification(lsn);
+        m.init_empty()?;
+        m.commit(&ctx).await?;
+
+        // (lsn, timestamp), both ascending
+        let mut commits: Vec<(Lsn, TimestampTz)> = Vec::new();
+        for page in 0..PAGES {
+            let segno = page / pg_constants::SLRU_PAGES_PER_SEGMENT;
+            let blkno = page % pg_constants::SLRU_PAGES_PER_SEGMENT;
+
+            lsn += 0x40;
+            let mut m = tline.begin_modification(lsn);
+            if blkno == 0 {
+                m.put_slru_segment_creation(SlruKind::Clog, segno, 1, &ctx)
+                    .await?;
+            } else {
+                m.put_slru_extend(SlruKind::Clog, segno, blkno + 1)?;
+            }
+            m.put_slru_page_image(SlruKind::Clog, segno, blkno, ZERO_PAGE.clone())?;
+            m.commit(&ctx).await?;
+
+            for _ in 0..COMMITS_PER_PAGE {
+                lsn += 0x40;
+                let timestamp = 1000 + 10 * commits.len() as TimestampTz;
+                let mut img = ZERO_PAGE.to_vec();
+                img.extend_from_slice(&timestamp.to_be_bytes());
+                let mut m = tline.begin_modification(lsn);
+                m.put_slru_page_image(SlruKind::Clog, segno, blkno, img.into())?;
+                m.commit(&ctx).await?;
+                commits.push((lsn, timestamp));
+            }
+
+            if page == TRUNCATE_AFTER {
+                lsn += 0x40;
+                let mut m = tline.begin_modification(lsn);
+                m.drop_slru_segment(SlruKind::Clog, 0, &ctx).await?;
+                m.commit(&ctx).await?;
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        for (i, (commit_lsn, timestamp)) in commits.iter().enumerate().step_by(7) {
+            // The commit itself is not included, only those before its timestamp
+            let found = tline
+                .find_lsn_for_timestamp(*timestamp, &cancel, &ctx)
+                .await?;
+            match found {
+                LsnForTimestamp::Past(_) => assert_eq!(i, 0),
+                LsnForTimestamp::Present(found) => assert_eq!(found, Lsn(commit_lsn.0 - 8)),
+                other => panic!("unexpected result for commit {i}: {other:?}"),
+            }
+        }
+        let after_last = commits.last().unwrap().1 + 1;
+        let found = tline
+            .find_lsn_for_timestamp(after_last, &cancel, &ctx)
+            .await?;
+        assert!(matches!(found, LsnForTimestamp::Future(found) if found == lsn));
 
         Ok(())
     }
