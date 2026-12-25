@@ -4,21 +4,22 @@
 //     one database learns opens no other), the key the pause calls carry, and the authority's public certificate the pooler checks the computes' certificates against;
 //   - a pooled name's certificate, handed to the gateways over the cluster network, never written to a log or a file (the gateways keep it in memory; a restart asks again). Signed here by the platform's own
 //     authority, and then never written to a Secret either; or, on a platform whose certificates come from an issuer, asked of that issuer (cert-manager keeps it in a Secret of the compute namespace);
-//   - a database made ready for pooling: awake, and with the one function the pooler calls in it (`peat_pool.lookup`: the stored verifier of the user who is connecting) and the role it calls it as,
+//   - a database made ready for pooling: awake, and with the one function the pooler calls in it (`peat_pool.lookup`, in control/lookup.ts: the stored verifier of the user who is connecting, one nothing matches when that login has expired or has no password) and the role it calls it as,
 //     made by the database's own login so that the pooler never reads a password from a file. They are made by a sweep of this layer (`makeLookups`), never on a pooled client's coming: nothing is
 //     written to a database for a client that has not proved it knows the database's login. What is sent to a compute is a SCRAM verifier, never a password;
 //   - the pause of a database's pooled transactions around a rollover's switch.
-import { createHash, createHmac, pbkdf2Sync, randomBytes, X509Certificate } from 'node:crypto'
+import { createHmac, randomBytes, X509Certificate } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { newLeaf } from '../operator/keys'
 import { type Db } from '../records'
-import { POOL_KEY_HEADER, mayBePooled, POOLED_SUFFIX, POOLER_LOOKUP, POOLER_SCHEMA, poolerRoleOf, pooledName } from '../pooling'
+import { POOL_KEY_HEADER, mayBePooled, POOLED_SUFFIX, poolerRoleOf, pooledName } from '../pooling'
 import { CA_DIR, CNS, DB_DOMAIN, DB_NS, GW_NS, NS, certIssuer, poolerEnabled } from './config'
 import { kube, ok } from './cluster'
 import { dbObject, dbObjects, getDb, listDbs } from './db-records'
 import { isLeader } from './leader'
 import { livePod, podReady, scram } from './compute'
 import { ensurePooledCertificate, startPlaced } from './database'
+import { type LookupState, lookupState, writeLookup } from './lookup'
 
 export const POOLER_SECRET = 'pooler-login'
 /**
@@ -82,32 +83,6 @@ export async function pooledCert(database: string): Promise<{ cert: string; key:
 export const forgetPooledCert = (database: string) => { certs.delete(database) }
 
 // ---- a database made ready: awake, with its lookup
-/** Whether a stored verifier (`SCRAM-SHA-256$iterations:salt$stored:server`) is the one of this password. */
-export function scramMatches(password: string, verifier: string): boolean {
-  const m = /^SCRAM-SHA-256\$(\d+):([^$]+)\$([^:]+):(.+)$/.exec(verifier)
-  if (!m) return false
-  const salted = pbkdf2Sync(password, Buffer.from(m[2]!, 'base64'), Number(m[1]), 32, 'sha256')
-  const stored = createHash('sha256').update(createHmac('sha256', salted).update('Client Key').digest()).digest()
-  return stored.toString('base64') === m[3]
-}
-/**
- * What the database's own login runs to make the pooler's lookup (idempotent). The pooler's role is given its password as a SCRAM verifier made here with a random salt, never as the password:
- * the statement's text can be read by the database's own sessions (pg_stat_activity), and a verifier of a long random password opens nothing.
- */
-export const lookupSql = (role: string, verifier: string): string[] => {
-  if (!/^SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(verifier)) throw new Error('the pooler role is made from a SCRAM verifier')
-  return [
-    `do $$ begin if not exists (select from pg_catalog.pg_roles where rolname operator(pg_catalog.=) '${role}') then create role ${role} login password '${verifier}'; end if; end $$`,
-    `alter role ${role} login password '${verifier}'`,
-    `create schema if not exists ${POOLER_SCHEMA}`,
-    `create or replace function ${POOLER_LOOKUP}(u text) returns table (usename name, passwd text) language sql security definer set search_path = pg_catalog as $$ select s.usename, s.passwd from pg_catalog.pg_shadow s where s.usename = u $$`,
-    `revoke all on function ${POOLER_LOOKUP}(text) from public`,
-    `grant usage on schema ${POOLER_SCHEMA} to ${role}`,
-    `grant execute on function ${POOLER_LOOKUP}(text) to ${role}`,
-  ]
-}
-// every name and operator here is qualified: the session runs as the database's own login, whose owner can put a schema of its own first in a role's search path and define an operator of its own in it (an `=` that sleeps)
-export const checkSql = (role: string) => `select (select pg_catalog.count(*) from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid operator(pg_catalog.=) p.pronamespace where n.nspname operator(pg_catalog.=) '${POOLER_SCHEMA}' and p.proname operator(pg_catalog.=) 'lookup')::pg_catalog.int4 as functions, (select passwd from pg_catalog.pg_shadow where usename operator(pg_catalog.=) '${role}') as verifier`
 /** A database whose lookup was found as it should be is not looked at again for this long (a person who changes it is put right within a minute). */
 const LOOKUP_RECHECK_MS = 60_000
 const madeFor = new Map<string, { pod: string; at: number }>() // database -> the pod it was last found made on, and when
@@ -139,20 +114,14 @@ export const asApp = async <T>(d: Db, podIP: string, run: (sql: any) => Promise<
     })(), limit])
   } finally { clearTimeout(timer); await sql.close().catch(() => undefined) }
 }
-/** Whether the lookup is in the database as it should be (its function there, its role with the password this platform derives): a read only. */
-export async function lookupCurrent(d: Db, podIP: string, secret: string): Promise<boolean> {
-  const role = poolerRoleOf(d.name)
-  const [row] = await asApp<any[]>(d, podIP, (sql) => sql.unsafe(checkSql(role)))
-  return !!row && Number(row.functions) === 1 && typeof row.verifier === 'string' && scramMatches(poolerPasswordOf(secret, d.name), row.verifier)
+/** What is in the database (control/lookup.ts): a read only. */
+export async function readLookup(d: Db, podIP: string, secret: string): Promise<LookupState> {
+  return asApp(d, podIP, (sql) => lookupState(sql, poolerRoleOf(d.name), poolerPasswordOf(secret, d.name)))
 }
-/** Make the lookup in the database, as its own login, when it is not there as it should be. */
+/** Make the lookup in the database, as its own login, when it is not there as this release writes it. */
 export async function ensureLookup(d: Db, podIP: string, secret: string): Promise<void> {
-  const role = poolerRoleOf(d.name)
-  await asApp(d, podIP, async (sql) => {
-    const [row] = await sql.unsafe(checkSql(role))
-    if (row && Number(row.functions) === 1 && typeof row.verifier === 'string' && scramMatches(poolerPasswordOf(secret, d.name), row.verifier)) return
-    for (const stmt of lookupSql(role, scram(poolerPasswordOf(secret, d.name), 4096, randomBytes(16)))) await sql.unsafe(stmt)
-  })
+  const password = poolerPasswordOf(secret, d.name)
+  await asApp(d, podIP, (sql) => writeLookup(sql, poolerRoleOf(d.name), password, () => scram(password, 4096, randomBytes(16))))
 }
 const inFlight = new Set<string>() // databases whose lookup is being looked at or made now
 const failures = new Map<string, { at: number; n: number }>() // database -> when its lookup last failed, and how many times in a row
@@ -173,8 +142,9 @@ export function lookupOrder(names: string[], after: string, busy: ReadonlySet<st
   return circle.filter((n) => { const f = failed.get(n); return !busy.has(n) && !(f && now - f.at < lookupBackoffMs(f.n)) })
 }
 /**
- * Make the lookup in every awake database that has none (the acting layer, every few seconds). It is the only thing that writes to a database for the pooled address, and it is not asked by
- * a client: a database has its lookup whether or not anyone has come to its pooled name. A database that sleeps keeps its lookup (it is in its data), so a wake needs nothing made.
+ * Make the lookup in every awake database that has none, or an earlier release's (the acting layer, every few seconds). It is the only thing that writes to a database for the pooled address, and it is not asked by
+ * a client: a database has its lookup whether or not anyone has come to its pooled name. A database that sleeps keeps its lookup (it is in its data), so a wake needs nothing made; one an
+ * earlier release wrote is written again once the database is awake, and none is woken for it.
  * Each database is its own task with its own short budget (LOOKUP_BUDGET_MS), up to LOOKUPS_AT_ONCE at a time, and a pass does not wait for them: a database that is slow or hostile holds up
  * no other, and one that failed is tried again after a wait that doubles with each failure in a row (lookupBackoffMs). A pass starts where the last one left off (lookupOrder), so a crowd of slow databases cannot hold the first places. Returns the tasks it started.
  */
@@ -242,11 +212,14 @@ export async function readyForPooling(name: string, deadlineMs = 120_000): Promi
   if (!pod) { console.log(`pooling: ${name}'s compute was not Ready in ${Math.round(deadlineMs / 1000)} s`); return { ok: false, status: 504, error: NOT_READY } }
   const secret = await master()
   if (!checkedRecently(name, String(pod.metadata.name))) {
-    // a read only: found made, it is noted; not found, the sweep makes it and this waits for that
+    // a read only: found made, this goes on; not found, the sweep makes it and this waits for that. A function an earlier release wrote serves as it is, so that an upgrade refuses no one while the sweep
+    // gets to it; only this release's is noted as checked, so that the sweep does not pass the database over
     const waited = Date.now()
     for (;;) {
       try {
-        if (await lookupCurrent(d, String(pod.status.podIP), secret)) { madeFor.set(name, { pod: String(pod.metadata.name), at: Date.now() }); break }
+        const { usable, current } = await readLookup(d, String(pod.status.podIP), secret)
+        if (current) madeFor.set(name, { pod: String(pod.metadata.name), at: Date.now() })
+        if (usable) break
       } catch (e) { console.log(`pooling: ${name}: its lookup could not be read: ${String((e as any)?.message ?? e).slice(0, 200)}`) }
       if (Date.now() - waited >= 30_000) return { ok: false, status: 503, error: NOT_READY }
       await new Promise((res) => setTimeout(res, 1000))

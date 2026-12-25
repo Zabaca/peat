@@ -79,6 +79,13 @@ psql "$(peat url orders)&sslrootcert=peat-ca.crt"
 `allowFrom` only sees a client's own address where the way in keeps it (a Service with `externalTrafficPolicy: Local`, or a load
 balancer that does). Through one that does not, every client appears to come from a machine of the cluster.
 
+## Setting a password
+
+Set a password as a SCRAM verifier, so that the password itself never reaches the server. psql's `\password <role>` does that by
+itself: it hashes what you type before it sends it. A password written into `CREATE ROLE` or `ALTER ROLE` as plain text is part of
+that statement, and Postgres can write a statement into its log, as it always has: for example when it fails, waits for a lock,
+or its server process is killed afterwards.
+
 ## The pooled address
 
 Beside its own name every database has a second one, `<name>-pooled` (`orders-pooled.peat-db.svc` inside the cluster, `orders-pooled.db.example.com` from outside), at the same front door, the same port,
@@ -109,7 +116,7 @@ pooler itself holds open to it (an idle pooled client holds none), not as a sess
 
 **How a pooled login works, and what a gateway that is taken over would gain.** The pooler does not hold the databases' passwords. When a client logs in, it asks the database for the stored SCRAM verifier of that user
 (a function the control layer makes in each database, `peat_pool.lookup`, and a user of the pooler's own in that database, `peat_pool_<database>`, whose password is that database's alone and is sent to the database only as
-a verifier), checks the client against it, and logs in to the database as the client with the proof the client sent. Nothing is written to a database for a client that has not logged in. A gateway
+a verifier), checks the client against it, and logs in to the database as the client with the proof the client sent. A user whose password is past its `valid until`, or who has none, is given a verifier that nothing matches, and so is refused at the pooled name as at the direct one. Nothing is written to a database for a client that has not logged in. A gateway
 that an attacker took over would hold, while its pooler runs: the keys the logins of its pooled clients proved (which log in to those clients' databases as them, until the client's password is changed), the pooler's
 password for every database (see below), the key of the control layer's pause calls, and the certificates for the pooled names (which make a pooled name look genuine to a client that does not check it). The gateway
 already passes every direct connection through, and holds no database's password, no authority key and no storage credential. Use `sslmode=verify-full` with the platform's authority on both addresses, so that a

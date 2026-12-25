@@ -1079,7 +1079,7 @@ hadron_request_configuration_refresh() {
 	compute_ctl_url = psprintf("http://localhost:%d/refresh_configuration", hadron_extension_server_port);
 
 
-	elog(LOG, "Sending refresh configuration request to compute_ctl: %s", compute_ctl_url);
+	neon_log(LOG, "Sending refresh configuration request to compute_ctl: %s", compute_ctl_url);
 
 	curl_easy_setopt(handle, CURLOPT_URL, compute_ctl_url);
 
@@ -1098,7 +1098,7 @@ hadron_request_configuration_refresh() {
 		}
 		else
 		{
-			elog(LOG, "compute_ctl refresh_configuration got HTTP response: %ld\n", http_code);
+			neon_log(LOG, "compute_ctl refresh_configuration got HTTP response: %ld", http_code);
 			if( http_code == 200 )
 			{
 				first_recorded_refresh_error_usec = 0;

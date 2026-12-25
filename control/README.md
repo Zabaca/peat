@@ -1321,7 +1321,8 @@ bun test            # every test, the public-names check among them
 bun run typecheck
 ```
 
-Peat's CI runs the same on every pull request and every merge (the `control` job of `.github/workflows/peat-ci.yml`).
+Peat's CI runs the same on every pull request and every merge (the `control` job of `.github/workflows/peat-ci.yml`), with `PEAT_TEST_POSTGRES` set so that
+`test/lookup-postgres.test.ts` runs on a real Postgres 18 and 19 too (the file says how to run it here; without the setting it is skipped).
 
 `bench/gateway-throughput.ts` starts the gateway and its front door in front of a local Postgres, for measuring what they cost with `pgbench` (its header says how); it is not a test.
 
