@@ -208,13 +208,25 @@ Then either:
 
 - **fix the cause and go on:** `peat retry`, which continues from that step; or
 - **go back:** set `release` to the earlier one. Only the pieces that had moved go back, last first, with the same checks. With more than 4,989 gateway ports ever taken at once, read
-  [this](#going-back-with-more-than-4989-ports-taken) first.
+  [this](#going-back-with-more-than-4989-ports-taken) first. With [throwaway databases](throwaway.md), [delete them](#going-back-with-throwaway-databases) first.
 
 A halted upgrade never resumes by itself.
 
 **Going back after an upgrade that finished** is the same change, `release` set to the earlier one, and it runs as an upgrade does: every piece, in the usual order. In a lab run it took about 5 minutes, cut each connection once
 more, and lost no write. Computes that are awake stay on the newer image for a time, since a database is not rolled over again within an hour of its last one: `peat rollover` moves one at once, and cuts its direct connections.
 What the newer release fixed is back once the older one runs.
+
+## Going back with throwaway databases
+
+A release from before [throwaway databases](throwaway.md) does not know them. It drops their mark from the records as it writes them,
+holds a deleted one as any other, and lets a normal branch be made of one, on a family that keeps only minutes of history.
+**Delete your throwaway databases before you go back** to such a release, branches first. List them:
+
+```sh
+kubectl get database -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,THROWAWAY:.spec.throwaway | awk 'NR > 1 && $3 == "true"'
+```
+
+No line means none.
 
 ## Going back with more than 4,989 ports taken
 

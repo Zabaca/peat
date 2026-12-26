@@ -6996,6 +6996,42 @@ describe('a throwaway database, through the control layer', () => {
         expect(held(), name).toEqual([{ name, days: expect.closeTo(7, 2) }])
       }
     })
+    test('a held record says throwaway only when the object\'s spec and the platform\'s record both did: the status\'s word is never taken into it', async () => {
+      // (the store does not take the tenant's removal, so that a held record that is due at once is still there to read)
+      const others = globalThis.fetch
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => init?.method === 'DELETE' ? new Response('{}', { status: 500 }) : others(url, init)) as unknown as typeof fetch
+      for (const [o, marked] of [[{ status: true }, false], [{ status: true, record: true }, false], [{ spec: { throwaway: true }, status: true }, false], [{ spec: { throwaway: true }, status: true, record: 'none' as const }, false], [THROWAWAY, true]] as const) {
+        api = new FakeKube()
+        made('orders', o)
+        await del('orders')
+        expect(cm(`held-orders-${rootTl}`).data.throwaway, JSON.stringify(o)).toBe(marked ? 'true' : undefined)
+      }
+    })
+    test('a status wrongly marked, held, brought back and deleted again is held again', async () => {
+      made('orders', { status: true })
+      await del('orders')
+      // (a cluster removes an object whose finalizer went; the store still has the timeline)
+      await api.request('DELETE', '/apis/peat.zabaca.com/v1alpha1/namespaces/shop/databases/orders')
+      const others = globalThis.fetch
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => (init?.method ?? 'GET') === 'GET' && new URL(String(url)).pathname === `/v1/tenant/${tenant}/timeline` ? new Response(JSON.stringify([{ timeline_id: rootTl }])) : others(url, init)) as unknown as typeof fetch
+      const { copyRecords } = await import('../src/records')
+      records.forgetDbs()
+      const back = await quietly(() => copyRecords(records.RECORDS, { dry: false, held: ['orders'] }))
+      expect(back.restored).toEqual([`orders@${rootTl}`])
+      expect(obj('orders').spec.throwaway).toBeUndefined()
+      expect(cm('db-orders').data.throwaway).toBeUndefined()
+      await del('orders')
+      expect(storage.removed).toEqual([])
+      expect(held()).toEqual([{ name: 'orders', days: expect.closeTo(7, 2) }])
+    })
+    test('nor into the held record of the timeline a reset leaves', async () => {
+      made('orders', {})
+      made('orders-dev', { status: true, parent: 'orders', timeline: devTl })
+      api.put({ ...obj('orders-dev'), spec: { ...obj('orders-dev').spec, requests: { reset: 'r1' } } })
+      await pass()
+      expect(obj('orders-dev').status.repoint.state).toBe('done')
+      expect(cm(`held-orders-dev-${devTl}`).data.throwaway).toBeUndefined()
+    })
     test('a record of the same name on another tenant is no witness', async () => {
       made('scratch', THROWAWAY)
       api.put({ ...cm('db-scratch'), data: { ...cm('db-scratch').data, tenant: '7'.repeat(32) } })
@@ -7067,6 +7103,26 @@ describe('a throwaway database, through the control layer', () => {
         await refused('b', { parent: 'orders', throwaway: true }, 'orders is not a throwaway database')
       }
     })
+    // the spec, the status and the platform's record: any one of them saying throwaway may mean a tenant with minutes of history (an older release's save drops the record's mark, and later the status's)
+    test('any one of the three saying throwaway refuses a normal branch, replica or restore', async () => {
+      for (const o of [{ spec: { throwaway: true } }, { status: true }, { record: true }]) {
+        const which = JSON.stringify(o)
+        api = new FakeKube()
+        storage.timelines = []
+        made('scratch', o)
+        await refused('b', { parent: 'scratch' }, 'must say so')
+        await refused('ro', { replicaOf: 'scratch' }, 'no replicas')
+        // and past the pass's own reading, where the branch and the replica are made
+        records.forgetDbs()
+        await expect(calls.makeBranch('scratch', 'c', undefined, 'shop'), which).rejects.toThrow('throwaway')
+        records.forgetDbs()
+        await expect(calls.makeReplica('scratch', 'd', 'shop'), which).rejects.toThrow('throwaway')
+        api.put({ ...obj('scratch'), spec: { ...obj('scratch').spec, requests: { restore: { id: 'r1', source: 'scratch', at: '2026-12-02T00:00:00Z' } } } })
+        await pass()
+        expect(obj('scratch').status.repoint, which).toMatchObject({ state: 'refused' })
+        expect(storage.timelines, which).toEqual([])
+      }
+    })
     test('no restore in place and no move to a newer Postgres', async () => {
       made('scratch', THROWAWAY)
       api.put({ ...obj('scratch'), spec: { throwaway: true, requests: { restore: { id: 'r1', source: 'scratch', at: '2026-12-02T00:00:00Z' } } } })
@@ -7091,13 +7147,17 @@ describe('a throwaway database, through the control layer', () => {
   test('its log is looked at to trim on a shorter cycle of its own, and every other database\'s stays on the hourly one', async () => {
     const trim = await import('../src/control/wal-trim')
     made('orders', { timeline: devTl })
-    const other = '8'.repeat(32)
+    const other = '8'.repeat(32), marked = '9'.repeat(32)
     made('scratch', { ...THROWAWAY })
     api.put({ ...obj('scratch'), status: { ...obj('scratch').status, tenant: other } })
+    api.put({ ...cm('db-scratch'), data: { ...cm('db-scratch').data, tenant: other } })
+    // a status that says it alone is not enough, as for a delete
+    made('lake', { status: true })
+    api.put({ ...obj('lake'), status: { ...obj('lake').status, tenant: marked } })
     const seen: string[] = []
     globalThis.fetch = (async (url: string | URL | Request) => { seen.push(String(url)); throw new Error('nothing answers') }) as unknown as typeof fetch
-    const looked = async (throwaway: boolean) => { seen.length = 0; records.forgetDbs(); await quietly(() => trim.walTrimCycle(throwaway)); return [tenant, other].filter((t) => seen.some((u) => u.includes(t))) }
+    const looked = async (throwaway: boolean) => { seen.length = 0; records.forgetDbs(); await quietly(() => trim.walTrimCycle(throwaway)); return [tenant, other, marked].filter((t) => seen.some((u) => u.includes(t))) }
     expect(await looked(true)).toEqual([other])
-    expect(await looked(false)).toEqual([tenant])
+    expect(await looked(false)).toEqual([tenant, marked])
   })
 })

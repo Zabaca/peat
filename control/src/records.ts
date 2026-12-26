@@ -252,11 +252,14 @@ async function reservePort(d: Deps, name: string, timeline: string, port: number
  */
 export async function hold(d: Deps, r: Db, after: Date | null, now: Date = new Date()): Promise<void> {
   if (r.port > 0 && !(await reservePort(d, r.name, r.timeline, r.port))) d.log?.(`hold: ${r.name}: port ${r.port} is claimed by another database: its held record keeps the number, and bringing it back is refused while the claim stands`)
+  const rec = await d.kube('GET', `${cms(d)}/db-${r.name}`)
+  // bringing a held database back writes its mark into the object's spec and the record both, so it is never the status's (`r` may be read from there): the platform's record of this tenant and
+  // the object's spec must both say throwaway, and with either saying otherwise, or none to read, the held record is a normal one
+  const throwaway = rec.status === 200 && rec.json.data?.tenant === r.tenant && rec.json.data?.throwaway === 'true' && (await d.kube('GET', dbObjectPath(r.namespace, r.name))).json?.spec?.throwaway === true
   await apply(d, cms(d), heldName(r.name, r.timeline), {
     apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: heldName(r.name, r.timeline), namespace: d.ns, labels: { [HELD_LABEL]: 'true' } },
-    data: { ...recordData(r), name: r.name, deletedAt: now.toISOString(), deleteAfter: after ? after.toISOString() : 'never' },
+    data: { ...recordData({ ...r, throwaway }), name: r.name, deletedAt: now.toISOString(), deleteAfter: after ? after.toISOString() : 'never' },
   })
-  const rec = await d.kube('GET', `${cms(d)}/db-${r.name}`)
   // the record goes only if it is this database's (a record of the same name and another timeline is a newer database's)
   if (rec.status === 200 && rec.json.data?.timeline === r.timeline) ok(await d.kube('DELETE', `${cms(d)}/db-${r.name}`, { preconditions: { uid: rec.json.metadata.uid } }), `delete the record of ${r.name}`, [404, 409])
   await endMaking(d, r.name)

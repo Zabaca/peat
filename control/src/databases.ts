@@ -102,8 +102,11 @@ export interface PlatformRecord { namespace: string; tenant?: string; timeline?:
 export const isThrowaway = (o: DbObject, r: PlatformRecord | undefined, of: { tenant?: string; timeline?: string } | undefined = o.status) =>
   o.spec?.throwaway === true && r?.throwaway === true && r.namespace === o.metadata.namespace && (!of?.tenant || r.tenant === of.tenant) && (!of?.timeline || r.timeline === of.timeline)
 
-/** Whether `o`'s tenant may keep the short history: either record the control layer writes says so. Enough to keep a normal database off that tenant, and to refuse what needs history. */
-export const mayBeThrowaway = (o: DbObject, r: PlatformRecord | undefined) => o.status?.record?.throwaway === true || r?.throwaway === true
+/**
+ * Whether `o`'s tenant may keep the short history: its spec, its status or the platform's record says so. Any one is enough to keep a normal database off that tenant, and to refuse what needs history
+ * (a release from before throwaway databases drops the two marks it does not know as it writes them, and the spec may be what is left).
+ */
+export const mayBeThrowaway = (o: DbObject, r: PlatformRecord | undefined) => o.spec?.throwaway === true || o.status?.record?.throwaway === true || r?.throwaway === true
 
 /** The buffer a drill's database names, when it names one (128MB to 16384MB, whole MB; the step's own is taken when it names none): on a drill's database alone, never on another's. */
 export function sharedBuffersOf(o: Pick<DbObject, 'metadata'> | undefined): string | undefined {

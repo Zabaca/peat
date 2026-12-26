@@ -2,7 +2,9 @@
 import { S3_PREFIX } from './config'
 import { s3 } from './store'
 import { attachedNode, pageserverHost, safekeepersOf, scoped } from './cluster'
-import { listDbs } from './db-records'
+import { isThrowaway } from '../databases'
+import { type Db, readRecords } from '../records'
+import { dbObjects, recordOf, RECORDS } from './db-records'
 import { bump } from './watch'
 import { isLeader } from './leader'
 
@@ -84,7 +86,14 @@ export async function walTrimCycle(throwaway = false) {
   const apart = WAL_TRIM_EVERY_S > WAL_TRIM_THROWAWAY_S
   if (throwaway && !apart) return
   const seen = new Set<string>(), pairs: [string, string][] = []
-  for (const d of await listDbs()) { const k = `${d.tenant}/${d.timeline}`; if (!seen.has(k) && d.mode === 'primary' && (!apart || (d.throwaway === true) === throwaway)) { seen.add(k); pairs.push([d.tenant, d.timeline]) } }
+  // a throwaway one by the same two records as its delete (the object's spec and the platform's record), not by the status's word
+  const records = apart ? await readRecords(RECORDS) : new Map<string, { db: Db }>()
+  for (const o of await dbObjects()) {
+    const d = recordOf(o)
+    if (!d || d.mode !== 'primary' || seen.has(`${d.tenant}/${d.timeline}`) || (apart && isThrowaway(o, records.get(d.name)?.db) !== throwaway)) continue
+    seen.add(`${d.tenant}/${d.timeline}`)
+    pairs.push([d.tenant, d.timeline])
+  }
   for (let n = 0; n < Math.min(WAL_TRIM_BATCH, pairs.length); n++) {
     const [t, tl] = pairs[(walCursor[Number(throwaway)]! + n) % pairs.length]!
     const r = await trimTimeline(t, tl, false).catch((e) => ({ skipped: String(e) } as any))

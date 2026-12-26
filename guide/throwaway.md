@@ -58,4 +58,5 @@ The history belongs to the whole family of a database and its branches, so the t
 | A warm [rollover](rollover.md) | A rollover starts a replica for a moment. A throwaway database takes a new release or a larger memory step at its next start: after a sleep, or restarted in `upgrades.restartHours`. A drain of its machine cuts its sessions and it starts on another. |
 | A history setting of its own | `history` is refused. |
 
-A release from before throwaway databases does not know them. Delete your throwaway databases before going back to one.
+A release from before throwaway databases does not know them. [Delete your throwaway databases before going back to
+one](upgrading.md#going-back-with-throwaway-databases).

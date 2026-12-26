@@ -1,6 +1,6 @@
 // Part of the control layer's program (src/control.ts says what the program is): the calls that make, branch and remove a database, and the restart of a compute on an older image.
 import { beginMaking, claimPort, type Db, ensureLogin, hold, orphanedTenant, purgeHeld, readRecords } from '../records'
-import { DB_NAME, deleteAfter } from '../databases'
+import { DB_NAME, deleteAfter, mayBeThrowaway } from '../databases'
 import { POOLED_SUFFIX } from '../pooling'
 import { ancestorFor, computeImageFor, DEFAULT_CHECKPOINT_S, olderTimelineFor, THROWAWAY_TENANT, requestedPgVersion } from '../storage-spec'
 import { randomBytes } from 'node:crypto'
@@ -38,6 +38,8 @@ export async function createDb(name: string, asked: unknown, namespace: string, 
 }
 /** A make that cannot go on until a person acts: the loop writes it as Failed, not tried again in silence. */
 export class Refused extends Error {}
+/** Whether `name`'s tenant may keep the short history, asked of its object and of the platform's record of it. */
+const mayKeepShort = async (name: string): Promise<boolean> => mayBeThrowaway(await dbObject(name), (await readRecords(RECORDS)).get(name)?.db)
 /** The ids a claim of the name gave, or why the make does not go on. */
 function claimed(name: string, got: Awaited<ReturnType<typeof beginMaking>>) {
   if ('taken' in got) throw new Error(`the name ${name} is being made in ${got.taken}`)
@@ -76,7 +78,8 @@ export async function makeBranch(from: string, name: string, at: string | undefi
   const parent = await getDb(from)
   if (!parent) throw new Error(`no database ${from}`)
   // the history kept is the tenant's, which the branch shares: asked again here, past what the pass read
-  if ((parent.throwaway === true) !== throwaway) throw new Refused(throwaway ? `${from} is not a throwaway database: a branch of it cannot be one` : `${from} is a throwaway database: a branch of it is one too, and must say so (throwaway: true)`)
+  if (throwaway && parent.throwaway !== true) throw new Refused(`${from} is not a throwaway database: a branch of it cannot be one`)
+  if (!throwaway && await mayKeepShort(from)) throw new Refused(`${from} is a throwaway database: a branch of it is one too, and must say so (throwaway: true)`)
   const root = parent.root ? parent.name : parent.parent
   const ids = claimed(name, await beginMaking(RECORDS, name, namespace, { tenant: parent.tenant, timeline: hex32() }, { root: false, mode: 'primary', parent: root, from, throwaway }))
   const { timeline } = ids
@@ -144,7 +147,7 @@ export async function makeReplica(from: string, name: string, namespace: string)
   const parent = await getDb(from)
   if (!parent) throw new Error(`no database ${from}`)
   // a running replica holds the cleanup of its whole tenant, which is what a throwaway database is for
-  if (parent.throwaway) throw new Refused(`${from} is a throwaway database: it has no replicas`)
+  if (await mayKeepShort(from)) throw new Refused(`${from} is a throwaway database: it has no replicas`)
   const root = parent.root ? parent.name : parent.parent
   claimed(name, await beginMaking(RECORDS, name, namespace, { tenant: parent.tenant, timeline: parent.timeline }, { root: false, mode: 'replica', parent: root, from }))
   // a replica is a second compute on the parent's own timeline: same tenant and timeline, read only; reached like any database, through the
