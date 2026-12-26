@@ -78,6 +78,25 @@ describe('a throwaway database', () => {
     expect(k.all('databases').map((o) => o.metadata.name)).toEqual(['orders'])
     expect(k.get(DB, 'databases', 'shop', 'orders').metadata.deletionTimestamp).toBeUndefined()
   })
+  test('delete says that a throwaway database goes for good, and speaks of the hold only where its data is held', async () => {
+    const record = { mode: 'primary', root: true, parent: '', from: '', port: 1, throwaway: true }
+    made('scratch', 'shop', { record })
+    k.get(DB, 'databases', 'shop', 'scratch').spec = { throwaway: true }
+    expect(await peat('delete', 'scratch')).toBe(1)
+    expect(lines.at(-1)).toContain('for good')
+    expect(lines.at(-1)).not.toContain('hold')
+    expect(await peat('delete', 'scratch', '--yes')).toBe(0)
+    expect(lines.at(-1)).toContain('for good')
+    expect(lines.at(-1)).not.toContain('hold')
+    // the two disagreeing (one that went back to an earlier release and came again): the platform holds its data, and the command says so
+    made('record-alone', 'shop', { record })
+    made('spec-alone', 'shop')
+    k.get(DB, 'databases', 'shop', 'spec-alone').spec = { throwaway: true }
+    for (const name of ['record-alone', 'spec-alone']) {
+      expect(await peat('delete', name, '--yes')).toBe(0)
+      expect(lines.at(-1), name).toContain('hold')
+    }
+  })
   test('show and list say which are, and a rollover of one is not asked', async () => {
     made('scratch', 'shop', { record: { mode: 'primary', root: true, parent: '', from: '', port: 1, throwaway: true } })
     made('orders')

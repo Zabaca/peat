@@ -228,6 +228,10 @@ kubectl get database -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.me
 
 No line means none.
 
+**Coming forward again does not put right one you left there.** Its `Database` object has lost `spec.throwaway` for good, so it lists as
+a normal database and its data is held when you delete it, while its history is still only minutes. A branch made of it on the earlier
+release stays a normal database with only minutes of history. Copy what you need out with `pg_dump`, then delete them, branches first.
+
 ## Going back with more than 4,989 ports taken
 
 Every database, replica and branch has a gateway port, the first free one from 15010. A gateway of a release made before the ports went up to 32767 listens only up to 19999. A platform that has at
