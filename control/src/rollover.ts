@@ -364,8 +364,12 @@ export const unloggedFrom = (out: string): number => out.split('\n').filter((l) 
 /** The word `peat rollover --unlogged` adds to the request: a person who knows that unlogged tables with rows come up empty and goes ahead. */
 export const UNLOGGED_WORD = ' unlogged'
 export const allowsUnlogged = (request: unknown): boolean => typeof request === 'string' && request.endsWith(UNLOGGED_WORD)
-/** Whether the owner left automatic rollovers on for the database (an opt-out is `spec.rollover.automatic: false`) and none was held back for unlogged tables: the rollover is what replaces its compute by itself, and where it is not, the restart hours do (as before rollovers). */
-export const rolloverHandles = (o: { spec?: { rollover?: { automatic?: boolean } }; status?: { rollover?: RolloverStatus } }): boolean => o.spec?.rollover?.automatic !== false && !((o.status?.rollover?.unlogged ?? 0) > 0)
+/**
+ * Whether the owner left automatic rollovers on for the database (an opt-out is `spec.rollover.automatic: false`), none was held back for unlogged tables and it is not a throwaway one (never rolled warm: a standby is
+ * a replica, which stops its cleanup): the rollover is what replaces its compute by itself, and where it is not, the restart hours do (as before rollovers).
+ */
+export const rolloverHandles = (o: { spec?: { rollover?: { automatic?: boolean } }; status?: { rollover?: RolloverStatus; record?: { throwaway?: boolean } } }): boolean =>
+  o.spec?.rollover?.automatic !== false && !((o.status?.rollover?.unlogged ?? 0) > 0) && o.status?.record?.throwaway !== true
 
 /** The pods (by name) a rollover asks the operator to grant exec on: the old compute and its standby, those that are this database's own and not on their way out. */
 export function rolloverExecPods(db: { metadata: { name: string; deletionTimestamp?: string }; status?: { rollover?: RolloverStatus } }, pods: { name: string; labels: Record<string, string>; deleting: boolean }[]): string[] {

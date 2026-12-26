@@ -33,7 +33,7 @@ export async function reconcileDatabases() {
   forgetDbs()
   const all = await dbObjects()
   const recs = await readRecords(RECORDS)
-  const records = new Map([...recs].map(([n, r]) => [n, { namespace: r.db.namespace }]))
+  const records = new Map([...recs].map(([n, r]) => [n, r.db]))
   const busy = await replacementOpen()
   await deleteOldCopies(all).catch((e) => console.log(`move: delete old copies: ${e}`))
   for (const o of all) {
@@ -105,7 +105,7 @@ export async function reconcileDatabases() {
         repointsRunning.set(key, run)
       } else if (act.do === 'make') {
         if (o.status?.phase !== 'Failed') await patchDbStatus(ns, name, { phase: 'Creating', message: `making a ${act.kind === 'root' ? 'new database' : act.kind === 'branch' ? (act.at ? `restore of ${act.from} at ${act.at}` : `branch of ${act.from}`) : `replica of ${act.from}`}` })
-        const d = act.kind === 'root' ? await createDb(name, act.pg, ns) : act.kind === 'branch' ? (await makeBranch(act.from!, name, act.at, ns)).db : await makeReplica(act.from!, name, ns)
+        const d = act.kind === 'root' ? await createDb(name, act.pg, ns, act.throwaway) : act.kind === 'branch' ? (await makeBranch(act.from!, name, act.at, ns, act.throwaway)).db : await makeReplica(act.from!, name, ns)
         // not Ready until its login is published in its own namespace (the operator makes it Ready then, reconcile.ts): a client reads the login the moment the database says Ready
         await saveDb(d, { phase: 'Creating', message: LOGIN_WAIT, awake: false })
         await endMaking(RECORDS, name).catch((e) => console.log(`database ${key}: release its claim: ${e}`)) // the database works: a claim left behind goes with its delete
@@ -117,7 +117,8 @@ export async function reconcileDatabases() {
         const rec = recs.get(name)?.db
         const d = s ?? (rec && rec.namespace === ns ? rec : null)
         // a reset or a restore left under way goes with it: its unused replacement timeline, or the hold of the timeline it had already left
-        await dropRepoint(name, d).catch((e) => console.log(`database ${key}: end its reset or restore: ${e}`))
+        // (a throwaway database that goes with no hold takes a timeline its reset had left the same way)
+        await dropRepoint(name, d, !act.holdData && o.spec?.throwaway === true).catch((e) => console.log(`database ${key}: end its reset or restore: ${e}`))
         await patchDbStatus(ns, name, { phase: 'Deleting', message: 'deleting' }).catch(() => {})
         if (d) await deleteDb(d, act.holdData)
         else {

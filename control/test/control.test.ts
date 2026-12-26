@@ -1738,10 +1738,10 @@ describe('a database\'s Postgres version: 19 by default since 2026-11-26, 18 for
     // a 409 from the storage controller is not taken for a timeline that exists: the pageserver is asked (it answers 409 for every refusal a pageserver gives it)
     expect(control).toContain("if (there.ok) { storageBusy.asked.delete(busyKey); return { lsn, ancestor, ...(kind ? { kind } : {}) } }")
     expect(control).toContain("ok(created, 'create branch timeline')")
-    expect(control).toContain('created: new Date().toISOString(), pg: parent.pg, closed: false }, ...point }')
+    expect(control).toContain('created: new Date().toISOString(), pg: parent.pg, closed: false, ...(throwaway ? { throwaway } : {}) }, ...point }')
     expect(control).toContain("pg_version: d.pg }), 'create the recovered timeline'")
     expect(control).toContain("{ pgVersion: Number(b.pg_version) }") // the API's version is the Database's
-    expect(control).toContain('await createDb(name, act.pg, ns)')
+    expect(control).toContain('await createDb(name, act.pg, ns, act.throwaway)')
   })
   test('the version is checked, and a compute image looked up, before the tenant is made: a request no compute could serve leaves nothing behind', () => {
     const fn = control.slice(control.indexOf('async function createDb('), control.indexOf('async function attachedPageserverApi'))

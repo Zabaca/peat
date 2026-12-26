@@ -42,8 +42,8 @@ export const READY_ASLEEP = 'ready: it sleeps until a client connects'
 
 export interface DbObject {
   metadata: { name: string; namespace: string; creationTimestamp?: string; deletionTimestamp?: string; finalizers?: string[]; annotations?: Record<string, string> }
-  spec?: { pgVersion?: number; parent?: string; at?: string; replicaOf?: string; closed?: boolean; pooled?: boolean; requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: { id: string; source: string; at?: string; preserveAs?: string } } }
-  status?: { tenant?: string; timeline?: string; pgVersion?: number; phase?: string; message?: string; awake?: boolean; answered?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: string }; repoint?: RepointStatus; move?: MoveStatus }
+  spec?: { pgVersion?: number; throwaway?: boolean; parent?: string; at?: string; replicaOf?: string; closed?: boolean; pooled?: boolean; requests?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: { id: string; source: string; at?: string; preserveAs?: string } } }
+  status?: { tenant?: string; timeline?: string; pgVersion?: number; phase?: string; message?: string; awake?: boolean; answered?: { stop?: string; rehearseMove?: string; retryMove?: string; moveBack?: string; reset?: string; restore?: string }; repoint?: RepointStatus; move?: MoveStatus; record?: { throwaway?: boolean } }
 }
 
 /** A reset or a restore in place, as the status tells it (control/repoint-run.ts does it). */
@@ -55,7 +55,7 @@ export const requestId = (v: unknown): string => typeof v === 'string' ? v : typ
 
 export type Action =
   | { do: 'finalize' }
-  | { do: 'make'; kind: 'root' | 'branch' | 'replica'; from?: string; at?: string; pg?: number }
+  | { do: 'make'; kind: 'root' | 'branch' | 'replica'; from?: string; at?: string; pg?: number; throwaway?: boolean }
   | { do: 'rebuild' }
   | { do: 'move' }
   | { do: 'moveBack'; request: string }
@@ -91,6 +91,23 @@ export function preserveAsRefusal(o: DbObject, others: DbObject[], preserveAs: s
 /** A drill's database: the platform's drills alone make one (the annotation and a name beginning `drill`, which a person's call is refused). */
 export const isDrill = (o: DbObject) => o.metadata.annotations?.[DRILL] === 'true' && o.metadata.name.startsWith('drill')
 
+/** What the platform namespace's record of a database says, as far as the rules here read it. */
+export interface PlatformRecord { namespace: string; tenant?: string; timeline?: string; throwaway?: boolean }
+
+/**
+ * Whether `o` is a throwaway database beyond doubt. Two records must agree: the object's spec, which the API never lets change, and the platform's own record of it, which the control layer alone writes, of the
+ * database `of` names (by default, the tenant and timeline the object's status holds). With either saying otherwise, or none to read, it is not: its data is held on delete, and nothing is made from it as a
+ * throwaway database. This is the only thing that lets data leave the store with no hold.
+ */
+export const isThrowaway = (o: DbObject, r: PlatformRecord | undefined, of: { tenant?: string; timeline?: string } | undefined = o.status) =>
+  o.spec?.throwaway === true && r?.throwaway === true && r.namespace === o.metadata.namespace && (!of?.tenant || r.tenant === of.tenant) && (!of?.timeline || r.timeline === of.timeline)
+
+/**
+ * Whether `o`'s tenant may keep the short history: its spec, its status or the platform's record says so. Any one is enough to keep a normal database off that tenant, and to refuse what needs history
+ * (a release from before throwaway databases drops the two marks it does not know as it writes them, and the spec may be what is left).
+ */
+export const mayBeThrowaway = (o: DbObject, r: PlatformRecord | undefined) => o.spec?.throwaway === true || o.status?.record?.throwaway === true || r?.throwaway === true
+
 /** The buffer a drill's database names, when it names one (128MB to 16384MB, whole MB; the step's own is taken when it names none): on a drill's database alone, never on another's. */
 export function sharedBuffersOf(o: Pick<DbObject, 'metadata'> | undefined): string | undefined {
   const v = o?.metadata?.annotations?.[DRILL_SHARED_BUFFERS]
@@ -99,16 +116,17 @@ export function sharedBuffersOf(o: Pick<DbObject, 'metadata'> | undefined): stri
 }
 
 /**
- * The next thing to do about `o`, given every Database (`all`), the records the platform namespace keeps (`records`: by name, the namespace
- * of each) and whether a safekeeper replacement is open (no database is made while one is: the controller could put a new timeline on the
+ * The next thing to do about `o`, given every Database (`all`), the records the platform namespace keeps (`records`: by name) and whether a safekeeper replacement is open (no database is made while one is: the controller could put a new timeline on the
  * member being replaced). In order: a deleted object is taken apart (a root waits for its branches and replicas to go first); an object
  * without the finalizer gets it; an object whose status lost its record while the platform's record of it is there has its status written
  * again from it; an object not made yet is made, unless its name is taken (names are unique across namespaces: the oldest object, or a
  * record, keeps it), malformed, a drill's, or its parent is not made yet; a made one is closed (again, if a compute started as it closed),
  * opened or stopped as its spec asks. A version raised or lowered is refused here (the move to a newer version is its own step).
  */
-export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementOpen: string | null; records?: Map<string, { namespace: string }> }): Action {
+export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementOpen: string | null; records?: Map<string, PlatformRecord> }): Action {
   const name = o.metadata.name
+  /** The platform's record of a database: of its name, in its namespace. */
+  const recordFor = (x: DbObject) => { const r = ctx.records?.get(x.metadata.name); return r?.namespace === x.metadata.namespace ? r : undefined }
   // gathered only where the answer needs them: the loop asks this of every object at every pass, so going through all the others for each is the square of their number
   let rest: DbObject[] | undefined
   const others = () => (rest ??= all.filter((x) => x !== o && !(x.metadata.name === name && x.metadata.namespace === o.metadata.namespace)))
@@ -119,19 +137,24 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
       const children = others().filter((x) => (x.spec?.parent === name || x.spec?.replicaOf === name) && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp)
       if (children.length) return { do: 'wait', why: `deleted, waiting for ${children.map((x) => x.metadata.name).join(', ')} (made from it) to be deleted first` }
     }
-    return { do: 'delete', holdData: recorded && !isDrill(o) }
+    return { do: 'delete', holdData: recorded && !isDrill(o) && !isThrowaway(o, recordFor(o)) }
   }
   if (o.metadata.annotations?.[COPYING]) return { do: 'none' }
   if (!(o.metadata.finalizers ?? []).includes(FINALIZER)) return { do: 'finalize' }
   if (!made(o)) {
     const rec = ctx.records?.get(name)
-    if (rec && rec.namespace === o.metadata.namespace) return { do: 'rebuild' }
+    if (rec && rec.namespace === o.metadata.namespace) {
+      // a throwaway database is never taken over by a normal one of its name, nor the other way: the tenant keeps the history it was made with
+      if ((o.spec?.throwaway === true) !== (rec.throwaway === true)) return { do: 'refuse', why: `the platform's record of ${name} is of a ${rec.throwaway ? 'throwaway' : 'normal'} database, and a Database of its name must say the same (spec.throwaway)` }
+      return { do: 'rebuild' }
+    }
     if (rec) return { do: 'refuse', why: `the name ${name} is taken by the database in ${rec.namespace}: a name is unique across the platform` }
     if (!NEW_DB_NAME.test(name)) return { do: 'refuse', why: `a database's name is 1 to 31 lowercase letters, digits or hyphens, starting with a letter, not ending in -pooled (that is the pooled address's) and not pgbouncer, not ${JSON.stringify(name)}` }
     if (name.startsWith('drill') && o.metadata.annotations?.[DRILL] !== 'true') return { do: 'refuse', why: 'names that begin with drill belong to the platform\'s drills' }
     const holder = others().find((x) => x.metadata.name === name && (made(x) || older(x, o)))
     if (holder) return { do: 'refuse', why: `the name ${name} is taken by the database in ${holder.metadata.namespace}: a name is unique across the platform` }
     if (o.spec?.parent && o.spec?.replicaOf) return { do: 'refuse', why: 'a database is made from a parent or is a replica of one, not both' }
+    if (o.spec?.throwaway && (o.spec.at || o.spec.replicaOf)) return { do: 'refuse', why: 'a throwaway database has no history to be made from a moment of (at) and has no replicas (replicaOf)' }
     const from = o.spec?.parent ?? o.spec?.replicaOf
     if (from) {
       const p = others().find((x) => x.metadata.name === from && x.metadata.namespace === o.metadata.namespace)
@@ -139,6 +162,11 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
       if (!made(p)) return { do: 'wait', why: `${from} is not made yet` }
       // a branch or a replica made now would be of the timeline a reset or a restore in place is leaving
       if (repointPending(p.status?.repoint)) return { do: 'wait', why: `${from} is being ${p.status?.repoint?.kind === 'reset' ? 'reset' : 'restored'} in place: made once that has ended` }
+      // the history kept is the tenant's, which a branch shares with its parent: neither can be throwaway without the other, and a branch says so itself, so that nobody makes one unknowingly
+      const short = mayBeThrowaway(p, recordFor(p))
+      if (short && (o.spec?.at || o.spec?.replicaOf)) return { do: 'refuse', why: `${from} is a throwaway database: it has no history to restore from and no replicas` }
+      if (o.spec?.throwaway && !isThrowaway(p, recordFor(p))) return { do: 'refuse', why: `${from} is not a throwaway database: a branch of it cannot be one` }
+      if (!o.spec?.throwaway && short) return { do: 'refuse', why: `${from} is a throwaway database: a branch of it is one too, and must say so (throwaway: true)` }
       // a replica's data is its primary's: a branch, a restore or a replica is made from the primary, never from a replica
       if (p.spec?.replicaOf) return { do: 'refuse', why: `${from} is a replica of ${p.spec.replicaOf}: make ${o.spec?.replicaOf ? 'a replica' : o.spec?.at ? 'a restore' : 'a branch'} of ${p.spec.replicaOf} instead` }
       if (o.spec?.pgVersion && p.status?.pgVersion && o.spec.pgVersion !== p.status.pgVersion) return { do: 'refuse', why: `a branch or a replica is of its parent's version (${p.status.pgVersion}), not ${o.spec.pgVersion}` }
@@ -151,8 +179,8 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
     if (o.spec?.at && !o.spec.parent) return { do: 'refuse', why: 'at is the moment of a parent: name the parent' }
     if (ctx.replacementOpen) return { do: 'wait', why: `new databases wait while a safekeeper replacement is open: ${ctx.replacementOpen}` }
     if (o.spec?.replicaOf) return { do: 'make', kind: 'replica', from: o.spec.replicaOf }
-    if (o.spec?.parent) return { do: 'make', kind: 'branch', from: o.spec.parent, ...(o.spec.at ? { at: o.spec.at } : {}) }
-    return { do: 'make', kind: 'root', ...(o.spec?.pgVersion ? { pg: o.spec.pgVersion } : {}) }
+    if (o.spec?.parent) return { do: 'make', kind: 'branch', from: o.spec.parent, ...(o.spec.at ? { at: o.spec.at } : {}), ...(o.spec.throwaway ? { throwaway: true } : {}) }
+    return { do: 'make', kind: 'root', ...(o.spec?.pgVersion ? { pg: o.spec.pgVersion } : {}), ...(o.spec?.throwaway ? { throwaway: true } : {}) }
   }
   const reset = o.spec?.requests?.reset
   const restore = o.spec?.requests?.restore
@@ -187,6 +215,7 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
     if (!own && !others().some((x) => x.metadata.name === restore.source && x.metadata.namespace === o.metadata.namespace && !x.metadata.deletionTimestamp && made(x) && isBackupOf(x, name))) {
       return refuse(`in-place restore takes the database's own history or a copy that one of its own restores kept (preserveAs), and ${restore.source} is neither`)
     }
+    if (mayBeThrowaway(o, recordFor(o))) return refuse(`${name} is a throwaway database: it keeps no history to restore`)
     if (own && !restore.at) return refuse(`restoring ${name} to its own history needs a moment (at: a time or a log position)`)
     if (restore.preserveAs) {
       const why = preserveAsRefusal(o, others(), restore.preserveAs, ctx.records)
@@ -211,6 +240,7 @@ export function databaseAction(o: DbObject, all: DbObject[], ctx: { replacementO
   if (back && back !== o.status?.answered?.moveBack) return { do: 'moveBack', request: back }
   if (mv.do === 'refuse') return { do: 'refuse', why: mv.why }
   if (mv.do === 'start') {
+    if (mayBeThrowaway(o, recordFor(o))) return { do: 'refuse', why: `${name} is a throwaway database: it is not moved to a newer Postgres, make a new one` }
     // a replica is a second compute on its primary's timeline: it cannot move apart from it, and a primary cannot move from under it
     if (o.spec?.replicaOf) return { do: 'refuse', why: 'a replica runs its primary\'s version: move the primary (after deleting its replicas)' }
     const replicas = others().filter((x) => x.spec?.replicaOf === name && x.metadata.namespace === o.metadata.namespace)

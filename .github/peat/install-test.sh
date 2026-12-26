@@ -378,6 +378,25 @@ kind: Database
 metadata: { name: rule-at, namespace: peat-db }
 spec: { at: "2026-12-01T00:00:00Z" }
 EOF
+# a throwaway database is never mixed with the history it does not keep, and is not rolled warm
+kind_refused 'a throwaway database keeps no history' <<EOF
+apiVersion: peat.zabaca.com/v1alpha1
+kind: Database
+metadata: { name: rule-throwaway-at, namespace: peat-db }
+spec: { parent: rule-parent, at: "2026-12-01T00:00:00Z", throwaway: true }
+EOF
+kind_refused 'a throwaway database keeps no history' <<EOF
+apiVersion: peat.zabaca.com/v1alpha1
+kind: Database
+metadata: { name: rule-throwaway-replica, namespace: peat-db }
+spec: { replicaOf: rule-parent, throwaway: true }
+EOF
+kind_refused 'a throwaway database is not rolled warm' <<EOF
+apiVersion: peat.zabaca.com/v1alpha1
+kind: Database
+metadata: { name: rule-throwaway-rollover, namespace: peat-db }
+spec: { throwaway: true, requests: { rollover: now } }
+EOF
 kind_refused 'the namespaces cannot change' <<EOF
 apiVersion: peat.zabaca.com/v1alpha1
 kind: Platform
@@ -459,6 +478,13 @@ sql 'create table t (id int primary key, payload text)'
 sql "insert into t select g, md5(g::text) from generate_series(1, 100000) g"
 [ "$(sql 'select count(*) from t')" = 100000 ] || fail 'the rows written were not read back'
 echo "  first answer $first_s s after the make; 100000 rows written and read back with verify-full"
+# whether a database is throwaway is said when it is made: a database that keeps its history cannot be changed into one
+kind_refused 'throwaway cannot change' <<EOF
+apiVersion: peat.zabaca.com/v1alpha1
+kind: Database
+metadata: { name: first, namespace: peat-db }
+spec: { throwaway: true }
+EOF
 # the pooled address: the same database by its second name (the pooler in each gateway, TLS ended at the front door with the platform's own certificate for that name): one connection made, a row written and read back,
 # and the row seen by the direct address too
 pooled_sql() { PGPASSWORD="$password" psql "host=first-pooled.peat-db.svc hostaddr=127.0.0.1 port=15432 user=app dbname=app sslmode=verify-full sslrootcert=$work/ca.crt connect_timeout=30" -XAtq -v ON_ERROR_STOP=1 -c "$1"; }

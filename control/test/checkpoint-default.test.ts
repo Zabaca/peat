@@ -16,7 +16,7 @@ describe('the default checkpoint of a new database', () => {
   })
   test('is given only when the tenant is made: the one place a tenant is created', () => {
     expect(control.match(/storcon\('POST', '\/v1\/tenant',/g)?.length).toBe(1)
-    expect(control).toContain("placement_policy: { Attached: SECONDARIES }, checkpoint_timeout: `${DEFAULT_CHECKPOINT_S}s` }), 'create tenant', [409])")
+    expect(control).toContain("placement_policy: { Attached: SECONDARIES }, checkpoint_timeout: `${DEFAULT_CHECKPOINT_S}s`, ...(throwaway ? THROWAWAY_TENANT : {}) }), 'create tenant', [409])")
     expect(controlImports('./storage-spec')).toContain('DEFAULT_CHECKPOINT_S')
   })
   test('an explicit setting wins, an existing tenant is never changed, and a recovery leaves the tenant\'s config alone', () => {

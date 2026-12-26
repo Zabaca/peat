@@ -678,7 +678,7 @@ what it made (`peat-owned` in its own namespace). The one thing that goes is the
 store (`peat-operator-store`), which only the operator's checks of a Platform used.
 
 To take a platform apart, by hand and in this order: delete every Database object while the control layer still runs (each one's
-compute goes at once and its data after `databases.deleteHold`, while the control layer runs to remove it; a Database deleted once the
+compute goes at once and its data after `databases.deleteHold`, a throwaway database's at once, while the control layer runs to remove it; a Database deleted once the
 control layer is gone keeps its finalizer and waits); then delete the four namespaces (the pieces stop; the safekeepers' and
 pageservers' folders stay on the machines, under the Platform's `hostPath`s, to be removed there); then the store's bucket or folders
 if the data is to go. Removing Peat altogether is then `kubectl delete -f peat.yaml` (the install file's objects, the kinds included:
@@ -732,7 +732,7 @@ operator publishes, in the object's namespace, the Secret `<name>-login` (userna
 (the authority's certificate, for `sslmode=verify-full`; not published when `certificates.issuer` is set and `keys.caSecret` is not,
 since the platform's own authority then signs nothing), and the status names both. `spec.closed: true` refuses every connection until it
 is false again; `spec.requests.stop` puts it to sleep now (`peat stop` returns once its compute has ended, and `status.awake` turns false then). A stop, a person's or a gateway's idle sleep, shuts a door first: the database is marked `status.stopping`, so no gateway is handed its compute (none keeps its address, and it reads asleep) for the few seconds the gateways take to drop it, and only then is the compute stopped; a connection meanwhile or after waits and wakes a fresh compute, never one that is ending. `spec.idleAfter` is its own idle time before it sleeps (a primary, a branch or a replica alike; in whole minutes, at least one), in place of the Platform's `computes.idleAfter`; a change to it applies to an awake database at the gateways' next look. A deleted database's compute goes at once and its data after the Platform's
-`databases.deleteHold` (`never` keeps it; a hold is fixed when the database is deleted); a database made from another waits for its
+`databases.deleteHold` (`never` keeps it; a hold is fixed when the database is deleted; a [throwaway database](../guide/throwaway.md)'s goes at once, with no hold, when its object's spec and the platform's record both say it is one); a database made from another waits for its
 branches to be deleted first, and the name can be used again at once. The control layer's HTTP API (`POST /db`, `/branch`, `/restore`,
 `/replica`, `DELETE /db/<name>`) writes the same objects. `POST /records/copy` makes a Database object for every record that has none
 (an install whose records are the control layer's older ConfigMaps, or a cluster whose objects were lost) and compares the two
@@ -780,7 +780,8 @@ How it goes is `src/control/repoint-run.ts` (`runRepoint`), decided in `src/data
   start makes it for that version (as a move does); a child whose spec names another version is refused.
 - **A warm rollover ends first.** The switch waits for a rollover that is under way, and `rollable` leaves a database with a reset or
   restore under way alone.
-- **The timeline left behind.** A reset's is held for `databases.deleteHold`. A restore's is the new timeline's ancestor: on a root it
+- **The timeline left behind.** A reset's is held for `databases.deleteHold` (a throwaway database's is removed at once, by the same two
+  records as its delete; it has no restore). A restore's is the new timeline's ancestor: on a root it
   is not held (it goes with the database; held, it and the deleted root's data would each wait for the other), and a mark
   `restored-<new timeline>` (label `peat-recovered`, the shape of a recovery's) lets a later restore find a moment before it.
 - **A restore can keep what it replaces** (`requests.restore.preserveAs`). The name is checked in `databaseAction` before anything
@@ -820,7 +821,7 @@ each one wrote and the pageservers uploaded to the store is kept; what was writt
 
 **What that costs.** The writes since the pageserver's last upload, at most the tenant's `checkpoint_timeout`. A database made now has
 60 s (Neon's own default is 600 s; an existing database keeps what it has, and `POST /db/<name>/history?days=<d>&checkpoint=<s>` sets it
-for one, from 10 to 600). A recovery keeps the tenant, so keeps its setting. Measured on kind with a writer of 43 small commits a second (13 KB/s of
+for one, from 10 to 600; a throwaway database's history is not set, and the call is refused with a 409). A recovery keeps the tenant, so keeps its setting. Measured on kind with a writer of 43 small commits a second (13 KB/s of
 log): at 600 s the acknowledged writes lost were 265 s on average and up to 597 s; at 60 s, 42 s on average and up to 60 s. The upload
 cost of 60 s is about what the database writes (5.2 MB in 330 s for 13 KB/s of log), so a busy database uploads its writes once either
 way and a quiet one a small file a minute. At a high write rate (0.3 MB/s on average) the pageserver also flushes at 48 MiB of log, so 600 s

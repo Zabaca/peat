@@ -28,6 +28,12 @@ export const DEFAULT_UPLOAD_CONCURRENCY = 4
  * of the safekeepers costs (measured, README "When every safekeeper is lost"); 60 s uploads about as many bytes as the database writes, where the safekeepers' own partial-segment upload for the same bound costs about 35 times that.
  */
 export const DEFAULT_CHECKPOINT_S = 60
+/**
+ * What a throwaway database's tenant is made with (spec.throwaway). Ten minutes of history, looked at every five; and the three settings without which a small or a sleeping database's cleanup
+ * never comes: an old layer goes only once newer full images cover it, and by default those come after several layers of changes, or for a small database after 48 hours.
+ * Never `gc_horizon: 0` or `gc_period: 0`: either switches the cleanup OFF.
+ */
+export const THROWAWAY_TENANT = { pitr_interval: '10m', gc_period: '5m', compaction_threshold: 1, image_creation_threshold: 1, image_layer_creation_check_threshold: 0 } as const
 /** The largest layer a pageserver is expected to write: the size compaction aims at for an image layer (`compaction_target_size`, 128 MiB). The newest layers can reach 256 MiB when the memory limit is raised. */
 export const LAYER_BYTES = 128 * 1024 * 1024
 

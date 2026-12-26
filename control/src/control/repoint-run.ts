@@ -18,14 +18,14 @@
 // anything, and the switch writes it once more just before the record, so only one of them goes on. A record write already on its way when the other reads the mark is fenced by the versions of
 // the two records: the switch reads them before it writes the mark and writes the record only on them, and a give-up writes both forward after it holds the mark and before it reads them
 // or removes anything (`fenceDb`). The old one's write is then refused (`Fenced`), or was made before the give-up looked, and the give-up sees it.
-import { claimPort, type Db, DB_API, dbObjectPath, Fenced, hold, readFence, readRecords, writeRecord } from '../records'
-import { COPYING, deleteAfter, FINALIZER, PRESERVED, repointPending } from '../databases'
+import { claimPort, type Db, DB_API, dbObjectPath, Fenced, hold, purgeHeld, readFence, readRecords, writeRecord } from '../records'
+import { COPYING, deleteAfter, FINALIZER, isThrowaway, PRESERVED, repointPending } from '../databases'
 import { GROUP } from '../names'
 import { rolloverActive } from '../rollover'
 import { NS } from './config'
 import { ROUTE_PORTS } from '../route-ports'
 import { hex32, kube, ok, storcon } from './cluster'
-import { createBranchTimeline, DELETE_HOLD, Refused, StillCreating, StorageBusy, usedPorts } from './calls'
+import { createBranchTimeline, DELETE_HOLD, notDeleting, Refused, StillCreating, StorageBusy, usedPorts } from './calls'
 import { depPath, storedTimeline } from './compute'
 import { dbObjects, fenceDb, forgetDbs, getDb, listDbs, patchDbStatus, recordOf, RECORDS, saveDb } from './db-records'
 import { applyNames, startCompute, stopCompute } from './database'
@@ -352,6 +352,8 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
     // a restored root's earlier timeline is the new one's own history (the replacement branches from it): it cannot go before the database does, and goes with it. Held, it would wait for the new
     // timeline and the deleted root's data would wait for it, each for the other, for good
     const history = isHistory(mark, old)
+    // a throwaway database's old timeline goes now, with no hold: by the same two records as its delete
+    const goes = object.spec?.throwaway === true && isThrowaway(object, (await readRecords(RECORDS)).get(name)?.db, { tenant: old.tenant })
     if (mark.phase === 'switched') {
       if (mark.kind === 'restore' && mark.lsn) await rememberRestore(name, old, mark)
       // the timeline it left is kept as the database it was asked to be kept as; with no such request, or a name taken since, it is held (unless it is the new one's own history)
@@ -360,10 +362,12 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
         console.log(`repoint ${key}: the copy of what the restore replaced is not made: ${e.message}`)
         return false
       }) : false
-      if (!copy && !history) await hold(RECORDS, { ...old, root: false }, deleteAfter(DELETE_HOLD))
+      if (!copy && !history) await hold(RECORDS, { ...old, root: false }, goes ? new Date(0) : deleteAfter(DELETE_HOLD))
       await advance(name, mark, { phase: 'retained' })
     }
     await startOnNew(next, mark.awake === 'true' && object.spec?.closed !== true, mark)
+    // not waited for by the switch: one that fails is left to the hourly purge
+    if (goes) await purgeHeld(RECORDS, await notDeleting()).catch((e) => console.log(`repoint ${key}: the timeline it left is removed later: ${e}`))
 
     const deployment = await kube('GET', depPath(name)).catch(() => null)
     const awakeNow = deployment?.status === 200 && deployment.json.spec?.replicas === 1
@@ -372,7 +376,7 @@ async function carry(ns: string, name: string, object: any, current: Db, mark: M
     const copied = mark.preserveAs ? await getDb(mark.preserveAs) : null
     const preserved = copied && copied.timeline === old.timeline ? copied.name : null
     const kept = preserved ? `what it replaced is kept as the database ${preserved}, asleep: restore ${name} from it to go back`
-      : `${mark.preserveAs ? `${mark.preserveAs} was taken before the switch ended, so no copy was made; ` : ''}${history ? 'the timeline it left stays as its history' : "the timeline it left is kept for the platform's delete hold"}`
+      : `${mark.preserveAs ? `${mark.preserveAs} was taken before the switch ended, so no copy was made; ` : ''}${history ? 'the timeline it left stays as its history' : goes ? 'the timeline it left is removed (a throwaway database)' : "the timeline it left is kept for the platform's delete hold"}`
     await saveDb(next, {
       phase: doorOf(object), awake: awakeNow,
       message: mark.kind === 'reset' ? `reset from ${mark.source}'s head; ${kept}` : `restored to ${mark.at || `${mark.source} as it stands`}; ${kept}`,
@@ -442,9 +446,9 @@ export async function settleRebuilt(ns: string, name: string): Promise<void> {
 
 /**
  * A database being deleted takes its unfinished reset or restore with it: a replacement that never served is removed, a timeline the switch had already left is held as the step would have held it,
- * and the mark goes, so that nothing of the operation outlives the database and a later database of the name finds no mark.
+ * and the mark goes, so that nothing of the operation outlives the database and a later database of the name finds no mark. `atOnce`: the database goes with no hold (a throwaway one), so that timeline does too.
  */
-export async function dropRepoint(name: string, d: Db | null): Promise<void> {
+export async function dropRepoint(name: string, d: Db | null, atOnce = false): Promise<void> {
   const mark = await readMark(name)
   if (!mark) return
   const old = JSON.parse(mark.oldRecord) as Db
@@ -454,6 +458,6 @@ export async function dropRepoint(name: string, d: Db | null): Promise<void> {
     if (d) await mendRecord(d.namespace, name, mark)
     await dropReplacement(mark)
   }
-  else if (mark.phase !== 'retained' && !isHistory(mark, old)) await hold(RECORDS, { ...old, root: false }, deleteAfter(DELETE_HOLD))
+  else if (mark.phase !== 'retained' && !isHistory(mark, old)) await hold(RECORDS, { ...old, root: false }, atOnce ? new Date(0) : deleteAfter(DELETE_HOLD))
   await forgetMark(name, mark)
 }

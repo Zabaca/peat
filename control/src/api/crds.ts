@@ -26,6 +26,7 @@ const COLUMNS = {
     { name: 'Awake', type: 'boolean', jsonPath: '.status.awake' },
     { name: 'Host', type: 'string', jsonPath: '.status.host' },
     { name: 'Parent', type: 'string', jsonPath: '.spec.parent', priority: 1 },
+    { name: 'Throwaway', type: 'boolean', jsonPath: '.status.record.throwaway' },
     { name: 'Age', type: 'date', jsonPath: '.metadata.creationTimestamp' },
   ],
 }

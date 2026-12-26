@@ -178,3 +178,4 @@ removed after the Platform's `databases.deleteHold`, and `never` keeps it.
 - A restore in place asked to keep what it replaces (`preserveAs`) is refused, before anything changes, for a name that is the database's own, cannot be a database's name, or is taken by any database or record of the platform.
 - An in-place restore to a moment before the database moved to a newer Postgres version is refused: that history is its old copy's, which can be restored into a new database.
 - A branch or a replica of a database that is being reset or restored is made once that has ended.
+- A [throwaway database](throwaway.md) keeps no history to restore from: of one, only a branch that is throwaway too is made, and reset works, with what it replaces removed at once.

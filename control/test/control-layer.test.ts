@@ -6856,3 +6856,308 @@ describe('a retirement of a safekeeper: what it takes for a member to be lost', 
     expect(api.get('v1', 'configmaps', ns, 'sk-lost-1')).toBeUndefined()
   })
 })
+
+// ---- a throwaway database, through the control layer
+// Its history is minutes and its data goes at once when it is deleted, so what is held here first is that no other database is ever treated so: not for what its object says, not for what it was changed to,
+// and not for what it is a branch of. The storage is stood in for: what it is asked to make and to remove is what is read.
+describe('a throwaway database, through the control layer', () => {
+  const DB = 'peat.zabaca.com/v1alpha1'
+  const SHORT = { pitr_interval: '10m', gc_period: '5m', compaction_threshold: 1, image_creation_threshold: 1, image_layer_creation_check_threshold: 0 }
+  const tenant = '4'.repeat(32), rootTl = '5'.repeat(32), devTl = '6'.repeat(32)
+  let run: typeof import('../src/control/databases-run')
+  let repoint: typeof import('../src/control/repoint-run')
+  let records: typeof import('../src/control/db-records')
+  let database: typeof import('../src/control/database')
+  let calls: typeof import('../src/control/calls')
+  let realIo: typeof import('../src/control/repoint-run')['repointIo']
+  let ns = ''
+  const storage = { tenants: [] as any[], timelines: [] as any[], removed: [] as string[] }
+  const obj = (name: string) => api.get(DB, 'databases', 'shop', name)
+  const cm = (name: string) => api.get('v1', 'configmaps', ns, name)
+  const held = () => api.all('configmaps').filter((c) => c.metadata.labels?.['peat-held'] === 'true').map((c) => ({ name: c.data.name as string, days: c.data.deleteAfter === 'never' ? Infinity : (Date.parse(c.data.deleteAfter) - Date.now()) / 86_400_000 }))
+  const quietly = async <T>(f: () => Promise<T>): Promise<T> => { const log = console.log; console.log = () => {}; try { return await f() } finally { console.log = log } }
+  const pass = async () => {
+    records.forgetDbs()
+    await quietly(async () => { await run.reconcileDatabases(); for (let i = 0; i < 20_000 && repoint.repointsRunning.size; i++) await new Promise((res) => setTimeout(res, 1)) })
+    records.forgetDbs()
+  }
+  /** A Database a person wrote, not made yet. */
+  const asked = (name: string, spec: Record<string, unknown>) => api.put({ apiVersion: DB, kind: 'Database', metadata: { name, namespace: 'shop', finalizers: ['peat.zabaca.com/storage'] }, spec })
+  /** A Database that is made: its object, and the platform's own record of it. `spec` and the two marks are set apart, so that they can disagree. */
+  const made = (name: string, o: { spec?: Record<string, unknown>; status?: boolean; record?: boolean | 'none'; parent?: string; timeline?: string }) => {
+    const timeline = o.timeline ?? rootTl, root = !o.parent
+    api.put({ apiVersion: DB, kind: 'Database', metadata: { name, namespace: 'shop', finalizers: ['peat.zabaca.com/storage'] }, spec: { ...(o.parent ? { parent: o.parent } : {}), ...o.spec }, status: { tenant, timeline, pgVersion: 19, createdAt: '2026-12-01T00:00:00.000Z', phase: 'Ready', awake: false, record: { mode: 'primary', root, parent: o.parent ?? '', from: o.parent ?? '', port: root ? 15030 : 15031, ...(o.status ? { throwaway: true } : {}) } } })
+    if (o.record !== 'none') api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `db-${name}`, namespace: ns, labels: { 'peat-record': 'true' } }, data: { tenant, timeline, parent: o.parent ?? '', from: o.parent ?? '', root: String(root), mode: 'primary', port: root ? '15030' : '15031', created: '2026-12-01T00:00:00.000Z', pg: '19', namespace: 'shop', ...(o.record ? { throwaway: 'true' } : {}) } })
+  }
+  const THROWAWAY = { spec: { throwaway: true }, status: true, record: true } as const
+  const del = async (name: string) => { api.put({ ...obj(name), metadata: { ...obj(name).metadata, deletionTimestamp: '2026-12-26T00:00:00Z' } }); await pass() }
+  beforeAll(async () => {
+    run = await import('../src/control/databases-run')
+    repoint = await import('../src/control/repoint-run')
+    records = await import('../src/control/db-records')
+    database = await import('../src/control/database')
+    calls = await import('../src/control/calls')
+    realIo = { ...repoint.repointIo }
+    ns = (await import('../src/control/config')).NS
+  })
+  afterAll(() => { Object.assign(repoint.repointIo, realIo) })
+  beforeEach(async () => {
+    api = new FakeKube()
+    Object.assign(storage, { tenants: [], timelines: [], removed: [] })
+    calls.storageBusy.asked.clear()
+    Object.assign(database.goneWait, { looks: 40, everyMs: 0 })
+    await quietly(() => leader.leaderTick())
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = new URL(String(url)), method = init?.method ?? 'GET', p = u.pathname
+      const answer = (status: number, body: unknown) => new Response(JSON.stringify(body), { status })
+      if (p.startsWith('/control/v1/tenant/')) return answer(200, { shards: [{ node_attached: 1 }] })
+      if (method === 'POST' && p === '/v1/tenant') { storage.tenants.push(JSON.parse(String(init?.body))); return answer(201, {}) }
+      if (method === 'POST' && /^\/v1\/tenant\/[0-9a-f]{32}\/timeline$/.test(p)) { storage.timelines.push(JSON.parse(String(init?.body))); return answer(201, {}) }
+      if (method === 'GET' && /^\/v1\/tenant\/[0-9a-f]{32}\/timeline$/.test(p)) return answer(200, [])
+      if (method === 'DELETE' && p.startsWith('/v1/tenant/')) { storage.removed.push(p); return answer(202, {}) }
+      throw new Error(`no answer in this test for ${method} ${p}`)
+    }) as unknown as typeof fetch
+    const io = repoint.repointIo
+    io.sleep = async () => {}
+    io.stop = async () => {}
+    io.start = async (d: any) => `compute-${d.name}`
+  })
+
+  describe('a normal database is never given short history', () => {
+    test('one that does not say it: the storage is asked exactly what it always was, and nothing marks it', async () => {
+      for (const [name, spec] of [['orders', {}], ['lake', { throwaway: false }]] as const) { asked(name, spec); await pass() }
+      expect(storage.tenants.map((t) => Object.keys(t).sort())).toEqual([['checkpoint_timeout', 'new_tenant_id', 'placement_policy'], ['checkpoint_timeout', 'new_tenant_id', 'placement_policy']])
+      for (const name of ['orders', 'lake']) {
+        expect(obj(name).status.record.throwaway).toBeUndefined()
+        expect(cm(`db-${name}`).data.throwaway).toBeUndefined()
+      }
+    })
+    test('one that says it: its tenant is made with minutes of history, and both its status and the platform\'s record say so', async () => {
+      asked('scratch', { throwaway: true })
+      await pass()
+      expect(storage.tenants).toEqual([expect.objectContaining({ ...SHORT, checkpoint_timeout: '60s' })])
+      expect(obj('scratch').status.record.throwaway).toBe(true)
+      expect(cm('db-scratch').data.throwaway).toBe('true')
+    })
+    test('an object changed to say it, past the API\'s rules, changes nothing: no tenant is asked anything, and no later write of its record takes the mark', async () => {
+      made('orders', {})
+      api.put({ ...obj('orders'), spec: { throwaway: true } })
+      await pass()
+      expect(storage.tenants).toEqual([])
+      // a status that says it too (somebody who may write statuses) does not make the platform's record say it, whatever writes the record next
+      api.put({ ...obj('orders'), status: { ...obj('orders').status, record: { ...obj('orders').status.record, throwaway: true } } })
+      records.forgetDbs()
+      await records.saveDb((await records.getDb('orders'))!)
+      expect(cm('db-orders').data.throwaway).toBeUndefined()
+      expect(obj('orders').status.record.throwaway).toBeUndefined()
+      await del('orders')
+      expect(storage.removed).toEqual([])
+      expect(held()).toEqual([{ name: 'orders', days: expect.closeTo(7, 2) }])
+    })
+    test('a record written again keeps the mark it was made with', async () => {
+      made('scratch', THROWAWAY)
+      api.put({ ...obj('scratch'), status: { ...obj('scratch').status, record: { mode: 'primary', root: true, parent: '', from: '', port: 15030 } } })
+      records.forgetDbs()
+      await records.saveDb((await records.getDb('scratch'))!)
+      expect(cm('db-scratch').data.throwaway).toBe('true')
+      expect(obj('scratch').status.record.throwaway).toBe(true)
+    })
+    test('a status written again for an object that says another kind than the record is refused: nothing is taken over', async () => {
+      for (const [name, spec, record] of [['orders', { throwaway: true }, false], ['scratch', {}, true]] as const) {
+        asked(name, spec)
+        api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `db-${name}`, namespace: ns, labels: { 'peat-record': 'true' } }, data: { tenant, timeline: rootTl, parent: '', from: '', root: 'true', mode: 'primary', port: '15030', created: '', pg: '19', namespace: 'shop', ...(record ? { throwaway: 'true' } : {}) } })
+        await pass()
+        expect(obj(name).status.tenant, name).toBeUndefined()
+        expect(obj(name).status.message, name).toContain('throwaway')
+      }
+      expect(storage.tenants).toEqual([])
+    })
+    test('a claim left by a make of the other kind is not finished as this one', async () => {
+      api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'making-orders', namespace: ns, labels: { 'peat-making': 'true' } }, data: { namespace: 'shop', tenant, timeline: rootTl, root: 'true', mode: 'primary', parent: '', from: '' } })
+      asked('orders', { throwaway: true })
+      await pass()
+      expect(storage.tenants).toEqual([])
+      expect(obj('orders').status.phase).toBe('Failed')
+    })
+  })
+
+  describe('a normal database never skips its hold', () => {
+    test('only an object AND the platform\'s own record that both say throwaway have their data removed at once; with either saying otherwise, or no record, it is held', async () => {
+      const cases: [string, { spec?: Record<string, unknown>; status?: boolean; record?: boolean | 'none' }][] = [
+        ['neither', {}], ['spec-only', { spec: { throwaway: true } }], ['record-only', { status: true, record: true }], ['status-only', { status: true }],
+        ['spec-status', { spec: { throwaway: true }, status: true }], ['no-record', { spec: { throwaway: true }, status: true, record: 'none' }],
+      ]
+      for (const [name, o] of cases) {
+        api = new FakeKube()
+        storage.removed = []
+        made(name, o)
+        await del(name)
+        expect(storage.removed, name).toEqual([])
+        expect(held(), name).toEqual([{ name, days: expect.closeTo(7, 2) }])
+      }
+    })
+    test('a held record says throwaway only when the object\'s spec and the platform\'s record both did: the status\'s word is never taken into it', async () => {
+      // (the store does not take the tenant's removal, so that a held record that is due at once is still there to read)
+      const others = globalThis.fetch
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => init?.method === 'DELETE' ? new Response('{}', { status: 500 }) : others(url, init)) as unknown as typeof fetch
+      for (const [o, marked] of [[{ status: true }, false], [{ status: true, record: true }, false], [{ spec: { throwaway: true }, status: true }, false], [{ spec: { throwaway: true }, status: true, record: 'none' as const }, false], [THROWAWAY, true]] as const) {
+        api = new FakeKube()
+        made('orders', o)
+        await del('orders')
+        expect(cm(`held-orders-${rootTl}`).data.throwaway, JSON.stringify(o)).toBe(marked ? 'true' : undefined)
+      }
+    })
+    test('a status wrongly marked, held, brought back and deleted again is held again', async () => {
+      made('orders', { status: true })
+      await del('orders')
+      // (a cluster removes an object whose finalizer went; the store still has the timeline)
+      await api.request('DELETE', '/apis/peat.zabaca.com/v1alpha1/namespaces/shop/databases/orders')
+      const others = globalThis.fetch
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => (init?.method ?? 'GET') === 'GET' && new URL(String(url)).pathname === `/v1/tenant/${tenant}/timeline` ? new Response(JSON.stringify([{ timeline_id: rootTl }])) : others(url, init)) as unknown as typeof fetch
+      const { copyRecords } = await import('../src/records')
+      records.forgetDbs()
+      const back = await quietly(() => copyRecords(records.RECORDS, { dry: false, held: ['orders'] }))
+      expect(back.restored).toEqual([`orders@${rootTl}`])
+      expect(obj('orders').spec.throwaway).toBeUndefined()
+      expect(cm('db-orders').data.throwaway).toBeUndefined()
+      await del('orders')
+      expect(storage.removed).toEqual([])
+      expect(held()).toEqual([{ name: 'orders', days: expect.closeTo(7, 2) }])
+    })
+    test('nor into the held record of the timeline a reset leaves', async () => {
+      made('orders', {})
+      made('orders-dev', { status: true, parent: 'orders', timeline: devTl })
+      api.put({ ...obj('orders-dev'), spec: { ...obj('orders-dev').spec, requests: { reset: 'r1' } } })
+      await pass()
+      expect(obj('orders-dev').status.repoint.state).toBe('done')
+      expect(cm(`held-orders-dev-${devTl}`).data.throwaway).toBeUndefined()
+    })
+    test('a record of the same name on another tenant is no witness', async () => {
+      made('scratch', THROWAWAY)
+      api.put({ ...cm('db-scratch'), data: { ...cm('db-scratch').data, tenant: '7'.repeat(32) } })
+      await del('scratch')
+      expect(storage.removed).toEqual([])
+      expect(held()[0]!.days).toBeCloseTo(7, 2)
+    })
+    test('a throwaway database that both say so of goes at once: the tenant is removed, nothing is held', async () => {
+      made('scratch', THROWAWAY)
+      await del('scratch')
+      expect(storage.removed).toEqual([`/v1/tenant/${tenant}`])
+      expect(held()).toEqual([])
+      expect(cm('db-scratch')).toBeUndefined()
+    })
+    test('a throwaway root goes at once also past a timeline of its own that a reset had left and not yet removed', async () => {
+      made('scratch', THROWAWAY)
+      api.put({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `held-scratch-dev-${devTl}`, namespace: ns, labels: { 'peat-held': 'true' } }, data: { name: 'scratch-dev', tenant, timeline: devTl, root: 'false', mode: 'primary', port: '15031', deletedAt: '2026-12-26T00:00:00Z', deleteAfter: new Date(0).toISOString(), throwaway: 'true' } })
+      await del('scratch')
+      expect(storage.removed).toEqual([`/v1/tenant/${tenant}/timeline/${devTl}`, `/v1/tenant/${tenant}`])
+      expect(held()).toEqual([])
+    })
+    test('the timeline a reset leaves: a throwaway database\'s is removed at once, any other\'s is held', async () => {
+      for (const throwaway of [true, false]) {
+        api = new FakeKube()
+        Object.assign(storage, { removed: [], timelines: [] })
+        const marks = throwaway ? THROWAWAY : {}
+        made('orders', marks)
+        made('orders-dev', { ...marks, parent: 'orders', timeline: devTl })
+        api.put({ ...obj('orders-dev'), spec: { ...obj('orders-dev').spec, requests: { reset: 'r1' } } })
+        await pass()
+        expect(obj('orders-dev').status.repoint.state).toBe('done')
+        expect(storage.removed).toEqual(throwaway ? [`/v1/tenant/${tenant}/timeline/${devTl}`] : [])
+        expect(held().map((h) => h.name)).toEqual(throwaway ? [] : ['orders-dev'])
+        expect(cm('db-orders-dev').data.throwaway).toBe(throwaway ? 'true' : undefined)
+      }
+    })
+  })
+
+  describe('the two are never mixed', () => {
+    const refused = async (name: string, spec: Record<string, unknown>, says: string) => {
+      asked(name, spec)
+      await pass()
+      expect(obj(name).status.phase, name).toBe('Failed')
+      expect(obj(name).status.message, name).toContain(says)
+      expect(storage.timelines, name).toEqual([])
+      expect(cm(`db-${name}`), name).toBeUndefined()
+    }
+    test('no throwaway branch, restore or replica of a normal database', async () => {
+      made('orders', {})
+      await refused('b', { parent: 'orders', throwaway: true }, 'orders is not a throwaway database')
+      await refused('at', { parent: 'orders', at: '2026-12-02T00:00:00Z', throwaway: true }, 'no history')
+      await refused('ro', { replicaOf: 'orders', throwaway: true }, 'no replicas')
+    })
+    test('nothing of a throwaway database but a branch that says it is one', async () => {
+      made('scratch', THROWAWAY)
+      await refused('b', { parent: 'scratch' }, 'must say so')
+      await refused('at', { parent: 'scratch', at: '2026-12-02T00:00:00Z' }, 'no history')
+      await refused('ro', { replicaOf: 'scratch' }, 'no replicas')
+      asked('ok', { parent: 'scratch', throwaway: true })
+      await pass()
+      expect(cm('db-ok').data.throwaway).toBe('true')
+      expect(obj('ok').status.record.throwaway).toBe(true)
+      expect(storage.tenants).toEqual([])
+    })
+    test('a parent whose object and record disagree has no branch that says throwaway', async () => {
+      for (const o of [{ spec: { throwaway: true } }, { status: true }, { status: true, record: true }, { spec: { throwaway: true }, status: true, record: 'none' as const }]) {
+        api = new FakeKube()
+        made('orders', o)
+        await refused('b', { parent: 'orders', throwaway: true }, 'orders is not a throwaway database')
+      }
+    })
+    // the spec, the status and the platform's record: any one of them saying throwaway may mean a tenant with minutes of history (an older release's save drops the record's mark, and later the status's)
+    test('any one of the three saying throwaway refuses a normal branch, replica or restore', async () => {
+      for (const o of [{ spec: { throwaway: true } }, { status: true }, { record: true }]) {
+        const which = JSON.stringify(o)
+        api = new FakeKube()
+        storage.timelines = []
+        made('scratch', o)
+        await refused('b', { parent: 'scratch' }, 'must say so')
+        await refused('ro', { replicaOf: 'scratch' }, 'no replicas')
+        // and past the pass's own reading, where the branch and the replica are made
+        records.forgetDbs()
+        await expect(calls.makeBranch('scratch', 'c', undefined, 'shop'), which).rejects.toThrow('throwaway')
+        records.forgetDbs()
+        await expect(calls.makeReplica('scratch', 'd', 'shop'), which).rejects.toThrow('throwaway')
+        api.put({ ...obj('scratch'), spec: { ...obj('scratch').spec, requests: { restore: { id: 'r1', source: 'scratch', at: '2026-12-02T00:00:00Z' } } } })
+        await pass()
+        expect(obj('scratch').status.repoint, which).toMatchObject({ state: 'refused' })
+        expect(storage.timelines, which).toEqual([])
+      }
+    })
+    test('no restore in place and no move to a newer Postgres', async () => {
+      made('scratch', THROWAWAY)
+      api.put({ ...obj('scratch'), spec: { throwaway: true, requests: { restore: { id: 'r1', source: 'scratch', at: '2026-12-02T00:00:00Z' } } } })
+      await pass()
+      expect(obj('scratch').status.repoint).toMatchObject({ state: 'refused' })
+      api = new FakeKube()
+      made('scratch', THROWAWAY)
+      api.put({ ...obj('scratch'), spec: { throwaway: true, requests: { rehearseMove: '19@x' } }, status: { ...obj('scratch').status, pgVersion: 18 } })
+      await pass()
+      expect(obj('scratch').status.message).toContain('throwaway')
+      expect(storage.timelines).toEqual([])
+    })
+  })
+
+  test('the platform does not roll its compute warm (a standby is a replica, which stops the cleanup): a stale one is replaced by a restart, as before rollovers', async () => {
+    const { rolloverHandles } = await import('../src/rollover')
+    expect(rolloverHandles({ status: { record: { throwaway: true } } } as any)).toBe(false)
+    expect(rolloverHandles({ status: { record: {} } } as any)).toBe(true)
+    expect(rolloverHandles({})).toBe(true)
+  })
+
+  test('its log is looked at to trim on a shorter cycle of its own, and every other database\'s stays on the hourly one', async () => {
+    const trim = await import('../src/control/wal-trim')
+    made('orders', { timeline: devTl })
+    const other = '8'.repeat(32), marked = '9'.repeat(32)
+    made('scratch', { ...THROWAWAY })
+    api.put({ ...obj('scratch'), status: { ...obj('scratch').status, tenant: other } })
+    api.put({ ...cm('db-scratch'), data: { ...cm('db-scratch').data, tenant: other } })
+    // a status that says it alone is not enough, as for a delete
+    made('lake', { status: true })
+    api.put({ ...obj('lake'), status: { ...obj('lake').status, tenant: marked } })
+    const seen: string[] = []
+    globalThis.fetch = (async (url: string | URL | Request) => { seen.push(String(url)); throw new Error('nothing answers') }) as unknown as typeof fetch
+    const looked = async (throwaway: boolean) => { seen.length = 0; records.forgetDbs(); await quietly(() => trim.walTrimCycle(throwaway)); return [tenant, other, marked].filter((t) => seen.some((u) => u.includes(t))) }
+    expect(await looked(true)).toEqual([other])
+    expect(await looked(false)).toEqual([tenant, marked])
+  })
+})
