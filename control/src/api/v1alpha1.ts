@@ -300,6 +300,7 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
   pgVersion: int("Its Postgres version; default the platform's. Raising it moves the database to the newer version under its own name, address and login (the door is shut for the copy, the two sides are checked as moveVerify says, the old copy is kept stopped); lowering it is refused, and so is any version below the one it runs (status.pgVersion), as for a database made without one and later given an older one.", { enum: [...PG_VERSIONS] }),
   parent: str('A database (in the same namespace) this one is made from: a copy-on-write branch of it, or, with at, a restore of it to a moment. The parent is untouched.', { pattern: DATABASE_NAME }),
   at: str('With parent: the moment (an RFC 3339 time) or the log position (X/Y) the copy is made at; none: now.'),
+  throwaway: bool('True: a database for tests, whose data may be lost. It keeps about ten minutes of history, so there is no restore to an earlier moment, and when it is deleted its data goes from the store at once, with no hold. Said when it is made and never changed. A branch of one is one and must say so; a branch of any other database cannot be one. It has no replicas, no restore, no move to a newer Postgres and no warm rollover (guide/throwaway.md).'),
   replicaOf: str("A database this one is a read replica of: a second compute on its parent's data, read only.", { pattern: DATABASE_NAME }),
   idleAfter: duration("How long with no session before it sleeps; default the platform's (computes.idleAfter). A duration (30m), taken in whole minutes, at least one; a change applies to an awake database too."),
   memory: obj('The memory of its compute; default the platform\'s, each part where none is named. A change reaches an awake database without a restart where the cluster can resize a running pod (Kubernetes 1.33 or newer; status.resize says when it cannot yet), and a sleeping one at its next start.', { request: str('What it asks for.', { pattern: QUANTITY }), limit: str('What it may use.', { pattern: QUANTITY }) }),
@@ -334,6 +335,10 @@ export const databaseSpec: Schema = obj('A database on the platform. Its name is
   ['!(has(self.parent) && has(self.replicaOf))', 'a database is made from a parent or is a replica of one, not both'],
   ['(has(self.parent) == has(oldSelf.parent)) && (!has(self.parent) || self.parent == oldSelf.parent)', 'parent cannot change: it is what the database was made from'],
   ['(has(self.at) == has(oldSelf.at)) && (!has(self.at) || self.at == oldSelf.at)', 'at cannot change: it is the moment the database was made from'],
+  ['(has(self.throwaway) && self.throwaway) == (has(oldSelf.throwaway) && oldSelf.throwaway)', 'throwaway cannot change: it is said when the database is made'],
+  ['!(has(self.throwaway) && self.throwaway) || !(has(self.at) || has(self.replicaOf))', 'a throwaway database keeps no history to be made from a moment of, and has no replicas'],
+  // (refused here, or it would sit unanswered: nothing rolls a throwaway database)
+  ['!(has(self.throwaway) && self.throwaway) || !(has(self.requests) && has(self.requests.rollover))', 'a throwaway database is not rolled warm: put it to sleep (requests.stop) and it wakes on what is new'],
   ['(has(self.replicaOf) == has(oldSelf.replicaOf)) && (!has(self.replicaOf) || self.replicaOf == oldSelf.replicaOf)', 'replicaOf cannot change'],
   ['!has(oldSelf.pgVersion) || (has(self.pgVersion) && self.pgVersion >= oldSelf.pgVersion)', 'pgVersion is never lowered: a database moves to a newer Postgres, never back'],
 ))
@@ -417,6 +422,7 @@ export const databaseStatus: Schema = obj('The database as it is.', {
   }),
   record: obj("The control layer's own record of the database, written by it alone; it keeps a copy in the platform namespace and writes this again from it if it is lost.", {
     mode: str('primary, or replica (a read replica on its parent\'s timeline).', { enum: ['primary', 'replica'] }),
+    throwaway: bool('Whether it was made as a throwaway database: its history is minutes and its data goes at once when it is deleted.'),
     root: bool('Whether it is the first database of its tenant (a branch and a replica share their root\'s tenant and login).'),
     parent: str("The root database whose login a branch or a replica uses; empty for a root."),
     from: str('The database it was made from (a branch\'s or a replica\'s parent); empty for a root.'),
@@ -459,6 +465,7 @@ export interface DatabaseSpec {
   parent?: string
   at?: string
   replicaOf?: string
+  throwaway?: boolean
   idleAfter?: string
   memory?: Partial<Memory>
   shm?: string

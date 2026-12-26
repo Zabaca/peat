@@ -59,6 +59,39 @@ describe('making databases', () => {
   })
 })
 
+describe('a throwaway database', () => {
+  test('make and branch say it with --throwaway, and a branch is never given it unsaid', async () => {
+    expect(await peat('make', 'scratch', '--throwaway', '--no-wait')).toBe(0)
+    expect(k.get(DB, 'databases', 'shop', 'scratch').spec).toEqual({ throwaway: true })
+    made('orders')
+    expect(await peat('branch', 'orders', 'scratch-dev', '--throwaway', '--no-wait')).toBe(0)
+    expect(k.get(DB, 'databases', 'shop', 'scratch-dev').spec).toEqual({ parent: 'orders', throwaway: true })
+    expect(await peat('branch', 'orders', 'orders-dev', '--no-wait')).toBe(0)
+    expect(k.get(DB, 'databases', 'shop', 'orders-dev').spec).toEqual({ parent: 'orders' })
+  })
+  test('the word on a verb that does not take it is refused, never ignored', async () => {
+    made('orders')
+    for (const argv of [['restore', 'orders', 'old', '--at', '16/1'], ['replica', 'orders', 'ro'], ['delete', 'orders', '--yes']]) {
+      expect(await peat(...argv, '--throwaway', '--no-wait'), argv.join(' ')).toBe(1)
+      expect(lines.at(-1), argv.join(' ')).toContain('--throwaway')
+    }
+    expect(k.all('databases').map((o) => o.metadata.name)).toEqual(['orders'])
+    expect(k.get(DB, 'databases', 'shop', 'orders').metadata.deletionTimestamp).toBeUndefined()
+  })
+  test('show and list say which are, and a rollover of one is not asked', async () => {
+    made('scratch', 'shop', { record: { mode: 'primary', root: true, parent: '', from: '', port: 1, throwaway: true } })
+    made('orders')
+    expect(await peat('show', 'scratch')).toBe(0)
+    expect(lines.join('\n')).toContain('throwaway')
+    lines = []
+    expect(await peat('list')).toBe(0)
+    expect(lines.filter((l) => l.includes('throwaway')).map((l) => l.split('  ')[0])).toEqual(['shop/scratch'])
+    expect(await peat('rollover', 'scratch')).toBe(1)
+    expect(lines.at(-1)).toContain('peat stop scratch')
+    expect(k.get(DB, 'databases', 'shop', 'scratch').spec).toEqual({})
+  })
+})
+
 describe('keeping them', () => {
   test('stop asks once and waits for the answer', async () => {
     made('orders')

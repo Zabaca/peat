@@ -213,6 +213,8 @@ async function noteStep(o: any, pod: any, verdict: RolloverVerdict | null, place
 function rollable(o: any, pod: any, flicker = false): boolean {
   const d = recordOf(o)
   if (!d || d.mode !== 'primary' || d.closed || o.metadata.deletionTimestamp || isStopping(o)) return false
+  // a throwaway database is never rolled warm: a standby is a replica, which stops its cleanup. It takes what is new at its next start (and nothing holds a drain for it)
+  if (d.throwaway) return false
   const mv = o.status?.move?.state
   if (mv && !MOVE_DONE.includes(mv)) return false
   // a reset or a restore in place is about to stop its compute and change its timeline: a standby made now would be of the timeline it leaves

@@ -5,8 +5,8 @@
 //
 //   peat list [-n <namespace> | -A]                        the databases (all namespaces with -A)
 //   peat show <db>                                         one database: where to connect, its version, whether it is awake
-//   peat make <db> [--pg 18|19]                            a new empty database (the platform's default version when none is named)
-//   peat branch <from> <db>                                a copy-on-write branch of <from> as it is now
+//   peat make <db> [--pg 18|19] [--throwaway]              a new empty database (the platform's default version when none is named); --throwaway: one for tests, whose data may be lost (minutes of history, gone at once on delete)
+//   peat branch <from> <db> [--throwaway]                  a copy-on-write branch of <from> as it is now (of a throwaway database: --throwaway, which it must say)
 //   peat restore <from> <db> --at <time | log position>    <from> as it was at a moment, as a new database (<from> is untouched)
 //   peat restore <db> --in-place --at <time | log position> [--keep-as <name>] --yes   the existing database back to a moment of its own history (what was written after it is discarded, unless --keep-as keeps it as a database of that name)
 //   peat restore <db> --in-place --from <copy> [--at <time | log position>] --yes      the way back: the database put to a copy that an earlier --keep-as kept, as it stands or at a moment of its history
@@ -65,7 +65,7 @@ export function parsePg(v: string | undefined): 18 | 19 {
 export function parseArgs(argv: string[]): { words: string[]; opts: Record<string, string | true> } {
   const words: string[] = [], opts: Record<string, string | true> = {}
   const takes = new Set(['n', 'namespace', 'kubeconfig', 'context', 'timeout', 'pg', 'at', 'verify', 'memory', 'request', 'min', 'max', 'from', 'keep-as'])
-  const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'unlogged', 'pooled', 'in-place', 'parent', 'help', 'h'])
+  const flags = new Set(['A', 'all-namespaces', 'no-wait', 'yes', 'rehearse', 'retry', 'back', 'unlogged', 'pooled', 'in-place', 'parent', 'throwaway', 'help', 'h'])
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
     // -n<value> run together, as kubectl takes it
@@ -128,6 +128,7 @@ const describe = (o: any): string => {
     ...(s.loginSecret ? [`  login: Secret ${s.loginSecret}${s.caConfigMap ? `; authority's certificate: ConfigMap ${s.caConfigMap} (sslmode=verify-full)` : ''}`] : []),
     ...(o.spec?.parent ? [`  made from ${o.spec.parent}${o.spec.at ? ` at ${o.spec.at}` : ''}`] : []),
     ...(o.spec?.replicaOf ? [`  a replica of ${o.spec.replicaOf}`] : []),
+    ...(s.record?.throwaway ? ['  throwaway: a database for tests, with minutes of history; deleting it removes its data at once'] : []),
     ...(s.message ? [`  ${s.message}`] : []),
     // what an awake database runs in, and what becomes of it when it needs more than the step's top
     ...(s.awake && s.step?.top ? [`  memory step ${s.step.bottom} to ${s.step.top}: buffer ${s.step.sharedBuffers}, ${s.step.maxConnections} connections${s.memory?.limit ? `; its memory now ${s.memory.limit}` : ''}`] : []),
@@ -171,20 +172,22 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
     return 0
   }
   try {
+    // never ignored: a person who says it of a restore or a replica is told there is no such one, not given a normal database
+    if (opts['throwaway'] && verb !== 'make' && verb !== 'branch') throw new Refused('--throwaway goes with make and branch alone: it is said when a database is made, and never changed')
     switch (verb) {
       case 'list': {
         // -A lists every namespace, unless -n names one (as the other verbs take it)
         const r = ok(await k.request('GET', any ? `/apis/${API_VERSION}/databases` : dbPath(here)), 'list the databases')
         const items = r.json.items as any[]
         if (!items.length) { out.line('no databases'); return 0 }
-        for (const o of items) out.line(`${o.metadata.namespace}/${o.metadata.name}  ${o.status?.phase ?? 'Creating'}  ${o.status?.pgVersion ? `pg${o.status.pgVersion}` : ''}  ${o.status?.awake ? 'awake' : 'asleep'}  ${o.status?.host ?? o.status?.serviceHost ?? ''}`.replace(/\s+$/, ''))
+        for (const o of items) out.line(`${o.metadata.namespace}/${o.metadata.name}  ${o.status?.phase ?? 'Creating'}  ${o.status?.pgVersion ? `pg${o.status.pgVersion}` : ''}  ${o.status?.awake ? 'awake' : 'asleep'}  ${o.status?.host ?? o.status?.serviceHost ?? ''}`.replace(/\s+$/, '') + (o.status?.record?.throwaway ? '  throwaway' : ''))
         return 0
       }
       case 'show': out.line(describe(await find(checkName(a)))); return 0
-      case 'make': return await make(checkName(a), opts['pg'] !== undefined ? { pgVersion: parsePg(String(opts['pg'])) } : {}, here, 'making a new database')
+      case 'make': return await make(checkName(a), { ...(opts['pg'] !== undefined ? { pgVersion: parsePg(String(opts['pg'])) } : {}), ...(opts['throwaway'] ? { throwaway: true } : {}) }, here, 'making a new database')
       case 'branch': case 'replica': {
         const parent = await find(checkName(a, 'the parent'))
-        return await make(checkName(b), verb === 'branch' ? { parent: a } : { replicaOf: a }, parent.metadata.namespace, verb === 'branch' ? `making a branch of ${a}` : `making a replica of ${a}`)
+        return await make(checkName(b), verb === 'branch' ? { parent: a, ...(opts['throwaway'] ? { throwaway: true } : {}) } : { replicaOf: a }, parent.metadata.namespace, verb === 'branch' ? `making a branch of ${a}` : `making a replica of ${a}`)
       }
       case 'restore': {
         if (opts['in-place']) {
@@ -244,6 +247,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
       }
       case 'rollover': {
         const o = await find(checkName(a))
+        if (o.status?.record?.throwaway) throw new Refused(`${o.metadata.name} is a throwaway database: it is not rolled warm. Put it to sleep (peat stop ${o.metadata.name}) and it wakes on what is new`)
         // a database with unlogged tables that hold rows is rolled only with --unlogged: their rows are in no log and come up empty (the control layer says so when it does not go ahead)
         const request = `${new Date((deps.now ?? Date.now)()).toISOString()}${opts['unlogged'] ? UNLOGGED_WORD : ''}`
         await patch(o, { spec: { requests: { rollover: request } } })
@@ -430,7 +434,7 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
 /** `peat help`: the commands and options, as the header of this file gives them. */
 const HELP = [
   'peat: a platform\'s databases, through your own Kubernetes login',
-  '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19]', '  peat branch <from> <db>', '  peat restore <from> <db> --at <time | log position>', '  peat restore <db> --in-place --at <time | log position> [--keep-as <name>] --yes', '  peat restore <db> --in-place --from <kept copy> [--at <time | log position>] --yes', '  peat reset <db> --parent --yes',
+  '  peat list [-n <namespace> | -A]', '  peat show <db>', '  peat make <db> [--pg 18|19] [--throwaway]', '  peat branch <from> <db> [--throwaway]', '  peat restore <from> <db> --at <time | log position>', '  peat restore <db> --in-place --at <time | log position> [--keep-as <name>] --yes', '  peat restore <db> --in-place --from <kept copy> [--at <time | log position>] --yes', '  peat reset <db> --parent --yes',
   '  peat replica <of> <db>', '  peat stop <db>', '  peat rollover <db> [--unlogged]', '  peat resize <db> --memory <size> [--request <size>] | --min <size> --max <size>', '  peat close <db> | peat open <db>', '  peat move <db> --pg 19 [--rehearse | --verify full] | --retry | --back', '  peat delete <db> --yes', '  peat url <db>', '  peat ca [<db>]', '  peat status', '  peat retry [<platform>]',
   'options: -n/--namespace (default: the kubeconfig context\'s), -A (look a database up in every namespace), --kubeconfig, --context, --no-wait, --timeout <seconds>',
 ]

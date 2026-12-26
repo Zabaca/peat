@@ -25,7 +25,7 @@ import { depPath, livePod, PROBE_EVERY_MS } from './control/compute'
 import { makeLookups, poolerLogin, pooledCert, readyForPooling } from './control/pooling'
 import { ClosedDb, GoneDb, reconcilePooledNames, renewOwnCerts, shutTheDoor, startCompute, startPlaced, stopBehindTheDoor, stopCompute } from './control/database'
 import { bump, certReloaded, counters, missingAttached, missingSince, nodeStates, nodeWarming, podFails, pollStorageNodes, probeNodes, reconcileComputes, recoveredAt, reloadRenewedCerts, witnessStates } from './control/watch'
-import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, walFloors, walTrimCycle } from './control/wal-trim'
+import { trimmedAt, trimTimeline, WAL_TRIM_EVERY_S, WAL_TRIM_THROWAWAY_S, walFloors, walTrimCycle } from './control/wal-trim'
 import { firstStarted, gauges, keeperProblem, loop, readTimelines, registerSafekeeper, replacementOpen, retirementGate, replaceSafekeeper, markLost, seedSafekeepers, skJob, skJobHistory, skMachine, skSeen, skStatefulSet, skWatch } from './control/safekeepers'
 import { actingLabelled, actingLabelTick, acquireLease, gatewayPeers, isLeader, leaderTick, leaseHeld, leaseSeen, ME, releaseOnTerm } from './control/leader'
 import { notDeleting, reconcileNames, restartStaleComputes } from './control/calls'
@@ -153,6 +153,7 @@ const server = Bun.serve({
         if (!Number.isInteger(checkpoint) || checkpoint < 10 || checkpoint > 600) return json({ error: 'checkpoint is a whole number of seconds from 10 to 600' }, 400)
         const d = await getDb(hist[1]!)
         if (!d) return json({ error: `no database ${hist[1]}` }, 404)
+        if (d.throwaway) return json({ error: `${d.name} is a throwaway database: its history is not set` }, 409)
         // PATCH, not PUT: a PUT replaces the tenant's whole config (read in the storage controller's `tenant_config_set`), a PATCH changes only the fields named (checked on a drill tenant: the other field kept its value)
         const r = await storcon('PATCH', '/v1/tenant/config', { tenant_id: d.tenant, pitr_interval: `${days}days`, checkpoint_timeout: `${checkpoint}s` })
         console.log(`history: ${d.name} (${d.tenant}): ${days} days, checkpoint ${checkpoint} s: ${r.status}`)
@@ -354,7 +355,9 @@ const server = Bun.serve({
         const open = await replacementOpen()
         if (open) return json({ error: `new databases wait while a safekeeper replacement is open: ${open}` }, 503)
         const ns = parent?.namespace ?? (b.namespace || DB_NS)
-        const spec = path === '/db' ? (b.pg_version !== undefined ? { pgVersion: Number(b.pg_version) } : {}) : path === '/replica' ? { replicaOf: b.from } : { parent: b.from, ...(b.at ? { at: String(b.at) } : {}) }
+        const made_of = path === '/db' ? (b.pg_version !== undefined ? { pgVersion: Number(b.pg_version) } : {}) : path === '/replica' ? { replicaOf: b.from } : { parent: b.from, ...(b.at ? { at: String(b.at) } : {}) }
+        // said by the caller, never taken from the parent: a branch of a throwaway database says so itself (the API refuses it of a restore or a replica)
+        const spec = { ...made_of, ...(b.throwaway === true ? { throwaway: true } : {}) }
         const t0 = Date.now()
         const made = await kube('POST', `${DB_API}/namespaces/${ns}/databases`, { apiVersion: `${GROUP}/v1alpha1`, kind: 'Database', metadata: { name: b.name, namespace: ns, ...(req.headers.get('x-peat-drill') === '1' ? { annotations: { [DRILL]: 'true' } } : {}) }, spec })
         if (made.status === 409) return json({ error: `${b.name} exists` }, 409)
@@ -430,6 +433,7 @@ if (CONTROL_MACHINES.length > 0) void loop('acting label', 1000, async () => { a
 void loop('safekeepers', 5000, skWatch)
 void loop('seed the safekeepers', 5000, seedSafekeepers)
 if (WAL_TRIM_EVERY_S > 0) void loop('wal trim', WAL_TRIM_EVERY_S * 1000, walTrimCycle)
+if (WAL_TRIM_EVERY_S > WAL_TRIM_THROWAWAY_S) void loop('wal trim (throwaway)', WAL_TRIM_THROWAWAY_S * 1000, () => walTrimCycle(true))
 void loop('storage nodes', 5000, pollStorageNodes)
 void loop('probe machines', PROBE_EVERY_MS, probeNodes)
 void loop('reconcile computes', PROBE_EVERY_MS + 1000, reconcileComputes)

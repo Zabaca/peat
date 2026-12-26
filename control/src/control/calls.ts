@@ -2,7 +2,7 @@
 import { beginMaking, claimPort, type Db, ensureLogin, hold, orphanedTenant, purgeHeld, readRecords } from '../records'
 import { DB_NAME, deleteAfter } from '../databases'
 import { POOLED_SUFFIX } from '../pooling'
-import { ancestorFor, computeImageFor, DEFAULT_CHECKPOINT_S, olderTimelineFor, requestedPgVersion } from '../storage-spec'
+import { ancestorFor, computeImageFor, DEFAULT_CHECKPOINT_S, olderTimelineFor, THROWAWAY_TENANT, requestedPgVersion } from '../storage-spec'
 import { randomBytes } from 'node:crypto'
 import { windowAt } from '../quiet-hours'
 import { rolloverHandles } from '../rollover'
@@ -21,24 +21,29 @@ import { recoveryMarks } from './databases-run'
 // A make claims its name and its ids first (`making-<name>`, records.ts), so a pass that dies half way is finished by the next with the
 // same tenant and timeline, not begun again beside them; each step accepts what an earlier pass already made. The record (its ConfigMap,
 // then the status) is written last, by the loop, once everything it names exists.
-export async function createDb(name: string, asked: unknown, namespace: string): Promise<Db> {
+export async function createDb(name: string, asked: unknown, namespace: string, throwaway = false): Promise<Db> {
   if (!DB_NAME.test(name)) throw new Error(`bad name ${name}`)
   const pg = requestedPgVersion(asked, DEFAULT_PG)
   computeImageFor(pg, COMPUTE_IMAGES) // refused before anything is made when no compute could serve this version
-  const ids = await beginMaking(RECORDS, name, namespace, { tenant: hex32(), timeline: hex32() }, { root: true, mode: 'primary', parent: '', from: '' })
-  if ('taken' in ids) throw new Error(`the name ${name} is being made in ${ids.taken}`)
+  const ids = claimed(name, await beginMaking(RECORDS, name, namespace, { tenant: hex32(), timeline: hex32() }, { root: true, mode: 'primary', parent: '', from: '', throwaway }))
   const { tenant, timeline } = ids
   const earlier = await orphanedTenant(RECORDS, name, tenant)
   if (earlier) throw new Refused(`an earlier database named ${name} lost its record and its data is still in the store (tenant ${earlier}): its login db-${name}-login names it. Write its record again (a copy of db-${name}) and run /records/copy, or delete that login to make a new, empty database under the name`)
-  ok(await storcon('POST', '/v1/tenant', { new_tenant_id: tenant, placement_policy: { Attached: SECONDARIES }, checkpoint_timeout: `${DEFAULT_CHECKPOINT_S}s` }), 'create tenant', [409])
+  ok(await storcon('POST', '/v1/tenant', { new_tenant_id: tenant, placement_policy: { Attached: SECONDARIES }, checkpoint_timeout: `${DEFAULT_CHECKPOINT_S}s`, ...(throwaway ? THROWAWAY_TENANT : {}) }), 'create tenant', [409])
   ok(await storcon('POST', `/v1/tenant/${tenant}/timeline`, { new_timeline_id: timeline, pg_version: pg }), 'create timeline', [409])
   await ensureLogin(RECORDS, name, tenant, () => randomBytes(12).toString('hex'))
   const port = await claimPort(RECORDS, name, timeline, ROUTE_PORTS.first, await usedPorts())
   await applyNames(name)
-  return { name, namespace, tenant, timeline, parent: '', from: '', root: true, mode: 'primary', port, created: new Date().toISOString(), pg, closed: false }
+  return { name, namespace, tenant, timeline, parent: '', from: '', root: true, mode: 'primary', port, created: new Date().toISOString(), pg, closed: false, ...(throwaway ? { throwaway } : {}) }
 }
 /** A make that cannot go on until a person acts: the loop writes it as Failed, not tried again in silence. */
 export class Refused extends Error {}
+/** The ids a claim of the name gave, or why the make does not go on. */
+function claimed(name: string, got: Awaited<ReturnType<typeof beginMaking>>) {
+  if ('taken' in got) throw new Error(`the name ${name} is being made in ${got.taken}`)
+  if ('otherKind' in got) throw new Refused(`a make of ${name} was begun as the other kind of database (throwaway or not) and never finished: delete this Database and make it again`)
+  return got
+}
 /**
  * The storage controller's own 409 (a shard split under way, another change of the tenant in its way) is asked again with a growing wait, not every pass: the wait doubles from `first` to `longest`
  * and a timeline asked for `tries` times in vain is said to be given up on for now (`exhausted`: a reset or a restore ends refused, with the reason in its status; a make goes on at the longest
@@ -67,17 +72,18 @@ export async function attachedPageserverApi(tenant: string): Promise<string> {
   return `http://${pageserverHost(await attachedNode(tenant))}:9898`
 }
 
-export async function makeBranch(from: string, name: string, at: string | undefined, namespace: string): Promise<{ db: Db; lsn: string | null; kind?: string }> {
+export async function makeBranch(from: string, name: string, at: string | undefined, namespace: string, throwaway = false): Promise<{ db: Db; lsn: string | null; kind?: string }> {
   const parent = await getDb(from)
   if (!parent) throw new Error(`no database ${from}`)
+  // the history kept is the tenant's, which the branch shares: asked again here, past what the pass read
+  if ((parent.throwaway === true) !== throwaway) throw new Refused(throwaway ? `${from} is not a throwaway database: a branch of it cannot be one` : `${from} is a throwaway database: a branch of it is one too, and must say so (throwaway: true)`)
   const root = parent.root ? parent.name : parent.parent
-  const ids = await beginMaking(RECORDS, name, namespace, { tenant: parent.tenant, timeline: hex32() }, { root: false, mode: 'primary', parent: root, from })
-  if ('taken' in ids) throw new Error(`the name ${name} is being made in ${ids.taken}`)
+  const ids = claimed(name, await beginMaking(RECORDS, name, namespace, { tenant: parent.tenant, timeline: hex32() }, { root: false, mode: 'primary', parent: root, from, throwaway }))
   const { timeline } = ids
   const point = await createBranchTimeline(parent, timeline, at)
   const port = await claimPort(RECORDS, name, timeline, ROUTE_PORTS.first, await usedPorts())
   await applyNames(name)
-  return { db: { name, namespace, tenant: parent.tenant, timeline, parent: root, from, root: false, mode: 'primary', port, created: new Date().toISOString(), pg: parent.pg, closed: false }, ...point }
+  return { db: { name, namespace, tenant: parent.tenant, timeline, parent: root, from, root: false, mode: 'primary', port, created: new Date().toISOString(), pg: parent.pg, closed: false, ...(throwaway ? { throwaway } : {}) }, ...point }
 }
 
 /** Creates a timeline from `parent`, resolving a requested timestamp or LSN first. Answers the position it branches at (null: the head) and the timeline it branches from (an older one of the database's when the point is before a recovery or an earlier restore in place). */
@@ -137,9 +143,10 @@ export async function createBranchTimeline(parent: Db, timeline: string, at?: st
 export async function makeReplica(from: string, name: string, namespace: string): Promise<Db> {
   const parent = await getDb(from)
   if (!parent) throw new Error(`no database ${from}`)
+  // a running replica holds the cleanup of its whole tenant, which is what a throwaway database is for
+  if (parent.throwaway) throw new Refused(`${from} is a throwaway database: it has no replicas`)
   const root = parent.root ? parent.name : parent.parent
-  const ids = await beginMaking(RECORDS, name, namespace, { tenant: parent.tenant, timeline: parent.timeline }, { root: false, mode: 'replica', parent: root, from })
-  if ('taken' in ids) throw new Error(`the name ${name} is being made in ${ids.taken}`)
+  claimed(name, await beginMaking(RECORDS, name, namespace, { tenant: parent.tenant, timeline: parent.timeline }, { root: false, mode: 'replica', parent: root, from }))
   // a replica is a second compute on the parent's own timeline: same tenant and timeline, read only; reached like any database, through the
   // front door by its own name (its own route port and name Service), and woken and put to sleep by the gateways as a primary is
   const port = await claimPort(RECORDS, name, parent.timeline, ROUTE_PORTS.first, await usedPorts())
@@ -165,8 +172,12 @@ export async function deleteDb(d: Db, holdData: boolean): Promise<void> {
   const after = holdData ? deleteAfter(DELETE_HOLD) : new Date(0)
   await hold(RECORDS, d, after)
   forgetDbs()
-  console.log(`delete: ${name} (${d.namespace}): compute removed; its data ${after === null ? 'is kept (the hold is never)' : after.getTime() === 0 ? 'goes now (a drill\'s)' : `is kept until ${after.toISOString()}`}`)
-  if (!holdData) await purgeHeld(RECORDS, await notDeleting())
+  console.log(`delete: ${name} (${d.namespace}): compute removed; its data ${after === null ? 'is kept (the hold is never)' : after.getTime() === 0 ? 'goes now (a drill\'s, or a throwaway database\'s)' : `is kept until ${after.toISOString()}`}`)
+  if (holdData) return
+  const inUse = await notDeleting()
+  await purgeHeld(RECORDS, inUse)
+  // a throwaway root waits for a timeline of its own that this purge has only just removed (one a reset had left): asked once more, so that it goes now and not at the next hour
+  if (d.throwaway) await purgeHeld(RECORDS, inUse)
 }
 /** Every database whose object is not being deleted: what the purge must never take data from. */
 export const notDeleting = async (): Promise<Db[]> => (await dbObjects()).filter((o) => !o.metadata.deletionTimestamp).map(recordOf).filter((d): d is Db => d !== null)

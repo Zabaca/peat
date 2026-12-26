@@ -18,7 +18,7 @@ import { COPYING, FINALIZER, purgeDue } from './databases'
 import { pgVersionOf } from './storage-spec'
 import { PORT_LABEL, ROUTE_PORTS, claimedPort, portClaimName, portClaimsPath } from './route-ports'
 
-export interface Db { name: string; namespace: string; tenant: string; timeline: string; parent: string; from: string; root: boolean; mode: 'primary' | 'replica'; port: number; created: string; pg: number; closed: boolean }
+export interface Db { name: string; namespace: string; tenant: string; timeline: string; parent: string; from: string; root: boolean; mode: 'primary' | 'replica'; port: number; created: string; pg: number; closed: boolean; throwaway?: boolean }
 
 export interface Deps {
   kube(method: string, path: string, body?: unknown, contentType?: string): Promise<Answer>
@@ -64,14 +64,17 @@ async function apply(d: Deps, collection: string, name: string, obj: any): Promi
 export function fromStatus(o: any): Db | null {
   const s = o?.status, r = s?.record
   if (!s?.tenant || !r) return null
-  return { name: o.metadata.name, namespace: o.metadata.namespace, tenant: s.tenant, timeline: s.timeline, parent: r.parent ?? '', from: r.from ?? '', root: r.root === true, mode: r.mode === 'replica' ? 'replica' : 'primary', port: Number(r.port ?? 0), created: s.createdAt ?? '', pg: pgVersionOf(s.pgVersion === undefined ? undefined : String(s.pgVersion)), closed: ['Closed', 'Moving', 'Resetting', 'Restoring'].includes(s.phase) }
+  return { name: o.metadata.name, namespace: o.metadata.namespace, tenant: s.tenant, timeline: s.timeline, parent: r.parent ?? '', from: r.from ?? '', root: r.root === true, mode: r.mode === 'replica' ? 'replica' : 'primary', port: Number(r.port ?? 0), created: s.createdAt ?? '', pg: pgVersionOf(s.pgVersion === undefined ? undefined : String(s.pgVersion)), closed: ['Closed', 'Moving', 'Resetting', 'Restoring'].includes(s.phase), ...(r.throwaway === true ? { throwaway: true } : {}) }
 }
 /** The record in its ConfigMap. A record from before Database objects has no namespace (its object goes in the database namespace) and no `from`. */
 export function fromConfigMap(cm: any, dbNs: string): Db {
   const v = cm.data ?? {}
-  return { name: String(cm.metadata.name).slice(3), namespace: v.namespace || dbNs, tenant: v.tenant, timeline: v.timeline, parent: v.parent ?? '', from: v.from ?? '', root: v.root === 'true', mode: v.mode === 'replica' ? 'replica' : 'primary', port: Number(v.port ?? 0), created: v.created || cm.metadata.creationTimestamp || '', pg: pgVersionOf(v.pg), closed: false }
+  return { name: String(cm.metadata.name).slice(3), namespace: v.namespace || dbNs, tenant: v.tenant, timeline: v.timeline, parent: v.parent ?? '', from: v.from ?? '', root: v.root === 'true', mode: v.mode === 'replica' ? 'replica' : 'primary', port: Number(v.port ?? 0), created: v.created || cm.metadata.creationTimestamp || '', pg: pgVersionOf(v.pg), closed: false, ...(v.throwaway === 'true' ? { throwaway: true } : {}) }
 }
-const recordData = (r: Db) => ({ tenant: r.tenant, timeline: r.timeline, parent: r.parent, from: r.from, root: String(r.root), mode: r.mode, port: String(r.port), created: r.created, pg: String(r.pg), namespace: r.namespace })
+const recordData = (r: Db) => ({ tenant: r.tenant, timeline: r.timeline, parent: r.parent, from: r.from, root: String(r.root), mode: r.mode, port: String(r.port), created: r.created, pg: String(r.pg), namespace: r.namespace, ...(r.throwaway ? { throwaway: 'true' } : {}) })
+
+/** The spec of a Database object written from a record (`from`: the database it was made from). */
+const specFromRecord = (r: Db, from: string) => ({ pgVersion: r.pg, ...(r.root ? {} : r.mode === 'replica' ? { replicaOf: from } : { parent: from }), ...(r.throwaway ? { throwaway: true } : {}) })
 
 /** A database by name: its object's status (`fromStatuses`), else the platform's record of it, else null (nothing knows it). */
 export const knownDb = (name: string, fromStatuses: Map<string, Db>, records: Map<string, { db: Db }>): Db | null => fromStatuses.get(name) ?? records.get(name)?.db ?? null
@@ -83,11 +86,12 @@ export async function readRecords(d: Deps): Promise<Map<string, { db: Db; cm: an
 }
 
 /** Writes a database's record: its ConfigMap first (the durable copy), then its object's status (its fields only). */
-export async function save(d: Deps, r: Db, more: Record<string, unknown> = {}, fence?: Fence): Promise<void> {
-  await writeRecord(d, r, fence)
+export async function save(d: Deps, given: Db, more: Record<string, unknown> = {}, fence?: Fence): Promise<void> {
+  const r = await writeRecord(d, given, fence)
   const written = await d.kube('PATCH', `${dbObjectPath(r.namespace, r.name)}/status`, { ...(fence ? { metadata: { resourceVersion: fence.object } } : {}), status: {
     tenant: r.tenant, timeline: r.timeline, pgVersion: r.pg, createdAt: r.created,
-    record: { mode: r.mode, root: r.root, parent: r.parent, from: r.from, port: r.port },
+    // (null in a merge patch removes the field: a status that says throwaway and a record that does not is put right)
+    record: { mode: r.mode, root: r.root, parent: r.parent, from: r.from, port: r.port, throwaway: r.throwaway ? true : null },
     // the address a client connects to: the platform's domain, else the name inside the cluster (what `kubectl get database` shows as Host)
     serviceHost: `${r.name}.${d.dbNs}.svc`, host: d.domain ? `${r.name}.${d.domain}` : `${r.name}.${d.dbNs}.svc`, port: 5432,
     ...more,
@@ -99,13 +103,13 @@ export async function save(d: Deps, r: Db, more: Record<string, unknown> = {}, f
  * The versions of a database's two records as they were read, so that a write made on them is refused when anything wrote either since. A control layer that is about to write a record and may no longer be
  * the acting one reads them, then proves it still holds the operation (writes its mark), then writes on them: whoever took the operation from it wrote one of the two after the read (see `fenceOut`).
  */
-export interface Fence { record: { version: string; labels: Record<string, string> } | null; object: string }
+export interface Fence { record: { version: string; labels: Record<string, string>; data?: Record<string, string> } | null; object: string }
 /** A record write that was refused because another control layer wrote the record since the fence was read: the write is not made, and nothing of it is gone on with. */
 export class Fenced extends Error {}
 export async function readFence(d: Deps, ns: string, name: string): Promise<Fence> {
   const cm = await d.kube('GET', `${cms(d)}/db-${name}`)
   const obj = ok(await d.kube('GET', dbObjectPath(ns, name)), `read ${name}`)
-  return { record: cm.status === 200 ? { version: String(cm.json.metadata.resourceVersion), labels: cm.json.metadata?.labels ?? {} } : (ok(cm, `read db-${name}`, [404]), null), object: String(obj.json.metadata.resourceVersion) }
+  return { record: cm.status === 200 ? { version: String(cm.json.metadata.resourceVersion), labels: cm.json.metadata?.labels ?? {}, data: cm.json.data ?? {} } : (ok(cm, `read db-${name}`, [404]), null), object: String(obj.json.metadata.resourceVersion) }
 }
 /**
  * Writes the version of both records forward, so that a write made on a fence read before this is refused: the other half of the fence. Called by whoever takes an operation from another control layer
@@ -115,18 +119,27 @@ export async function fenceOut(d: Deps, ns: string, name: string, why: string): 
   ok(await d.kube('PATCH', `${cms(d)}/db-${name}`, { metadata: { annotations: { [`${GROUP}/fenced`]: new Date().toISOString() } } }, 'application/merge-patch+json'), `fence the stored record of ${name}`, [404])
   ok(await d.kube('PATCH', `${dbObjectPath(ns, name)}/status`, { status: { message: why } }, 'application/merge-patch+json'), `fence the status of ${name}`, [404])
 }
-/** Writes the record's ConfigMap alone (a record the status holds and the ConfigMaps lost). On a fence, only on the version it read. */
-export async function writeRecord(d: Deps, r: Db, fence?: Fence): Promise<void> {
+/**
+ * Whether a database is a throwaway one is said once, by the first write of its record: a later write of the same database (the same tenant) keeps what the stored record says, whatever the status
+ * the write was read from says.
+ */
+const asMade = (r: Db, stored: Record<string, string> | undefined): Db => stored?.tenant === r.tenant ? { ...r, throwaway: stored.throwaway === 'true' } : r
+
+/** Writes the record's ConfigMap alone (a record the status holds and the ConfigMaps lost). On a fence, only on the version it read. Returns the record as written. */
+export async function writeRecord(d: Deps, given: Db, fence?: Fence): Promise<Db> {
   if (fence) {
+    const r = asMade(given, fence.record?.data)
     const body = { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `db-${r.name}`, namespace: d.ns, labels: { [RECORD_LABEL]: 'true', ...(fence.record?.labels ?? {}) } }, data: recordData(r) }
     const written = fence.record ? await d.kube('PUT', `${cms(d)}/db-${r.name}`, { ...body, metadata: { ...body.metadata, resourceVersion: fence.record.version } }) : await d.kube('POST', cms(d), body)
     if (written.status === 409) throw new Fenced(`the stored record of ${r.name} was written by another control layer since it was read`)
     ok(written, `write the stored record of ${r.name}`)
-    return
+    return r
   }
-  const live = await d.kube('GET', `${cms(d)}/db-${r.name}`)
+  const live = ok(await d.kube('GET', `${cms(d)}/db-${given.name}`), `read db-${given.name}`, [404])
+  const r = asMade(given, live.status === 200 ? live.json.data : undefined)
   const labels = { [RECORD_LABEL]: 'true', ...(live.status === 200 ? live.json.metadata?.labels ?? {} : {}) }
   await apply(d, cms(d), `db-${r.name}`, { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `db-${r.name}`, namespace: d.ns, labels }, data: recordData(r) })
+  return r
 }
 
 // ---- making
@@ -134,13 +147,14 @@ export interface Making { tenant: string; timeline: string; port?: number }
 /**
  * Claims the name for a database being made in `namespace` and returns the ids to make it with: `ids` when the claim is new, the ids an
  * earlier pass chose when one is there for the same namespace (a make that died half way is finished, not begun again), or `taken` when a
- * make in another namespace holds the name.
+ * make in another namespace holds the name, or `otherKind` when the make begun under it was of a throwaway database and this one is not, or the other way (a tenant keeps the history it was made with).
  */
-export async function beginMaking(d: Deps, name: string, namespace: string, ids: { tenant: string; timeline: string }, kind: { root: boolean; mode: Db['mode']; parent: string; from: string }): Promise<Making | { taken: string }> {
-  const made = await d.kube('POST', cms(d), { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `making-${name}`, namespace: d.ns, labels: { [MAKING_LABEL]: 'true' } }, data: { namespace, ...ids, root: String(kind.root), mode: kind.mode, parent: kind.parent, from: kind.from } })
+export async function beginMaking(d: Deps, name: string, namespace: string, ids: { tenant: string; timeline: string }, kind: { root: boolean; mode: Db['mode']; parent: string; from: string; throwaway?: boolean }): Promise<Making | { taken: string } | { otherKind: true }> {
+  const made = await d.kube('POST', cms(d), { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: `making-${name}`, namespace: d.ns, labels: { [MAKING_LABEL]: 'true' } }, data: { namespace, ...ids, root: String(kind.root), mode: kind.mode, parent: kind.parent, from: kind.from, ...(kind.throwaway ? { throwaway: 'true' } : {}) } })
   if (made.status !== 409) { ok(made, `claim the name ${name}`); return ids }
   const v = ok(await d.kube('GET', `${cms(d)}/making-${name}`), `read the claim on ${name}`).json.data ?? {}
   if (v.namespace !== namespace) return { taken: String(v.namespace) }
+  if ((v.throwaway === 'true') !== (kind.throwaway === true)) return { otherKind: true }
   return { tenant: String(v.tenant), timeline: String(v.timeline) }
 }
 /** The make is recorded: its claim goes. */
@@ -363,7 +377,7 @@ export async function copyRecords(d: Deps, opts: { dry: boolean; held?: string[]
       // its object first, marked as being copied (the loops leave it alone): the namespace must be there, and nothing is released before it is
       const from = await directParent(d, r, liveOf(), new Map())
       if (from.guessed) out.parentGuessed.push(name)
-      made = await d.kube('POST', `${DB_API}/namespaces/${r.namespace}/databases`, { apiVersion: `${GROUP}/v1alpha1`, kind: 'Database', metadata: { name, namespace: r.namespace, finalizers: [FINALIZER], annotations: { [COPYING]: 'true' } }, spec: { pgVersion: r.pg, ...(r.root ? {} : r.mode === 'replica' ? { replicaOf: from.name } : { parent: from.name }) } })
+      made = await d.kube('POST', `${DB_API}/namespaces/${r.namespace}/databases`, { apiVersion: `${GROUP}/v1alpha1`, kind: 'Database', metadata: { name, namespace: r.namespace, finalizers: [FINALIZER], annotations: { [COPYING]: 'true' } }, spec: specFromRecord(r, from.name) })
       if (made.status === 404) { made = null; refuse(`its namespace ${r.namespace} is gone: make it again first`); continue }
       ok(made, `bring back ${name}`)
       r.from = from.name
@@ -405,8 +419,7 @@ export async function copyRecords(d: Deps, opts: { dry: boolean; held?: string[]
         if (!o) {
           const from = await directParent(d, r, all, recoveredTo)
           if (from.guessed) out.parentGuessed.push(r.name)
-          const spec = { pgVersion: r.pg, ...(r.root ? {} : r.mode === 'replica' ? { replicaOf: from.name } : { parent: from.name }) }
-          ok(await d.kube('POST', `${DB_API}/namespaces/${r.namespace}/databases`, { apiVersion: `${GROUP}/v1alpha1`, kind: 'Database', metadata: { name: r.name, namespace: r.namespace, finalizers: [FINALIZER], annotations: { [COPYING]: 'true' } }, spec }), `copy ${r.name}`, [409])
+          ok(await d.kube('POST', `${DB_API}/namespaces/${r.namespace}/databases`, { apiVersion: `${GROUP}/v1alpha1`, kind: 'Database', metadata: { name: r.name, namespace: r.namespace, finalizers: [FINALIZER], annotations: { [COPYING]: 'true' } }, spec: specFromRecord(r, from.name) }), `copy ${r.name}`, [409])
           r.from = from.name
           out.copied.push(r.name)
         } else out.finished.push(r.name)

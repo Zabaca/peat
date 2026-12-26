@@ -19,8 +19,8 @@ chmod +x peat && sudo mv peat /usr/local/bin/
 |---|---|
 | `peat list` | The databases in your namespace. `-A` for every namespace. |
 | `peat show <db>` | One database: its state, where to connect, whether it is awake. |
-| `peat make <db> [--pg 18\|19]` | A new, empty database. |
-| `peat branch <from> <db>` | A copy-on-write branch of `<from>`, as it is now. |
+| `peat make <db> [--pg 18\|19] [--throwaway]` | A new, empty database. `--throwaway` makes one for tests, whose data may be lost: see [Throwaway databases](throwaway.md). |
+| `peat branch <from> <db> [--throwaway]` | A copy-on-write branch of `<from>`, as it is now. A branch of a throwaway database says `--throwaway`. |
 | `peat restore <from> <db> --at <time>` | A new database as `<from>` was at a moment. |
 | `peat restore <db> --in-place --at <time> --yes` | Restore an existing database to a point in its own history, keeping its connection identity. What was written after that point is discarded (unless `--keep-as <name>` keeps it as a database of that name); without `--yes` it only says so. |
 | `peat restore <db> --in-place --from <copy> [--at <time>] --yes` | The way back from a restore that kept a copy: the existing database is put on a copy its own restore kept (`--keep-as`), as it stands or at a moment of its history. See [Branches and restore](branches-and-restore.md). |

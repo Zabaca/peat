@@ -17,6 +17,8 @@ import { isLeader } from './leader'
 // Cadence (a 30 s cycle over 150 timelines would be about 13 million listings a month, which a store charges for): once an HOUR, every timeline, and a timeline's folder is LISTED only when its floor has moved since it was
 // last trimmed. Reading the safekeepers' and the pageserver's positions is HTTP to our own pods and costs nothing; the listing is the store's request. 0 (unset): the job does not run by itself.
 export const WAL_TRIM_EVERY_S = Number(process.env['WAL_TRIM_EVERY_S'] ?? '3600')
+/** A throwaway database is one that writes much and keeps little, so its log is trimmed on a shorter cycle of its own, where the others' cycle is longer than this. */
+export const WAL_TRIM_THROWAWAY_S = 600
 const WAL_TRIM_BATCH = Number(process.env['WAL_TRIM_BATCH'] ?? '100000')
 const WAL_SEG = 16 * 1024 * 1024
 const lsnOf = (t: string): bigint => { const [a, b] = t.split('/'); return (BigInt('0x' + a!) << 32n) | BigInt('0x' + b!) }
@@ -74,15 +76,19 @@ export async function trimTimeline(tenant: string, timeline: string, dry: boolea
   bump('wal_trim_objects_deleted_total', dry ? 0 : rep.deleted); bump('wal_trim_bytes_deleted_total', dry ? 0 : rep.deletedBytes)
   return rep
 }
-let walCursor = 0
-export async function walTrimCycle() {
+/** Where each of the two cycles goes on from (the others', the throwaway ones'). */
+const walCursor: [number, number] = [0, 0]
+/** One look at the databases' logs: the throwaway ones (`throwaway`), or the others. A timeline is one cycle's or the other's, never both's, so its two looks stay a cycle apart. */
+export async function walTrimCycle(throwaway = false) {
   if (!isLeader || WAL_TRIM_EVERY_S <= 0) return
+  const apart = WAL_TRIM_EVERY_S > WAL_TRIM_THROWAWAY_S
+  if (throwaway && !apart) return
   const seen = new Set<string>(), pairs: [string, string][] = []
-  for (const d of await listDbs()) { const k = `${d.tenant}/${d.timeline}`; if (!seen.has(k) && d.mode === 'primary') { seen.add(k); pairs.push([d.tenant, d.timeline]) } }
+  for (const d of await listDbs()) { const k = `${d.tenant}/${d.timeline}`; if (!seen.has(k) && d.mode === 'primary' && (!apart || (d.throwaway === true) === throwaway)) { seen.add(k); pairs.push([d.tenant, d.timeline]) } }
   for (let n = 0; n < Math.min(WAL_TRIM_BATCH, pairs.length); n++) {
-    const [t, tl] = pairs[(walCursor + n) % pairs.length]!
+    const [t, tl] = pairs[(walCursor[Number(throwaway)]! + n) % pairs.length]!
     const r = await trimTimeline(t, tl, false).catch((e) => ({ skipped: String(e) } as any))
     if (r.skipped) bump('wal_trim_skipped_total')
   }
-  walCursor = (walCursor + WAL_TRIM_BATCH) % Math.max(1, pairs.length)
+  walCursor[Number(throwaway)] = (walCursor[Number(throwaway)]! + WAL_TRIM_BATCH) % Math.max(1, pairs.length)
 }
