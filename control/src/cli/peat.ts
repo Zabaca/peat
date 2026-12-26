@@ -19,7 +19,7 @@
 //   peat close <db> | peat open <db>                       refuse every connection until it is opened
 //   peat move <db> --pg <version> [--rehearse | --verify counts|full]  move it to a newer Postgres version under its own name, address and login (a rehearsal copies and compares every row, and switches nothing; --verify full has the move compare every row too)
 //   peat move <db> --retry | --back                        try a failed move again; go back to the last move's version while its old copy is kept
-//   peat delete <db> --yes                                 delete it: its compute at once, its data after the platform's hold
+//   peat delete <db> --yes                                 delete it: its compute at once, its data after the platform's hold (a throwaway database's data at once, for good)
 //   peat url <db> [--pooled]                               its connection URL (from its login Secret); --pooled: the pooled address's (no state between transactions)
 //   peat ca [<db>]                                         the authority's certificate, for sslmode=verify-full (the one <db>'s status names)
 //   peat status                                            the platform: its phase, its release, every piece
@@ -362,9 +362,11 @@ export async function run(argv: string[], deps: { kube?: Kube; out?: Out; everyM
       }
       case 'delete': {
         const o = await find(checkName(a, 'the database', true))
-        if (!opts['yes']) { out.line(`deleting ${o.metadata.namespace}/${a}${where} removes its compute now and its data after the platform's hold: add --yes`); return 1 }
+        // a throwaway database's data is not held, and this command says which it is before the only word that can stop it: both marks, as the platform asks
+        const atOnce = o.spec?.throwaway === true && o.status?.record?.throwaway === true
+        if (!opts['yes']) { out.line(`deleting ${o.metadata.namespace}/${a}${where} removes its compute now and ${atOnce ? 'its data with it, for good (a throwaway database)' : "its data after the platform's hold"}: add --yes`); return 1 }
         ok(await k.request('DELETE', dbPath(o.metadata.namespace, a!)), `delete ${a}`, [404])
-        out.line(`${o.metadata.namespace}/${a}${where}: deleted (its compute goes now, its data after the platform's hold)`)
+        out.line(`${o.metadata.namespace}/${a}${where}: deleted (${atOnce ? 'its compute and its data go now, for good: a throwaway database' : "its compute goes now, its data after the platform's hold"})`)
         return 0
       }
       case 'url': {
