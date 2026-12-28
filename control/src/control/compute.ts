@@ -30,7 +30,8 @@ export function scram(password: string, iterations = 4096, salt: Buffer = random
 // platform's ConfigMap `peat-pg-hba`, mounted at /hba (a remote login must be TLS and scram-sha-256)
 const TLS_CONF = ["ssl=on", "ssl_cert_file='/tls/tls.crt'", "ssl_key_file='/tls/tls.key'", "ssl_min_protocol_version='TLSv1.2'", "hba_file='/hba/pg_hba.conf'"]
 const BASE_CONF = [...TLS_CONF, 'effective_io_concurrency=2', 'fsync=off', 'wal_level=logical', 'wal_sender_timeout=5s', 'wal_keep_size=0', 'restart_after_crash=off', "shared_preload_libraries='neon'", "listen_addresses='0.0.0.0'"]
-const PRIMARY_CONF = ['max_replication_write_lag=15MB', 'max_replication_flush_lag=10GB', "synchronous_standby_names='walproposer'"]
+// neon.max_cluster_size: the lag limits do nothing while it is negative, which is its default; 0 turns them on and sets no size limit
+const PRIMARY_CONF = ['neon.max_cluster_size=0', 'max_replication_write_lag=15MB', 'max_replication_flush_lag=10GB', "synchronous_standby_names='walproposer'"]
 
 // The compute's wait on a pageserver that has stopped answering: a backend with a request in flight on a connection that the pageserver's death did not close waits for the whole of
 // `neon.pageserver_response_disconnect_timeout` (150 s by default, read from a running compute) before it drops the connection and reconnects to the pageserver the hook's /configure has since written.
