@@ -42,6 +42,19 @@ ready_pod() { # ready_pod <namespace> <label selector>
   k -n "$1" get pods -l "$2" -o jsonpath='{range .items[?(@.status.containerStatuses[0].ready==true)]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' 2>/dev/null | awk 'NF == 1 { print $1; exit }'
 }
 pids=()
+# A move's own compute is removed as soon as its move ends, and its log goes with it: each one's is followed from its start, into
+# $work/move-<pod>.log, so that a failure can be read after the move has cleaned up.
+follow_move_computes() {
+  local seen=' ' p
+  while :; do
+    for p in $(k -n peat-compute get pods -l peat-move=target -o jsonpath='{range .items[?(@.status.containerStatuses[0].state.running)]}{.metadata.name}{"\n"}{end}' 2>/dev/null); do
+      case "$seen" in *" $p "*) continue;; esac
+      seen="$seen$p "
+      k -n peat-compute logs -f "$p" -c compute > "$work/move-$p.log" 2>&1 &
+    done
+    sleep 1
+  done
+}
 finish() {
   rc=$?
   for p in ${pids[@]+"${pids[@]}"}; do pkill -P "$p" 2>/dev/null || true; kill "$p" 2>/dev/null || true; done
@@ -54,6 +67,7 @@ finish() {
       for p in $(k -n "$ns" get pods -o name 2>/dev/null); do echo "--- $ns $p"; k -n "$ns" logs "$p" --all-containers --tail=80 2>/dev/null || true; done
     done
     for f in "$work"/tunnel-*.log; do [ -f "$f" ] && { echo "--- $(basename "$f")"; tail -40 "$f"; }; done
+    for f in "$work"/move-*.log; do [ -f "$f" ] && { echo "--- $(basename "$f")"; tail -200 "$f"; }; done
     echo "::endgroup::"
   fi
   [ "${KEEP:-}" = 1 ] || "$kind" delete cluster --name "$cluster" >/dev/null 2>&1 || true
@@ -78,6 +92,7 @@ KIND_YAML
 else
   "$kind" create cluster --name "$cluster" --image "$node_image" --wait 180s
 fi
+follow_move_computes & pids+=($!)
 "$kind" load docker-image "$control" --name "$cluster"
 # images already in the local Docker (a CI run's own), loaded rather than pulled
 for image in ${LOAD_IMAGES:-}; do "$kind" load docker-image "$image" --name "$cluster"; done
@@ -1190,9 +1205,10 @@ pids+=($!); sw_tunnel=$!
 tunnel_up 25433
 # the moment: the comparison, as the move's state says. A row written then is caught by the comparison of app (when it lands before app's
 # own reading) or by the write counts (after it, while the other databases are read): either way the move must fail and the row stay
-t0=$(date +%s); until [ "$(k -n shop get database sw18 -o jsonpath='{.status.move.state}')" = comparing ]; do
+t0=$(date +%s); until state=$(k -n shop get database sw18 -o jsonpath='{.status.move.state}') && [ "$state" = comparing ]; do
   [ "$(since "$t0")" -lt 600 ] || fail "sw18's move did not reach its comparison: $(k -n shop get database sw18 -o jsonpath='{.status.move.state}: {.status.move.message}')"
-  case "$(k -n shop get database sw18 -o jsonpath='{.status.move.state}')" in done|failed|refused|switching) fail "sw18's move went past its comparison before it was seen";; esac
+  # a move that failed lands here too: its own message is the fault, so it is said
+  case "$state" in done|failed|refused|switching) fail "sw18's move went past its comparison before it was seen ($state): $(k -n shop get database sw18 -o jsonpath='{.status.move.message}')";; esac
   sleep 0.1
 done
 # one session: in, one row, out. The move marks itself comparing and then ends every session that got in, so a session that arrives in
