@@ -14,7 +14,7 @@ import { POOL_KEY_HEADER } from '../pooling'
 const s = gatewaySettings()
 const CONTROL = s.controlUrl
 
-const lastOpen = new Map<string, number>() // database -> the last time a session was open on it, as this gateway's own metrics show
+const lastOpen = new Map<string, number>() // database -> the last time a session was open on it, as this gateway's own metrics show: what /activity answers the other gateway (sleep-check.ts)
 
 const computeAddrs = new Map<string, string>()
 let addrsReadAt = 0
