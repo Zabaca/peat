@@ -32,8 +32,8 @@ back on its earlier image by hand. Changing the target's images while an upgrade
 (the release kept, its images pinned anew to mend a bad one) takes back what moved and then runs the upgrade again to the new images. No
 upgrade starts from pieces that do not all run the same images (one changed by hand while no release is recorded), nor from images no
 release records (pieces without the operator's release stamp): the status says which, and nothing is recorded or started until they
-agree (pinning `spec.images` to what runs records the release under the spec's name). A drain asked again when its node reads Active also
-restarts one a person cancelled, until `upgrades.checkTimeout` halts it.
+agree (pinning `spec.images` to what runs records the release under the spec's name). A drain is asked again when its node reads Active, or
+PauseForRestart with shards still attached; this also restarts one a person cancelled, until `upgrades.checkTimeout` halts it.
 No step starts inside `upgrades.quietHours`: an upgrade under way waits at the next step boundary. A compute takes the new image at its
 next start, or, awake, inside `upgrades.restartHours`, one at a time. The state is in `status.upgrade`, so a restarted operator goes on.
 
@@ -920,8 +920,10 @@ is `guide/rollover.md`; this is how it keeps one writer.
   old compute_ctl to `/terminate` (Postgres shuts down fast, then the safekeepers elect at a higher term, which fences it for good, and the flushed position is returned). **Only a 200 or 201 that
   carries that position lets the standby be promoted** (`/promote` at that position); anything else takes the cold way below. compute_ctl's promotion ends in a reconfigure step that has
   panicked in every build tried (it blocks on the runtime it runs in) after Postgres has been promoted and elected: the standby is then asked whether it is a writable primary, and when it is,
-  the spec is applied with `/configure`. The new compute is the database's once it is Ready; `config.json` then holds its spec. Every step is behind `leading()`: a pod that lost the lease stops
-  there and writes nothing; the acting pod goes on from the status.
+  the spec is applied with `/configure`. The panic is raised while the step has `neon.max_cluster_size=-1` (no write backpressure) in a temporary file that postgresql.conf includes last.
+  compute_ctl clears that file as the panic unwinds, so that `/configure`, which skips the catalog step and never touches the file, reloads with the spec's `0`. With a compute image from before
+  that clearing, a rolled-over compute has no backpressure until it next starts or is reconfigured with the catalog step. The new compute is the database's once it is Ready; `config.json` then
+  holds its spec. Every step is behind `leading()`: a pod that lost the lease stops there and writes nothing; the acting pod goes on from the status.
 - **Failure.** Before `terminateAskedAt` the template and strategy are put back, the standby deleted, the old compute serves (a lost old pod or a Deployment stopped meanwhile ends it the same way,
   so no replica is made from the rollover's template with no writer). From it, the cold way: the Deployment is scaled to none, every pod of the database (the old, the standby, promoted or not) is
   deleted, the template and strategy are put back, and `startCompute` makes the next compute at once from a fresh spec, as any wake does: nothing waits for the pods to be gone (a wake meanwhile starts the
