@@ -217,6 +217,14 @@ export interface Options {
    * limited**: a `COPY FROM STDIN` or a large pipelined batch whose statement waits on a lock waits as it would on a direct connection.
    */
   stallMs?: number
+  /**
+   * The address of the server that is a database's now, or undefined when none is known. A session whose server has another address for `replacedMs` (default 10 s) is ended: a server that
+   * vanished with bytes on their way to it (its machine lost its power, its pod was deleted by force) closes nothing, and keepalive does not find it (Linux sends no probe while sent data is not
+   * acknowledged), so the session would hang for TCP's retransmission limit, about 15 minutes. **Only another address counts**: with none known the server may be stopping, or be slow to answer
+   * its probe, and a session on it is left alone, however long it waits. Without this option no session is ended so.
+   */
+  current?: (database: Database) => string | undefined
+  replacedMs?: number
   /** How a dial is made (default `net.connect`): for a test that needs a dial that takes a while. */
   connect?: (target: { host: string; port: number }) => Socket
   /** Idle time before a connection's peer is probed (default 30 s; Bun sets the probe interval to 1 s and the count to 10, read from the socket on macOS, so a peer that is gone is found in about 40 s). */
@@ -279,6 +287,8 @@ export const COMPUTE_CLOSE_LIMIT = 10
 const KEEPALIVE_MS = 30_000
 /** How long bytes waiting to be written to the client may go with none accepted, before the pair is ended: a lazily reading client is far likelier than a vanished one, and 5 minutes is a third of TCP's own limit. */
 const STALL_MS = 300_000
+/** How long another server must have been a database's before the sessions on the one before it are ended: longer than an address read a moment too early stays, and than a server that stops takes to close its own. */
+const REPLACED_MS = 10_000
 
 /**
  * What a Cluster is, read from its annotations and condition and never its phase:
@@ -584,6 +594,7 @@ export function createGateway(opts: Options) {
   const answerMs = opts.answerMs ?? ANSWER_MS
   const keepAliveMs = opts.keepAliveMs ?? KEEPALIVE_MS
   const stallMs = opts.stallMs ?? STALL_MS
+  const replacedMs = opts.replacedMs ?? REPLACED_MS
   const dial = opts.connect ?? ((t: { host: string; port: number }) => connect({ host: t.host, port: t.port }))
   const keepAlive = (socket: Socket) => {
     // A socket that is already gone is of no use to probe; whatever it says is said by its own error.
@@ -1655,11 +1666,21 @@ export function createGateway(opts: Options) {
     // and not yet accepted by the kernel (`writableLength`), "accepted" is the count of bytes that have left that buffer, and the time starts again whenever the count moves or nothing waits:
     // a session with nothing waiting is never cut however idle, and a reader that is slow but moving is not. Past the limit the pair is ended by the way above. **Only the client's side is
     // watched**: bytes waiting toward the database are the database's to take (a statement that waits on a lock while a client sends a COPY or a pipelined batch must wait as it would on a direct
-    // connection), and it is the database's own session that goes with the pair.
+    // connection), and it is the database's own session that goes with the pair. A database's side that is gone is found by its address instead: another server has been the database's for
+    // `replacedMs` (`current`).
     const progress = [client].map((side) => ({ side, accepted: side.bytesWritten - side.writableLength, since: now() }))
+    const address = upstream.remoteAddress
+    let replacedSince: number | undefined
     watch = setInterval(() => {
       if (released || cut) return
       const t = now()
+      const is = address && opts.current?.(database)
+      if (!is || is === address) replacedSince = undefined
+      else if (t - (replacedSince ??= t) >= replacedMs) {
+        log(`pg-gateway: ${database}: its server at ${address} was replaced by ${is} ${replacedMs} ms ago: the pair is ended`)
+        over()
+        return
+      }
       for (const p of progress) {
         const accepted = p.side.bytesWritten - p.side.writableLength
         if (p.side.writableLength === 0 || accepted > p.accepted) p.since = t
@@ -1670,7 +1691,7 @@ export function createGateway(opts: Options) {
           return
         }
       }
-    }, Math.min(1000, Math.max(10, Math.floor(stallMs / 4))))
+    }, Math.min(1000, Math.max(10, Math.floor(Math.min(stallMs, replacedMs) / 4))))
     watch.unref()
   }
 
