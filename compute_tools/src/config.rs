@@ -402,9 +402,50 @@ where
     let mut file = File::create(path)?;
     write!(file, "{options}")?;
 
+    // Cleared when `exec` panics too: postgresql.conf includes this file last, so what is left in
+    // it wins over the spec at every later reload. A promotion's reconfigure step does panic
+    // inside an override (see the warm rollover in control/README.md).
+    let file = scopeguard::guard(file, |file| {
+        if let Err(err) = file.set_len(0) {
+            tracing::error!(%err, "clearing compute_ctl_temp_override.conf after a panic");
+        }
+    });
+
     let res = exec();
 
-    file.set_len(0)?;
+    scopeguard::ScopeGuard::into_inner(file).set_len(0)?;
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A promotion's reconfigure step panics inside the override (it blocks on the runtime it
+    /// runs in). postgresql.conf includes the override file last, so what is left in it wins
+    /// over the spec at every later reload, `neon.max_cluster_size=-1` (no write backpressure)
+    /// included.
+    #[test]
+    fn tmp_override_is_cleared_when_the_step_panics() {
+        let pgdata = camino_tempfile::tempdir().unwrap();
+        let path = pgdata
+            .path()
+            .as_std_path()
+            .join("compute_ctl_temp_override.conf");
+
+        let res = std::panic::catch_unwind(|| {
+            with_compute_ctl_tmp_override(
+                pgdata.path().as_std_path(),
+                "neon.max_cluster_size=-1",
+                || {
+                    assert_eq!(std::fs::read_to_string(&path)?, "neon.max_cluster_size=-1");
+                    panic!("the step panics");
+                },
+            )
+        });
+
+        assert!(res.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
 }
