@@ -22,7 +22,7 @@ import { MOVE_SCRIPT, moveExecRole, MOVE_SCRIPT_CONFIG_MAP, MOVE_SCRIPT_PATH, MO
 import type { Resolved } from './platform'
 import { TOKENS, type Holder } from './keys'
 
-/** The pieces read a database's idle time in whole minutes (IDLE_MINUTES): the kinds' duration, at least one. */
+/** A database's idle time in whole minutes (IDLE_MINUTES), from the kinds' duration, at least one. The control layer reads it; the gateways sleep by their rows, and are given it for a gateway of an earlier release. */
 const idleMinutesOf = (d: string) => Math.max(1, Math.round(durationMs(d) / 60_000))
 
 export type Manifest = Record<string, any> & { apiVersion: string; kind: string; metadata: { name: string; namespace?: string; labels?: Record<string, string>; annotations?: Record<string, string> } }

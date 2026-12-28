@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { connect } from 'node:net'
 import { type ClusterRow, type Options, type ScheduleRow, type Stage, MAX_LOGINS, classify } from '../src/gateway/gateway'
-import { cleanup, SLEEP_ENABLED_ANNOTATION, HIBERNATION_ANNOTATION, FENCED_INSTANCES_ANNOTATION, FENCE_ALL, GATEWAY_IDLE_SINCE_ANNOTATION, SUSPENDED_BY_ANNOTATION, DB, names, sleep, until, freePort, StandIn, FakeApi, route, awake, asleep, cleanups, setup, sample, wakes, sleeps, seconds, holds, Postgres, wholeSecond, podRow, POD_KEY, clockOf, isoMinutesAgo, sleeper, lightSleeper } from './gateway-harness'
+import { MIN, cleanup, SLEEP_ENABLED_ANNOTATION, HIBERNATION_ANNOTATION, FENCED_INSTANCES_ANNOTATION, FENCE_ALL, GATEWAY_IDLE_SINCE_ANNOTATION, SUSPENDED_BY_ANNOTATION, DB, names, sleep, until, freePort, StandIn, FakeApi, route, awake, asleep, cleanups, setup, sample, wakes, sleeps, seconds, holds, Postgres, wholeSecond, podRow, POD_KEY, clockOf, isoMinutesAgo, sleeper, lightSleeper } from './gateway-harness'
 
 // The Postgres gateway's tests, the two stages of sleep. The stand-ins they share, and what the tests are of, are in gateway-harness.ts.
 
@@ -251,6 +251,7 @@ describe('the two stages of sleep, decided by the gateway', () => {
       clock.advance(2)
       await gateway.tick()
       expect(changes(api)).toEqual([`hibernate ${DB}`])
+      expect(api.hibernateIdleMs).toEqual([360 * MIN]) // the full time, which is what another gateway`s session is held against
       expect(annotationsOf(api)[HIBERNATION_ANNOTATION]).toBe('on')
       expect(annotationsOf(api)[FENCED_INSTANCES_ANNOTATION]).toBe(FENCE_ALL)
       expect(sleeps(gateway, 'full')).toBe(1)

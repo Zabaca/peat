@@ -208,7 +208,7 @@ const podDrills: DrillSpec[] = [
 
 // ---- sleep with two gateways, and a compute that is cut off but not dead
 
-/** The full-sleep time of a database, shortened for these two drills: both the control layer and the gateways read IDLE_MINUTES; the guard restores it at the end. */
+/** The full-sleep time of a database, shortened for these two drills: the control layer reads IDLE_MINUTES and writes it into the rows the gateways sleep by; it is set on the gateways too, which a gateway of an earlier release reads; the guard restores it at the end. */
 async function shortIdle(c: Ctx, minutes: string): Promise<void> {
   await c.g.patchEnv(c.g.names.namespace, 'deployment', 'peat-control', { name: 'IDLE_MINUTES', value: minutes })
   await c.g.patchEnv(c.g.names.gatewayNamespace, 'deployment', 'peat-gateway', { name: 'IDLE_MINUTES', value: minutes })

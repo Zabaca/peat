@@ -105,6 +105,8 @@ export class FakeApi implements Api {
   services: ServiceRow[] = []
   clusters = new Versioned<ClusterRow | 'throw'>()
   calls: string[] = []
+  /** The idle time each hibernate fell due at. */
+  hibernateIdleMs: number[] = []
   failServices = false
   failWake = false
   /** How long a read of a Cluster and a turning of the mark take (the call goes out, and the answer is not at once). */
@@ -218,8 +220,9 @@ export class FakeApi implements Api {
     this.precondition(namespace, name, version)
     this.change(namespace, name, { [FENCED_INSTANCES_ANNOTATION]: FENCE_ALL, [GATEWAY_IDLE_SINCE_ANNOTATION]: idleSince })
   }
-  async hibernate(namespace: string, name: string, version: string) {
+  async hibernate(namespace: string, name: string, version: string, idleMs: number) {
     this.calls.push(`hibernate ${namespace}/${name}`)
+    this.hibernateIdleMs.push(idleMs)
     this.patchStarted += 1
     await this.patchGate
     this.precondition(namespace, name, version)
