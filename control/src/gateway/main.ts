@@ -7,31 +7,14 @@ import { createGateway } from './gateway'
 import { neonApi } from './neon-api'
 import { startFront } from './front'
 import { closeLimitIn, gatewaySettings } from './settings'
+import { sleepCheck } from './sleep-check'
 import { DEFAULT_POOLER, Pooler, clientsThatFit, podPoolerIo } from './pgbouncer'
 import { POOL_KEY_HEADER } from '../pooling'
 
 const s = gatewaySettings()
 const CONTROL = s.controlUrl
 
-// Two gateway pods. Each passes the connections that reach it and decides sleep from the sessions IT saw, so a sleep decided by one would
-// cut the other's sessions. Hence (1) only the gateway that holds the sleep lease (arbitrated by the control layer, `POST /gateway/lease`,
-// kept 15 s after its last ask) may put a database to sleep, and (2) it asks the other gateway (`/activity`, below) and refuses while that
-// one has had a session on the database within the idle time, or cannot be asked.
 const lastOpen = new Map<string, number>() // database -> the last time a session was open on it, as this gateway's own metrics show
-const allowSleep = async (name: string): Promise<string | null> => {
-  const lease = (await (await fetch(`${CONTROL}/gateway/lease`, { method: 'POST', body: JSON.stringify({ holder: s.pod }), signal: AbortSignal.timeout(5000) })).json()) as { leader: boolean }
-  if (!lease.leader) return 'another gateway decides sleep'
-  const peers = (await (await fetch(`${CONTROL}/gateway/peers`, { signal: AbortSignal.timeout(5000) })).json()) as { name: string; ip: string }[]
-  for (const p of peers) {
-    if (p.name === s.pod) continue
-    try {
-      const act = (await (await fetch(`http://${p.ip}:${s.metricsPort}/activity`, { signal: AbortSignal.timeout(2000) })).json()) as Record<string, number>
-      const since = act[`${s.controlNamespace}/${name}`]
-      if (since !== undefined && since < s.idleMs) return `gateway ${p.name} had a session within the idle time` // the same words at every look: the refusal is logged once while its reason stands
-    } catch { return `gateway ${p.name} cannot be asked` }
-  }
-  return null
-}
 
 const computeAddrs = new Map<string, string>()
 let addrsReadAt = 0
@@ -47,7 +30,7 @@ setInterval(() => void readAddrs(), 1000)
 let closeLimit = closeLimitIn(s.closeLimitFile)
 setInterval(() => { closeLimit = closeLimitIn(s.closeLimitFile) }, 10_000).unref()
 const gateway = createGateway({
-  api: neonApi(allowSleep, CONTROL),
+  api: neonApi(sleepCheck({ control: CONTROL, pod: s.pod, metricsPort: s.metricsPort, namespace: s.controlNamespace }), CONTROL),
   names: s.names,
   // A database is dialed at its compute's own address, from the control layer's list of running computes (there is no Service per compute);
   // a database with no known address is dialed at a port nothing listens on, so the dial is refused at once and the gateway's own look at the

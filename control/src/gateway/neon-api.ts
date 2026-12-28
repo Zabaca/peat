@@ -12,8 +12,8 @@ const jsonOf = async <T>(r: Response, what: string): Promise<T> => {
   return (await r.json()) as T
 }
 
-/** `allowSleep` (two gateways decide sleep one at a time): null when this gateway may put the database to sleep now, else why not. `control` is the control layer's URL. */
-export function neonApi(allowSleep: (name: string) => Promise<string | null>, control: string): Api {
+/** `allowSleep` (two gateways decide sleep one at a time, sleep-check.ts): null when this gateway may put the database to sleep now, else why not. `control` is the control layer's URL. */
+export function neonApi(allowSleep: (name: string, idleMs: number) => Promise<string | null>, control: string): Api {
   const call = async (method: string, path: string): Promise<Response> => fetch(`${control}${path}`, { method, signal: AbortSignal.timeout(10_000) })
   const clusters = async (): Promise<ClusterRow[]> => jsonOf<ClusterRow[]>(await call('GET', '/clusters'), 'list databases')
   return {
@@ -40,9 +40,9 @@ export function neonApi(allowSleep: (name: string) => Promise<string | null>, co
       if (!r.ok) throw new Error(`start ${name}: ${r.status} ${await r.text()}`)
     },
     // the decision was made on a reading whose resourceVersion names the compute pod it saw: refused when the database has changed since (a compute started, or gone), as the API server refuses a stale patch
-    hibernate: async (_namespace, name, resourceVersion) => {
-      // two gateways: only the one that holds the sleep lease decides, and not while the other has had a session on this database within the idle time (a refusal is a 409: counted and decided again at the next look)
-      const why = await allowSleep(name)
+    hibernate: async (_namespace, name, resourceVersion, idleMs) => {
+      // two gateways: only the one that holds the sleep lease decides, and not while the other has had a session on this database within the database's idle time (a refusal is a 409: counted and decided again at the next look)
+      const why = await allowSleep(name, idleMs)
       if (why) throw new Error(`409 ${name}: ${why}`)
       const rr = await call('GET', `/cluster/${encodeURIComponent(name)}`)
       const now = rr.ok ? ((await rr.json()) as ClusterRow) : undefined

@@ -166,7 +166,7 @@ describe('the cluster calls it makes', () => {
   test('light sleep is one merge patch of the fence on every instance and the gateway`s mark; full sleep is the hibernation mark on and nothing else; the fence and mark come off in one patch', async () => {
     calls.length = 0
     await api(answer(200, {})).fence('apps', 'orders', '2026-11-15T22:00:00.000Z', '')
-    await api(answer(200, {})).hibernate('apps', 'orders', '')
+    await api(answer(200, {})).hibernate('apps', 'orders', '', 60_000)
     await api(answer(200, {})).unfence('apps', 'orders', '')
     expect(calls).toHaveLength(3)
     expect(sent(0)).toEqual({ metadata: { annotations: { [FENCED_INSTANCES_ANNOTATION]: '["*"]', [GATEWAY_IDLE_SINCE_ANNOTATION]: '2026-11-15T22:00:00.000Z' } } })
@@ -246,13 +246,12 @@ describe('the program on its own, and the platform pod that runs it', () => {
     expect(d.names.routeAnnotation).toBe('peat.zabaca.com/route')
     expect([d.names.idleSinceAnnotation, d.names.sleepFullMinutesAnnotation, d.names.suspendedByAnnotation]).toEqual(['peat.zabaca.com/idle-since', 'peat.zabaca.com/full-sleep-minutes', 'peat.zabaca.com/suspended-by'])
     expect([d.names.sleepEnabledAnnotation, d.names.hibernationAnnotation]).toEqual(['xata.io/scale-to-zero-enabled', 'cnpg.io/hibernation'])
-    expect([d.controlUrl, d.controlNamespace, d.frontPort, d.metricsPort, d.idleMs]).toEqual(['http://peat-control.peat.svc:8080', 'peat', 5432, 9090, 30 * 60_000])
-    const set = gatewaySettings({ NAMESPACE: 'pg-store', GATEWAY_NAMESPACE: 'pg-doors', IDLE_MINUTES: '5', FRONT_PORT: '6432', METRICS_PORT: '9191', POD_NAME: 'gw-a' })
-    expect([set.names.namespace, set.controlUrl, set.controlNamespace, set.frontPort, set.metricsPort, set.idleMs, set.pod]).toEqual(['pg-doors', 'http://peat-control.pg-store.svc:8080', 'pg-store', 6432, 9191, 5 * 60_000, 'gw-a'])
+    expect([d.controlUrl, d.controlNamespace, d.frontPort, d.metricsPort]).toEqual(['http://peat-control.peat.svc:8080', 'peat', 5432, 9090])
+    const set = gatewaySettings({ NAMESPACE: 'pg-store', GATEWAY_NAMESPACE: 'pg-doors', FRONT_PORT: '6432', METRICS_PORT: '9191', POD_NAME: 'gw-a' })
+    expect([set.names.namespace, set.controlUrl, set.controlNamespace, set.frontPort, set.metricsPort, set.pod]).toEqual(['pg-doors', 'http://peat-control.pg-store.svc:8080', 'pg-store', 6432, 9191, 'gw-a'])
     expect(gatewaySettings({ CONTROL_URL: 'http://192.0.2.5:8080' }).controlUrl).toBe('http://192.0.2.5:8080')
     expect([d.computePort, d.closeLimitFile]).toEqual([5432, '/etc/peat-gateway/compute-close-limit'])
     expect(() => gatewaySettings({ FRONT_PORT: 'x' })).toThrow('FRONT_PORT')
-    expect(() => gatewaySettings({ IDLE_MINUTES: '0' })).toThrow('IDLE_MINUTES')
   })
 
   test('the gateway listens on every port the control layer may hand out, none of them one the kernel gives an outbound dial', () => {

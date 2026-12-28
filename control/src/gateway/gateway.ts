@@ -114,8 +114,11 @@ export interface Api {
    * longer the one it was made about.
    */
   fence(namespace: string, name: string, idleSince: string, resourceVersion: string): Promise<void>
-  /** Full sleep: sets the hibernation mark on (a fence and mark already there are kept, and removed by `unfence` once the pod is gone). */
-  hibernate(namespace: string, name: string, resourceVersion: string): Promise<void>
+  /**
+   * Full sleep: sets the hibernation mark on (a fence and mark already there are kept, and removed by `unfence` once the pod is gone). `idleMs` is the idle time the sleep fell due at, the
+   * database's own (its row's minutes): what a caller that knows of other sessions holds them against.
+   */
+  hibernate(namespace: string, name: string, resourceVersion: string, idleMs: number): Promise<void>
   /** Removes the fence and the gateway's mark: one merge patch. */
   unfence(namespace: string, name: string, resourceVersion: string): Promise<void>
   /** The ScheduledBackups of one Cluster. */
@@ -1427,7 +1430,7 @@ export function createGateway(opts: Options) {
         const mark = new Date(w.lastActive).toISOString()
         if (full <= light) {
           // the light time is not shorter than the full time (or none is declared): straight to full sleep
-          await change(database, w, 'full-sleep', () => api.hibernate(namespace, name, version), () => {
+          await change(database, w, 'full-sleep', () => api.hibernate(namespace, name, version, light * 60_000), () => {
             applied(w, { [names.hibernationAnnotation]: 'on' })
             seriesOf(database).sleeps.full += 1
             log(`pg-gateway: ${database} has had no session for ${Math.round(idle / 1000)} s: full sleep (hibernated)`)
@@ -1443,7 +1446,7 @@ export function createGateway(opts: Options) {
       } else if (state === 'light-sleep') {
         if (full === Infinity || idle < full * 60_000 || busy(database) || (await backupUnfinished(database)) || busy(database)) return
         // the fence and its mark stay until the pod is gone
-        await change(database, w, 'full-sleep', () => api.hibernate(namespace, name, version), () => {
+        await change(database, w, 'full-sleep', () => api.hibernate(namespace, name, version, full * 60_000), () => {
           applied(w, { [names.hibernationAnnotation]: 'on' })
           seriesOf(database).sleeps.full += 1
           log(`pg-gateway: ${database} has been in light sleep for ${Math.round(idle / 1000)} s: full sleep (hibernated)`)

@@ -35,7 +35,6 @@ export interface GatewaySettings {
   controlNamespace: string
   controlUrl: string
   pod: string
-  idleMs: number
   frontPort: number
   metricsPort: number
   /** The port a compute is dialed at, and the file with this gateway's share (`closeLimitIn`): 5432 and the operator's mount; set otherwise by a test. */
@@ -65,8 +64,6 @@ export function closeLimitIn(file: string): number | undefined {
 /** The settings of a gateway pod. A value that is set and wrong is refused, never guessed at. */
 export function gatewaySettings(env: Record<string, string | undefined> = process.env): GatewaySettings {
   const n = fromEnv(env)
-  const idle = env['IDLE_MINUTES'] === undefined || env['IDLE_MINUTES'] === '' ? 30 : Number(env['IDLE_MINUTES'])
-  if (!(idle > 0)) throw new Error(`IDLE_MINUTES: ${JSON.stringify(env['IDLE_MINUTES'])} is not a number of minutes above 0`)
   return {
     names: {
       namespace: n.gatewayNamespace,
@@ -88,7 +85,6 @@ export function gatewaySettings(env: Record<string, string | undefined> = proces
     controlNamespace: n.namespace,
     controlUrl: env['CONTROL_URL'] || controlUrl(n),
     pod: env['POD_NAME'] || 'gateway',
-    idleMs: idle * 60_000,
     frontPort: port(env, 'FRONT_PORT', 5432),
     metricsPort: port(env, 'METRICS_PORT', 9090),
     computePort: port(env, 'COMPUTE_PORT', 5432),
