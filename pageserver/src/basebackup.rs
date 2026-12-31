@@ -19,6 +19,7 @@ use async_compression::tokio::write::GzipEncoder;
 use bytes::{BufMut, Bytes, BytesMut};
 use fail::fail_point;
 use pageserver_api::key::{Key, rel_block_to_key};
+use pageserver_api::keyspace::KeySpace;
 use pageserver_api::reltag::{RelTag, SlruKind};
 use postgres_ffi::pg_constants::{PG_HBA, PGDATA_SPECIAL_FILES};
 use postgres_ffi::{
@@ -651,6 +652,18 @@ where
             return Ok(());
         }
 
+        // A vectored read insists that every key of its range belongs to this shard. With one
+        // shard that holds for every block of a relation; with more it does not, so those
+        // keep reading block by block.
+        let batched = self.timeline.get_shard_identity().count.count() == 1;
+        // Never more than one segment at a time, so the count always fits the block number type.
+        let batch_blocks = self
+            .timeline
+            .conf
+            .max_get_vectored_keys
+            .get()
+            .min(RELSEG_SIZE as usize) as u32;
+
         // Add a file for each chunk of blocks (aka segment)
         let mut startblk = 0;
         let mut seg = 0;
@@ -658,14 +671,40 @@ where
             let endblk = std::cmp::min(startblk + RELSEG_SIZE, nblocks);
 
             let mut segment_data: Vec<u8> = vec![];
-            for blknum in startblk..endblk {
-                let img = self
-                    .timeline
-                    // TODO: investigate using get_vectored for the entire startblk..endblk range.
-                    // But this code path is not on the critical path for most basebackups (?).
-                    .get(rel_block_to_key(src, blknum), self.lsn, self.ctx)
-                    .await?;
-                segment_data.extend_from_slice(&img[..]);
+            if batched {
+                // Read the segment in batches of consecutive blocks, as large as one vectored
+                // read may be. A full backup reads every block of every relation; one read per
+                // block visits the layers and the disk once per block, a batch once per batch.
+                let mut blknum = startblk;
+                while blknum < endblk {
+                    let batch_end = std::cmp::min(blknum.saturating_add(batch_blocks), endblk);
+                    let query = VersionedKeySpaceQuery::uniform(
+                        KeySpace::single(
+                            rel_block_to_key(src, blknum)..rel_block_to_key(src, batch_end),
+                        ),
+                        self.lsn,
+                    );
+                    let mut blocks = self
+                        .timeline
+                        .get_vectored(query, self.io_concurrency.clone(), self.ctx)
+                        .await?;
+                    for blk in blknum..batch_end {
+                        let img =
+                            blocks.remove(&rel_block_to_key(src, blk)).ok_or_else(|| {
+                                anyhow!("block {blk} of {src} is missing in a batched read")
+                            })??;
+                        segment_data.extend_from_slice(&img[..]);
+                    }
+                    blknum = batch_end;
+                }
+            } else {
+                for blknum in startblk..endblk {
+                    let img = self
+                        .timeline
+                        .get(rel_block_to_key(src, blknum), self.lsn, self.ctx)
+                        .await?;
+                    segment_data.extend_from_slice(&img[..]);
+                }
             }
 
             let file_name = dst.to_segfile_name(seg as u32);
