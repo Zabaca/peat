@@ -7,6 +7,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends 
   build-essential libtool libreadline-dev zlib1g-dev flex bison libseccomp-dev \
   libssl-dev clang pkg-config libpq-dev cmake postgresql-client protobuf-compiler \
   libprotobuf-dev libcurl4-openssl-dev openssl lsof libicu-dev jq zstd mold \
+  liblz4-dev libzstd-dev \
   python3-venv python3-dev libffi-dev gettext-base
 # Every download is checked against a SHA-256 written here (rustup-init's from
 # static.rust-lang.org's .sha256 files, nextest's and sccache's from GitHub's release asset digests),
