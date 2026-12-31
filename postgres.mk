@@ -104,7 +104,8 @@ $(BUILD_DIR)/%/config.status:
 # the same thing
 $(foreach pg_version,$(POSTGRES_VERSIONS),postgres-configure-$(pg_version)): postgres-configure-%: FORCE $(BUILD_DIR)/%/config.status
 
-# Compile and install PostgreSQL (and a few contrib modules used in tests)
+# Compile and install PostgreSQL, a few contrib modules used in tests, and four that
+# applications commonly ask for with CREATE EXTENSION
 postgres-install-%: postgres-configure-% \
 		  postgres-headers-install-% # to prevent `make install` conflicts with neon's `postgres-headers-install`
 	+@echo "Compiling PostgreSQL $*"
@@ -116,6 +117,10 @@ postgres-install-%: postgres-configure-% \
 	$(MAKE) -C $(BUILD_DIR)/$*/contrib/pg_trgm install
 	$(MAKE) -C $(BUILD_DIR)/$*/contrib/amcheck install
 	$(MAKE) -C $(BUILD_DIR)/$*/contrib/test_decoding install
+	$(MAKE) -C $(BUILD_DIR)/$*/contrib/pgcrypto install
+	$(MAKE) -C $(BUILD_DIR)/$*/contrib/hstore install
+	$(MAKE) -C $(BUILD_DIR)/$*/contrib/citext install
+	$(MAKE) -C $(BUILD_DIR)/$*/contrib/pg_stat_statements install
 
 .PHONY: FORCE
 FORCE:
